@@ -1,0 +1,193 @@
+namespace tallyho
+
+priv fn variant_doc(id: str, title: str, body: str, note: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [
+        text_value("title", title), text_value("body", body), text_value("note", note)
+    ] }
+}
+
+priv fn variant_batch() -> TypedBatch {
+    let title = Analyzer { tokenizer: .Some(Tokenizer { lowercase: false }),
+        synonyms: [Field { name: "Alias", value: "Ruby" }] }
+    let body = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }),
+        synonyms: [Field { name: "alias", value: "red" }] }
+    let schema = Schema { fields: [
+        SchemaField { name: "title", kind: .Text, analyzer: .Some(move title) },
+        SchemaField { name: "note", kind: .Text },
+        SchemaField { name: "body", kind: .Text, analyzer: .Some(move body) },
+    ] }
+    TypedBatch { schema: move schema, documents: [
+        variant_doc("all", "Ruby the Fox", "RED swift FOX", "ALIAS the fox"),
+        variant_doc("body", "other", "Red fox", "keep"),
+        variant_doc("note", "other", "other", "Alias the fox"),
+        variant_doc("pair", "Ruby", "red", "other"),
+        variant_doc("title", "Ruby the Fox", "other", "keep"),
+        variant_doc("trap", "RUBY", "ruby", "red"),
+    ] }
+}
+
+// Explicit clauses in dictionary order give an independent sum of field scores.
+priv fn compare_variant(index: Index, clause: Clause, ids: Vec<str>) fails { Error } {
+    let q = Query { clauses: [clause.clone()] }
+    let explicit = Query {}
+    for name in ["body", "note", "title"] {
+        let c = clause.clone()
+        c.field = name.clone()
+        explicit.clauses.push(move c)
+    }
+    let reference = search_exhaustive(index, explicit)?
+    assert std.json.encode(search(index, q)?) == std.json.encode(reference)
+    assert std.json.encode(search_exhaustive(index, q)?) == std.json.encode(reference)
+    for hit in reference.hits {
+        let x = explain(index, q, hit.id)?
+        assert x.matched && x.clauses.len() == 1 && x.score == hit.score
+        assert x.clauses[0].score == hit.score
+    }
+    q.limit = 0
+    check_count_ids(index, q, ids)?
+    let page = search(index, q)?
+    assert page.total == ids.len() && page.hits.is_empty()
+}
+
+test "unqualified terms use the case and synonym rules of each field" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let ids: Vec<str> = ["all", "body", "note", "pair", "title"]
+    for kind in ["term", "prefix", "fuzzy", "fuzzy_prefix"] {
+        compare_variant(index, Clause { kind: kind.clone(), text: "Alias", boost: 2.0 }, ids)?
+    }
+    check_count_ids(index, Query { clauses: [Clause { field: "title", text: "Alias" }] }, ["all", "pair", "title"])?
+    check_count_ids(index, Query { clauses: [Clause { field: "title", text: "alias" }] }, [])?
+    check_count_ids(index, Query { clauses: [Clause { field: "body", text: "ALIAS" }] }, ["all", "body", "pair"])?
+    check_count_ids(index, Query { clauses: [Clause { kind: "raw_term", text: "red" }] }, ["all", "body", "pair", "trap"])?
+}
+
+test "a rejected field does not discard other valid variants" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "the" }] }
+    check_count_ids(index, q, ["all", "note", "title"])?
+    q.clauses[0].field = "body"
+    assert (try search(index, q)) is .Err(.Invalid)
+    q.clauses[0] = Clause { text: "the Alias" }
+    check_count_ids(index, q, ["all", "body", "pair"])?
+    q.clauses[0].text = "Alias Fox"
+    assert (try count(index, q)) is .Err(.Invalid)
+}
+
+test "phrase gaps survive filtering and phrase prefixes mix constant and BM25 scores" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let ids: Vec<str> = ["all", "note", "title"]
+    compare_variant(index, Clause { kind: "phrase", text: "Alias the Fox" }, ids)?
+    let c = Clause { kind: "phrase_prefix", text: "Alias the Fo", boost: 2.0 }
+    compare_variant(index, c, ids)?
+    let x = explain(index, Query { clauses: [c.clone()] }, "all")?
+    let parts = x.clauses[0].field_words
+    assert parts.len() == 3 && parts[0].field == "body" && parts[0].words == ["red", "fo"]
+    assert parts[0].positions == [0, 2] && parts[1].words == ["alias", "the", "fo"]
+    assert parts[2].field == "title" && parts[2].words == ["Ruby", "the", "Fo"]
+    c.field = "body"
+    let page = search(index, Query { clauses: [c.clone()] })?
+    assert page.total == 1 && page.hits[0].id == "all" && page.hits[0].score == 2.0
+    assert x.score > 2.0
+}
+
+test "matching several fields satisfies just one required clause or nested child" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "Alias", occur: "must" }, Clause { text: "keep", occur: "must" }] }
+    check_count_ids(index, q, ["body", "title"])?
+    q.clauses[0].occur = "should"
+    q.clauses[1].occur = "should"
+    q.nodes = [Node { kind: "leaf", clause: 0, boost: 2.0 }, Node { kind: "leaf", clause: 1 },
+               Node { kind: "or", minimum: 2, children: [0, 1] }]
+    check_count_ids(index, q, ["body", "title"])?
+    assert !explain(index, q, "pair")?.matched
+    for hit in search(index, q)?.hits {
+        let x = explain(index, q, hit.id)?
+        assert x.score == hit.score && x.nodes[0].score == 2.0 * x.clauses[0].score
+    }
+    q.clauses[1].text = "swift"
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "all"
+    let alias = explain(index, Query { clauses: [Clause { text: "Alias" }] }, "all")?
+    let swift = explain(index, Query { clauses: [Clause { field: "body", text: "swift" }] }, "all")?
+    assert page.hits[0].score == 2.0 * alias.score + swift.score
+    assert explain(index, q, "all")?.score == page.hits[0].score
+}
+
+test "prohibitions exclude matches from any field in flat and nested queries" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "Alias", occur: "not" }, Clause { kind: "all" }] }
+    check_count_ids(index, q, ["trap"])?
+    q.clauses[0].occur = "should"
+    q.nodes = [Node { kind: "leaf", clause: 0 }, Node { kind: "not", children: [0] },
+               Node { kind: "leaf", clause: 1 }, Node { kind: "and", children: [1, 2] }]
+    check_count_ids(index, q, ["trap"])?
+    let x = explain(index, q, "title")?
+    assert !x.matched && x.clauses[0].matched && x.clauses[0].score == 0.0
+}
+
+test "competitive scoring counts the field union and ranks by summed contributions" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "Alias" }], limit: 1 }
+    let exact = check_competitive(index, q, true)?
+    assert exact.page.total == 5 && exact.page.hits[0].id == "all"
+    let _ = check_competitive(index, q, false)?
+    q.limit = 0
+    let counts = check_competitive(index, q, true)?
+    assert counts.page.total == 5 && counts.scored_rows == 0
+}
+
+test "highlighting uses only the rendered field and preserves negative leaf indices" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "the" }, Clause { text: "swift" }, Clause { text: "Alias" }],
+        nodes: [Node { kind: "leaf", clause: 0 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "not", children: [1] }, Node { kind: "leaf", clause: 2 },
+                Node { kind: "or", children: [0, 2, 3] }] }
+    assert snippet(index, "all", "body", q, 64)?.html == "<mark>RED</mark> swift FOX"
+    assert snippet(index, "all", "title", q, 64)?.html == "<mark>Ruby</mark> <mark>the</mark> Fox"
+    assert snippet(index, "trap", "note", q, 64)?.spans.is_empty()
+    let p = best_passage(index, PassageRequest { id: "all", field: "body", query: move q })?
+    assert p.html == "<mark>RED</mark> swift FOX"
+}
+
+test "external similarity analyzes each seed with its own field configuration" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let seed: Vec<Field> = [Field { name: "title", value: "Alias" }, Field { name: "body", value: "THE Alias" }]
+    let q = more_like_this_text(index, seed, Similarity { min_df: 1 })?
+    assert q.clauses.len() == 2
+    for c in q.clauses {
+        assert (c.field == "title" && c.text == "Ruby") || (c.field == "body" && c.text == "red")
+    }
+    check_count_ids(index, q, ["all", "body", "pair", "title"])?
+    let indexed = more_like_this(index, "pair", Similarity { fields: ["title", "body"], min_df: 1 })?
+    check_count_ids(index, indexed, ["all", "body", "title"])?
+}
+
+test "typed delete validates against the writer schema before and after the first commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-field-delete")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = variant_batch()
+        let writer = open_typed_writer(root, batch.analyzer, batch.schema)?
+        let invalid = Query { clauses: [Clause { field: "body", text: "the" }] }
+        let q = Query { clauses: [Clause { text: "the Alias" }], limit: 0 }
+        assert (try delete_query(mut writer, invalid)) is .Err(.Invalid)
+        assert delete_query(mut writer, q)? is .Some(0)
+        for doc in batch.documents { upsert_typed(mut writer, doc)? }
+        assert commit_writer(mut writer)? is .Some(1)
+        assert (try delete_query(mut writer, invalid)) is .Err(.Invalid)
+        assert delete_query(mut writer, q)? is .Some(3)
+        assert commit_writer(mut writer)? is .Some(2)
+        let index = open_index(root)?
+        defer close(move index)
+        check_count_ids(index, Query {}, ["note", "title", "trap"])?
+    }
+}

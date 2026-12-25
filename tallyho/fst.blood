@@ -1,0 +1,266 @@
+namespace tallyho
+
+// Only prefixes with a finished child or an accepting path need storage.
+// Depths in between are implicit unary nodes on the current word.
+priv struct FstPending {
+    depth: u64
+    count: u64 = 0
+    terminal: bool = false
+    degree: u64 = 0
+    edges: Vec<u8> = []
+}
+
+priv struct FstBuilder {
+    bytes: Vec<u8> = []
+    states: Map<Vec<u8>, u64>
+    pending: Vec<FstPending> = []
+    scratch: Vec<u8> = []
+}
+
+priv fn fst_intern(mut b: FstBuilder, node: FstPending) -> u64 fails { Error } {
+    let header = node.count * 2
+    if node.terminal { header += 1 }
+    b.scratch.clear()
+    bind.Pack.pack(header, mut b.scratch.items)
+    bind.Pack.pack(node.degree, mut b.scratch.items)
+    b.scratch.push_bytes(node.edges.view_of())
+    if b.states.lookup(b.scratch) is .Some(offset) { return offset }
+    let offset = b.bytes.len()
+    if b.scratch.len() > MAX_FILE - offset { fail .Limit }
+    b.bytes.push_bytes(b.scratch.view_of())
+    b.states.insert(b.scratch.clone(), offset)
+    offset
+}
+
+priv fn fst_pending(mut b: FstBuilder, depth: u64) -> FstPending fails { Error } {
+    let n = b.pending.len()
+    if n > 0 && b.pending[n - 1].depth == depth {
+        return b.pending.pop() catch { std.NotFound { .. } => fail .Invalid }
+    }
+    FstPending { depth }
+}
+
+// Freeze the suffix that cannot appear as a prefix of any later key.
+// Leave the common prefix open for the next word.
+priv fn fst_finish(mut b: FstBuilder, word: Vec<u32>, common: u64) fails { Error } {
+    let node = FstPending { depth: word.len(), terminal: true, count: 1 }
+    while node.depth > common {
+        let target = fst_intern(mut b, node)?
+        let parent = fst_pending(mut b, node.depth - 1)?
+        bind.Pack.pack(word[parent.depth].to_u64(), mut parent.edges.items)
+        bind.Pack.pack(target, mut parent.edges.items)
+        parent.degree += 1
+        parent.count += node.count
+        node = move parent
+    }
+    b.pending.push(move node)
+}
+
+priv fn encode_fst(terms: Vec<Term>) -> Vec<u8> fails { Error } {
+    if terms.is_empty() { return [] }
+    if terms.len() > MAX_FILE { fail .Limit }
+    let b = FstBuilder { states: Map.new() }
+    let directory = std.bytes.Bytes.new()
+    let base: u64 = 0
+    let word: Vec<u32> = []
+    for i in 0..terms.len() {
+        word.clear()
+        for c: u32 in terms[i].word.chars() { word.push(c) }
+        let same = i + 1 < terms.len() && terms[i].field == terms[i + 1].field
+        let common: u64 = 0
+        if same {
+            if !(std.text.cmp(terms[i].word, terms[i + 1].word) is .Less) { fail .Invalid }
+            for c: u32 in terms[i + 1].word.chars() {
+                if common == word.len() || c != word[common] { break }
+                common += 1
+            }
+        } else if i + 1 < terms.len() && !(std.text.cmp(terms[i].field, terms[i + 1].field) is .Less) {
+            fail .Invalid
+        }
+        fst_finish(mut b, word, common)?
+        if !same {
+            let root = fst_pending(mut b, 0)?
+            let offset = fst_intern(mut b, root)?
+            if directory.len() + 12 > MAX_FILE - b.bytes.len() { fail .Limit }
+            directory.push_u32_le(base.to_u32())
+            directory.push_u32_le(offset.to_u32())
+            base = i + 1
+        }
+    }
+    let fields = directory.len() / 8
+    directory.push_u32_le(fields.to_u32())
+    b.bytes.push_bytes(directory.view_of())
+    move b.bytes
+}
+
+// Canonical postorder and canonical varints make byte equality a complete
+// structural check, including minimality, unreachable bytes and ordinal ranks.
+// This belongs on the integrity path, never in the query loop.
+priv fn validate_fst(data: [u8], terms: Vec<Term>) fails { Error } {
+    let expected = encode_fst(terms) catch { e => fail .Corrupt }
+    if data.len() != expected.len() { fail .Corrupt }
+    for i in 0..data.len() {
+        if data[i] != expected[i] { fail .Corrupt }
+    }
+}
+
+// At dictionary depth d, one edit can reach only query columns d-1,
+// d and d+1. Keep zero cost separate: only it can start a new edit.
+@derive(Copy)
+priv struct FstEdit {
+    depth: u64 = 0
+    exact: bool = true
+    behind: bool = false
+    equal: bool = true
+    ahead: bool = false
+    swap: bool = false
+}
+
+@inline
+priv fn fst_step(s: FstEdit, q: Vec<u32>, c: u32, fuzzy: bool) -> FstEdit {
+    let d = s.depth
+    let exact = s.exact && d < q.len() && q[d] == c
+    let next = FstEdit { depth: d + 1, exact, equal: exact }
+    if fuzzy {
+        next.behind = s.exact || (s.behind && d > 0 && d <= q.len() && q[d - 1] == c)
+        next.equal = (d < q.len() && (s.exact || (s.equal && q[d] == c))) ||
+            (s.swap && d > 0 && q[d - 1] == c)
+        if d + 1 < q.len() {
+            next.ahead = exact || (s.ahead && q[d + 1] == c)
+            next.swap = s.exact && q[d + 1] == c
+        }
+    }
+    next
+}
+
+priv fn fst_accepts(s: FstEdit, length: u64) -> bool {
+    (s.equal && s.depth == length) || (s.behind && s.depth == length + 1) ||
+        (s.ahead && s.depth + 1 == length)
+}
+
+@derive(Copy)
+priv struct FstCursor<T: Copy> {
+    offset: u64
+    at: u64
+    left: u64
+    rank: u64
+    end: u64
+    previous: u64 = 0
+    edit: T
+}
+
+priv fn fst_uint(data: [u8], mut r: bind.Reader, limit: u64) -> u64 fails { Error } {
+    bind.unsigned(data, mut r, limit) catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+// A frame resumes at the next sibling. Unary chains use constant stack
+// space. Each child consumes a nonempty interval of its parent's ranks.
+priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
+                          fuzzy: bool, prefix: bool, mut hits: Vec<u64>, initial: T,
+                          accepts: (T) -> bool, step: (T, u32) -> Option<T>) fails { Error } {
+    let stack: Vec<FstCursor<T>> = []
+    let r = bind.reader_with_budget(root, 0, 0)
+    let header = fst_uint(data, mut r, (end - base) * 2 + 1)?
+    if header / 2 != end - base { fail .Corrupt }
+    let frame = FstCursor {
+        offset: root, at: r.at, left: 0, rank: base, end,
+        edit: initial
+    }
+    let entering = true
+    loop {
+        if entering {
+            let accepted = accepts(frame.edit)
+            if accepted && !fuzzy && !prefix {
+                if header % 2 == 1 { hits.push(frame.rank) }
+                return
+            }
+            if accepted && prefix {
+                for i in frame.rank..frame.end { hits.push(i) }
+                frame.rank = frame.end
+            } else {
+                if header % 2 == 1 {
+                    if accepted { hits.push(frame.rank) }
+                    frame.rank += 1
+                }
+                r.at = frame.at
+                frame.left = fst_uint(data, mut r, frame.end - frame.rank)?
+                frame.at = r.at
+            }
+            entering = false
+        }
+        if frame.left == 0 {
+            if frame.rank != frame.end { fail .Corrupt }
+            let .Some(saved) = stack.try_pop() else { break }
+            frame = saved
+            continue
+        }
+        r.at = frame.at
+        let label = fst_uint(data, mut r, 0x10ffff)?
+        if (label >= 0xd800 && label <= 0xdfff) || label + 1 <= frame.previous { fail .Corrupt }
+        frame.previous = label + 1
+        let target = fst_uint(data, mut r, frame.offset)?
+        if target >= frame.offset { fail .Corrupt }
+        frame.at = r.at
+        frame.left -= 1
+        r.at = target
+        header = fst_uint(data, mut r, (frame.end - frame.rank) * 2 + 1)?
+        let count = header / 2
+        if count == 0 { fail .Corrupt }
+        let rank = frame.rank
+        frame.rank += count
+        if frame.end - frame.rank < frame.left || (frame.left == 0 && frame.rank != frame.end) {
+            fail .Corrupt
+        }
+        let .Some(edit) = step(frame.edit, label.to_u32()) else { continue }
+        if fuzzy && frame.left > 0 { stack.push(frame) }
+        frame = FstCursor {
+            offset: target, at: r.at, left: 0, rank, end: rank + count, edit
+        }
+        entering = true
+    }
+}
+
+priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: str) -> Vec<u64> fails { Error } {
+    let q: Vec<u32> = []
+    for c: u32 in word.chars() { q.push(c) }
+    let fuzzy = kind == "fuzzy" || kind == "fuzzy_prefix"
+    let prefix = kind == "prefix" || kind == "fuzzy_prefix"
+    let initial = FstEdit { ahead: fuzzy && !q.is_empty() }
+    fst_traverse(data, terms, field, fuzzy, prefix, initial,
+        { state => fst_accepts(state, q.len()) },
+        { state, c =>
+            let next = fst_step(state, q, c, fuzzy)
+            if next.equal || next.ahead || next.behind || next.swap { .Some(next) } else { .None }
+        })?
+}
+
+priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, field: str, fuzzy: bool,
+                              prefix: bool, initial: T, accepts: (T) -> bool,
+                              step: (T, u32) -> Option<T>) -> Vec<u64> fails { Error } {
+    if terms.is_empty() && data.len() == 0 { return [] }
+    if data.len() < 4 || data.len() > MAX_FILE || terms.len() > MAX_FILE { fail .Corrupt }
+    let tail = data.len() - 4
+    let fields = std.bytes.load_u32_le(data, tail).to_u64()
+    if fields > tail / 8 || fields > terms.len() { fail .Corrupt }
+    let stop = tail - fields * 8
+    if fields == 0 { fail .Corrupt }
+    let hits: Vec<u64> = []
+    let base: u64 = 0
+    for i in 0..fields {
+        let at = stop + i * 8
+        if std.bytes.load_u32_le(data, at).to_u64() != base { fail .Corrupt }
+        let root = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let end = terms.len()
+        if i + 1 < fields { end = std.bytes.load_u32_le(data, at + 8).to_u64() }
+        if base >= end || end > terms.len() || root >= stop { fail .Corrupt }
+        if terms[base].field != terms[end - 1].field ||
+            (base > 0 && !(std.text.cmp(terms[base - 1].field, terms[base].field) is .Less)) {
+            fail .Corrupt
+        }
+        if field.is_empty() || field == terms[base].field {
+            fst_walk(data[0..stop], root, base, end, fuzzy, prefix, mut hits, initial, accepts, step)?
+        }
+        base = end
+    }
+    hits
+}

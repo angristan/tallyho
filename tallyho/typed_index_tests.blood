@@ -1,0 +1,181 @@
+namespace tallyho
+
+priv fn catalog_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "name", kind: .Text, required: true },
+        SchemaField { name: "category", kind: .Facet, multiple: true },
+        SchemaField { name: "amount", kind: .U64 },
+        SchemaField { name: "rating", kind: .F64 },
+        SchemaField { name: "active", kind: .Bool },
+        SchemaField { name: "address", kind: .Ip },
+        SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "data", kind: .Bytes },
+        SchemaField { name: "label", kind: .Keyword },
+        SchemaField { name: "date", kind: .Date },
+        SchemaField { name: "debt", kind: .I64 },
+    ] }
+}
+
+priv fn catalog_input(id: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), stored: "application", fields: [
+        TypedField { name: "name", value: .Text("The red balloon") },
+        TypedField { name: "category", value: .Facet("/art/print") },
+        TypedField { name: "category", value: .Facet("/art/paper") },
+        TypedField { name: "address", value: .Ip("192.0.2.1") },
+        TypedField { name: "ip", value: .Ip("2001:db8::1") },
+        TypedField { name: "data", value: .Bytes([0, 254, 255]) },
+        TypedField { name: "label", value: .Keyword("blue") },
+        TypedField { name: "amount", value: .U64(std.u64.MAX) },
+        TypedField { name: "rating", value: .F64(-2.25) },
+        TypedField { name: "active", value: .Bool(true) },
+        TypedField { name: "date", value: .Date(-1) },
+        TypedField { name: "debt", value: .I64(std.i64.MIN) },
+    ] }
+}
+
+test "typed snapshots decode every stored type and reject malformed encoded values" {
+    let schema = catalog_schema()
+    let doc = catalog_input("a")
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [doc.clone()] })?
+    defer close(move index)
+    assert std.json.encode(get_typed(index, "a")?) == std.json.encode(doc)
+    assert std.json.encode(index_schema(index)) == std.json.encode(schema)
+    assert (try get_typed(index, "missing")) is .Err(.Missing)
+    verify(index)?
+    let encoded = get(index, "a")?
+    encoded.numbers[1].value = std.i64.MIN
+    assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+    encoded.numbers[1].value = 0x7ff0000000000000
+    assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+    encoded.numbers[1].value = 0
+    encoded.numbers[2].value = -1
+    assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+    encoded.numbers[2].value = 0
+    encoded.tags[2].value = "4ff"
+    assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+    encoded.tags[2].value = "4C0000201"
+    assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+    encoded.tags[2].value = "4c0000201"
+    encoded.tags[4].value = "abc"
+    assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+    let plain = empty()
+    defer close(move plain)
+    assert index_schema(plain).is_none() && (try get_typed(plain, "a")) is .Err(.Invalid)
+}
+
+test "persistent schemas survive split commits, deletes, merge and pinned reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-schema")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = catalog_schema()
+        let input = TypedBatch { schema: schema.clone(), documents: [catalog_input("a"), catalog_input("b")] }
+        assert append_typed(root, input, .Some("first"), 1)? == 2
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "first" && stats(reader).documents == 2 && stats(reader).segments == 2
+        assert reader.segments[0].version == FORMAT
+        let manifest_bytes = std.sys.Fs.read("$root/CURRENT")?
+        assert std.bytes.load_u32_le(manifest_bytes.view_of(), 4) == SCHEMA_MANIFEST
+        assert (try commit(root, Batch { deletes: ["a"] })) is .Err(.Invalid)
+        assert (try open_writer(root, Analyzer {})) is .Err(.Invalid)
+        let incompatible = schema.clone()
+        incompatible.fields[2].kind = .I64
+        assert (try commit_typed(root, TypedBatch { schema: incompatible.clone() })) is .Err(.Invalid)
+        assert (try open_typed_writer(root, Analyzer {}, incompatible)) is .Err(.Invalid)
+        let invalid = TypedDocument { id: "c" }
+        input.documents.push(move invalid)
+        assert (try commit_typed_with_payload(root, input, "no")) is .Err(.Invalid)
+        assert !reload_if_changed(root, mut reader)?
+        let changes = TypedBatch { schema: schema.clone(), deletes: ["a"] }
+        assert commit_typed(root, changes)? == 3
+        assert compact(root)? == 4
+        assert get_typed(reader, "a")?.stored == "application"
+        assert reload_if_changed(root, mut reader)?
+        assert payload(reader) == "first" && stats(reader).documents == 1
+        assert (try get_typed(reader, "a")) is .Err(.Missing)
+        assert std.json.encode(get_typed(reader, "b")?) == std.json.encode(catalog_input("b"))
+        assert same_schema(index_schema(reader), .Some(schema.clone()))
+        verify(reader)?
+    }
+}
+
+test "typed prepared writers retain stored-only data, analysis and original order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-writer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = catalog_schema()
+        schema.retain_source = true
+        schema.fields.push(SchemaField { name: "private", kind: .Text, indexed: false, required: true })
+        let config = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+        let doc = catalog_input("sku")
+        doc.fields.push(TypedField { name: "private", value: .Text("not searchable") })
+        let writer = open_typed_writer(root, config, schema)?
+        assert (try upsert(mut writer, Document { id: "x" })) is .Err(.Invalid)
+        assert (try upsert_typed(mut writer, catalog_input("bad"))) is .Err(.Invalid)
+        upsert_typed(mut writer, doc)?
+        let first = prepare(writer, .Some("checkpoint"))?
+        rollback(mut writer)
+        assert publish_prepared(move first)? is .Some(1)
+        assert commit_writer(mut writer)? is .None
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.segments[0].version == POSITION_FORMAT
+        assert same_analysis(index_analyzer(reader), config)
+        assert count(reader, parse("searchable")?)? == 0
+        assert count(reader, parse("balloon")?)? == 1
+        assert std.json.encode(get_typed(reader, "sku")?) == std.json.encode(doc)
+        let encoded = get(reader, "sku")?
+        encoded.text[0].value = "mismatch"
+        assert (try restore_typed(schema, encoded)) is .Err(.Corrupt)
+        writer = open_typed_writer(root, config, schema)?
+        assert delete_query(mut writer, parse("red")?)? is .Some(1)
+        assert commit_writer(mut writer)? is .Some(2)
+        delete_all(mut writer)
+        assert commit_writer(mut writer)? is .Some(3)
+        assert compact(root)? == 4
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 0 && payload(reader) == "checkpoint"
+        assert (try commit(root, Batch { analyzer: config.clone() })) is .Err(.Invalid)
+        assert commit_typed_with_payload(root, TypedBatch {
+            schema: schema.clone(), analyzer: config.clone(), documents: [doc.clone()]
+        }, "last")? == 5
+        assert compact(root)? == 6
+        assert reload_if_changed(root, mut reader)?
+        assert std.json.encode(get_typed(reader, "sku")?) == std.json.encode(doc)
+        assert payload(reader) == "last"
+        verify(reader)?
+    }
+}
+
+test "a schemaless index and recovered empty typed index reject incompatible writers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-config")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let plain = std.r#test.TempDir.join(temp, "plain")?
+        let typed = std.r#test.TempDir.join(temp, "typed")?
+        let schema = catalog_schema()
+        let input = TypedBatch { schema: schema.clone() }
+        assert commit(plain, Batch {})? == 1
+        assert (try commit_typed(plain, input)) is .Err(.Invalid)
+        assert (try open_typed_writer(plain, Analyzer {}, schema)) is .Err(.Invalid)
+        let writer = open_writer(plain, Analyzer {})?
+        assert (try upsert_typed(mut writer, catalog_input("x"))) is .Err(.Invalid)
+        ensure_root(typed)?
+        {
+            let lock = lease(typed, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move lock)
+            save_manifest(typed, Manifest { segments: [], schema: .Some(schema.clone()) })?
+        }
+        assert (try commit(typed, Batch {})) is .Err(.Invalid)
+        assert (try open_writer(typed, Analyzer {})) is .Err(.Invalid)
+        assert commit_typed(typed, input)? == 1
+        let raw: Vec<u8> = []
+        let wrong = seal_version(LIST_MAGIC, SCHEMA_MANIFEST, "{\"segments\":[1]}", raw.view_of(), MAX_LIST)?
+        std.sys.Fs.write("$typed/CURRENT", wrong)?
+        assert (try pin_stats(typed)) is .Err(.Corrupt)
+        let bad = seal_version(SEG_MAGIC, SCHEMA_MANIFEST, "{}", raw.view_of(), MAX_FILE)?
+        assert (try check_frame(bad.view_of(), SEG_MAGIC)) is .Err(.Unsupported)
+    }
+}

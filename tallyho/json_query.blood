@@ -1,0 +1,232 @@
+namespace tallyho
+
+priv const JSON_QUERY_WORK: u64 = 10_000_000
+
+@derive(std.Json)
+pub enum JsonPredicate {
+    Exists { keys: Vec<str> },
+    Null { keys: Vec<str> },
+    Exact { keys: Vec<str>, value: str },
+    Text { keys: Vec<str>, text: str },
+    Range { keys: Vec<str>, lower: Option<TypedValue>, upper: Option<TypedValue>,
+            include_lower: bool, include_upper: bool },
+}
+
+priv fn json_field_clause(schema: Schema, name: str, keys: Vec<str>, root: bool) -> Clause fails { Error } {
+    let field = schema_query_field(schema, name)?
+    if !(field.kind is .Json) { fail .Invalid }
+    if !root || !keys.is_empty() { let _ = json_path(keys)? }
+    Clause { field: name.clone(), kind: "json" }
+}
+
+pub fn typed_json_exists(schema: Schema, name: str, keys: Vec<str>) -> Clause fails { Error } {
+    let c = json_field_clause(schema, name, keys, true)?
+    c.json = .Some(.Exists(keys.clone()))
+    move c
+}
+
+pub fn typed_json_null(schema: Schema, name: str, keys: Vec<str>) -> Clause fails { Error } {
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Null(keys.clone()))
+    move c
+}
+
+pub fn typed_json_exact(schema: Schema, name: str, keys: Vec<str>, value: str) -> Clause fails { Error } {
+    if value.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Exact { keys: keys.clone(), value: value.clone() })
+    move c
+}
+
+// Analysis depends on the pinned snapshot's default and field overrides.
+pub fn typed_json_text(schema: Schema, name: str, keys: Vec<str>, text: str) -> Clause fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Text { keys: keys.clone(), text: text.clone() })
+    move c
+}
+
+priv fn json_domain(value: TypedValue) -> FieldKind fails { Error } {
+    match value {
+        .I64(_) => .I64,
+        .U64(_) => .U64,
+        .F64(_) => .F64,
+        .Bool(_) => .Bool,
+        _ => fail .Invalid,
+    }
+}
+
+@derive(Copy)
+priv struct JsonBounds {
+    kind: FieldKind
+    low: Option<i64> = .None
+    high: Option<i64> = .None
+    include_lower: bool
+    include_upper: bool
+}
+
+priv fn json_bounds(lower: Option<TypedValue>, upper: Option<TypedValue>,
+                    include_lower: bool, include_upper: bool) -> JsonBounds fails { Error } {
+    let kind = if lower is .Some(v) { json_domain(v)? }
+        else if upper is .Some(v) { json_domain(v)? }
+        else { fail .Invalid }
+    let bounds = JsonBounds { kind, include_lower, include_upper }
+    if lower is .Some(v) { bounds.low = .Some(json_scalar_key(kind, v)?) }
+    if upper is .Some(v) { bounds.high = .Some(json_scalar_key(kind, v)?) }
+    if bounds.low is .Some(lo) && bounds.high is .Some(hi) && lo > hi { fail .Invalid }
+    bounds
+}
+
+pub fn typed_json_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
+                        upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let c = json_field_clause(schema, name, keys, false)?
+    let _ = json_bounds(lower, upper, include_lower, include_upper)?
+    c.json = .Some(.Range { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                            include_lower, include_upper })
+    move c
+}
+
+pub fn typed_json_equal(schema: Schema, name: str, keys: Vec<str>, value: TypedValue) -> Clause fails { Error } {
+    let _ = json_domain(value)?
+    typed_json_range(schema, name, keys, .Some(value.clone()), .Some(value.clone()), true, true)?
+}
+
+@derive(Copy)
+priv enum JsonOperation { Exists, Null, Exact, Text, Range }
+
+priv struct JsonPlan {
+    path: str
+    op: JsonOperation
+    exact: str = ""
+    bounds: Option<JsonBounds> = .None
+    words: Vec<str> = []
+    order: Vec<u64> = []
+    positions: Vec<u64> = []
+    slop: u64 = 0
+}
+
+priv fn json_word_slot(words: Vec<str>, word: str) -> u64 {
+    words.view_of().partition_point { w => std.text.cmp(w, word) is .Less }
+}
+
+priv fn plan_json(c: Clause, analyzer: Analyzer) -> JsonPlan fails { Error } {
+    let .Some(predicate) = c.json else { fail .Invalid }
+    if c.tantivy_slop || (c.slop != 0 && !(predicate is .Text { .. })) { fail .Invalid }
+    match predicate {
+        .Exists(keys) => JsonPlan { op: .Exists, path: if keys.is_empty() { "" } else { json_path(keys)? } },
+        .Null(keys) => JsonPlan { op: .Null, path: json_path(keys)? },
+        .Exact { keys, value } => {
+            if value.len() > 65536 { fail .Limit }
+            JsonPlan { op: .Exact, path: json_path(keys)?, exact: value.clone() }
+        },
+        .Range { keys, lower, upper, include_lower, include_upper } => {
+            let bounds = json_bounds(lower, upper, include_lower, include_upper)?
+            JsonPlan { op: .Range, path: json_path(keys)?, bounds: .Some(bounds) }
+        },
+        .Text { keys, text } => {
+            if text.len() > 65536 { fail .Limit }
+            let path = json_path(keys)?
+            let phrase = Clause { kind: "phrase", text: text.clone(), slop: c.slop }
+            let part = plan_clause(phrase, .Optional, 1.0, analyzer)?
+            let words = part.words.clone()
+            words.sort()
+            words.dedup()
+            let order: Vec<u64> = []
+            for word in part.words { order.push(json_word_slot(words, word)) }
+            JsonPlan { op: .Text, path: move path, words: move words, order: move order,
+                       positions: part.positions.clone(), slop: c.slop }
+        },
+    }
+}
+
+priv fn json_in_range(values: Vec<i64>, bounds: JsonBounds) -> bool {
+    for n in values {
+        if bounds.low is .Some(lo) && (n < lo || (n == lo && !bounds.include_lower)) { continue }
+        if bounds.high is .Some(hi) && (n > hi || (n == hi && !bounds.include_upper)) { continue }
+        return true
+    }
+    false
+}
+
+// Each distinct spelling gets one ordered list. Repeated query words share
+// that list but advance independent cursors, as in phrase_frequency.
+priv fn json_phrase(tokens: Vec<JsonToken>, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
+    if tokens.len() < plan.order.len() { return false }
+    if plan.order.len() == 1 {
+        for token in tokens {
+            json_charge(mut work, 1)?
+            if token.text == plan.words[0] { return true }
+        }
+        return false
+    }
+    let lists: Vec<Vec<u64>> = Vec.filled(plan.words.len(), [])
+    for token in tokens {
+        json_charge(mut work, 1)?
+        let slot = json_word_slot(plan.words, token.text)
+        if slot < plan.words.len() && plan.words[slot] == token.text {
+            lists[slot].push(token.position)
+        }
+    }
+    let offsets = Vec.filled<u64>(plan.order.len(), 0)
+    for first in lists[plan.order[0]] {
+        let prev = first
+        for i in 1..plan.order.len() {
+            let distance = phrase_at(plan.positions, i)
+            let target = prev + (distance - phrase_at(plan.positions, i - 1))
+            let slot = plan.order[i]
+            loop {
+                if offsets[i] == lists[slot].len() { return false }
+                json_charge(mut work, 1)?
+                prev = lists[slot][offsets[i]]
+                if prev >= target { break }
+                offsets[i] += 1
+            }
+            if prev - first - distance > plan.slop { break }
+            if i + 1 == plan.order.len() { return true }
+        }
+    }
+    false
+}
+
+priv fn json_group_matches(group: JsonGroup, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
+    match plan.op {
+        .Exists => true,
+        .Null => group.has_null,
+        .Exact => {
+            for item in group.strings { if item.value == plan.exact { return true } }
+            false
+        },
+        .Text => {
+            for item in group.strings {
+                if json_phrase(item.tokens, plan, mut work)? { return true }
+            }
+            false
+        },
+        .Range => {
+            let .Some(bounds) = plan.bounds else { fail .Invalid }
+            match bounds.kind {
+                .I64 => json_in_range(group.signed, bounds),
+                .U64 => json_in_range(group.unsigned, bounds),
+                .F64 => json_in_range(group.floats, bounds),
+                .Bool => json_in_range(group.booleans, bounds),
+                _ => fail .Invalid,
+            }
+        },
+    }
+}
+
+priv fn matches_json_with_budget(fields: Vec<TypedJsonProjection>, name: str, plan: JsonPlan,
+                                 mut work: u64) -> bool fails { Error } {
+    for field in fields {
+        if field.name != name { continue }
+        if plan.path.is_empty() { return field.roots != 0 }
+        let .Some(i) = json_group_index(field, plan.path) else { return false }
+        return json_group_matches(field.groups[i], plan, mut work)?
+    }
+    false
+}
+
+priv fn matches_json(fields: Vec<TypedJsonProjection>, name: str, plan: JsonPlan) -> bool fails { Error } {
+    let work = JSON_QUERY_WORK
+    matches_json_with_budget(fields, name, plan, mut work)?
+}

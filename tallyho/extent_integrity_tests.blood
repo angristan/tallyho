@@ -1,0 +1,114 @@
+namespace tallyho
+
+priv fn extent_index(analyzer: Analyzer, values: Vec<str>) -> Index fails { Error } {
+    let doc = TypedDocument { id: "x" }
+    for value in values { doc.fields.push(text_value("body", value)) }
+    in_memory_typed(TypedBatch {
+        analyzer: analyzer.clone(), schema: text_values_schema(), documents: [move doc],
+    })?
+}
+
+priv fn forge_frequency(mut index: Index) fails { Error } {
+    let bytes = encode_list([Posting { row: 0, positions: [0, 1, 2, 3, 4] }])?
+    verify(index)?
+    assert index.segments[0].meta.rows[0].lengths[0].value == 1
+    assert index.segments[0].meta.extents[0] == [5]
+    assert postings(index.segments[0], 0)?[0].positions == [4]
+    // Preserve the record and FST, replacing just the encoded posting list.
+    let term = index.segments[0].meta.terms[0]
+    let data = index.segments[0].data.slice(0, term.offset)
+    data.push_bytes(bytes.view_of())
+    data.push_bytes(segment_bytes(index.segments[0])[term.offset + term.length..index.segments[0].size])
+    index.segments[0].size = data.len()
+    index.segments[0].data = move data
+    index.segments[0].meta.terms[0].length = bytes.len()
+    index.segments[0].meta.terms[0].crc = std.hash.crc32(bytes.view_of())
+}
+
+test "postings rejects a forged frequency within the repeated text extent" {
+    let index = extent_index(Analyzer {}, ["", "", "", "", "fox"])?
+    defer close(move index)
+    forge_frequency(mut index)?
+    assert (try postings(index.segments[0], 0)) is .Err(.Corrupt)
+}
+
+test "frequencies rejects a forged frequency within the repeated text extent" {
+    let index = extent_index(Analyzer {}, ["", "", "", "", "fox"])?
+    defer close(move index)
+    forge_frequency(mut index)?
+    assert (try frequencies(index.segments[0], 0)) is .Err(.Corrupt)
+}
+
+test "search rejects a forged frequency within the repeated text extent" {
+    let index = extent_index(Analyzer {}, ["", "", "", "", "fox"])?
+    defer close(move index)
+    forge_frequency(mut index)?
+    let query = Query { clauses: [Clause { field: "body", text: "fox" }] }
+    assert (try search(index, query)) is .Err(.Corrupt)
+}
+
+test "verify rejects a forged frequency within the repeated text extent" {
+    let index = extent_index(Analyzer {}, ["", "", "", "", "fox"])?
+    defer close(move index)
+    forge_frequency(mut index)?
+    assert (try verify(index)) is .Err(.Corrupt)
+}
+
+test "repeated empty strings cannot contribute a token through a separator" {
+    let index = extent_index(Analyzer {}, ["", ""])?
+    defer close(move index)
+    let bytes: Vec<u8> = []
+    encode_record(get(index, "x")?, mut bytes)
+    index.segments[0].meta.rows[0].lengths[0].value = 1
+    index.segments[0].meta.extents[0][0] = 1
+    assert (try unpack_record(bytes.view_of(), index.segments[0].meta, 0)) is .Err(.Corrupt)
+}
+
+test "a trailing empty string cannot extend the last emitted position" {
+    let index = extent_index(Analyzer {}, ["a", ""])?
+    defer close(move index)
+    let bytes: Vec<u8> = []
+    encode_record(get(index, "x")?, mut bytes)
+    index.segments[0].meta.extents[0][0] = 2
+    assert (try unpack_record(bytes.view_of(), index.segments[0].meta, 0)) is .Err(.Corrupt)
+}
+
+test "configured whitespace tokens cannot outnumber positions in the directory" {
+    let index = extent_index(Analyzer { tokenizer: .Some(Tokenizer { kind: "whitespace" }) }, ["a", "b"])?
+    defer close(move index)
+    index.segments[0].meta.extents[0][0] = 1
+    let size = index.segments[0].size
+    let header = encode_metadata(index.segments[0].meta, BUILDER_SEGMENT_LIMIT - size)?
+    assert (try decode_directory(header, size, TEXT_FORMAT)) is .Err(.Corrupt)
+}
+
+test "raw empty strings each occupy one position with a separator between them" {
+    let index = extent_index(Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) }, ["", ""])?
+    defer close(move index)
+    verify(index)?
+    assert index.segments[0].meta.rows[0].lengths[0].value == 2
+    assert index.segments[0].meta.extents[0] == [3]
+    assert postings(index.segments[0], 0)?[0].positions == [0, 2]
+}
+
+test "variable width ngrams can emit more tokens than positions across values" {
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }) }
+    let index = extent_index(analyzer, ["ab", "cd"])?
+    defer close(move index)
+    verify(index)?
+    let size = index.segments[0].size
+    let header = encode_metadata(index.segments[0].meta, BUILDER_SEGMENT_LIMIT - size)?
+    let meta = decode_directory(header, size, TEXT_FORMAT)?
+    assert meta.rows[0].lengths[0].value == 6 && meta.extents[0] == [5]
+}
+
+test "repeated text still requires unique names in row lengths" {
+    let schema = text_values_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "x", fields: [text_value("body", "a"), text_value("title", "b")] },
+    ] })?
+    defer close(move index)
+    check_schema_rows(index, schema)?
+    index.segments[0].meta.rows[0].lengths[1].name = "body"
+    assert (try check_schema_rows(index, schema)) is .Err(.Corrupt)
+}

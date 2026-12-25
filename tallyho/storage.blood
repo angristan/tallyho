@@ -1,0 +1,419 @@
+namespace tallyho
+
+priv const SEG_MAGIC: u32 = 0x47534854
+priv const LIST_MAGIC: u32 = 0x4d434854
+priv const MAX_FILE: u64 = 268435456
+priv const MAX_LIST: u64 = 1048576
+priv const SCHEMA_MANIFEST: u32 = 5
+priv const MULTIPLE_MANIFEST: u32 = 6
+
+// Manifest 6 protects repeated numeric and binary declarations. Manifest
+// 7 also protects repeated text, even when it only occurs in stored source.
+priv fn schema_version(schema: Schema) -> u32 {
+    if has_json_fields(schema) { return JSON_FORMAT }
+    if has_capabilities(schema) { return CAPABILITY_FORMAT }
+    let version = SCHEMA_MANIFEST
+    for field in schema.fields {
+        if field.analyzer.is_some() { return ANALYSIS_FORMAT }
+        if !field.multiple { continue }
+        if field.kind is .Text { version = TEXT_FORMAT }
+        else if version < TEXT_FORMAT && !(field.kind is .Keyword || field.kind is .Facet) { version = MULTIPLE_MANIFEST }
+    }
+    version
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    segments: Vec<u64>
+    payload: str = ""
+    analyzer: Analyzer = Analyzer {}
+    schema: Option<Schema> = .None
+}
+
+@derive(std.Json)
+priv struct PositionManifest { segments: Vec<u64>, payload: str, analyzer: Analyzer }
+
+// Keep the original JSON shape for writers that use contiguous positions.
+@derive(std.Json)
+priv struct BasicAnalyzer { language: str, synonyms: Vec<Field> }
+
+@derive(std.Json)
+priv struct BasicManifest { segments: Vec<u64>, payload: str, analyzer: BasicAnalyzer }
+
+// Since v2 the format protects the header and each addressable section independently.
+// Opening a snapshot does not need to fault in the stored text.
+priv fn seal(magic: u32, header: [u8], data: [u8], cap: u64) -> Vec<u8> fails { Error } {
+    seal_version(magic, FORMAT, header, data, cap)?
+}
+
+priv fn seal_version(magic: u32, version: u32, header: [u8], data: [u8], cap: u64) -> Vec<u8> fails { Error } {
+    let size = 16 + header.len() + data.len()
+    if size > cap { fail .Limit }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_u32_le(magic)
+    out.push_u32_le(version)
+    out.push_u32_le(header.len().to_u32())
+    out.push_bytes(header)
+    let crc = std.hash.crc32(out.view_of())
+    out.push_bytes(data)
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn check_frame(raw: [u8], magic: u32) -> u64 fails { Error } {
+    if raw.len() < 16 || std.bytes.load_u32_le(raw, 0) != magic { fail .Corrupt }
+    let version = std.bytes.load_u32_le(raw, 4)
+    if version < 1 || version > JSON_FORMAT { fail .Unsupported }
+    if magic == SEG_MAGIC && version > POSITION_FORMAT && version < TEXT_FORMAT { fail .Unsupported }
+    let end = raw.len() - 4
+    let start = 12 + std.bytes.load_u32_le(raw, 8).to_u64()
+    let covered = if version == 1 { end } else { start }
+    if start > end || std.hash.crc32(raw[0..covered]) != std.bytes.load_u32_le(raw, end) { fail .Corrupt }
+    start
+}
+
+// The descriptor is the lease. Closing it releases the advisory lock on
+// every exit, including a failed map, decode or publication.
+priv fn lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    let how = if mode is .Shared { std.sys.OpenHow.ReadNonBlockNoFollow }
+        else { std.sys.OpenHow.ReadWriteCreateNoFollow }
+    let fd = std.sys.Fs.open("$root/LOCK", how) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
+    if !(st.kind is .File) { fail .Io }
+    std.sys.Fs.lock(fd, mode) catch { e => fail .Io }
+    move fd
+}
+
+priv fn publish(path: str, bytes: [u8], final_manifest: bool) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.AtomicFile.create(path, 384) catch { e => fail .Io }
+    file.write_all(bytes) catch {
+        e => { std.sys.AtomicFile.abort(move file); fail .Io }
+    }
+    std.sys.AtomicFile.commit_durable_staged(move file, .Stable) catch {
+        e => {
+            if final_manifest && e.is_published() { fail .Uncertain }
+            fail .Io
+        }
+    }
+}
+
+priv fn last_id(list: Manifest) -> u64 {
+    if list.segments.is_empty() { 0 } else { list.segments[list.segments.len() - 1] }
+}
+
+priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/CURRENT", MAX_LIST) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    let start = check_frame(raw.view_of(), LIST_MAGIC)?
+    if start != raw.len() - 4 { fail .Corrupt }
+    let bytes = raw.view_of()[12..start]
+    let list = if std.bytes.load_u32_le(raw.view_of(), 4) == 1 {
+        let ids = std.json.decode_bytes<Vec<u64>>(bytes) catch { e => fail .Corrupt }
+        Manifest { segments: move ids }
+    } else {
+        std.json.decode_bytes<Manifest>(bytes) catch { e => fail .Corrupt }
+    }
+    let version = std.bytes.load_u32_le(raw.view_of(), 4)
+    if version < ANALYSIS_FORMAT { legacy_analysis(mut list.analyzer) }
+    validate_analyzer(list.analyzer) catch { e => fail .Corrupt }
+    if list.schema is .Some(schema) {
+        validate_schema(schema) catch { _ => fail .Corrupt }
+        let expected = schema_version(schema)
+        if raw_empty(list.analyzer) && expected < ANALYSIS_FORMAT { expected = ANALYSIS_FORMAT }
+        if expected != version { fail .Corrupt }
+    } else if version == ANALYSIS_FORMAT {
+        if !raw_empty(list.analyzer) { fail .Corrupt }
+    } else if version >= SCHEMA_MANIFEST || (version == POSITION_FORMAT) != list.analyzer.tokenizer.is_some() {
+        fail .Corrupt
+    }
+    let prev: u64 = 0
+    for id in list.segments {
+        if id <= prev { fail .Corrupt }
+        prev = id
+    }
+    move list
+}
+
+priv fn encode_manifest(list: Manifest) -> Vec<u8> fails { Error } {
+    let empty: Vec<u8> = []
+    if list.schema is .Some(s) && has_capabilities(s) {
+        return seal_version(LIST_MAGIC, schema_version(s), std.json.encode(list), empty.view_of(), MAX_LIST)?
+    }
+    if raw_empty(list.analyzer) ||
+       (list.schema is .Some(schema) && schema_version(schema) == ANALYSIS_FORMAT) {
+        return seal_version(LIST_MAGIC, ANALYSIS_FORMAT, std.json.encode(list), empty.view_of(), MAX_LIST)?
+    }
+    if list.schema is .Some(schema) {
+        let encoded = Manifest { segments: list.segments.clone(), payload: list.payload.clone(),
+            schema: list.schema.clone(), analyzer: legacy_declaration(list.analyzer) }
+        seal_version(LIST_MAGIC, schema_version(schema), std.json.encode(encoded), empty.view_of(), MAX_LIST)?
+    } else if list.analyzer.tokenizer.is_some() {
+        let positioned = PositionManifest { segments: list.segments.clone(), payload: list.payload.clone(),
+            analyzer: legacy_declaration(list.analyzer) }
+        seal_version(LIST_MAGIC, POSITION_FORMAT, std.json.encode(positioned), empty.view_of(), MAX_LIST)?
+    } else {
+        let basic = BasicManifest { segments: list.segments.clone(), payload: list.payload.clone(),
+            analyzer: BasicAnalyzer { language: list.analyzer.language.clone(), synonyms: list.analyzer.synonyms.clone() } }
+        seal(LIST_MAGIC, std.json.encode(basic), empty.view_of(), MAX_LIST)?
+    }
+}
+
+priv fn save_manifest(root: str, list: Manifest) needs { std.sys.Fs } fails { Error } {
+    let raw = encode_manifest(list)?
+    publish("$root/CURRENT", raw.view_of(), true)?
+}
+
+priv fn check_row(row: Row, repeated: RepeatedFields) fails { Error } {
+    let names = Set.new<str>()
+    for length in row.lengths {
+        if !valid_name(length.name) || !names.insert_str_view(length.name) || repeated.numbers.contains(length.name) ||
+            length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    }
+    for number in row.numbers {
+        if !valid_name(number.name) || (!names.insert_str_view(number.name) && !repeated.numbers.contains(number.name)) { fail .Corrupt }
+    }
+    for tag in row.tags {
+        if !valid_name(tag.name) || (names.contains(tag.name) && !repeated.fast_text.contains(tag.name)) { fail .Corrupt }
+    }
+    if row.length == 0 || row.length > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+}
+
+priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails { Error } {
+    let at: u64 = 0
+    for i in 0..meta.terms.len() {
+        let t = meta.terms[i]
+        if t.offset != at || t.length == 0 || t.length > size - at { fail .Corrupt }
+        if t.df == 0 || t.df > meta.rows.len() || !valid_name(t.field) { fail .Corrupt }
+        if t.word.is_empty() && !allows_empty(meta.analyzer, meta.field_analyzers, t.field) { fail .Corrupt }
+        if i > 0 {
+            let prev = meta.terms[i - 1]
+            if std.text.cmp(prev.field, t.field) is .Greater { fail .Corrupt }
+            if prev.field == t.field && !(std.text.cmp(prev.word, t.word) is .Less) { fail .Corrupt }
+        }
+        at += t.length
+    }
+    let ids = Set.new<str>()
+    for i in 0..meta.rows.len() {
+        check_row(meta.rows[i], repeated)?
+        if meta.rows[i].id.is_empty() || !ids.insert(meta.rows[i].id.clone()) { fail .Corrupt }
+        if meta.rows[i].offset != at || meta.rows[i].length > size - at { fail .Corrupt }
+        at += meta.rows[i].length
+    }
+    for i in 0..meta.deletes.len() {
+        if meta.deletes[i].is_empty() || !ids.insert(meta.deletes[i].clone()) { fail .Corrupt }
+    }
+    if meta.fst_length != size - at { fail .Corrupt }
+}
+
+priv fn map_file(root: str, id: u64) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open("$root/seg-$id.th", std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { fail .Corrupt }
+            fail .Io
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
+    if !(st.kind is .File) || st.len < 16 || st.len > MAX_FILE { fail .Corrupt }
+    std.sys.Fs.mmap_ro_fd(fd) catch { e => fail .Io }
+}
+
+priv fn unmap(move backing: std.ReadMap) {
+    let _ = (try std.ReadMap.close(move backing)).ok()
+}
+
+priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields) -> Metadata fails { Error } {
+    let raw = backing.view_of()
+    if raw.len() > MAX_FILE { fail .Corrupt }
+    let start = check_frame(raw, SEG_MAGIC)?
+    let end = raw.len() - 4
+    let version = std.bytes.load_u32_le(raw, 4)
+    if version < TEXT_FORMAT && (version == POSITION_FORMAT) != analyzer.tokenizer.is_some() { fail .Corrupt }
+    if version < FORMAT && repeated.numbers.len() != 0 { fail .Corrupt }
+    let meta = if version >= FORMAT {
+        decode_directory(raw[12..start], end - start, version)?
+    } else {
+        std.json.decode_bytes<Metadata>(raw[12..start]) catch { e => fail .Corrupt }
+    }
+    if meta.generation != id || !same_analysis(meta.analyzer, analyzer) { fail .Corrupt }
+    if version >= FORMAT && storage_version(meta) != version { fail .Corrupt }
+    if version < POSITION_FORMAT && !meta.extents.is_empty() { fail .Corrupt }
+    if meta.multi_text != (repeated.text.len() != 0) { fail .Corrupt }
+    if version < TEXT_FORMAT && (meta.multi_text || !meta.value_order.is_empty()) { fail .Corrupt }
+    if version < ANALYSIS_FORMAT && !meta.field_analyzers.is_empty() { fail .Corrupt }
+    if (version >= CAPABILITY_FORMAT) != !meta.layout.is_empty() { fail .Corrupt }
+    if version < JSON_FORMAT && !meta.json_rows.is_empty() { fail .Corrupt }
+    check_layout(meta, end - start, repeated)?
+    if std.bytes.load_u32_le(raw, 4) == 1 {
+        if meta.fst_length != 0 || !same_analysis(meta.analyzer, Analyzer {}) { fail .Corrupt }
+    } else {
+        if meta.terms.is_empty() != (meta.fst_length == 0) { fail .Corrupt }
+        let bytes = raw[end - meta.fst_length..end]
+        if std.hash.crc32(bytes) != meta.fst_crc { fail .Corrupt }
+        // Queries check visited paths. verify() also rebuilds the canonical FST.
+    }
+    move meta
+}
+
+priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields) -> Segment fails { Error } {
+    errdefer unmap(move backing)
+    let meta = read_metadata(backing, id, analyzer, repeated)?
+    let columns = build_columns(meta.rows)
+    let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
+    let version = std.bytes.load_u32_le(backing.view_of(), 4)
+    let size = backing.len() - start - 4
+    Segment { start, size, version, map: move backing, columns: move columns,
+              meta: move meta, data: [], live: [] }
+}
+
+priv linear struct Mapped { list: Manifest, maps: Vec<std.ReadMap> }
+
+priv fn close_maps(move pinned: Mapped) {
+    let Mapped { maps, .. } = move pinned
+    for backing in move maps { unmap(move backing) }
+}
+
+// Pin all inodes under one shared lease, then release it before parsing
+// metadata, resolving live rows or building column indexes.
+priv fn pin(root: str) -> Mapped needs { std.sys.Fs } fails { Error } {
+    let lock = lease(root, .Shared)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let list = manifest(root)?
+    let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>() }
+    errdefer close_maps(move pinned)
+    for id in pinned.list.segments {
+        let backing = map_file(root, id)?
+        pinned.maps.push_linear(move backing)
+    }
+    move pinned
+}
+
+priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
+    defer close_maps(move pinned)
+    let seen = Set.new<str>()
+    let index = empty()
+    errdefer close(move index)
+    index.generation = last_id(pinned.list)
+    index.analyzer = pinned.list.analyzer.clone()
+    index.schema = pinned.list.schema.clone()
+    index.payload = pinned.list.payload.clone()
+    let repeated = repeated_fields(index.schema)
+    let n = pinned.list.segments.len()
+    while n > 0 {
+        n -= 1
+        let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
+        let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated)?
+        for id in seg.meta.deletes { let _ = seen.insert_str_view(id) }
+        for r in 0..seg.meta.rows.len() {
+            let live = seen.insert_str_view(seg.meta.rows[r].id)
+            seg.live.push(live)
+        }
+        index.segments.push_linear(move seg)
+    }
+    move index
+}
+
+pub fn open_index(root: str) -> Index needs { std.sys.Fs } fails { Error } {
+    let pinned = pin(root)?
+    let index = snapshot(move pinned)?
+    finish_index(move index)?
+}
+
+priv fn initialize(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(root) catch { e => fail .Io }
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with("seg-") && entries[i].name.ends_with(".th") { fail .Corrupt }
+    }
+    Manifest { segments: [] }
+}
+
+// lstat follows a directory symlink if its name ends with a slash.
+priv fn directory_name(root: str) -> str {
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    root[0..end].clone()
+}
+
+priv fn ensure_root(root: str) needs { std.sys.Fs } fails { Error } {
+    let name = directory_name(root)
+    std.sys.Fs.create_dir_mode(name, 448) catch {
+        e => {
+            if !(e.kind is .Exists) { fail .Io }
+            let st = std.sys.Fs.lstat(name) catch { err => fail .Io }
+            if !(st.kind is .Dir) { fail .Invalid }
+        }
+    }
+}
+
+// Sync the new directory entry even when two first writers race.
+priv fn sync_parent(root: str) needs { std.sys.Fs } fails { Error } {
+    let dir = (try std.path.parent(directory_name(root))).ok() ?? "."
+    let path = std.path.OsPath.from_str(if dir.is_empty() { "." } else { dir.clone() })
+    std.sys.Fs.sync_dir_os(path) catch { e => fail .Io }
+}
+
+priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+    if seg.version != storage_version(seg.meta) || seg.directory.len() < DIRECTORY_BYTES { fail .Corrupt }
+    seg.meta.generation = id
+    seg.directory.put_u64_le(0, id)
+    let bytes = seal_version(SEG_MAGIC, seg.version, seg.directory.view_of(), segment_bytes(seg), MAX_FILE)?
+    publish("$root/seg-$id.th", bytes.view_of(), false)?
+}
+
+// Read the base under the exclusive lease. On first use leave the directory
+// unbound until the final manifest, including all escaping, fits on disk.
+priv fn write_base(root: str, analyzer: Analyzer, schema: Option<Schema>, create: bool)
+    -> (Manifest, bool) needs { std.sys.Fs } fails { Error } {
+    let list = manifest(root) catch {
+        e => {
+            if !create || !(e is .Missing) { fail e }
+            let fresh = initialize(root)?
+            fresh.analyzer = analyzer.clone()
+            fresh.schema = schema.clone()
+            return (move fresh, true)
+        }
+    }
+    (move list, false)
+}
+
+priv fn prepare_manifest(root: str, list: Manifest, fresh: bool) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let raw = encode_manifest(list)?
+    if fresh {
+        // A crash between installing the first segment and publishing the
+        // batch must leave a readable generation zero for recovery.
+        sync_parent(root)?
+        let empty = encode_manifest(Manifest { segments: [], analyzer: list.analyzer.clone(), schema: list.schema.clone() })?
+        publish("$root/CURRENT", empty.view_of(), false)?
+    }
+    move raw
+}
+
+/// Build outside the lease. Writers serialize only while assigning the
+/// generation, persisting the immutable bytes and replacing CURRENT.
+pub fn commit(root: str, batch: Batch) -> u64 needs { std.sys.Fs } fails { Error } {
+    append_batch(root, batch, .None)?
+}
+
+/// Publish the batch and the application's source checkpoint atomically.
+/// Plain commits and merges retain the last checkpoint.
+pub fn commit_with_payload(root: str, batch: Batch, checkpoint: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    if checkpoint.len() > MAX_LIST / 2 { fail .Limit }
+    append_batch(root, batch, .Some(checkpoint.clone()))?
+}
+
+priv fn append_batch(root: str, batch: Batch, checkpoint: Option<str>) -> u64 needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    ensure_root(root)?
+    append_segments(root, batch, checkpoint)?
+}

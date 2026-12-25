@@ -1,0 +1,89 @@
+namespace tallyho
+
+priv fn has_json_fields(schema: Schema) -> bool {
+    for f in schema.fields { if f.kind is .Json { return true } }
+    false
+}
+
+priv fn json_input_fields(schema: Schema, doc: Document) -> Vec<TypedField> fails { Error } {
+    if schema.retain_source {
+        let input = std.json.decode<TypedDocument>(doc.stored) catch { _ => fail .Corrupt }
+        return move input.fields
+    }
+    let input = std.json.decode<StoredFields>(doc.stored) catch { _ => fail .Corrupt }
+    move input.fields
+}
+
+// JSON lives outside the ordinary dictionary. Keep root declarations in
+// schema order and occurrences in source order, including repeated keys.
+priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
+                 doc: Document, size: u64) -> Vec<TypedJsonProjection> fails { Error } {
+    let budget = JsonBudget {}
+    json_charge(mut budget.bytes, size)?
+    json_charge(mut budget.occurrences, doc.text.len() + doc.numbers.len())?
+    for tag in doc.tags {
+        let i = names.get(tag.name) catch { _ => fail .Corrupt }
+        if !(schema.fields[i].kind is .Text) || !schema.fields[i].indexed {
+            json_charge(mut budget.occurrences, 1)?
+        }
+    }
+    let groups = Map.new<u64, Vec<str>>()
+    let fields = json_input_fields(schema, doc)?
+    for item in fields {
+        let i = names.get(item.name) catch { _ => fail .Corrupt }
+        let field = schema.fields[i]
+        if !(field.kind is .Json) {
+            if !projected(field) { json_charge(mut budget.occurrences, 1)? }
+            continue
+        }
+        let .Json(source) = item.value else { fail .Corrupt }
+        json_charge(mut budget.occurrences, 1)?
+        if !field.indexed { validate_json_source_with_budget(source, mut budget)?; continue }
+        groups.push_entry(i, source.clone())
+    }
+    let out: Vec<TypedJsonProjection> = Vec.with_capacity(groups.len())
+    for i in 0..schema.fields.len() {
+        let .Some(values) = groups.get_view(i) else { continue }
+        let name = schema.fields[i].name
+        let plan = plans.plans[plan_slot(plans, name)]
+        out.push(project_json_with_budget(name, values, plan, mut budget)?)
+    }
+    move out
+}
+
+priv fn build_json_rows(batch: Batch, schema: Option<Schema>, plans: AnalysisPlans, sizes: Vec<u64>)
+    -> Vec<Vec<TypedJsonProjection>> fails { Error } {
+    let .Some(s) = schema else { return [] }
+    if !has_json_fields(s) { return [] }
+    let names = schema_lookup(s)?
+    let rows: Vec<Vec<TypedJsonProjection>> = Vec.with_capacity(batch.documents.len())
+    let packed: Vec<u8> = []
+    let remaining = CHUNK_BYTES
+    for i in 0..batch.documents.len() {
+        let row = json_row(s, names, plans, batch.documents[i], sizes[i])?
+        packed.clear()
+        bind.Pack.pack(row, mut packed.items)
+        // Keep private data within the transaction chunk budget too.
+        json_charge(mut remaining, sizes[i] + packed.len())?
+        rows.push(move row)
+    }
+    move rows
+}
+
+priv fn replay_json_row(schema: Schema, plans: AnalysisPlans, saved: Vec<TypedJsonProjection>,
+                         doc: Document) fails { Error } {
+    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
+    let actual = json_row(schema, names, plans, doc, builder_json_size(doc)) catch { _ => fail .Corrupt }
+    let left: Vec<u8> = []
+    let right: Vec<u8> = []
+    bind.Pack.pack(saved, mut left.items)
+    bind.Pack.pack(actual, mut right.items)
+    if left != right { fail .Corrupt }
+}
+
+priv fn check_json_record(index: Index, at: Address, doc: Document) fails { Error } {
+    if index.segments[at.segment].version != JSON_FORMAT { return }
+    let .Some(schema) = index.schema else { fail .Corrupt }
+    let plans = compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
+    replay_json_row(schema, plans, index.segments[at.segment].meta.json_rows[at.row], doc)?
+}

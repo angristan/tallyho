@@ -1,0 +1,119 @@
+namespace tallyho
+
+test "nested expansions merge fields before gathering rows and reusing leaves" {
+    let json_work = JSON_QUERY_WORK
+    let a = example_text("a", "silver silk")
+    a.text.push(Field { name: "body", value: "silver" })
+    let index = in_memory(Batch { documents: [
+        example_text("z", "zinc"), example_text("miss", "gold"), move a, example_text("skip", "silver")
+    ] })?
+    defer close(move index)
+    let q = Query {
+        allowed_ids: .Some(["a", "z", "miss"]),
+        clauses: [Clause { kind: "prefix", text: "sil" },
+                  Clause { kind: "term_set", field: "title", terms: ["silver", "silk", "zinc"] }],
+        nodes: [Node { kind: "leaf", boost: 2.0 }, Node { kind: "leaf", boost: 3.0 },
+                Node { kind: "dismax", children: [0, 1], tie_breaker: 0.25 },
+                Node { kind: "leaf" }, Node { kind: "constant", children: [3], boost: 5.0 },
+                Node { kind: "leaf", clause: 1 }, Node { kind: "or", children: [2, 4, 5] }]
+    }
+    let page = search(index, q)?
+    assert page.total == 2 && count(index, q)? == 2
+    assert page.hits[0].id == "a" && page.hits[0].score == 13.0
+    assert page.hits[1].id == "z" && page.hits[1].score == 1.0
+    for hit in page.hits { assert explain(index, q, hit.id)?.score == hit.score }
+    let why = explain(index, q, "a")?
+    assert why.nodes[3].matched && why.nodes[3].score == 0.0 && why.nodes[2].score == 7.0
+
+    let plan = prepare_query(q, index.count)?
+    let fields = Map.new<str, FieldStats>()
+    let rows = Vec.filled<RowMatch>(4, RowMatch { blocked: false })
+    for i in 0..rows.len() { rows[i].blocked = !allowed(index.segments[0], i, q, plan) }
+    assert nested_hits(index.segments[0], plan.clauses[0], 1, fields, mut rows, 1, mut json_work)?.len() == 1
+    assert (try nested_hits(index.segments[0], plan.clauses[1], 2, fields, mut rows, 1, mut json_work)) is .Err(.Limit)
+}
+
+test "nested all-miss rows preserve exclusions, constants and final overflow checks" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a" }, Document { id: "b" }, Document { id: "c" }, Document { id: "d" }
+    ] })?
+    defer close(move index)
+    let q = Query {
+        allowed_ids: .Some(["a", "b", "c"]),
+        clauses: [Clause { kind: "id", text: "b" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "not", children: [0] },
+                Node { kind: "constant", boost: 4.0, children: [1] },
+                Node { kind: "leaf" }, Node { kind: "or", minimum: 0, children: [3] },
+                Node { kind: "and", children: [2, 4] }]
+    }
+    let page = search(index, q)?
+    assert page.total == 2 && count(index, q)? == 2
+    for hit in page.hits {
+        assert hit.score == 4.0 && hit.score == explain(index, q, hit.id)?.score
+    }
+    q.nodes[5].boost = 1.0e308
+    assert count(index, q)? == 2
+    assert (try search(index, q)) is .Err(.Invalid)
+    q.allowed_ids = .Some(["b"])
+    assert search(index, q)?.total == 0
+}
+
+test "repeated lexical leaves keep independent boosts and exact scoring order" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "fox fox"), example_text("b", "owl"), example_text("c", "fox owl")
+    ] })?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { text: "fox", boost: 1.75 }],
+        nodes: [Node { kind: "leaf", boost: 0.25 }, Node { kind: "leaf", boost: 2.5 },
+                Node { kind: "leaf", boost: 0.0 }, Node { kind: "or", minimum: 3, children: [1, 0, 2] }]
+    }
+    let page = search(index, q)?
+    assert page.total == 2 && count(index, q)? == 2
+    for hit in page.hits {
+        let why = explain(index, q, hit.id)?
+        let base = why.clauses[0].score
+        assert base > 0.0 && hit.score == base * 2.5 + base * 0.25 && hit.score == why.score
+    }
+}
+
+test "a later field scoring error takes precedence over the nested pair limit" {
+    let json_work = JSON_QUERY_WORK
+    let doc = example_text("a", "fox")
+    doc.text.push(Field { name: "body", value: "fox" })
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "fox" }], nodes: [Node { kind: "leaf" }] }
+    let plan = prepare_query(q, index.count)?
+    let fields = collect_stats(index, plan)?
+    // The body hit exceeds the zero budget. Omit the later
+    // field's stats to force a scoring error after the budget is exceeded.
+    let _ = fields.remove("title")
+    let rows: Vec<RowMatch> = [RowMatch { blocked: false }]
+    assert (try nested_hits(index.segments[0], plan.clauses[0], 1, fields, mut rows, 0, mut json_work)) is .Err(.Corrupt)
+}
+
+test "nested clauses combine overlapping expansions with repeated leaves" {
+    let batch = Batch {}
+    for i in 0..64 {
+        let text = if i == 1 { "zinc" } else if i == 61 { "amber zinc" } else { "iron" }
+        batch.documents.push(example_text("r$i", text))
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { kind: "term_set", field: "title", terms: ["amber", "zinc"], boost: 2.0 },
+                  Clause { kind: "term_set", field: "title", terms: ["amber", "iron"] },
+                  Clause { kind: "prefix", field: "title", text: "zi", boost: 4.0 }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "leaf", clause: 2 }, Node { kind: "leaf", boost: 3.0 },
+                Node { kind: "or", minimum: 3, children: [0, 1, 2, 3] }]
+    }
+    let page = search(index, q)?
+    assert page.total == 2 && count(index, q)? == 2
+    assert page.hits[0].id == "r61" && page.hits[0].score == 13.0
+    assert page.hits[1].id == "r1" && page.hits[1].score == 12.0
+    for hit in page.hits { assert hit.score == explain(index, q, hit.id)?.score }
+    q.allowed_ids = .Some(["r1", "r2", "r3", "r61"])
+    assert search(index, q)?.total == 2
+}

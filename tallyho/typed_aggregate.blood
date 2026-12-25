@@ -1,0 +1,218 @@
+namespace tallyho
+
+/// Resolve level types once when collecting and reducing multiple shards.
+pub fn typed_aggregation(schema: Schema, request: Aggregation) -> Aggregation fails { Error } {
+    if request.levels.len() > AGG_DEPTH_LIMIT { fail .Limit }
+    let names = schema_lookup(schema)?
+    let types: Vec<str> = []
+    for level in request.levels {
+        types.push(typed_level_kind(schema, names, level)?)
+    }
+    resolve_levels(request, types)?
+}
+
+priv fn typed_level_kind(schema: Schema, names: Map<str, u64>, level: Level) -> str fails { Error } {
+    if level.field.len() > 1024 { fail .Limit }
+    let i = names.get(level.field) catch { _ => fail .Invalid }
+    let .Some(field) = schema.fields.get_view(i) else { fail .Invalid }
+    if !fast_enabled(field) { fail .Invalid }
+    if level.missing.is_some() && !(field.kind is .Keyword) { fail .Invalid }
+    let tag = level.kind == "terms" || level.kind == "cardinality"
+    let number = match field.kind {
+        .Json => fail .Invalid,
+        .Text | .Keyword | .Ip | .Bytes => {
+            if !tag { fail .Invalid }
+            ""
+        },
+        .Facet => {
+            if !tag && level.kind != "facet" { fail .Invalid }
+            ""
+        },
+        .Bool => {
+            if level.kind != "numeric_cardinality" && level.kind != "count" { fail .Invalid }
+            "i64"
+        },
+        .I64 | .Date | .U64 | .F64 => {
+            if tag || level.kind == "facet" { fail .Invalid }
+            if level.kind == "date_histogram" && !(field.kind is .Date) { fail .Invalid }
+            if field.kind is .U64 { "u64" } else if field.kind is .F64 { "f64" } else { "i64" }
+        },
+    }
+    if !level.numeric_type.is_empty() && level.numeric_type != number { fail .Invalid }
+    number
+}
+
+// Check limits on borrowed levels before copying any ranges or ranks.
+priv fn resolve_levels(request: Aggregation, types: Vec<str>) -> Aggregation fails { Error } {
+    validate_levels(request, types)?
+    let resolved = request.clone()
+    for i in 0..types.len() { resolved.levels[i].numeric_type = types[i].clone() }
+    move resolved
+}
+
+pub fn typed_aggregate(index: Index, schema: Schema, query: Query, request: Aggregation) -> Vec<Bucket> fails { Error } {
+    if index.schema is .Some(registered) {
+        validate_schema(schema)?
+        if std.json.encode(registered) != std.json.encode(schema) { fail .Invalid }
+        return aggregate(index, query, request)?
+    }
+    aggregate(index, query, typed_aggregation(schema, request)?)?
+}
+
+priv fn signed_metric(number: str) -> bool {
+    number.is_empty() || number == "i64"
+}
+
+priv fn validate_numeric_level(kind: str, number: str) fails { Error } {
+    if number.is_empty() { return }
+    if number != "i64" && number != "u64" && number != "f64" { fail .Invalid }
+    match kind {
+        "terms" | "facet" | "cardinality" => fail .Invalid,
+        "date_histogram" if number != "i64" => fail .Invalid,
+        "histogram" if number == "f64" => fail .Invalid,
+        _ => (),
+    }
+}
+
+priv fn validate_bucket_range(r: BucketRange, number: str) fails { Error } {
+    if !signed_metric(number) && (r.from_value.is_some() || r.to_value.is_some()) { fail .Invalid }
+    if number != "u64" && (r.from_u64.is_some() || r.to_u64.is_some()) { fail .Invalid }
+    if number != "f64" && (r.from_f64.is_some() || r.to_f64.is_some()) { fail .Invalid }
+    if r.from_value is .Some(a) && r.to_value is .Some(b) && a >= b { fail .Invalid }
+    if r.from_u64 is .Some(a) && r.to_u64 is .Some(b) && a >= b { fail .Invalid }
+    if r.from_f64 is .Some(a) && !a.is_finite() { fail .Invalid }
+    if r.to_f64 is .Some(b) && !b.is_finite() { fail .Invalid }
+    if r.from_f64 is .Some(a) && r.to_f64 is .Some(b) && a >= b { fail .Invalid }
+}
+
+priv fn agg_unsigned(key: i64) -> u64 {
+    key.to_u64() ^ 0x8000_0000_0000_0000
+}
+
+// Collection checks the magnitude before decoding, including for count-only requests.
+priv fn agg_float(key: i64) -> f64 {
+    let magnitude = std.f64.from_bits(key.unsigned_abs())
+    if key < 0 { -magnitude } else { magnitude }
+}
+
+priv fn in_bucket_range(r: BucketRange, key: i64) -> bool {
+    if r.from_value is .Some(a) && key < a { return false }
+    if r.to_value is .Some(b) && key >= b { return false }
+    if r.from_u64 is .Some(a) && agg_unsigned(key) < a { return false }
+    if r.to_u64 is .Some(b) && agg_unsigned(key) >= b { return false }
+    if r.from_f64 is .Some(a) && agg_float(key) < a { return false }
+    if r.to_f64 is .Some(b) && agg_float(key) >= b { return false }
+    true
+}
+
+// Neumaier summation. Scale only when addition would overflow. The visit
+// limit bounds the required scale and allows avg even if sum exceeds f64.
+@derive(Copy)
+priv struct FloatTotal {
+    sum: f64 = 0.0
+    correction: f64 = 0.0
+    scale: f64 = 1.0
+}
+
+priv fn add_float(mut total: FloatTotal, value: f64, scale: f64) {
+    if scale > total.scale {
+        total.sum *= total.scale / scale
+        total.correction *= total.scale / scale
+        total.scale = scale
+    }
+    let x = value * (scale / total.scale)
+    let next = total.sum + x
+    if !next.is_finite() {
+        total.sum *= 0.5
+        total.correction *= 0.5
+        total.scale *= 2.0
+        x *= 0.5
+        next = total.sum + x
+    }
+    if total.sum.abs() >= x.abs() {
+        total.correction += (total.sum - next) + x
+    } else {
+        total.correction += (x - next) + total.sum
+    }
+    total.sum = next
+}
+
+// Keep float moments in units of the largest input's binary exponent.
+// Squaring before division can otherwise overflow even for finite variances.
+priv fn moment_scale(key: i64) -> f64 {
+    let bits = key.unsigned_abs() & 0x7ff0_0000_0000_0000
+    std.f64.from_bits(if bits == 0 { 0x0010_0000_0000_0000 } else { bits })
+}
+
+priv fn rescale_moments(mut group: Group, scale: f64) {
+    if scale <= group.scale { return }
+    let ratio = group.scale / scale
+    group.mean *= ratio
+    group.m2 *= ratio * ratio
+    group.scale = scale
+}
+
+priv fn metric_delta(a: i64, b: i64, number: str, scale: f64) -> f64 {
+    if number == "f64" { return agg_float(a) / scale - agg_float(b) / scale }
+    // Unsigned keys differ from their values by a constant offset.
+    numeric_delta(a, b)
+}
+
+priv fn emit_moments(mut bucket: Bucket, group: Group) fails { Error } {
+    let pop = group.m2 / bucket.count.to_f64()
+    let variance = pop * group.scale * group.scale
+    if !variance.is_finite() || pop < 0.0 { fail .Limit }
+    bucket.variance = .Some(variance)
+    bucket.std_deviation = .Some(pop.sqrt() * group.scale)
+    if bucket.count > 1 {
+        let sample = group.m2 / (bucket.count - 1).to_f64()
+        let sampling = sample * group.scale * group.scale
+        if !sampling.is_finite() { fail .Limit }
+        bucket.variance_sampling = .Some(sampling)
+        bucket.std_deviation_sampling = .Some(sample.sqrt() * group.scale)
+    }
+}
+
+priv fn metric_value(key: i64, number: str) -> f64 {
+    if number == "f64" { return agg_float(key) }
+    if number == "u64" { return agg_unsigned(key).to_f64() }
+    key.to_f64()
+}
+
+priv fn emit_totals(mut bucket: Bucket, group: Group, level: Level) fails { Error } {
+    let stats = level.kind == "stats" || level.kind == "extended_stats"
+    if stats || level.kind == "min" {
+        match level.numeric_type {
+            "u64" => bucket.min_u64 = .Some(agg_unsigned(group.low)),
+            "f64" => bucket.min_f64 = .Some(agg_float(group.low)),
+            _ => bucket.min = .Some(group.low),
+        }
+    }
+    if stats || level.kind == "max" {
+        match level.numeric_type {
+            "u64" => bucket.max_u64 = .Some(agg_unsigned(group.high)),
+            "f64" => bucket.max_f64 = .Some(agg_float(group.high)),
+            _ => bucket.max = .Some(group.high),
+        }
+    }
+    if stats || level.kind == "sum" || level.kind == "avg" {
+        let whole = group.sum_high + group.sum_low / 4_294_967_296
+        let sum = if level.numeric_type == "f64" {
+            group.total.sum + group.total.correction
+        } else {
+            whole.to_f64() * 4294967296.0 + (group.sum_low % 4_294_967_296).to_f64()
+        }
+        if level.kind != "avg" { bucket.sum = sum * group.total.scale }
+        if level.kind != "sum" {
+            // Fold the power-of-two scale into the divisor to avoid rounding
+            // a subnormal quotient twice. Halve only if the correction overflows.
+            let divisor = bucket.count.to_f64() / group.total.scale
+            bucket.avg = if sum.is_finite() {
+                sum / divisor
+            } else {
+                (group.total.sum * 0.5 + group.total.correction * 0.5) / (divisor * 0.5)
+            }
+        }
+        if !bucket.sum.is_finite() || !bucket.avg.is_finite() { fail .Limit }
+    }
+}

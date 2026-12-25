@@ -1,0 +1,227 @@
+namespace tallyho
+
+priv fn search_doc(id: str, text: str) -> Document {
+    Document { id: id.clone(), text: [Field { name: "title", value: text.clone() }] }
+}
+
+test "BM25 uses live field statistics across segments and survives merging" {
+    let a = Document { id: "a", text: [
+        Field { name: "title", value: "fox" },
+        Field { name: "body", value: "fox" },
+    ] }
+    let b = search_doc("b", "fox fox fox")
+    let c = search_doc("c", "owl owl")
+    let old = build_segment(Batch { documents: [
+        a.clone(), search_doc("b", "fox fox fox fox fox"), search_doc("gone", "fox"),
+    ] }, 1)?
+    old.live[1] = false
+    old.live[2] = false
+    let base = empty()
+    base.segments.push_linear(move old)
+    let fresh = build_segment(Batch { documents: [b.clone(), c.clone()], deletes: ["gone"] }, 2) catch { e => { close(move base); fail e } }
+    base.generation = 2
+    base.segments.push_linear(move fresh)
+    let split = finish_index(move base)?
+    defer close(move split)
+    let merged = in_memory(Batch { documents: [move a, move b, move c] })?
+    defer close(move merged)
+    let query = Query { clauses: [Clause { text: "FOX", boost: 2.0 }] }
+    let page = search(split, query)?
+    let again = search(merged, query)?
+    assert page.generation == 2 && page.total == 2
+    assert page.hits[0].id == "a"
+    assert page.hits[1].id == "b"
+
+    // title: N=3, df=2, average=2. Only a has a body, of length one.
+    let title = std.f64.ln(1.6)
+    let body = std.f64.ln(4.0 / 3.0)
+    assert (page.hits[0].score - 2.0 * (title * 2.2 / 1.75 + body)).abs() < 1.0e-12
+    assert (page.hits[1].score - 2.0 * title * 6.6 / 4.65).abs() < 1.0e-12
+    for i in 0..page.hits.len() {
+        assert page.hits[i].id == again.hits[i].id
+        assert page.hits[i].score == again.hits[i].score
+    }
+    let all = search(split, Query {})?
+    assert all.total == 3 && all.hits[2].id == "c"
+}
+
+test "required clauses count once across fields and optional matches boost without excluding" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", text: [
+            Field { name: "title", value: "red" }, Field { name: "body", value: "red" },
+        ] },
+        search_doc("b", "red kite"),
+        search_doc("c", "red kite blue"),
+        search_doc("d", "red kite old"),
+        search_doc("e", "blue"),
+        Document { id: "f" },
+    ] })?
+    defer close(move index)
+    let page = search(index, Query { clauses: [
+        Clause { text: "red", occur: "must", boost: 0.0 },
+        Clause { text: "kite", occur: "must", boost: 0.0 },
+        Clause { text: "blue" },
+        Clause { text: "old", occur: "not" },
+    ] })?
+    assert page.total == 2 && page.hits[0].id == "c"
+    assert page.hits[1].id == "b" && page.hits[1].score == 0.0
+    let either = search(index, Query { clauses: [
+        Clause { text: "old" }, Clause { text: "blue" },
+    ] })?
+    assert either.total == 3
+    let negative = search(index, Query { clauses: [Clause { text: "red", occur: "not" }] })?
+    assert negative.total == 2 && negative.hits[0].id == "e" && negative.hits[1].id == "f"
+}
+
+test "a phrase needs consecutive positions in one field and counts overlapping occurrences" {
+    let index = in_memory(Batch { documents: [
+        search_doc("gap", "go now go"),
+        search_doc("once", "now go go"),
+        search_doc("twice", "go go go"),
+        Document { id: "split", text: [
+            Field { name: "title", value: "go" }, Field { name: "body", value: "now go" },
+        ] },
+    ] })?
+    defer close(move index)
+    let page = search(index, Query { clauses: [Clause { kind: "phrase", text: "GO, go" }] })?
+    assert page.total == 2 && page.hits[0].id == "twice" && page.hits[1].id == "once"
+    assert page.hits[0].score > page.hits[1].score
+    let longer = search(index, Query { clauses: [Clause { kind: "phrase", text: "go now go" }] })?
+    assert longer.total == 1 && longer.hits[0].id == "gap"
+    let scoped = search(index, Query { clauses: [
+        Clause { field: "body", kind: "phrase", text: "now go" },
+    ] })?
+    assert scoped.total == 1 && scoped.hits[0].id == "split"
+}
+
+test "expanded clauses score once per field even with multiple matching spellings" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", text: [
+            Field { name: "title", value: "cat cats cart cat" },
+            Field { name: "body", value: "cat" },
+        ] },
+        search_doc("b", "catalog"),
+        search_doc("c", "elsewhere"),
+    ] })?
+    defer close(move index)
+    let prefix = search(index, Query { clauses: [
+        Clause { kind: "prefix", text: "ca", boost: 1.5, occur: "must" },
+    ] })?
+    assert prefix.total == 2 && prefix.hits[0].score == 3.0 && prefix.hits[1].score == 1.5
+    let fuzzy = search(index, Query { clauses: [Clause { kind: "fuzzy", text: "cat" }] })?
+    assert fuzzy.total == 1 && fuzzy.hits[0].score == 2.0
+    let both = search(index, Query { clauses: [
+        Clause { kind: "fuzzy_prefix", field: "title", text: "cta" },
+    ] })?
+    assert both.total == 2 && both.hits[0].score == 1.0 && both.hits[1].score == 1.0
+}
+
+test "filters leave global IDF intact and exact and expanded clauses score independently" {
+    let doc = search_doc("a", "cat")
+    doc.tags.push(Field { name: "color", value: "red" })
+    let index = in_memory(Batch { documents: [move doc, search_doc("b", "dog")] })?
+    defer close(move index)
+    let page = search(index, Query {
+        tags: [Field { name: "color", value: "red" }],
+        clauses: [
+            Clause { text: "cat", boost: 2.0 },
+            Clause { text: "cat", kind: "fuzzy", boost: 0.25 },
+        ],
+    })?
+    assert page.total == 1
+    assert (page.hits[0].score - (2.0 * std.f64.ln(2.0) + 0.25)).abs() < 1.0e-12
+}
+
+test "filter-only search requires all exact tags and inclusive ranges" {
+    let tags: Vec<Field> = [Field { name: "color", value: "Red" }, Field { name: "color", value: "Blue" }]
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", tags: tags.clone(), numbers: [Number { name: "n", value: -2 }] },
+        Document { id: "b", tags: tags.clone(), numbers: [Number { name: "n", value: 4 }] },
+        Document { id: "c", tags: tags.clone(), numbers: [Number { name: "n", value: 5 }] },
+        Document { id: "d", tags: tags.clone() },
+        Document { id: "e", tags: [Field { name: "color", value: "Red" }],
+                   numbers: [Number { name: "n", value: 0 }] },
+    ] })?
+    defer close(move index)
+    let page = search(index, Query { tags: move tags, ranges: [Range { name: "n", low: -2, high: 4 }] })?
+    assert page.total == 2 && page.hits[0].id == "a" && page.hits[1].id == "b"
+    assert page.hits[0].score == 0.0
+    let lower = search(index, Query { tags: [Field { name: "color", value: "red" }] })?
+    assert lower.total == 0
+}
+
+test "numeric order handles missing values then breaks ties by score and id" {
+    let docs: Vec<Document> = []
+    for id in ["z", "b", "a", "m", "n"] {
+        let doc = search_doc(id, "go")
+        if id != "m" {
+            let n = if id == "n" { std.i64.MIN } else { -5 }
+            doc.numbers.push(Number { name: "rank", value: n })
+        }
+        if id == "z" || id == "m" { doc.text.push(Field { name: "body", value: "go" }) }
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "prefix", text: "go" }], sort: "rank" }
+    let page = search(index, q)?
+    assert page.total == 5 && page.hits[0].id == "z"
+    assert page.hits[1].id == "a" && page.hits[2].id == "b"
+    assert page.hits[3].id == "n" && page.hits[4].id == "m"
+    q.offset = 1
+    q.limit = 1
+    let middle = search(index, q)?
+    assert middle.total == 5 && middle.hits.len() == 1 && middle.hits[0].id == "a"
+}
+
+test "bounded pages retain late winners and count every match at extreme offsets" {
+    let docs: Vec<Document> = []
+    for id in ["z", "y", "x", "w", "v", "u", "t", "s", "r", "q", "p", "o"] {
+        docs.push(search_doc(id, "word"))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "word" }], offset: 2, limit: 3 }
+    let page = search(index, q)?
+    assert page.total == 12 && page.hits.len() == 3
+    assert page.hits[0].id == "q" && page.hits[2].id == "s"
+    q.limit = 0
+    let count = search(index, q)?
+    assert count.total == 12 && count.hits.is_empty()
+    q.limit = std.u64.MAX
+    let rest = search(index, q)?
+    assert rest.total == 12 && rest.hits.len() == 10
+    q.offset = std.u64.MAX
+    let past = search(index, q)?
+    assert past.total == 12 && past.hits.is_empty()
+}
+
+test "typed queries reject invalid input even without rows or scoring" {
+    let index = in_memory(Batch {})?
+    defer close(move index)
+    let bad: Vec<Clause> = [
+        Clause { text: "" }, Clause { text: "two terms" }, Clause { kind: "phrase", text: "..." },
+        Clause { text: "word", kind: "unknown" }, Clause { text: "word", occur: "never" },
+        Clause { text: "word", field: "9x" }, Clause { text: "word", boost: -1.0 },
+        Clause { text: "word", boost: std.f64.NAN }, Clause { text: "word", boost: std.f64.INFINITY },
+        Clause { text: "word", occur: "not", boost: std.f64.NEG_INFINITY },
+    ]
+    for clause in move bad {
+        let query = Query { clauses: [move clause], limit: 0 }
+        assert (try search(index, query)) is .Err(.Invalid)
+    }
+    let reversed = Query { ranges: [Range { name: "v", low: 2, high: 1 }] }
+    assert (try search(index, reversed)) is .Err(.Invalid)
+    let bad_range = Query { ranges: [Range { name: "?", low: 1, high: 2 }] }
+    assert (try search(index, bad_range)) is .Err(.Invalid)
+    let unnamed = Query { tags: [Field { name: "", value: "x" }] }
+    assert (try search(index, unnamed)) is .Err(.Invalid)
+    assert (try search(index, Query { sort: "bad-name" })) is .Err(.Invalid)
+}
+
+test "one dictionary hit for the first word still needs the entire phrase" {
+    let index = in_memory(Batch { documents: [search_doc("a", "fast lane"), search_doc("b", "fast")] })?
+    defer close(move index)
+    let page = search(index, parse("\"fast lane\"")?)?
+    assert page.total == 1 && page.hits[0].id == "a"
+}

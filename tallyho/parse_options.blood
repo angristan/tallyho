@@ -1,0 +1,124 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct FieldBoost {
+    pub field: str
+    pub boost: f64
+}
+
+@derive(std.Json)
+pub struct FuzzyField {
+    pub field: str
+    pub distance: u64 = 1
+    pub transpose: bool = true
+    pub prefix: bool = false
+}
+
+@derive(std.Json)
+pub struct ParseOptions {
+    pub conjunction_by_default: bool = false
+    pub tantivy_slop: bool = false
+    pub default_fields: Vec<str> = []
+    pub field_boosts: Vec<FieldBoost> = []
+    pub fuzzy_fields: Vec<FuzzyField> = []
+    pub punctuation: bool = true
+}
+
+@derive(std.Json)
+pub struct ParseWarning {
+    pub offset: u64
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct LenientQuery {
+    pub query: Query
+    pub warnings: Vec<ParseWarning>
+}
+
+priv fn check_parse_field(field: str, mut seen: Set<str>) fails { Error } {
+    if field.len() > 256 { fail .Limit }
+    if !valid_name(field) || !seen.insert(field.clone()) { fail .Invalid }
+}
+
+priv fn check_parse_options(options: ParseOptions) fails { Error } {
+    if options.default_fields.len() > 256 || options.field_boosts.len() > 256 ||
+        options.fuzzy_fields.len() > 256 { fail .Limit }
+    let defaults: Set<str> = Set.new()
+    let boosts: Set<str> = Set.new()
+    let fuzzy: Set<str> = Set.new()
+    for field in options.default_fields { check_parse_field(field, mut defaults)? }
+    for entry in options.field_boosts {
+        check_parse_field(entry.field, mut boosts)?
+        if !entry.boost.is_finite() || entry.boost < 0.0 { fail .Invalid }
+    }
+    for entry in options.fuzzy_fields {
+        check_parse_field(entry.field, mut fuzzy)?
+        if entry.distance > 2 { fail .Invalid }
+    }
+}
+
+priv fn configured_boost(options: ParseOptions, field: str, boost: f64) -> f64 fails { Error } {
+    for entry in options.field_boosts {
+        if entry.field == field {
+            let score = boost * entry.boost
+            if !score.is_finite() { fail .Invalid }
+            return score
+        }
+    }
+    boost
+}
+
+priv fn configured_leaf(mut p: QueryParser, move clause: Clause) -> u64 fails { Error } {
+    if p.options.tantivy_slop && clause.kind == "phrase" && clause.slop > 0 {
+        clause.tantivy_slop = true
+    }
+    clause.boost = configured_boost(p.options, clause.field, clause.boost)?
+    if clause.kind == "term" {
+        for entry in p.options.fuzzy_fields {
+            if entry.field == clause.field {
+                clause.kind = if entry.prefix { "fuzzy_prefix" } else { "fuzzy" }
+                clause.distance = entry.distance
+                clause.transpose = entry.transpose
+                break
+            }
+        }
+    }
+    query_leaf(mut p, move clause)?
+}
+
+priv fn query_leaf(mut p: QueryParser, move clause: Clause) -> u64 fails { Error } {
+    let id = p.query.clauses.len()
+    if id + p.query.ranges.len() >= 256 { fail .Limit }
+    p.query.clauses.push(move clause)
+    query_node(mut p, Node { kind: "leaf", clause: id })?
+}
+
+priv fn configured_operand(mut p: QueryParser, move clause: Clause) -> u64 fails { Error } {
+    let count = p.options.default_fields.len()
+    if !clause.field.is_empty() || count == 0 || clause.kind == "all" {
+        return configured_leaf(mut p, move clause)?
+    }
+    if count + p.query.clauses.len() + p.query.ranges.len() > 256 { fail .Limit }
+    if count == 1 {
+        clause.field = p.options.default_fields[0].clone()
+        return configured_leaf(mut p, move clause)?
+    }
+    p.nested = true
+    let ids: Vec<u64> = []
+    for i in 0..count {
+        clause.field = p.options.default_fields[i].clone()
+        ids.push(configured_leaf(mut p, clause.clone())?)
+    }
+    query_join(mut p, "or", move ids, 1)?
+}
+
+/// Parse with field defaults and configurable implicit operators.
+pub fn parse_with_options(text: str, options: ParseOptions) -> Query fails { Error } {
+    parse_configured(text, options, false)?.query
+}
+
+/// Recover syntax errors. Invalid configuration and resource limits still fail.
+pub fn parse_lenient(text: str, options: ParseOptions) -> LenientQuery fails { Error } {
+    parse_configured(text, options, true)?
+}

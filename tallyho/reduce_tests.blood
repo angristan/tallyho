@@ -1,0 +1,95 @@
+namespace tallyho
+
+test "zero shards infer range bounds like an empty typed shard" {
+    let index = in_memory_typed(TypedBatch { schema: metric_schema(), documents: [] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "range", field: "u", ranges: [
+            BucketRange { key: "all" }, BucketRange { key: "last", from_u64: .Some(std.u64.MAX) },
+        ] },
+        Level { kind: "range", field: "x", ranges: [BucketRange { key: "low", to_f64: .Some(-0.5) }] },
+    ] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+    assert reduce_aggregations(shards, request)?.is_empty()
+    assert reduce_aggregations([], request)?.is_empty()
+    request.levels[0].numeric_type = "i64"
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+}
+
+test "zero shards validate all ranges against one type per level" {
+    let request = Aggregation { levels: [Level { kind: "range", field: "n", ranges: [
+        BucketRange { key: "first", to_u64: .Some(5) },
+        BucketRange { key: "second", from_f64: .Some(5.0) },
+    ] }] }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0].ranges = [BucketRange { key: "bad", from_u64: .Some(5), to_u64: .Some(5) }]
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0].ranges = [BucketRange { key: "bad", from_f64: .Some(std.f64.NAN) }]
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    for i in 0..1024 { request.levels[0].ranges.push(BucketRange { key: "$i" }) }
+    assert (try reduce_aggregations([], request)) is .Err(.Limit)
+}
+
+test "reduction trims only after combining shards and retains signed sums" {
+    let left = in_memory(Batch { documents: [
+        analytics_doc("a", std.i64.MIN, ["x", "a-winner"]),
+        analytics_doc("b", 0, ["x"]),
+    ] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("c", std.i64.MAX, ["z", "a-winner"]),
+        analytics_doc("d", 7, ["z", "a-winner"]),
+        analytics_doc("e", 0, ["z"]),
+    ] })?
+    defer close(move right)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic", size: 1 },
+        Level { kind: "stats", field: "n" },
+    ] }
+    let shards: Vec<ShardAggregation> = []
+    shards.push(aggregate_shard(left, Query {}, request)?)
+    shards.push(aggregate_shard(right, Query {}, request)?)
+    let result = reduce_aggregations(shards, request)?
+    assert result.len() == 2 && result[0].path[0] == "a-winner"
+    assert result[1].sum == 6.0 && result[1].avg == 2.0 && result[1].count == 3
+    assert (result[1].min ?? 0) == std.i64.MIN && (result[1].max ?? 0) == std.i64.MAX
+    request.levels[0].size = 0
+    assert reduce_aggregations(shards, request)?.len() == 6
+    request.max_buckets = 5
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+    request.levels[1].kind = "avg"
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+}
+
+test "cardinality unions keywords per histogram and agrees with a single index" {
+    let a = Batch { documents: [
+        analytics_doc("a", std.i64.MIN, ["common", "left", "left"]),
+        analytics_doc("b", 0, ["common"]),
+    ] }
+    let b = Batch { documents: [
+        analytics_doc("c", std.i64.MIN, ["right", "common"]),
+        analytics_doc("d", 3, ["common"]),
+    ] }
+    let left = in_memory(a)?
+    defer close(move left)
+    let right = in_memory(b)?
+    defer close(move right)
+    for doc in b.documents { a.documents.push(doc.clone()) }
+    let all = in_memory(a)?
+    defer close(move all)
+    let request = Aggregation { levels: [
+        Level { kind: "histogram", field: "n", interval: 10 },
+        Level { kind: "cardinality", field: "topic" },
+    ] }
+    let shards: Vec<ShardAggregation> = []
+    assert reduce_aggregations(shards, request)?.is_empty()
+    shards.push(aggregate_shard(right, Query {}, request)?)
+    shards.push(aggregate_shard(left, Query {}, request)?)
+    let rows = reduce_aggregations(shards, request)?
+    assert rows.len() == 4 && rows[0].path[0] == "-9223372036854775810"
+    assert rows[1].count == 3 && rows[3].count == 1
+    assert std.json.encode(rows) == std.json.encode(aggregate(all, Query {}, request)?)
+    request.levels[0].interval = 1
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+}

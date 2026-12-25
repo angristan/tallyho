@@ -1,0 +1,70 @@
+namespace tallyho
+
+priv fn gap_width(bits: u64) -> u64 {
+    if bits == 0 { return 0 }
+    64 - bits.leading_zeros()
+}
+
+// Gaps exclude the mandatory step of one. A contiguous run costs no bits.
+priv fn pack_gaps(mut out: Vec<u8>, items: Vec<Posting>, base: u64, n: u64, width: u64) {
+    if width == 0 { return }
+    let byte: u64 = 0
+    let used: u64 = 0
+    for i in 1..n {
+        let gap = items[base + i].row - items[base + i - 1].row - 1
+        let left = width
+        while left > 0 {
+            let take = std.num.min(left, 8 - used)
+            byte |= (gap & ((1u64 << take) - 1)) << used
+            gap = gap >> take
+            used += take
+            left -= take
+            if used == 8 {
+                out.push(byte.to_u8())
+                byte = 0
+                used = 0
+            }
+        }
+    }
+    if used > 0 { out.push(byte.to_u8()) }
+}
+
+priv fn scalar_gaps(data: [u8], width: u64, start: u64, count: u64, mut gaps: [u64; 128]) {
+    let bit = start * width
+    for i in start..count {
+        let value: u64 = 0
+        let used: u64 = 0
+        while used < width {
+            let take = std.num.min(width - used, 8 - bit % 8)
+            let byte = data[bit / 8].to_u64() >> (bit % 8)
+            value |= (byte & ((1u64 << take) - 1)) << used
+            bit += take
+            used += take
+        }
+        gaps[i] = value
+    }
+}
+
+// Duplicate source bytes across lanes, then shift each lane to its field.
+priv fn unpack_gaps(data: [u8], width: u64, count: u64, mut gaps: [u64; 128]) {
+    let i: u64 = 0
+    if count >= 16 && (width == 1 || width == 2 || width == 4 || width == 8) {
+        let indices: [u8; 16] = [0; 16]
+        let amounts: [u8; 16] = [0; 16]
+        for j in 0..16u64 {
+            indices[j] = (j * width / 8).to_u8()
+            amounts[j] = (j * width % 8).to_u8()
+        }
+        let lanes = std.simd.u8x16.from_array(indices)
+        let shifts = std.simd.u8x16.from_array(amounts)
+        let mask = std.simd.u8x16.splat(((1u64 << width) - 1).to_u8())
+        while i + 16 <= count {
+            let src = std.simd.u8x16.load_tail(data, i * width / 8, 0)
+            let fields = (std.simd.u8x16.swizzle(src, lanes) >> shifts) & mask
+            let values = std.simd.u8x16.to_array(fields)
+            for j in 0..16u64 { gaps[i + j] = values[j].to_u64() }
+            i += 16
+        }
+    }
+    scalar_gaps(data, width, i, count, mut gaps)
+}

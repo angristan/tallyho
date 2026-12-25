@@ -1,0 +1,141 @@
+namespace tallyho
+
+priv fn empty_raw_index() -> Index fails { Error } {
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) }
+    in_memory_typed(TypedBatch { schema: text_values_schema(), analyzer: raw, documents: [
+        TypedDocument { id: "mixed", fields: [
+            text_value("body", "x"), text_value("body", ""), text_value("body", "y"), text_value("body", ""),
+        ] },
+        TypedDocument { id: "empty", fields: [text_value("body", "")] },
+        TypedDocument { id: "other", fields: [text_value("body", "z")] },
+        TypedDocument { id: "missing" },
+    ] })?
+}
+
+test "FST root terminals precede children and preserve ordinals in later fields" {
+    let keys: Vec<Term> = [fst_term("a", ""), fst_term("a", "x"), fst_term("a", "xy"),
+                fst_term("b", "x"), fst_term("c", ""), fst_term("c", "x")]
+    let bytes = encode_fst(keys)?
+    validate_fst(bytes.view_of(), keys)?
+    assert fst_expand(bytes.view_of(), keys, "", "", "term")? == [0, 4]
+    assert fst_expand(bytes.view_of(), keys, "b", "", "term")?.is_empty()
+    assert fst_expand(bytes.view_of(), keys, "a", "", "prefix")? == [0, 1, 2]
+    assert fst_expand(bytes.view_of(), keys, "", "x", "term")? == [1, 3, 5]
+    assert fst_expand(bytes.view_of(), keys, "c", "", "term")? == [4]
+}
+
+test "raw empty terms match supplied values and preserve order across value gaps" {
+    let index = empty_raw_index()?
+    defer close(move index)
+    verify(index)?
+    for kind in ["raw_term", "term"] {
+        let q = Query { clauses: [Clause { kind: kind.clone(), field: "body", text: "" }] }
+        let page = search(index, q)?
+        assert count(index, q)? == 2 && page.total == 2
+        for hit in page.hits { assert hit.id == "mixed" || hit.id == "empty" }
+    }
+    let set = Query { clauses: [Clause { kind: "raw_term_set", field: "body", terms: ["", "z", ""] }] }
+    assert count(index, set)? == 3 && search(index, set)?.total == 3
+    let phrase = Query { clauses: [Clause { kind: "raw_phrase", field: "body",
+        terms: ["", "y", ""], positions: [0, 2, 4] }] }
+    assert count(index, phrase)? == 1 && search(index, phrase)?.hits[0].id == "mixed"
+    phrase.clauses[0].terms = ["y", "", ""]
+    assert count(index, phrase)? == 0
+}
+
+test "empty raw postings, dictionary pages and vectors agree on frequency and positions" {
+    let index = empty_raw_index()?
+    defer close(move index)
+    let field = field_stats(index, "body")?
+    assert field.documents == 3 && field.tokens == 6
+    let stats = term_stats(index, "body", "")?
+    assert stats.documents == 2 && stats.occurrences == 3
+    let hits: Vec<LivePosting> = []
+    let n = visit_postings(index, "body", "") { p => hits.push(p.clone()); true }?
+    assert n == 2
+    let mixed = hits[0]
+    let empty_hit = hits[1]
+    assert mixed.id == "mixed" && mixed.frequency == 2 && mixed.positions.len() == 2
+    assert mixed.positions[0] == 2 && mixed.positions[1] == 6
+    assert empty_hit.id == "empty" && empty_hit.frequency == 1 && empty_hit.positions.len() == 1
+    assert empty_hit.positions[0] == 0
+    let page = terms(index, TermQuery { field: "body", limit: 1 })?
+    assert page.len() == 1 && page[0].term == "" && page[0].occurrences == 3
+    let tail = terms(index, TermQuery { field: "body", after: .Some("") })?
+    assert tail.len() == 3 && tail[0].term == "x" && tail[1].term == "y" && tail[2].term == "z"
+    let vector = term_vector(index, VectorRequest { id: "mixed" })?
+    assert vector.tokens == 4 && vector.terms.len() == 3
+    assert vector.terms[0].term == "" && vector.terms[0].frequency == 2 && vector.terms[0].positions == [2, 6]
+    assert vector.terms[1].positions == [0] && vector.terms[2].positions == [4]
+    let single = term_vector(index, VectorRequest { id: "empty" })?
+    assert single.tokens == 1 && single.terms.len() == 1 && single.terms[0].positions == [0]
+}
+
+test "zero width raw matches select the first matching value without visible markup" {
+    let index = empty_raw_index()?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "raw_term", field: "body", text: "" }] }
+    let s = snippet(index, "mixed", "body", q, 20)?
+    assert s.value_index == 1 && s.text == "" && s.html == "" && s.spans.is_empty()
+    let p = best_passage(index, PassageRequest { id: "mixed", field: "body", query: move q })?
+    assert p.value_index == 1 && p.start == 0 && p.end == 0
+    assert p.text == "" && p.html == "" && p.spans.is_empty()
+}
+
+test "ordinary indexes reject empty query and inspection terms" {
+    let index = in_memory(Batch { documents: [search_doc("a", ""), search_doc("b", "x")] })?
+    defer close(move index)
+    for clause in [Clause { kind: "term", field: "title", text: "" },
+                   Clause { kind: "raw_term", field: "title", text: "" },
+                   Clause { kind: "raw_term_set", field: "title", terms: ["x", ""] },
+                   Clause { kind: "raw_phrase", field: "title", terms: ["", "x"] }] {
+        let q = Query { clauses: [clause.clone()] }
+        assert (try count(index, q)) is .Err(.Invalid)
+        assert (try search(index, q)) is .Err(.Invalid)
+    }
+    assert (try term_stats(index, "title", "")) is .Err(.Invalid)
+    assert (try visit_postings(index, "title", "") { _ => true }) is .Err(.Invalid)
+}
+
+test "legacy raw v4 and v7 retain empty skipping on append and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-old-raw")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let old = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw_nonempty" }) }
+        for version in [POSITION_FORMAT, TEXT_FORMAT] {
+            let root = std.r#test.TempDir.join(temp, "idx$version")?
+            for generation in 1..=3 {
+                if generation == 3 {
+                    assert compact(root)? == generation
+                } else if version == POSITION_FORMAT {
+                    assert commit(root, Batch { analyzer: old.clone(), documents: [
+                        search_doc("empty$generation", ""), search_doc("word$generation", "x"),
+                    ] })? == generation
+                } else {
+                    assert commit_typed(root, TypedBatch { analyzer: old.clone(), schema: text_values_schema(),
+                        documents: [TypedDocument { id: "word$generation", fields: [
+                            text_value("title", ""), text_value("title", "x"),
+                        ] }] })? == generation
+                }
+                let manifest = std.sys.Fs.read("$root/CURRENT")?
+                assert std.bytes.load_u32_le(manifest.view_of(), 4) == version
+                let end = check_frame(manifest.view_of(), LIST_MAGIC)?
+                let stored = std.json.decode_bytes<Manifest>(manifest.view_of()[12..end])?
+                assert stored.analyzer.tokenizer is .Some(config) && config.kind == "raw"
+                let index = open_index(root)?
+                defer close(move index)
+                verify(index)?
+                assert same_analysis(index_analyzer(index), old)
+                assert index.segments.len() == (if generation == 2 { 2 } else { 1 })
+                for seg in index.segments { assert seg.version == version }
+                let expected = if generation == 1 { 1u64 } else { 2u64 }
+                assert field_stats(index, "title")?.tokens == expected
+                let page = terms(index, TermQuery { field: "title" })?
+                assert page.len() == 1 && page[0].term == "x" && page[0].documents == expected
+                assert (try term_stats(index, "title", "")) is .Err(.Invalid)
+                let q = Query { clauses: [Clause { kind: "raw_term", field: "title", text: "" }] }
+                assert (try count(index, q)) is .Err(.Invalid)
+            }
+        }
+    }
+}

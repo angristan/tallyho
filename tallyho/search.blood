@@ -1,0 +1,459 @@
+namespace tallyho
+
+@derive(Copy)
+priv enum Occurrence { Required, Optional, Prohibited }
+
+priv struct SearchClause {
+    json: Option<JsonPlan> = .None
+    // At most one level deep. A fieldless leaf still counts once when
+    // several fields match, even if they tokenize or score it differently.
+    variants: Vec<SearchClause> = []
+    field: str
+    kind: str
+    words: Vec<str>
+    occur: Occurrence
+    boost: f64
+    slop: u64
+    tantivy_slop: bool = false
+    lexical: bool
+    positions: Vec<u64> = []
+    low: Option<i64> = .None
+    high: Option<i64> = .None
+    lower: Option<str> = .None
+    upper: Option<str> = .None
+    include_lower: bool = true
+    include_upper: bool = true
+    distance: u64 = 1
+    transpose: bool = true
+}
+
+priv struct SearchPlan {
+    clauses: Vec<SearchClause> = []
+    allowed: Set<str>
+    required: u64 = 0
+    optional: bool = false
+    needs_bm25: bool = false
+    tantivy_norms: bool = false
+    tantivy_stats: bool = false
+    score_nodes: Vec<bool> = []
+    k: u64 = 0
+}
+
+priv fn prepare_query(query: Query, count: u64) -> SearchPlan fails { Error } {
+    plan_query(query, count, Analyzer {})?
+}
+
+priv fn plan_query(query: Query, count: u64, analyzer: Analyzer) -> SearchPlan fails { Error } {
+    plan_configured(query, count, analyzer, .None)?
+}
+
+priv fn plan_index(index: Index, query: Query, count: u64) -> SearchPlan fails { Error } {
+    plan_configured(query, count, index.analyzer, index.schema)?
+}
+
+priv fn plan_configured(query: Query, count: u64, analyzer: Analyzer, schema: Option<Schema>) -> SearchPlan fails { Error } {
+    if query.ascending && query.sort.is_empty() { fail .Invalid }
+    if !query.sort.is_empty() && !valid_name(query.sort) { fail .Invalid }
+    for tag in query.tags {
+        if !valid_name(tag.name) { fail .Invalid }
+    }
+    for r in query.ranges {
+        if !valid_name(r.name) || r.low > r.high { fail .Invalid }
+    }
+
+    if query.clauses.len() > 256 || query.tags.len() + query.ranges.len() > 1024 { fail .Limit }
+    if schema is .Some(s) { check_query_access(s, query)? }
+    if !query.tie_break.is_empty() && !valid_name(query.tie_break) { fail .Invalid }
+    let decay = query.decay
+    if !decay.amplitude.is_finite() || decay.amplitude < 0.0 ||
+        !decay.half_life.is_finite() || decay.half_life <= 0.0 { fail .Invalid }
+    if decay.field.is_empty() {
+        if decay.amplitude > 0.0 { fail .Invalid }
+    } else if !valid_name(decay.field) { fail .Invalid }
+    check_nodes(query)?
+    let plan = SearchPlan { allowed: Set.new(), tantivy_norms: query.tantivy_norms, tantivy_stats: query.tantivy_stats }
+    if query.allowed_ids is .Some(ids) {
+        for id in ids { let _ = plan.allowed.insert_str_view(id) }
+    }
+    if query.limit > 0 && query.offset < count {
+        plan.k = std.num.min(count, std.u64.saturating_add(query.offset, query.limit))
+    }
+    plan.score_nodes = scoring_nodes(query, plan.k != 0)
+    let scored = Vec.filled<bool>(query.clauses.len(), query.nodes.is_empty() && plan.k > 0)
+    for i in 0..query.nodes.len() {
+        if plan.score_nodes[i] && query.nodes[i].kind == "leaf" { scored[query.nodes[i].clause] = true }
+    }
+    let budget = VariantBudget {}
+    for i in 0..query.clauses.len() {
+        let c = query.clauses[i]
+        if !c.field.is_empty() && !valid_name(c.field) { fail .Invalid }
+        if !c.boost.is_finite() || c.boost < 0.0 { fail .Invalid }
+        let occur: Occurrence = match c.occur {
+            "must" => .Required,
+            "should" => .Optional,
+            "not" => .Prohibited,
+            _ => fail .Invalid,
+        }
+        if occur is .Required { plan.required += 1 }
+        if occur is .Optional { plan.optional = true }
+        let boost = if !scored[i] || occur is .Prohibited { 0.0 } else { c.boost }
+        let clause = if schema is .Some(s) {
+            plan_fields(c, occur, boost, analyzer, s, mut budget)?
+        } else { plan_clause(c, occur, boost, analyzer)? }
+        if clause.lexical && boost > 0.0 { plan.needs_bm25 = true }
+        plan.clauses.push(move clause)
+    }
+    plan
+}
+
+priv fn number_value(numbers: Vec<Number>, name: str) -> Option<i64> {
+    for number in numbers {
+        if number.name == name { return .Some(number.value) }
+    }
+    .None
+}
+
+// Both lists are sorted. Keep only the starting positions whose next word
+// occurs at the expected distance, including overlapping phrase matches.
+priv fn intersect_positions(mut starts: Vec<u64>, next: Vec<u64>, distance: u64) {
+    let j: u64 = 0
+    let kept: u64 = 0
+    for i in 0..starts.len() {
+        let start = starts[i]
+        if start > std.u64.MAX - distance { break }
+        let target = start + distance
+        while j < next.len() && next[j] < target { j += 1 }
+        if j == next.len() { break }
+        if next[j] == target {
+            starts[kept] = start
+            kept += 1
+        }
+    }
+    starts.truncate(kept)
+}
+
+// For a fixed start the earliest reachable end leaves the most room
+// for every remaining word. Both sequences stay ordered after filtering.
+priv fn intersect_gapped(mut starts: Vec<u64>, mut ends: Vec<u64>, next: Vec<u64>, distance: u64, step: u64, slop: u64) {
+    let j: u64 = 0
+    let kept: u64 = 0
+    for i in 0..starts.len() {
+        while j < next.len() && next[j] < ends[i] + step { j += 1 }
+        if j == next.len() { break }
+        if next[j] - starts[i] > distance + slop { continue }
+        starts[kept] = starts[i]
+        ends[kept] = next[j]
+        kept += 1
+    }
+    starts.truncate(kept)
+    ends.truncate(kept)
+}
+
+priv fn phrase_postings(seg: Segment, first: u64, words: Vec<str>, slop: u64) -> Vec<Posting> fails { Error } {
+    let result = phrase_starts(seg, first, words, [], slop, words.len())?
+    let PhraseStarts { hits, .. } = move result
+    hits
+}
+
+priv struct PhraseStarts {
+    hits: Vec<Posting> = []
+    ends: Vec<Vec<u64>> = []
+}
+
+priv fn phrase_starts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>, slop: u64, n: u64)
+    -> PhraseStarts fails { Error } {
+    let hits = postings(seg, first)?
+    let ends: Vec<Vec<u64>> = []
+    if slop > 0 {
+        for hit in hits { ends.push(hit.positions.clone()) }
+    }
+    for k in 1..n {
+        let distance = phrase_at(sequence, k)
+        let step = distance - phrase_at(sequence, k - 1)
+        let terms = lookup_terms(seg, seg.meta.terms[first].field, words[k], "term")?
+        if terms.is_empty() { return PhraseStarts {} }
+        let next = postings(seg, terms[0])?
+        let j: u64 = 0
+        for i in 0..hits.len() {
+            if hits[i].positions.is_empty() { continue }
+            while j < next.len() && next[j].row < hits[i].row { j += 1 }
+            if j < next.len() && next[j].row == hits[i].row {
+                if slop == 0 {
+                    intersect_positions(mut hits[i].positions, next[j].positions, distance)
+                } else {
+                    intersect_gapped(mut hits[i].positions, mut ends[i], next[j].positions, distance, step, slop)
+                }
+            } else {
+                hits[i].positions.clear()
+            }
+        }
+    }
+    if !ends.is_empty() {
+        let i: u64 = 0
+        ends.retain { _item =>
+            let keep = !hits[i].positions.is_empty()
+            i += 1
+            keep
+        }
+    }
+    hits.retain { hit => !hit.positions.is_empty() }
+    PhraseStarts { hits: move hits, ends: move ends }
+}
+
+@derive(Copy)
+priv struct RowMatch {
+    blocked: bool
+    required: u64 = 0
+    optional: u64 = 0
+    last_clause: u64 = 0
+    last_field: u64 = 0
+    score: f64 = 0.0
+}
+
+priv fn record_match(mut state: RowMatch, row: Row, clause: SearchClause, ordinal: u64,
+                     group: u64, field: str, weight: Weight, count: u64) fails { Error } {
+    if state.blocked { return }
+    if clause.occur is .Prohibited {
+        state.blocked = true
+        return
+    }
+    if state.last_clause != ordinal {
+        state.last_clause = ordinal
+        if clause.occur is .Required { state.required += 1 }
+        if clause.occur is .Optional { state.optional += 1 }
+    } else if state.last_field == group {
+        return
+    }
+    state.last_field = group
+    if clause.boost == 0.0 { return }
+    let score = if clause.lexical { bm25(weight, row, field, count)? } else { 1.0 }
+    state.score += score * clause.boost
+}
+
+priv fn apply_clause(seg: Segment, clause: SearchClause, ordinal: u64,
+                     fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>, mut json_work: u64) fails { Error } {
+    for k in 0..part_count(clause) {
+        let part = clause_part(clause, k)
+        scan_clause(seg, part, fields, .None, mut json_work) { i, group, field, weight, count =>
+            record_match(mut rows[i], seg.meta.rows[i], part, ordinal, group, field, weight, count)?
+        }?
+    }
+}
+
+// Search and explanations visit matches in the same field order. An
+// explanation asks for a single row and needs no segment-sized score array.
+priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldStats>, only: Option<u64>,
+                    mut json_work: u64, visit: (u64, u64, str, Weight, u64) -> () fails E) fails { Error, E } {
+    if clause.kind == "none" { return }
+    if clause.json is .Some(json) {
+        let start = only ?? 0
+        let end = if only.is_some() { start + 1 } else { seg.meta.rows.len() }
+        if seg.meta.json_rows.len() != seg.meta.rows.len() { fail .Corrupt }
+        for i in start..end {
+            if seg.live[i] && matches_json_with_budget(seg.meta.json_rows[i], clause.field, json, mut json_work)? {
+                visit(i, 0, clause.field, Weight {}, 1)?
+            }
+        }
+        return
+    }
+    if clause.kind == "all" || clause.kind == "exists" || clause.kind == "id" || clause.kind == "number_range" {
+        let start = only ?? 0
+        let end = if only.is_some() { start + 1 } else { seg.meta.rows.len() }
+        for i in start..end {
+            if matches_predicate(seg, i, clause) { visit(i, 0, clause.field, Weight {}, 1)? }
+        }
+        return
+    }
+    if clause.kind == "tag" || clause.kind == "tag_contains" || clause.kind == "tag_range" {
+        let .Some(col) = seg.columns.tags.get_view(clause.field) else { return }
+        let keys = col.dictionary.keys_view()
+        if only is .Some(i) {
+            for ord in tag_ordinals(col, i) {
+                if matches_tag(clause, keys[ord.to_u64()]) {
+                    visit(i, 0, clause.field, Weight {}, 1)?
+                    break
+                }
+            }
+            return
+        }
+        let matched: Vec<bool> = Vec.with_capacity(keys.len())
+        for key in keys { matched.push(matches_tag(clause, key)) }
+        for i in col.rows {
+            for ord in tag_ordinals(col, i) {
+                if matched[ord.to_u64()] {
+                    visit(i, 0, clause.field, Weight {}, 1)?
+                    break
+                }
+            }
+        }
+        return
+    }
+    if clause.kind == "text_range" {
+        let (start, end) = text_interval(seg.meta.terms, clause)
+        for term in start..end {
+            let _ = scan_frequencies(seg, term, only) { hit =>
+                visit(hit.row, 0, clause.field, Weight {}, 1)?
+                true
+            }?
+        }
+        return
+    }
+    if clause.kind == "term_set" {
+        for word in clause.words {
+            for term in lookup_terms(seg, clause.field, word, "term")? {
+                let _ = scan_frequencies(seg, term, only) { hit =>
+                    visit(hit.row, 0, clause.field, Weight {}, 1)?
+                    true
+                }?
+            }
+        }
+        return
+    }
+    if clause.kind == "regex_phrase" {
+        for hit in regex_phrase_rows(seg, clause)? {
+            if only is .Some(target) && hit.row != target { continue }
+            visit(hit.row, 0, clause.field, Weight {}, hit.count)?
+        }
+        return
+    }
+    let terms = clause_terms(seg, clause)?
+    if terms.is_empty() { return }
+    // Dictionary order groups all spellings in the same field together.
+    let group = terms[0]
+    for term in terms {
+        let field = seg.meta.terms[term].field
+        if field != seg.meta.terms[group].field { group = term }
+        let weight = if clause.lexical && clause.boost > 0.0 {
+            field_weight(fields, field, scoring_terms(clause))?
+        } else { Weight {} }
+        if clause.words.len() == 1 {
+            let _ = scan_frequencies(seg, term, only) { hit =>
+                visit(hit.row, group, field, weight, hit.count)?
+                true
+            }?
+            continue
+        }
+        let matches = if clause.kind == "phrase_prefix" {
+            phrase_prefix_rows(seg, term, clause)?
+        } else if clause.tantivy_slop && clause.slop > 0 {
+            slop_counts(seg, term, clause.words, clause.positions, clause.slop)?
+        } else {
+            phrase_counts_at(seg, term, clause.words, clause.positions, clause.slop)?
+        }
+        for hit in matches {
+            if only is .Some(target) && hit.row != target { continue }
+            visit(hit.row, group, field, weight, hit.count)?
+        }
+    }
+}
+
+priv fn flat_match(state: RowMatch, plan: SearchPlan) -> bool {
+    !state.blocked && state.required == plan.required && (plan.required > 0 || !plan.optional || state.optional != 0)
+}
+
+// One posting list already has unique row IDs. Scan those candidates
+// directly instead of constructing a match record for every row.
+priv fn single_list(seg: Segment, clause: SearchClause, query: Query, plan: SearchPlan,
+                    fields: Map<str, FieldStats>, mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
+    let terms = lookup_terms(seg, clause.field, clause.words[0], "term")?
+    if terms.is_empty() { return .Some(0) }
+    if terms.len() > 1 { return .None }
+    let term = terms[0]
+    let weight = if clause.boost > 0.0 {
+        field_weight(fields, seg.meta.terms[term].field, clause.words)?
+    } else { Weight {} }
+    let count: u64 = 0
+    let plain = query.sort.is_empty() && query.tie_break.is_empty() && query.decay.field.is_empty()
+    let _ = scan_frequencies(seg, term, .None) { item =>
+        let i = item.row
+        if !allowed(seg, i, query, plan) { return true }
+        count += 1
+        if plan.k == 0 { return true }
+        let score = if clause.boost > 0.0 {
+            bm25_length(weight, item.length, item.count)? * clause.boost
+        } else { 0.0 }
+        if plain { dense_hit(mut heap, plan.k, seg, i, score)? }
+        else { offer_row(mut heap, plan.k, seg, i, query, score)? }
+        true
+    }?
+    .Some(count)
+}
+
+priv fn allowed(seg: Segment, i: u64, query: Query, plan: SearchPlan) -> bool {
+    if !seg.live[i] { return false }
+    if query.allowed_ids.is_some() && !plan.allowed.contains(seg.meta.rows[i].id) { return false }
+    column_accepts(seg.columns, i, query)
+}
+
+priv fn match_rows(seg: Segment, query: Query, plan: SearchPlan,
+                   fields: Map<str, FieldStats>, mut json_work: u64) -> Vec<RowMatch> fails { Error } {
+    let rows: Vec<RowMatch> = Vec.with_capacity(seg.meta.rows.len())
+    for i in 0..seg.meta.rows.len() {
+        rows.push(RowMatch { blocked: !allowed(seg, i, query, plan) })
+    }
+    if !query.nodes.is_empty() {
+        evaluate_nested(seg, query, plan, fields, mut rows, mut json_work)?
+    } else {
+        for i in 0..plan.clauses.len() {
+            apply_clause(seg, plan.clauses[i], i + 1, fields, mut rows, mut json_work)?
+        }
+        for state in mut rows {
+            state.blocked = !flat_match(state, plan)
+        }
+    }
+    rows
+}
+
+priv fn matches_for(index: Index, query: Query) -> Vec<Address> fails { Error } {
+    let plan = plan_index(index, query, 0)?
+    let fields = Map.new<str, FieldStats>()
+    let out: Vec<Address> = []
+    let json_work = JSON_QUERY_WORK
+    for s in 0..index.segments.len() {
+        let rows = match_rows(index.segments[s], query, plan, fields, mut json_work)?
+        for r in 0..rows.len() {
+            if !rows[r].blocked { out.push(Address { segment: s, row: r }) }
+        }
+    }
+    out
+}
+
+/// Evaluate all matching rows, including unranked and filtered requests.
+pub fn search_exhaustive(index: Index, query: Query) -> Page fails { Error } {
+    let plan = plan_index(index, query, index.count)?
+    let fields = collect_stats(index, plan)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    let single = query.nodes.is_empty() && plan.clauses.len() == 1 && plan.clauses[0].lexical &&
+        plan.clauses[0].words.len() == 1 && !(plan.clauses[0].occur is .Prohibited)
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        if single && single_list(seg, plan.clauses[0], query, plan, fields, mut heap)? is .Some(n) {
+            total += n
+            continue
+        }
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            total += 1
+            if plan.k > 0 { offer_row(mut heap, plan.k, seg, i, query, rows[i].score)? }
+        }
+    }
+    Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) }
+}
+
+/// Search the captured generation. A zero limit still evaluates membership.
+pub fn search(index: Index, query: Query) -> Page fails { Error } {
+    if competitive(index, query, true)? is .Some(page) { return move page }
+    search_exhaustive(index, query)?
+}
+
+/// Skip noncompetitive windows when the caller does not need an exact total.
+pub fn top_k(index: Index, query: Query) -> Vec<Hit> fails { Error } {
+    if competitive(index, query, false)? is .Some(page) {
+        let Page { hits, .. } = move page
+        return move hits
+    }
+    let Page { hits, .. } = search_exhaustive(index, query)?
+    move hits
+}

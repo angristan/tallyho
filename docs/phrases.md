@@ -1,0 +1,68 @@
+# Ordered phrase counts
+
+Each match contributes one count per starting position in a field. For
+example, `red red red` contains two exact matches of `red red`. In
+`red red blue`, both starts match `red blue` with slop 1. Several ways
+to finish the same start still count once.
+
+## Query positions
+
+The default `slop` is zero. Ordered phrases allow up to 1,024 extra positions
+across the sequence. With a configured tokenizer the planner subtracts the
+first surviving position from every query position, retaining internal gaps
+and equal offsets for overlapping grams. Otherwise offsets default to word
+indices. Explicit `Clause.positions` override the inferred offsets: supply one
+offset per word starting at zero, strictly increasing and below 16,777,216.
+For `[0, 2]`, `red x fox` matches exactly and `red fox` is too close even with
+positive ordered slop. See [Tantivy slop](slop.md) for the optional
+alternative.
+
+## Ordered matching
+
+For version 2 and later, `phrase_counts_at` opens one [block list](blocks.md)
+per distinct term of a multiword phrase. Each mapped list gets a full CRC
+check. Cursors advance to the largest current row until they
+agree. Each cursor validates blocks, position bounds and position streams,
+including rows outside the intersection and tails after another list ends.
+A missing word stops lookup; the matcher finishes validating earlier lists.
+This still requires a sequential pass over all opened lists.
+
+Each block stores the last position of each row with its frequency. If
+every term occurs once in a shared row, the exact matcher compares those
+positions directly. For a match, word `i` must occur at `start + offset[i]`.
+
+The remaining positions use one delta each. When the block has exactly
+as many position bytes as deltas, each delta must fit in one byte. The
+matcher reads those bytes directly and rejects continuation bits, repeated
+positions and positions at or beyond the stored last position. Other blocks
+use the variable-length decoder.
+
+For shared rows that need decoded positions, the matcher reuses one buffer
+of 32-bit positions bounded by the document limit. It keeps one block of
+128 frequencies per distinct term and one offset per query word. Repeated
+words share decoded positions and advance their offsets independently.
+
+For each start, take the earliest occurrence of each next word that advances
+by at least the difference between consecutive query offsets. An earlier end
+leaves at least as much room for the remaining words. At word index `i`,
+the total extra gap is `end - start - offset[i]`. Once it exceeds the
+allowed gap the start cannot match. Later starts can only move each
+earliest end forward.
+
+The result contains matching rows in order and their counts. The unused
+`last` field is zero. Version 1 uses `phrase_starts`; the `phrase_postings`
+wrapper also serves as a reference for differential tests.
+
+## Prefixes and regexes
+
+A one-word phrase prefix becomes a prefix. For longer inputs the matcher
+finds starts of the complete words, then tests the final prefix within the
+remaining slop. It allows up to 1,024 suffix terms per field and segment.
+`"red fo"*` scores once per matching field at the clause boost.
+`"quick red fo"*` scores all starts of `quick red` with BM25 in a qualifying
+field, including starts followed by a different suffix.
+
+`regex_phrase` requires a field and 2–64 whole-term patterns in `terms`.
+Each slot combines matching posting lists and deduplicates positions.
+The matcher allows 1,024 expansions across slots per segment, counting
+repeated patterns separately. A match earns the clause boost once.

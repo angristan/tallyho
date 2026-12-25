@@ -1,0 +1,152 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct FacetRequest {
+    pub field: str
+    pub roots: Vec<str>
+    pub size: u64 = 10
+    pub max_buckets: u64 = 10_000
+    pub max_work: u64 = 16_777_216
+}
+
+@derive(std.Json)
+pub struct FacetChild { pub path: str, pub count: u64 }
+
+@derive(std.Json)
+pub struct FacetGroup {
+    pub root: str
+    pub count: u64 = 0
+    pub children: Vec<FacetChild> = []
+}
+
+priv fn check_facet_field(index: Index, field: str, filter: bool) fails { Error } {
+    if field.len() > 1024 { fail .Limit }
+    inspect_field(field)?
+    if index.schema is .Some(schema) {
+        if !filter {
+            require_access(schema, field, .FastFacet)?
+            return
+        }
+        for f in schema.fields {
+            if f.name == field && f.indexed && f.kind is .Facet { return }
+        }
+        fail .Invalid
+    }
+}
+
+priv fn check_facet_root(path: str) fails { Error } {
+    if path.len() > 1024 { fail .Limit }
+    if path != "/" && !facet_path(path) { fail .Invalid }
+}
+
+/// Match a path and all its descendants without matching a sibling prefix.
+pub fn facet_filter(index: Index, field: str, path: str) -> Query fails { Error } {
+    check_facet_field(index, field, true)?
+    check_facet_root(path)?
+    let query = Query {}
+    let base = if path == "/" { "" } else { path.clone() }
+    if path != "/" {
+        query.clauses.push(Clause { kind: "tag", field: field.clone(), text: path.clone() })
+    }
+    // '0' immediately follows '/' in UTF-8 byte order.
+    query.clauses.push(Clause { kind: "tag_range", field: field.clone(),
+        lower: .Some("$base/"), upper: .Some("${base}0"), include_lower: false, include_upper: false })
+    // An exact tag and a descendant on the same row are one filter match.
+    if query.clauses.len() == 2 {
+        query.nodes = [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+                       Node { kind: "or", children: [0, 1] }, Node { kind: "constant", children: [2] }]
+    }
+    move query
+}
+
+priv struct FacetState {
+    group: FacetGroup
+    last: u64 = 0
+    visits: Map<str, u64>
+}
+
+@derive(Copy)
+priv struct FacetBudget {
+    buckets: u64
+    work: u64
+    bytes: u64 = AGG_BYTES
+    paths: u64 = 16_777_216
+}
+
+priv fn visit_facet(mut state: FacetState, mut budget: FacetBudget, value: str, visit: u64) fails { Error } {
+    let end = facet_end(value, state.group.root)
+    if end == 0 && value != state.group.root { return }
+    if state.last != visit {
+        state.last = visit
+        state.group.count += 1
+    }
+    if end == 0 { return }
+    // Map slots and children stay in insertion order until the final sort.
+    let slot = state.visits.ensure_str(value[0..end], 0)
+    if slot == state.group.children.len() {
+        if budget.buckets == 0 || end > budget.paths { fail .Limit }
+        budget.buckets -= 1
+        budget.paths -= end
+        state.group.children.push(FacetChild { path: value[0..end].clone(), count: 0 })
+    }
+    if state.visits.values_view()[slot] != visit {
+        let visits = state.visits.values_view_mut()
+        visits[slot] = visit
+        state.group.children[slot].count += 1
+    }
+}
+
+priv fn finish_facets(move states: Vec<FacetState>, size: u64) -> Vec<FacetGroup> {
+    let groups: Vec<FacetGroup> = []
+    for state in move states {
+        let FacetState { group, .. } = move state
+        group.children.sort_unstable_by({ (a: FacetChild, b: FacetChild) -> Ordering =>
+            if a.count == b.count { std.Ord.cmp(a.path, b.path) } else { std.Ord.cmp(b.count, a.count) }
+        })
+        if size != 0 && size < group.children.len() { group.children.truncate(size) }
+        groups.push(move group)
+    }
+    move groups
+}
+
+/// Count immediate children of each root across all matching live rows.
+pub fn collect_facets(index: Index, query: Query, request: FacetRequest) -> Vec<FacetGroup> fails { Error } {
+    if request.roots.is_empty() || request.max_buckets == 0 || request.max_work == 0 { fail .Invalid }
+    if request.roots.len() > 64 || request.max_buckets > AGG_BUCKET_LIMIT || request.max_work > AGG_WORK {
+        fail .Limit
+    }
+    check_facet_field(index, request.field, false)?
+    let seen = Set.new<str>()
+    let states: Vec<FacetState> = []
+    for root in request.roots {
+        check_facet_root(root)?
+        if !seen.insert_str_view(root) { fail .Invalid }
+        states.push(FacetState { group: FacetGroup { root: root.clone() }, visits: Map.new() })
+    }
+    let budget = FacetBudget { buckets: request.max_buckets, work: request.max_work }
+    let plan = plan_index(index, query, 0)?
+    let fields = Map.new<str, FieldStats>()
+    let visit: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let size = seg.meta.rows.len()
+        if size > budget.work { fail .Limit }
+        budget.work -= size
+        let .Some(col) = seg.columns.tags.get_view(request.field) else { continue }
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        let keys = col.dictionary.keys_view()
+        for row in 0..rows.len() {
+            if rows[row].blocked { continue }
+            visit += 1
+            for code in tag_ordinals(col, row) {
+                let value = keys[code.to_u64()]
+                if budget.work < states.len() || value.len() > budget.bytes / states.len() { fail .Limit }
+                budget.work -= states.len()
+                budget.bytes -= value.len() * states.len()
+                if !facet_path(value) { fail .Invalid }
+                for state in mut states { visit_facet(mut state, mut budget, value, visit)? }
+            }
+        }
+    }
+    finish_facets(move states, request.size)
+}

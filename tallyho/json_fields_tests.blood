@@ -1,0 +1,93 @@
+namespace tallyho
+
+test "JSON text phrases stay inside a single string" {
+    let a = json_document("a", "{\"items\":[{\"name\":\"red\"},{\"name\":\"fox\"}]}")?
+    let b = json_document("b", "{\"items\":[{\"name\":[null, 1, \"blue\", [\"Red fox!\"]]}]}")?
+    let index = in_memory(Batch { documents: [move a, move b] })?
+    defer close(move index)
+    let keys: Vec<str> = ["items", "name"]
+    let page = search(index, Query { clauses: json_text(keys, "red fox")? })?
+    assert page.total == 1 && page.hits[0].id == "b"
+    assert count(index, Query { clauses: json_text(keys, "FOX")? })? == 2
+    assert count(index, Query { clauses: [json_exact(keys, "Red fox!")?] })? == 1
+    assert count(index, Query { clauses: [json_exact(keys, "red fox!")?] })? == 0
+}
+
+test "JSON scalar domains and repeated ranges" {
+    let doc = json_document("a", "{\"n\":[-9,3,7,18446744073709551615,-2.5,1e2,true,\"2\"]}")?
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let keys: Vec<str> = ["n"]
+    assert count(index, Query { clauses: [json_equal(keys, .I64(-9))?] })? == 1
+    assert count(index, Query { clauses: [json_equal(keys, .U64(std.u64.MAX))?] })? == 1
+    assert count(index, Query { clauses: [json_equal(keys, .F64(100.0))?] })? == 1
+    assert count(index, Query { clauses: [json_equal(keys, .Bool(false))?] })? == 0
+    assert count(index, Query { clauses: [json_range(keys, .Some(.I64(3)), .Some(.I64(7)), false, false)?] })? == 0
+    assert count(index, Query { clauses: [json_range(keys, .Some(.U64(4)), .Some(.U64(7)), true, true)?] })? == 1
+    assert count(index, Query { clauses: [json_range(keys, .None, .Some(.F64(-2.0)), true, true)?] })? == 1
+    assert count(index, Query { clauses: [json_range(keys, .Some(.Bool(false)), .None, false, true)?] })? == 1
+    assert count(index, Query { clauses: [json_exists(keys)?] })? == 1
+}
+
+test "JSON decoded path segments and source survive reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let source = " {\"a.b\":\"flat\",\"a\":{\"b\":\"nested\"},\"\":{\"\\u00e9\\n\\\"\\\\/\":\"\"},\"x\":null,\"y\":{},\"z\":[],\"k\":1,\"\\u006b\":2} "
+        assert commit(root, Batch { documents: [json_document("a", source)?] })? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert get(index, "a")?.stored == source
+        assert count(index, Query { clauses: [json_exact(["a.b"], "nested")?] })? == 0
+        assert count(index, Query { clauses: [json_exact(["a", "b"], "nested")?] })? == 1
+        assert count(index, Query { clauses: [json_exact(["", "é\n\"\\/"], "")?] })? == 1
+        for key in ["x", "y", "z", "a", ""] {
+            assert count(index, Query { clauses: [json_exists([key.clone()])?] })? == 1
+        }
+        assert count(index, Query { clauses: [json_exists(["a", ""])?] })? == 0
+        assert count(index, Query { clauses: [json_equal(["k"], .I64(1))?] })? == 1
+        assert count(index, Query { clauses: [json_equal(["k"], .U64(2))?] })? == 1
+    }
+}
+
+test "JSON rejects malformed objects, overflow and invalid bounds" {
+    for source in ["[]", "{}{}", "{\"x\":1,}", "{\"x\":1e999}", "{\"x\":18446744073709551616}", "{\"x\":-9223372036854775809}"] {
+        assert (try json_document("a", source)) is .Err(.Invalid)
+    }
+    assert (try json_exists([])) is .Err(.Invalid)
+    assert (try json_equal(["x"], .F64(std.f64.from_bits(0x7ff0000000000000)))) is .Err(.Invalid)
+    assert (try json_range(["x"], .None, .None, true, true)) is .Err(.Invalid)
+    assert (try json_range(["x"], .Some(.I64(1)), .Some(.U64(2)), true, true)) is .Err(.Invalid)
+    assert (try json_range(["x"], .Some(.F64(1.0)), .Some(.F64(-2.0)), true, true)) is .Err(.Invalid)
+}
+
+test "JSON limits stop repeated fields, path growth, depth and input" {
+    let repeated = std.json.encode(Vec.filled<str>(17, "red"))
+    assert (try json_document("a", "{\"x\":$repeated}")) is .Err(.Limit)
+    let many = std.json.encode(Vec.filled<u64>(4095, 0))
+    assert (try json_document("a", "{\"x\":$many}")) is .Err(.Limit)
+    let key = std.text.join(Vec.filled<str>(512, "a"), "")
+    assert (try json_exists([key.clone()])) is .Err(.Limit)
+    assert (try json_document("a", "{\"$key\":null}")) is .Err(.Limit)
+    let deep = "0"
+    for i in 0..32 { deep = "[$deep]" }
+    assert (try json_document("a", "{\"x\":$deep}")) is .Err(.Limit)
+    let huge = std.text.join(Vec.filled<str>(2049, key), "")
+    assert (try json_document("a", huge)) is .Err(.Limit)
+}
+
+test "JSON numeric boundaries keep types distinct" {
+    let source = "{\"n\":[-9223372036854775808,-0,9223372036854775808],\"f\":[-0.0,2.0],\"b\":true}"
+    let index = in_memory(Batch { documents: [json_document("a", source)?] })?
+    defer close(move index)
+    assert count(index, Query { clauses: [json_equal(["n"], .I64(std.i64.MIN))?] })? == 1
+    assert count(index, Query { clauses: [json_equal(["n"], .U64(0))?] })? == 1
+    assert count(index, Query { clauses: [json_range(["n"], .Some(.I64(1)), .None, true, true)?] })? == 0
+    assert count(index, Query { clauses: [json_range(["n"], .Some(.U64(1)), .None, true, true)?] })? == 1
+    assert count(index, Query { clauses: [json_equal(["n"], .F64(0.0))?] })? == 0
+    assert count(index, Query { clauses: [json_equal(["f"], .F64(0.0))?] })? == 1
+    assert count(index, Query { clauses: [json_equal(["f"], .U64(2))?] })? == 0
+    assert count(index, Query { clauses: [json_equal(["b"], .I64(1))?] })? == 0
+}

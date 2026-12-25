@@ -1,0 +1,83 @@
+namespace tallyho
+
+// Additional values have no indexed or fast representation. Their order
+// is stable even when the input interleaves several stored-only fields.
+@derive(std.Json)
+priv struct StoredFields { fields: Vec<TypedField>, stored: str }
+
+// The directory must carry exactly one fast value per shared occurrence
+// in the same relative order as the indexed text. Check before any reads.
+priv fn check_shared_text(row: Row, order: Vec<u64>, names: Set<str>) -> u64 fails { Error } {
+    let count = if order.is_empty() { row.lengths.len() } else { order.len() }
+    let at: u64 = 0
+    let shared: u64 = 0
+    for i in 0..count {
+        let ordinal = if order.is_empty() { i } else { order[i] }
+        let name = row.lengths[ordinal].name
+        if !names.contains(name) { continue }
+        while at < row.tags.len() && !names.contains(row.tags[at].name) { at += 1 }
+        if at == row.tags.len() || row.tags[at].name != name || row.tags[at].value.len() > BUILDER_DOCUMENT_LIMIT {
+            fail .Corrupt
+        }
+        shared += 1
+        at += 1
+    }
+    while at < row.tags.len() {
+        if names.contains(row.tags[at].name) { fail .Corrupt }
+        at += 1
+    }
+    shared
+}
+
+priv fn stored_fields(schema: Schema, names: Map<str, u64>, doc: Document) -> StoredFields fails { Error } {
+    let extra = std.json.decode<StoredFields>(doc.stored) catch { _ => fail .Corrupt }
+    let count = doc.text.len() + doc.numbers.len() + extra.fields.len()
+    for tag in doc.tags {
+        let i = names.get(tag.name) catch { _ => fail .Corrupt }
+        if !(schema.fields[i].kind is .Text) || !schema.fields[i].indexed { count += 1 }
+    }
+    if count > 65536 || std.json.encode(extra) != doc.stored { fail .Corrupt }
+    let seen = Set.new<u64>()
+    let budget = JsonBudget {}
+    for item in extra.fields {
+        let i = names.get(item.name) catch { _ => fail .Corrupt }
+        let field = schema.fields[i]
+        if !seen.insert(i) && !field.multiple { fail .Corrupt }
+        if field.kind is .Json {
+            let .Json(source) = item.value else { fail .Corrupt }
+            validate_json_source_with_budget(source, mut budget) catch { _ => fail .Corrupt }
+            continue
+        }
+        if projected(field) || !stored_enabled(schema, field) { fail .Corrupt }
+        let _ = schema_key(field, item.value) catch { _ => fail .Corrupt }
+    }
+    for i in 0..schema.fields.len() {
+        if (!projected(schema.fields[i]) || schema.fields[i].kind is .Json) &&
+           schema.fields[i].required && !seen.contains(i) { fail .Corrupt }
+    }
+    move extra
+}
+
+// Preserve the raw API's primitive key encodings, including for fields
+// available only in the stored record. Never expose the private envelope.
+priv fn visible_document(schema: Schema, input: TypedDocument) -> Document fails { Error } {
+    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
+    let out = Document { id: input.id.clone(), stored: input.stored.clone() }
+    for item in input.fields {
+        let i = names.get(item.name) catch { _ => fail .Corrupt }
+        if item.value is .Json(source) {
+            out.text.push(Field { name: item.name.clone(), value: source.clone() })
+            continue
+        }
+        let key = schema_key(schema.fields[i], item.value) catch { _ => fail .Corrupt }
+        match key {
+            .Words(s) => out.text.push(Field { name: item.name.clone(), value: s.clone() }),
+            .Tag(s) => {
+                let value = if item.value is .Bytes(b) { std.enc.hex_str(b) } else { s.clone() }
+                out.tags.push(Field { name: item.name.clone(), value: move value })
+            },
+            .Numeric(n) => out.numbers.push(Number { name: item.name.clone(), value: n }),
+        }
+    }
+    move out
+}

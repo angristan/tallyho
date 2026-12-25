@@ -1,0 +1,255 @@
+namespace tallyho
+
+@derive(Copy, std.Json)
+pub enum FieldKind { Text, Keyword, Facet, I64, U64, F64, Bool, Date, Ip, Bytes, Json }
+
+@derive(std.Json)
+pub struct SchemaField {
+    pub name: str
+    pub kind: FieldKind
+    pub required: bool = false
+    pub multiple: bool = false
+    pub indexed: bool = true
+    @std.Json(omit_empty: true) pub stored: Option<bool> = .None
+    @std.Json(omit_empty: true) pub fast: Option<bool> = .None
+    @std.Json(omit_empty: true) pub analyzer: Option<Analyzer> = .None
+}
+
+@derive(std.Json)
+pub struct Schema {
+    pub fields: Vec<SchemaField>
+    pub retain_source: bool = false
+}
+
+@derive(std.Json)
+pub enum TypedValue {
+    Text { value: str },
+    Keyword { value: str },
+    Facet { value: str },
+    I64 { value: i64 },
+    U64 { value: u64 },
+    F64 { value: f64 },
+    Bool { value: bool },
+    Date { value: i64 },
+    Ip { value: str },
+    Bytes { value: Vec<u8> },
+    Json { value: str },
+}
+
+@derive(std.Json)
+pub struct TypedField { pub name: str, pub value: TypedValue }
+
+@derive(std.Json)
+pub struct TypedDocument {
+    pub id: str
+    pub fields: Vec<TypedField> = []
+    pub stored: str = ""
+}
+
+priv fn schema_lookup(schema: Schema) -> Map<str, u64> fails { Error } {
+    if schema.fields.len() > 1024 { fail .Limit }
+    let names: Map<str, u64> = Map.new()
+    for i in 0..schema.fields.len() {
+        let .Some(f) = schema.fields.get_view(i) else { fail .Invalid }
+        if f.name.len() > 1024 { fail .Limit }
+        if !valid_name(f.name) || names.contains(f.name) { fail .Invalid }
+        if !projected(f) && !stored_enabled(schema, f) { fail .Invalid }
+        if schema.retain_source && !stored_enabled(schema, f) { fail .Invalid }
+        if f.kind is .Json && fast_enabled(f) { fail .Invalid }
+        if f.analyzer is .Some(config) {
+            if !f.indexed || !(f.kind is .Text || f.kind is .Json) { fail .Invalid }
+            validate_analyzer(config)?
+        }
+        names.insert(f.name.clone(), i)
+    }
+    names
+}
+
+pub fn validate_schema(schema: Schema) fails { Error } {
+    let _ = schema_lookup(schema)?
+}
+
+// Repetition is explicit, and never authorizes mixing different field kinds.
+priv struct RepeatedFields {
+    numbers: Set<str> = Set.new()
+    text: Set<str> = Set.new()
+    // Text may have a raw string column in addition to its posting lists.
+    fast_text: Set<str> = Set.new()
+}
+
+priv fn repeated_fields(schema: Option<Schema>) -> RepeatedFields {
+    let names = RepeatedFields {}
+    if schema is .Some(s) {
+        for field in s.fields {
+            if field.kind is .Text && field.indexed && fast_enabled(field) {
+                let _ = names.fast_text.insert_str_view(field.name)
+            }
+            if !field.multiple || !projected(field) { continue }
+            match field.kind {
+                .I64 | .U64 | .F64 | .Bool | .Date => { let _ = names.numbers.insert_str_view(field.name) },
+                .Text if field.indexed => { let _ = names.text.insert_str_view(field.name) },
+                _ => (),
+            }
+        }
+    }
+    names
+}
+
+/// Floor to the containing UTC millisecond, including before 1970.
+pub fn date_value(timestamp: str) -> TypedValue fails { Error } {
+    let t = std.time.parse_rfc3339(timestamp) catch { _ => fail .Invalid }
+    let ms = t.ns / 1_000_000
+    if t.ns % 1_000_000 < 0 { ms -= 1 }
+    .Date(ms)
+}
+
+priv fn schema_ip(text: str) -> str fails { Error } {
+    let ip = std.sys.IpAddr.parse(text) catch { _ => fail .Invalid }
+    match ip {
+        .V4(v) => "4${std.enc.hex_str(v.octets())}",
+        .V6(v) => "6${std.enc.hex_str(v.octets())}",
+    }
+}
+
+priv enum SchemaKey { Words(str), Tag(str), Numeric(i64) }
+
+// Share type checking and key generation between documents and query bounds.
+priv fn schema_key(f: SchemaField, v: TypedValue) -> SchemaKey fails { Error } {
+    let key: SchemaKey = match v {
+        .Text(s) if f.kind is .Text => .Words(s.clone()),
+        .Keyword(s) if f.kind is .Keyword => .Tag(s.clone()),
+        .Facet(s) if f.kind is .Facet => {
+            if !facet_path(s) { fail .Invalid }
+            .Tag(s.clone())
+        },
+        .Ip(s) if f.kind is .Ip => .Tag(schema_ip(s)?),
+        .Bytes(b) if f.kind is .Bytes => {
+            if projected(f) && b.len() > 32768 { fail .Limit }
+            .Tag(if projected(f) { std.enc.hex_str(b) } else { "" })
+        },
+        .I64(n) if f.kind is .I64 => .Numeric(n),
+        .Date(n) if f.kind is .Date => .Numeric(n),
+        .Bool(b) if f.kind is .Bool => .Numeric(if b { 1 } else { 0 }),
+        .U64(n) if f.kind is .U64 => .Numeric((n ^ 0x8000_0000_0000_0000).to_i64()),
+        .F64(x) if f.kind is .F64 => {
+            if !x.is_finite() { fail .Invalid }
+            // Reverse negative magnitudes. Both signed zeros have key zero.
+            let magnitude = x.abs().to_bits().to_i64()
+            .Numeric(if x < 0.0 { -magnitude } else { magnitude })
+        },
+        _ => fail .Invalid,
+    }
+    if projected(f) && key is .Tag(s) && s.len() > 65536 { fail .Limit }
+    key
+}
+
+pub fn typed_document(schema: Schema, input: TypedDocument) -> Document fails { Error } {
+    let names = schema_lookup(schema)?
+    if has_capabilities(schema) { fail .Invalid }
+    project_typed(schema, names, input)?
+}
+
+priv fn project_typed(schema: Schema, names: Map<str, u64>, input: TypedDocument) -> Document fails { Error } {
+    if input.id.is_empty() { fail .Invalid }
+    if input.fields.len() > 65536 || builder_json_size(input) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    let seen: Set<u64> = Set.new()
+    let doc = Document { id: input.id.clone() }
+    let extra: Vec<TypedField> = []
+    let json_budget = JsonBudget {}
+    for item in input.fields {
+        let i = names.get(item.name) catch { _ => fail .Invalid }
+        let .Some(f) = schema.fields.get_view(i) else { fail .Invalid }
+        if !seen.insert(i) && !f.multiple { fail .Invalid }
+        if f.kind is .Json {
+            let .Json(value) = item.value else { fail .Invalid }
+            validate_json_source_with_budget(value, mut json_budget)?
+            // The private object also makes indexed-only data replayable.
+            if !schema.retain_source { extra.push(item.clone()) }
+            continue
+        }
+        let key = schema_key(f, item.value)?
+        if !projected(f) {
+            if !schema.retain_source { extra.push(item.clone()) }
+            continue
+        }
+        match key {
+            .Words(s) => {
+                if f.indexed { doc.text.push(Field { name: f.name.clone(), value: s.clone() }) }
+                if fast_enabled(f) { doc.tags.push(Field { name: f.name.clone(), value: s.clone() }) }
+            },
+            .Tag(s) => doc.tags.push(Field { name: f.name.clone(), value: s.clone() }),
+            .Numeric(n) => doc.numbers.push(Number { name: f.name.clone(), value: n }),
+        }
+    }
+    for i in 0..schema.fields.len() {
+        if schema.fields[i].required && !seen.contains(i) { fail .Invalid }
+    }
+    doc.stored = if schema.retain_source { std.json.encode(input) }
+        else if has_capabilities(schema) { std.json.encode(StoredFields { fields: move extra, stored: input.stored.clone() }) }
+        else { input.stored.clone() }
+    if builder_json_size(doc) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    doc
+}
+
+priv fn schema_query_field(schema: Schema, name: str) -> SchemaField fails { Error } {
+    let names = schema_lookup(schema)?
+    let i = names.get(name) catch { _ => fail .Invalid }
+    if !schema.fields[i].indexed { fail .Invalid }
+    schema.fields[i].clone()
+}
+
+pub fn typed_clause(schema: Schema, name: str, value: TypedValue) -> Clause fails { Error } {
+    schema_clause(schema_query_field(schema, name)?, value)?
+}
+
+priv fn schema_clause(f: SchemaField, value: TypedValue) -> Clause fails { Error } {
+    let name = f.name
+    match schema_key(f, value)? {
+        .Words(s) => {
+            // The default analyzer lives on the snapshot, outside Schema.
+            if s.is_empty() && f.analyzer is .Some(config) && !raw_empty(config) { fail .Invalid }
+            if s.len() > 65536 { fail .Limit }
+            Clause { field: name.clone(), text: s.clone() }
+        },
+        .Tag(s) => Clause { kind: "tag", field: name.clone(), text: s.clone() },
+        .Numeric(n) => Clause { kind: "number_range", field: name.clone(), low: .Some(n), high: .Some(n) },
+    }
+}
+
+pub fn typed_range(schema: Schema, name: str, lower: Option<TypedValue>, upper: Option<TypedValue>,
+                   include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    schema_range(schema_query_field(schema, name)?, lower, upper, include_lower, include_upper)?
+}
+
+priv fn schema_range(f: SchemaField, lower: Option<TypedValue>, upper: Option<TypedValue>,
+                     include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    if f.kind is .Json { fail .Invalid }
+    let tag = f.kind is .Keyword || f.kind is .Facet || f.kind is .Bytes || f.kind is .Ip
+    let kind = if tag { "tag_range" } else if f.kind is .Text { "text_range" } else { "number_range" }
+    let c = Clause { kind, field: f.name.clone(), include_lower, include_upper }
+    if lower is .Some(v) {
+        match schema_key(f, v)? {
+            .Numeric(n) => c.low = .Some(n),
+            .Tag(s) => c.lower = .Some(s.clone()),
+            .Words(s) => c.lower = .Some(s.clone()),
+        }
+    }
+    if upper is .Some(v) {
+        match schema_key(f, v)? {
+            .Numeric(n) => c.high = .Some(n),
+            .Tag(s) => c.upper = .Some(s.clone()),
+            .Words(s) => c.upper = .Some(s.clone()),
+        }
+    }
+    check_bounds(c)?
+    c
+}
+
+/// An exact predicate with required occurrence and no score contribution.
+pub fn typed_filter(schema: Schema, name: str, value: TypedValue) -> Clause fails { Error } {
+    let c = typed_clause(schema, name, value)?
+    if c.kind == "term" { fail .Invalid }
+    c.occur = "must"
+    c.boost = 0.0
+    c
+}

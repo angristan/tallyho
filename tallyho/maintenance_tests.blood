@@ -1,0 +1,141 @@
+namespace tallyho
+
+test "maintenance skips repeated equal or larger rewrites of compressible documents" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        // Scale 9 MiB records and the 16 MiB chunk target down by 1024.
+        let stored = std.text.repeat("x", 9 * 1024)
+        let budget: u64 = 16 * 1024
+        for i in 0..8 {
+            let batch = Batch { documents: [Document { id: "doc$i", stored: stored.clone() }] }
+            assert commit_with_payload(root, batch, "offset:$i")? == i + 1
+        }
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        assert merge_width(pinned) == 8
+        assert maintain_budget(root, budget)? is .None
+        assert maintain_budget(root, budget)? is .None
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).generation == 8 && stats(current).segments == 8
+        assert payload(current) == "offset:7" && get(current, "doc7")?.stored == stored
+        assert merge_budget(root, current, 8, budget)? is .Some(16)
+        // A single new segment holding two records would expand nine to ten.
+        let pair = Batch { documents: [
+            Document { id: "a", stored: stored.clone() },
+            Document { id: "b", stored: stored.clone() },
+        ] }
+        assert commit(root, pair)? == 17
+        assert maintain_budget(root, budget)? is .None
+        assert pin_stats(root)?.generation == 17
+        assert maintain_budget(root, 2 * budget)? is .Some(21)
+        assert get(pinned, "doc0")?.stored == stored
+    }
+}
+
+test "maintenance waits for eight small segments and joins the pool task" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        for i in 0..7 {
+            let _ = commit(root, Batch { documents: [Document { id: "doc$i" }] })?
+        }
+        assert maintain(root)? is .None
+        assert pin_stats(root)?.generation == 7
+        assert commit(root, Batch { deletes: ["doc0"] })? == 8
+        let reader = open_index(root)?
+        defer close(move reader)
+        let (count, outcome) = with_maintenance(root) { stats(reader).documents }
+        assert count == 6
+        assert outcome is .Ok(.Some(9))
+        let after = pin_stats(root)?
+        assert after.segments == 1 && after.generation == 9 && after.documents == count
+        assert maintain(root)? is .None
+    }
+}
+
+test "a stale merge cannot overwrite a newer document or checkpoint" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let first = Batch { documents: [Document { id: "x", stored: "before" }] }
+        assert commit_with_payload(root, first, "one")? == 1
+        let stale = open_index(root)?
+        defer close(move stale)
+        let next = Batch { documents: [Document { id: "x", stored: "after" }] }
+        assert commit_with_payload(root, next, "two")? == 2
+        assert merge_snapshot(root, stale, 1)? is .None
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).generation == 2 && stats(current).segments == 2
+        assert payload(current) == "two" && get(current, "x")?.stored == "after"
+        assert payload(stale) == "one" && get(stale, "x")?.stored == "before"
+    }
+}
+
+test "suffix maintenance retains deletes over older rows and respects reinsertion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        // Tags occupy uncompressed metadata, keeping this segment above the merge threshold.
+        let large = Field { name: "tag", value: std.text.repeat("x", 70000) }
+        let base = Batch { documents: [
+            Document { id: "keep", tags: [move large] },
+            search_doc("gone", "obsolete"), search_doc("back", "obsolete"),
+        ] }
+        assert commit(root, base)? == 1
+        assert commit(root, Batch { deletes: ["gone", "back"] })? == 2
+        for i in 0..6 {
+            let _ = commit(root, Batch { documents: [Document { id: "doc$i" }] })?
+        }
+        assert maintain(root)? is .None
+        assert commit(root, Batch { documents: [search_doc("back", "fresh")], deletes: ["gone"] })? == 9
+        assert maintain(root)? is .Some(10)
+        let index = open_index(root)?
+        defer close(move index)
+        assert stats(index).segments == 2 && stats(index).documents == 8
+        assert get(index, "keep")?.tags[0].value.len() == 70000
+        assert (try get(index, "gone")) is .Err(.Missing)
+        assert get(index, "back")?.text[0].value == "fresh"
+        assert search(index, parse("obsolete")?)?.total == 0
+    }
+}
+
+test "plain appends and merges preserve the checkpoint and analyzer of mapped snapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let en = Analyzer { language: "en", synonyms: [Field { name: "jog", value: "run" }] }
+        let first = Batch { analyzer: en.clone(), documents: [search_doc("x", "jogging")] }
+        assert commit_with_payload(root, first, "offset:42")? == 1
+        let old = open_index(root)?
+        defer close(move old)
+        let incompatible = Batch { analyzer: Analyzer { language: "en" }, deletes: ["x"] }
+        assert (try commit_with_payload(root, incompatible, "bad")) is .Err(.Invalid)
+        for i in 0..7 {
+            let batch = Batch { analyzer: en.clone(), documents: [search_doc("x", "runs $i")] }
+            assert commit(root, batch)? == i + 2
+        }
+        let appended = open_index(root)?
+        defer close(move appended)
+        assert payload(appended) == "offset:42"
+        assert maintain(root)? is .Some(9)
+        let merged = open_index(root)?
+        defer close(move merged)
+        assert payload(merged) == "offset:42"
+        assert compact(root)? == 10
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "offset:42"
+        assert search(current, parse("jogging")?)?.total == 1
+        assert get(current, "x")?.text[0].value == "runs 6"
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        assert payload(old) == "offset:42" && get(old, "x")?.text[0].value == "jogging"
+    }
+}

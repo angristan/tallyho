@@ -1,0 +1,207 @@
+namespace th
+
+@derive(Copy, std.Json)
+priv struct Receipt { generation: u64 }
+
+@derive(std.Json)
+priv struct Checkpoint { batch: tallyho.Batch, payload: str }
+
+@derive(std.Json)
+priv struct TypedCheckpoint { batch: tallyho.TypedBatch, payload: str }
+
+priv fn input() -> str needs { std.sys.Stdio } fails { tallyho.Error } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
+        if buf.len() > 268435456 { fail tallyho.Error.Limit }
+    }
+    buf.to_str() catch { e => fail tallyho.Error.Invalid }
+}
+
+@derive(std.Json)
+priv struct Group { query: tallyho.Query = tallyho.Query {}, aggregation: tallyho.Aggregation }
+
+@derive(std.Json)
+priv struct TreeRequest { query: tallyho.Query = tallyho.Query {}, tree: tallyho.AggregationTree }
+
+@derive(std.Json)
+priv struct NumericRequest { query: tallyho.Query = tallyho.Query {}, buckets: tallyho.NumericBuckets }
+
+@derive(std.Json)
+priv struct Preview { query: tallyho.Query, id: str, field: str, width: u64 = 160 }
+
+priv fn request<T: std.Json>() -> T needs { std.sys.Stdio } fails { tallyho.Error } {
+    let raw = input()?
+    std.json.decode<T>(raw) catch { e => fail tallyho.Error.Invalid }
+}
+
+priv fn line(value: str) needs { std.sys.Stdio } fails { tallyho.Error } {
+    std.sys.Stdio.write_out("$value\n") catch { _ => fail tallyho.Error.Io }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    if args.is_empty() { fail tallyho.Error.Invalid }
+    let op = args[0].replace("_", "-")
+    let arity: u64 = match op {
+        "help" | "--help" | "-h" | "typed-document" | "typed-clause" | "typed-range" | "typed-filter" => 1,
+        "tokenize" | "analyze-tokens" | "split-compounds" | "shingles" |
+        "parse" | "parse-lenient" | "parse-typed" | "parse-typed-lenient" => 1,
+        "get" | "get-typed" | "query" | "query-typed" | "explain" | "similar" => 3,
+        "search-sorted" | "top-hits" | "fast-values" | "fast-stats" | "numeric-buckets" => 2,
+        "filter-buckets" | "missing-bucket" | "multi-terms" | "multi-collect" |
+        "collect-facets" | "facet-filter" | "best-passage" | "similar-text" => 2,
+        "commit-typed" | "commit-with-payload" | "commit-typed-with-payload" |
+        "schema" | "analyzer" | "payload" | "typed-aggregate" | "aggregate-tree" |
+        "commit" | "compact" | "maintain" | "stats" | "headers" | "verify" |
+        "search" | "top" | "aggregate" | "snippet" | "field-stats" | "term-stats" |
+        "terms" | "postings" | "visit-postings" | "term-vector" | "document-similarity" |
+        "count" | "collapse" | "search-after" => 2,
+        _ => fail tallyho.Error.Invalid,
+    }
+    if args.len() != arity { fail tallyho.Error.Invalid }
+    match op {
+        "help" | "--help" | "-h" => line(help())?,
+        "tokenize" | "analyze-tokens" | "split-compounds" | "shingles" |
+        "parse" | "parse-lenient" | "parse-typed" | "parse-typed-lenient" => line(inspect_text(op)?)?,
+        "typed-document" | "typed-clause" | "typed-range" | "typed-filter" => line(convert(op)?)?,
+        "postings" | "visit-postings" => stream_postings(args[1])?,
+        "search-after" => stream_pages(args[1])?,
+        _ => line(single(op, args)?)?,
+    }
+}
+
+priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let root = args[1]
+    if op == "commit" {
+        let batch = request<tallyho.Batch>()?
+        return std.json.encode(Receipt { generation: tallyho.commit(root, batch)? })
+    }
+    if op == "commit-typed" {
+        let batch = request<tallyho.TypedBatch>()?
+        return std.json.encode(Receipt { generation: tallyho.commit_typed(root, batch)? })
+    }
+    if op == "commit-with-payload" {
+        let item = request<Checkpoint>()?
+        let generation = tallyho.commit_with_payload(root, item.batch, item.payload)?
+        return std.json.encode(Receipt { generation: generation })
+    }
+    if op == "commit-typed-with-payload" {
+        let item = request<TypedCheckpoint>()?
+        let generation = tallyho.commit_typed_with_payload(root, item.batch, item.payload)?
+        return std.json.encode(Receipt { generation: generation })
+    }
+    if op == "compact" { return std.json.encode(Receipt { generation: tallyho.compact(root)? }) }
+    if op == "maintain" { return std.json.encode(tallyho.maintain(root)?) }
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    match op {
+        "field-stats" => std.json.encode(tallyho.field_stats(index, request<FieldRequest>()?.field)?),
+        "term-stats" => {
+            let item = request<TermRequest>()?
+            std.json.encode(tallyho.term_stats(index, item.field, item.term)?)
+        },
+        "terms" => std.json.encode(tallyho.terms(index, request<tallyho.TermQuery>()?)?),
+        "term-vector" => std.json.encode(tallyho.term_vector(index, request<tallyho.VectorRequest>()?)?),
+        "document-similarity" => std.json.encode(tallyho.document_similarity(index, request<tallyho.SimilarityRequest>()?)?),
+        "count" => std.json.encode(Count { total: tallyho.count(index, request<tallyho.Query>()?)? }),
+        "collapse" => collapsed(index, request<Collapse>()?)?,
+        "stats" => std.json.encode(tallyho.stats(index)),
+        "headers" => std.json.encode(tallyho.headers(index)),
+        "verify" => {
+            tallyho.verify(index)?
+            std.json.encode(tallyho.stats(index))
+        },
+        "get" => std.json.encode(tallyho.get(index, args[2])?),
+        "get-typed" => std.json.encode(tallyho.get_typed(index, args[2])?),
+        "schema" => std.json.encode(tallyho.index_schema(index)),
+        "analyzer" => std.json.encode(tallyho.index_analyzer(index)),
+        "payload" => std.json.encode(tallyho.payload(index)),
+        "query" => std.json.encode(tallyho.search(index, tallyho.parse(args[2])?)?),
+        "query-typed" => {
+            let .Some(schema) = tallyho.index_schema(index) else { fail tallyho.Error.Invalid }
+            let query = tallyho.parse_typed(schema, args[2], tallyho.ParseOptions {})?
+            std.json.encode(tallyho.search(index, query)?)
+        },
+        "search-sorted" => {
+            let item = request<SortedRequest>()?
+            std.json.encode(tallyho.search_sorted(index, item.query, item.keys)?)
+        },
+        "top-hits" => grouped(index, request<TopRequest>()?)?,
+        "filter-buckets" => {
+            let item = request<FilterRequest>()?
+            std.json.encode(tallyho.filter_buckets(index, item.query, item.buckets)?)
+        },
+        "missing-bucket" => {
+            let item = request<MissingRequest>()?
+            std.json.encode(tallyho.missing_bucket(index, item.query, item.field, item.nested)?)
+        },
+        "multi-terms" => {
+            let item = request<MultiTermsRequest>()?
+            std.json.encode(tallyho.multi_terms(index, item.query, item.buckets)?)
+        },
+        "multi-collect" => std.json.encode(tallyho.multi_collect(index, request<tallyho.MultiRequest>()?)?),
+        "collect-facets" => {
+            let item = request<FacetGroups>()?
+            std.json.encode(tallyho.collect_facets(index, item.query, item.facets)?)
+        },
+        "facet-filter" => {
+            let item = request<FacetFilter>()?
+            std.json.encode(tallyho.facet_filter(index, item.field, item.path)?)
+        },
+        "numeric-buckets" => {
+            let item = request<NumericRequest>()?
+            std.json.encode(tallyho.numeric_buckets(index, item.query, item.buckets)?)
+        },
+        "fast-values" | "fast-stats" => fast(index, op, request<FastRequest>()?)?,
+        "search" => std.json.encode(tallyho.search(index, request<tallyho.Query>()?)?),
+        "top" => std.json.encode(tallyho.top_k(index, request<tallyho.Query>()?)?),
+        "explain" => std.json.encode(tallyho.explain(index, request<tallyho.Query>()?, args[2])?),
+        "similar" => {
+            let query = tallyho.more_like_this(index, args[2], request<tallyho.Similarity>()?)?
+            std.json.encode(tallyho.search(index, query)?)
+        },
+        "similar-text" => {
+            let item = request<SimilarTextRequest>()?
+            let query = tallyho.more_like_this_text(index, item.text, item.options)?
+            std.json.encode(tallyho.search(index, query)?)
+        },
+        "aggregate-tree" => {
+            let item = request<TreeRequest>()?
+            std.json.encode(tallyho.aggregate_tree(index, item.query, item.tree)?)
+        },
+        "aggregate" | "typed-aggregate" => {
+            let group = request<Group>()?
+            if op == "typed-aggregate" {
+                let .Some(schema) = tallyho.index_schema(index) else { fail tallyho.Error.Invalid }
+                return std.json.encode(tallyho.typed_aggregate(index, schema, group.query, group.aggregation)?)
+            }
+            std.json.encode(tallyho.aggregate(index, group.query, group.aggregation)?)
+        },
+        "best-passage" => std.json.encode(tallyho.best_passage(index, request<tallyho.PassageRequest>()?)?),
+        "snippet" => {
+            let preview = request<Preview>()?
+            std.json.encode(tallyho.snippet(index, preview.id, preview.field, preview.query, preview.width)?)
+        },
+        _ => fail tallyho.Error.Invalid,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            e => {
+                let reason = match e {
+                    .Invalid => "invalid arguments, document or query",
+                    .Corrupt => "corrupt index",
+                    .Unsupported => "unsupported index version",
+                    .Limit => "size limit exceeded",
+                    .Io => "I/O failure",
+                    .Missing => "index or document not found",
+                    .Uncertain => "publication outcome uncertain; reopen and check the generation",
+                }
+                std.sys.Stdio.eprintln("th: $reason")
+                return 1
+            }
+        }
+        0
+    }
+}

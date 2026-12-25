@@ -1,0 +1,131 @@
+namespace tallyho
+
+@derive(Copy, std.Json)
+pub struct HistogramBounds { pub min: i64, pub max: i64 }
+
+@derive(Copy, std.Json)
+pub struct UnsignedHistogramBounds { pub min: u64, pub max: u64 }
+
+priv fn validate_histogram(level: Level, number: str) fails { Error } {
+    if (level.kind != "histogram" && level.kind != "date_histogram") || !level.calendar.is_empty() {
+        if level.kind != "terms" && level.kind != "facet" && level.min_doc_count.is_some() { fail .Invalid }
+        if level.offset.is_some() || level.hard_bounds.is_some() || level.extended_bounds.is_some() ||
+           level.hard_bounds_u64.is_some() || level.extended_bounds_u64.is_some() { fail .Invalid }
+        return
+    }
+    if (level.min_doc_count ?? 1) != 0 &&
+       (level.extended_bounds.is_some() || level.extended_bounds_u64.is_some()) { fail .Invalid }
+    for bounds in [level.hard_bounds, level.extended_bounds] {
+        if bounds is .Some(b) && (!signed_metric(number) || b.min > b.max) { fail .Invalid }
+    }
+    for bounds in [level.hard_bounds_u64, level.extended_bounds_u64] {
+        if bounds is .Some(b) && (number != "u64" || b.min > b.max) { fail .Invalid }
+    }
+}
+
+priv fn histogram_offset(level: Level) -> i64 {
+    let offset = (level.offset ?? 0) % level.interval
+    if offset < 0 { offset + level.interval } else { offset }
+}
+
+// Divide first: x - offset can underflow. For width >= 2 the signed
+// quotient has room for a borrow, and even u64.MAX / width fits i64.
+// Unit bins use the column's signed sort key across the entire domain.
+priv fn fixed_order(value: i64, level: Level) -> i64 {
+    let width = level.interval
+    if width == 1 { return value }
+    let offset = histogram_offset(level)
+    if level.numeric_type == "u64" {
+        let n = agg_unsigned(value)
+        let q = (n / width.to_u64()).to_i64()
+        if n % width.to_u64() < offset.to_u64() { return q - 1 }
+        return q
+    }
+    let q = value.div_floor(width)
+    let remainder = value % width
+    if remainder < 0 { remainder += width }
+    if remainder < offset { return q - 1 }
+    q
+}
+
+priv fn fixed_label(order: i64, level: Level) -> str {
+    if level.interval == 1 && level.numeric_type == "u64" { return "${agg_unsigned(order)}" }
+    let offset = histogram_offset(level).to_u64()
+    let width = level.interval.to_u64()
+    if order >= 0 {
+        let edge = order.to_u64() * width + offset
+        return "$edge"
+    }
+    // The edge may be below i64.MIN. Subtract the offset from the last
+    // interval before multiplying so the magnitude always fits u64.
+    let magnitude = (order.unsigned_abs() - 1) * width + (width - offset)
+    "-$magnitude"
+}
+
+priv fn fixed_range(level: Level, signed: Option<HistogramBounds>,
+                    unsigned: Option<UnsignedHistogramBounds>) -> Option<BinRange> {
+    if signed is .Some(b) {
+        return .Some(BinRange { first: fixed_order(b.min, level), last: fixed_order(b.max, level) })
+    }
+    if unsigned is .Some(b) {
+        let low = (b.min ^ 0x8000_0000_0000_0000).to_i64()
+        let high = (b.max ^ 0x8000_0000_0000_0000).to_i64()
+        return .Some(BinRange { first: fixed_order(low, level), last: fixed_order(high, level) })
+    }
+    .None
+}
+
+priv fn hard_bins(level: Level) -> Option<BinRange> {
+    fixed_range(level, level.hard_bounds, level.hard_bounds_u64)
+}
+
+priv fn same_grid(left: Level, right: Level) -> bool {
+    if histogram_offset(left) != histogram_offset(right) { return false }
+    if hard_bins(left) is .Some(a) {
+        let .Some(b) = hard_bins(right) else { return false }
+        return a.first == b.first && a.last == b.last
+    }
+    hard_bins(right).is_none()
+}
+
+// A missing tree name has no occupied bins. Clip before allocating its map.
+priv fn histogram_bins(state: Collector, root: Option<u64>, level: Level) -> Option<BinRange> {
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    if fixed_range(level, level.extended_bounds, level.extended_bounds_u64) is .Some(range) {
+        first = range.first
+        last = range.last
+    }
+    if root is .Some(parent) {
+        for slot in state.groups[parent].children.values_view() {
+            first = std.num.min(first, state.groups[slot].order)
+            last = std.num.max(last, state.groups[slot].order)
+        }
+    }
+    if hard_bins(level) is .Some(range) {
+        first = std.num.max(first, range.first)
+        last = std.num.min(last, range.last)
+    }
+    if first > last { return .None }
+    .Some(BinRange { first, last })
+}
+
+priv fn fill_histogram(mut state: Collector, parent: u64, level: Level) fails { Error } {
+    let .Some(bins) = histogram_bins(state, .Some(parent), level) else { return }
+    let first = bins.first
+    let last = bins.last
+    let occupied = state.groups[parent].children.len()
+    // Ordered endpoints differ by at most u64.MAX. Check before adding
+    // one, including when both extremes of a unit histogram are present.
+    let distance = last.to_u64().wrapping_sub(first.to_u64())
+    let remaining = state.limit - (state.groups.len() - 1)
+    if distance >= occupied + std.num.min(remaining, state.work) { fail .Limit }
+    if distance + 1 == occupied { return }
+    for i in 0..=distance {
+        let order = first + i.to_i64()
+        let key = fixed_label(order, level)
+        if state.groups[parent].children.contains(key) { continue }
+        charge_group(mut state, key.len())?
+        let _ = insert_group(mut state, parent, key, order)?
+    }
+}

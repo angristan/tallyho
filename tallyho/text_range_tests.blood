@@ -1,0 +1,120 @@
+namespace tallyho
+
+priv fn term_range_batch() -> TypedBatch {
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw", lowercase: false }) }
+    let words = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }),
+                           synonyms: [Field { name: "zero", value: "apple" }] }
+    let schema = Schema { fields: [
+        SchemaField { name: "a", kind: .Text, analyzer: .Some(raw), multiple: true },
+        SchemaField { name: "body", kind: .Text, analyzer: .Some(words), multiple: true },
+        SchemaField { name: "z", kind: .Text },
+    ] }
+    TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "apple", fields: [text_value("body", "Apple apple APRICOT"),
+                         text_value("a", ""), text_value("a", "C++"), text_value("a", "+")] },
+        TypedDocument { id: "banana", fields: [text_value("body", "pear"), text_value("body", "Banana"),
+                         text_value("a", "B is for Banana")] },
+        TypedDocument { id: "other", fields: [text_value("a", "apple"), text_value("z", "banana")] },
+        TypedDocument { id: "stop", fields: [text_value("body", "the")] },
+        TypedDocument { id: "missing" },
+    ] }
+}
+
+test "text ranges seek within one field and award the boost once per document" {
+    let input = term_range_batch()
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    let c = typed_range(input.schema, "body", .Some(.Text("ZERO")), .Some(.Text("banana")), true, true)?
+    assert c.kind == "text_range" && c.low.is_none() && c.lower is .Some("ZERO")
+    c.boost = 2.5
+    let q = Query { clauses: [c.clone()] }
+    check_count_ids(index, q, ["apple", "banana"])?
+    let hits = search(index, q)?.hits
+    assert hits.len() == 2 && hits[0].score == 2.5 && hits[1].score == 2.5
+    assert explain(index, q, "apple")?.score == 2.5
+    assert snippet(index, "apple", "body", q, 80)?.html == "<mark>Apple</mark> <mark>apple</mark> <mark>APRICOT</mark>"
+    assert best_passage(index, PassageRequest { id: "banana", field: "body", query: q.clone() })?.value_index == 1
+    q.clauses[0].include_lower = false
+    q.clauses[0].include_upper = false
+    check_count_ids(index, q, ["apple"])?
+    q.clauses[0].upper = .Some("APRICOT")
+    check_count_ids(index, q, [])?
+    q.clauses[0].lower = .None
+    q.clauses[0].upper = .None
+    check_count_ids(index, q, ["apple", "banana"])?
+    q.clauses[0].occur = "not"
+    check_count_ids(index, q, ["other", "stop", "missing"])?
+}
+
+test "typed text syntax preserves case and accepts empty and punctuation-only raw strings" {
+    let input = term_range_batch()
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    let schema = input.schema
+    for text in ["a:\"\"", "a:IN [\"\" \"++\"]", "a:\"+\"", "a:\"C++\"", "a:[\"\" TO \"\"]",
+                 "a:<A", "body:[zero TO BANANA}", "body:{apple TO banana}", "body:<=Apricot"] {
+        let q = parse_typed(schema, text, ParseOptions {})?
+        let result = parse_typed_lenient(schema, text, ParseOptions {})?
+        assert result.warnings.is_empty() && std.json.encode(q) == std.json.encode(result.query)
+        check_count_ids(index, q, ["apple"])?
+    }
+    for text in ["a:[A TO C}", "body:>banana", "body:>=banana AND NOT a:apple"] {
+        check_count_ids(index, parse_typed(schema, text, ParseOptions {})?, ["banana"])?
+    }
+    // Separate comparisons can match different values of the same field.
+    let split = parse_typed(schema, "a:(>=A AND <C)", ParseOptions {})?
+    check_count_ids(index, split, ["apple", "banana"])?
+    let empty = typed_clause(schema, "a", .Text(""))?
+    check_count_ids(index, Query { clauses: [empty] }, ["apple"])?
+    assert (try parse("a:\"\"")) is .Err(.Invalid)
+    let inherited = empty_raw_index()?
+    defer close(move inherited)
+    let inherited_empty = typed_clause(text_values_schema(), "body", .Text(""))?
+    check_count_ids(inherited, Query { clauses: [inherited_empty] }, ["mixed", "empty"])?
+}
+
+test "text range endpoints normalize independently with a raw alternative" {
+    let input = term_range_batch()
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    let c = Clause { kind: "raw_text_range", field: "body", lower: .Some("apple"), upper: .Some("apricot") }
+    check_count_ids(index, Query { clauses: [c.clone()] }, ["apple"])?
+    c.lower = .Some("APRICOT")
+    c.upper = .Some("BANANA")
+    check_count_ids(index, Query { clauses: [c.clone()] }, [])?
+    c.kind = "text_range"
+    check_count_ids(index, Query { clauses: [c.clone()] }, ["apple", "banana"])?
+    for lo in ["the", "two words", "pear", ""] {
+        c.lower = .Some(lo.clone())
+        assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    }
+    for bad in [Clause { kind: "text_range" }, Clause { kind: "text_range", field: "body", text: "x" },
+                Clause { kind: "raw_text_range", field: "body", low: .Some(1) },
+                Clause { kind: "raw_text_range", field: "a", lower: .Some("z"), upper: .Some("a") }] {
+        assert (try search(index, Query { clauses: [bad.clone()] })) is .Err(.Invalid)
+    }
+    assert (try typed_range(input.schema, "body", .Some(.Keyword("a")), .None, true, true)) is .Err(.Invalid)
+}
+
+test "range queries survive updates deletes and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-text-range")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = term_range_batch()
+        let q = parse_typed(batch.schema, "body:[apricot TO banana] AND a:[* TO *]", ParseOptions {})?
+        assert commit_typed(root, batch)? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        check_count_ids(index, q, ["apple", "banana"])?
+        batch.documents = [TypedDocument { id: "banana", fields: [text_value("body", "berry")] }]
+        batch.deletes = ["apple"]
+        assert commit_typed(root, batch)? == 2
+        assert reload_if_changed(root, mut index)?
+        check_count_ids(index, q, [])?
+        assert compact(root)? == 3
+        assert reload_if_changed(root, mut index)?
+        check_count_ids(index, q, [])?
+        check_count_ids(index, parse_typed(batch.schema, "body:>=b", ParseOptions {})?, ["banana"])?
+    }
+}

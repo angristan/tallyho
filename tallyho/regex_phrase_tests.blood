@@ -1,0 +1,139 @@
+namespace tallyho
+
+priv fn regex_phrase_case(words: Vec<str>) -> SearchClause {
+    SearchClause { field: "title", kind: "regex_phrase", words: words.clone(), occur: .Required,
+        boost: 1.0, lexical: false, slop: 0 }
+}
+
+test "regex phrases merge terms in position order and count each start once" {
+    let seg = build_segment(Batch { documents: [
+        search_doc("a", "ruby blue red black blue"),
+        search_doc("b", "infrared blue"),
+        search_doc("c", "red ruby black"),
+        Document { id: "d", text: [Field { name: "title", value: "red" }, Field { name: "z", value: "x blue" }] },
+    ] }, 1)?
+    defer close_segment(move seg)
+    let c = regex_phrase_case(["red|ruby", "bl.*"])
+    let exact = regex_phrase_rows(seg, c)?
+    assert exact.len() == 2 && exact[0].row == 0 && exact[0].count == 2
+    assert exact[1].row == 2 && exact[1].count == 1
+    c.slop = 1
+    let loose = regex_phrase_rows(seg, c)?
+    assert loose.len() == 2 && loose[0].count == 2 && loose[1].count == 2
+    c.words[1] = "absent"
+    assert regex_phrase_rows(seg, c)?.is_empty()
+}
+
+test "repeated regex slots allow overlap but never reuse a position" {
+    let seg = build_segment(Batch { documents: [
+        search_doc("a", "red ruby red red"), search_doc("b", "red ruby"),
+    ] }, 1)?
+    defer close_segment(move seg)
+    let c = regex_phrase_case(["r.*", "r.*", "r.*"])
+    let rows = regex_phrase_rows(seg, c)?
+    assert rows.len() == 1 && rows[0].count == 2
+    let items = analyze_tokens("red ruby red red x red ruby", Analyzer {})?
+    let marks = Vec.filled<bool>(items.len(), false)
+    regex_phrase_marks(items, c, mut marks)?
+    assert marks == [true, true, true, true, false, false, false]
+}
+
+test "regex phrase offsets and total slop preserve filtered positions in hits and marks" {
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+    let text = "red the fox the jumps red fox jumps"
+    let seg = build_segment(Batch { analyzer: analyzer.clone(), documents: [search_doc("a", text)] }, 1)?
+    defer close_segment(move seg)
+    let c = regex_phrase_case(["r.d", "fo.", "jump.*"])
+    let items = analyze_tokens(text, analyzer)?
+    let marks = Vec.filled<bool>(items.len(), false)
+    c.slop = 1
+    regex_phrase_marks(items, c, mut marks)?
+    assert marks == [false, false, false, true, true, true]
+    assert regex_phrase_rows(seg, c)?[0].count == 1
+    c.positions = [0, 2, 3]
+    c.slop = 0
+    assert regex_phrase_rows(seg, c)?.is_empty()
+    c.slop = 1
+    assert regex_phrase_rows(seg, c)?[0].count == 1
+    marks = Vec.filled<bool>(items.len(), false)
+    regex_phrase_marks(items, c, mut marks)?
+    assert marks == [true, true, true, false, false, false]
+}
+
+test "regex phrase budget includes every slot before positional intersection" {
+    let text = ""
+    for i in 0..512u64 { text.push("w$i ") }
+    let seg = build_segment(Batch { documents: [search_doc("a", text)] }, 1)?
+    defer close_segment(move seg)
+    let c = regex_phrase_case(["w.*", "w.*"])
+    assert regex_phrase_rows(seg, c)?[0].count == 511
+    c.words.push("w0")
+    assert (try regex_phrase_rows(seg, c)) is .Err(.Limit)
+}
+
+test "regex phrase marks matching grams at the same position and preserves other marks" {
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }) }
+    let items = analyze_tokens("abcd", analyzer)?
+    let marks = Vec.filled<bool>(items.len(), false)
+    marks[items.len() - 1] = true
+    let c = regex_phrase_case(["a.*", "b.*", "c"])
+    regex_phrase_marks(items, c, mut marks)?
+    assert marks == [true, true, true, true, true, false, true]
+}
+
+test "regex phrase rejects invalid suffix patterns before changing highlights" {
+    let items = analyze_tokens("red fox", Analyzer {})?
+    let marks = Vec.filled<bool>(items.len(), false)
+    let c = regex_phrase_case(["red", "["])
+    assert (try regex_phrase_marks(items, c, mut marks)) is .Err(.Invalid)
+    assert marks == [false, false]
+}
+
+test "public regex phrases use ordered offsets, constant scores and original UTF-8 spans" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "CAFÉ quick fox café quick foxes"),
+        search_doc("b", "café fox"),
+        search_doc("c", "ruby very quick foxes"),
+        search_doc("d", "infrared quick fox"),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause {
+        kind: "regex_phrase", field: "title", terms: ["red|ruby|café", "fox(es)?"],
+        positions: [0, 2], slop: 1, boost: 2.5
+    }] }
+    let page = search(index, q)?
+    assert page.total == 2 && page.hits[0].id == "a" && page.hits[1].id == "c"
+    assert page.hits[0].score == 2.5 && page.hits[1].score == 2.5
+    assert std.json.encode(page.hits) == std.json.encode(top_k(index, q)?)
+    assert explain(index, q, "a")?.score == 2.5 && !explain(index, q, "b")?.matched
+    assert snippet(index, "a", "title", q, 80)?.html ==
+        "<mark>CAFÉ</mark> quick <mark>fox</mark> <mark>café</mark> quick <mark>foxes</mark>"
+    q.allowed_ids = .Some(["b"])
+    assert count(index, q)? == 0
+    q.allowed_ids = .None
+    q.clauses[0].occur = "not"
+    assert count(index, q)? == 2 && snippet(index, "a", "title", q, 80)?.spans.is_empty()
+}
+
+test "regex phrases validate all slots and offsets on empty snapshots" {
+    let index = empty()
+    defer close(move index)
+    let c = Clause { kind: "regex_phrase", field: "title", terms: ["a", "b"] }
+    assert count(index, Query { clauses: [c.clone()] })? == 0
+    c.terms[1] = "["
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    c.terms = ["a"]
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    c.terms = ["a", "b"]
+    c.positions = [0, 0]
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    c.positions = []
+    c.tantivy_slop = true
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    c.tantivy_slop = false
+    c.field = ""
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    c.field = "title"
+    for _ in 2..65 { c.terms.push("x") }
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Limit)
+}

@@ -1,0 +1,104 @@
+namespace tallyho
+
+test "dense exact single and OR match exhaustive scoring across frame and row boundaries" {
+    let docs: Vec<Document> = []
+    for i in 0..1539u64 {
+        let text = if i % 3 == 0 { "red red " } else { "blue " }
+        if i % 5 == 0 || i > 1000 { text.push("green ") }
+        for _ in 0..(40 + i % 7) { text.push("pad ") }
+        let doc = competitive_doc("d${1539 - i}", text)
+        doc.text.push(Field { name: "title", value: "red" })
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    for norms in [false, true] {
+        let q = Query { tantivy_norms: norms, limit: 13, offset: 7,
+                        clauses: [Clause { field: "body", text: "red", boost: 1.7 }] }
+        let single = check_competitive(index, q, true)?
+        assert std.json.encode(search(index, q)?) == std.json.encode(single.page)
+        assert single.page.total == 513 && single.decoded_blocks == 5
+        assert single.sparse_windows == 0 && single.dense_windows == 0
+        let empty = q.clone()
+        empty.limit = 0
+        let zero = search(index, empty)?
+        assert zero.total == 513 && zero.hits.is_empty()
+        assert check_competitive(index, empty, true)?.scored_rows == 0
+        q.clauses.push(Clause { field: "body", text: "green", boost: 0.3 })
+        q.clauses.push(Clause { field: "body", text: "red", boost: 0.8 })
+        let partial = check_competitive(index, q, true)?
+        assert partial.page.total < 1539 && partial.dense_windows == 4
+        q.clauses.push(Clause { field: "body", text: "blue" })
+        assert check_competitive(index, q, true)?.page.total == 1539
+        q.limit = 0
+        assert check_competitive(index, q, true)?.scored_rows == 0
+    }
+}
+
+test "dense validation checks the final position even after another term matched" {
+    let index = in_memory(Batch { documents: [competitive_doc("a", "red blue")] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { field: "body", text: "red" }, Clause { field: "body", text: "blue" },
+    ] }
+    assert check_competitive(index, q, true)?.page.total == 1
+    index.segments[0].meta.rows[0].lengths[0].value = 1
+    assert (try competitive(index, q, true)) is .Err(.Corrupt)
+    q.clauses = [Clause { field: "body", text: "blue" }]
+    assert (try competitive(index, q, true)) is .Err(.Corrupt)
+    assert (try search(index, q)) is .Err(.Corrupt)
+    q.limit = 0
+    assert (try search(index, q)) is .Err(.Corrupt)
+}
+
+test "one sparse list skips holes and still counts on empty pages" {
+    let docs: Vec<Document> = []
+    for i in 0..1030u64 {
+        let word = if i % 509 == 0 { "rare" } else { "other" }
+        docs.push(competitive_doc("id$i", word))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "rare" }] }
+    for n in [0u64, 1, 5] {
+        q.limit = n
+        let run = check_competitive(index, q, true)?
+        assert run.page.total == 3 && run.decoded_blocks == 1
+        assert std.json.encode(search(index, q)?) == std.json.encode(run.page)
+        if n == 0 { assert run.scored_rows == 0 }
+        else { assert run.dense_windows == 0 && run.sparse_windows == 0 }
+    }
+    q.offset = std.u64.MAX
+    assert check_competitive(index, q, true)?.page.hits.is_empty()
+}
+
+test "dense exact preserves later ID ties and scores with a missing clause" {
+    let docs: Vec<Document> = []
+    for i in 0..513u64 { docs.push(competitive_doc("z$i", "one two")) }
+    docs.push(competitive_doc("a", "one two"))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { limit: 1, clauses: [
+        Clause { field: "body", text: "one" }, Clause { field: "body", text: "absent" },
+    ] }
+    assert check_competitive(index, q, true)?.page.hits[0].id == "a"
+    q.clauses.push(Clause { field: "body", text: "two" })
+    let result = check_competitive(index, q, true)?
+    assert result.page.hits[0].id == "a" && result.page.total == 514
+    assert result.decoded_blocks == 10 && result.dense_windows == 2
+}
+
+test "dense ties update the page boundary for IDs with a common prefix" {
+    let docs: Vec<Document> = []
+    for suffix in ["d", "b", "c", "a", "e"] {
+        docs.push(competitive_doc("document-with-long-prefix-$suffix", "red blue"))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { offset: 1, limit: 1, clauses: [] }
+    for word in ["red", "blue"] {
+        q.clauses.push(Clause { field: "body", text: word.clone() })
+        let run = check_competitive(index, q, true)?
+        assert run.page.total == 5 && run.page.hits[0].id == "document-with-long-prefix-b"
+    }
+}

@@ -1,0 +1,97 @@
+namespace tallyho
+
+priv fn fst_term(field: str, word: str) -> Term {
+    Term { field: field.clone(), word: word.clone(), offset: 0, length: 1, df: 1 }
+}
+
+priv fn fst_compare(data: [u8], terms: Vec<Term>, field: str, word: str) fails { Error } {
+    for kind in ["term", "prefix", "fuzzy", "fuzzy_prefix"] {
+        let expected = expand(terms, field, word, kind)
+        assert fst_expand(data, terms, field, word, kind)? == expected
+    }
+}
+
+test "FST shares suffixes and field roots while keeping distinct ordinal outputs" {
+    let terms: Vec<Term> = []
+    for field in ["a", "b"] {
+        for word in ["ax", "bx"] { terms.push(fst_term(field, word)) }
+    }
+    let bytes = encode_fst(terms)?
+    // One final leaf, one x edge to the leaf, two edges to the x state.
+    assert bytes == [
+        3u8, 0, 2, 1, 120, 0, 4, 2, 97, 2, 98, 2,
+        0, 0, 0, 0, 6, 0, 0, 0, 2, 0, 0, 0, 6, 0, 0, 0,
+        2, 0, 0, 0
+    ]
+    validate_fst(bytes.view_of(), terms)?
+    assert fst_expand(bytes.view_of(), terms, "", "bx", "term")? == [1, 3]
+    assert fst_expand(bytes.view_of(), terms, "b", "ax", "fuzzy")? == [2, 3]
+}
+
+test "FST expansion agrees with v1 across field boundaries and Unicode edits" {
+    let empty = encode_fst([])?
+    assert empty.is_empty()
+    validate_fst(empty.view_of(), [])?
+    fst_compare(empty.view_of(), [], "", "")?
+    let terms: Vec<Term> = [fst_term("", "a")]
+    for field in ["body", "猫"] {
+        for word in ["", "a", "aa", "ab", "aba", "abb", "abc", "ab𐐀c", "acdb", "b", "ba",
+                     "caféine", "migration", "migrations", "èè", "é", "猫aé", "猫aébcd", "𐐀bc"] {
+            terms.push(fst_term(field, word))
+        }
+    }
+    let bytes = encode_fst(terms)?
+    validate_fst(bytes.view_of(), terms)?
+    for field in ["", "body", "missing", "猫"] {
+        for query in ["", "a", "aa", "aaa", "ab", "abc", "abcd", "abdc", "acb", "b", "ba",
+                      "cafèine", "migart", "migartion", "migration", "migrtion", "mmigration",
+                      "éé", "猫éa", "猫éab", "猫aè", "𐐁bc"] {
+            fst_compare(bytes.view_of(), terms, field, query)?
+        }
+    }
+}
+
+test "FST long unary paths and a terminal with children use iterative traversal" {
+    let word: str = ""
+    for _ in 0..4096 { word.push("猫") }
+    let terms: Vec<Term> = [fst_term("body", word), fst_term("body", "${word}a"), fst_term("body", "${word}ab")]
+    let bytes = encode_fst(terms)?
+    fst_compare(bytes.view_of(), terms, "", word)?
+    fst_compare(bytes.view_of(), terms, "body", "${word}ba")?
+}
+
+test "FST rejects duplicate or decreasing keys" {
+    assert (try encode_fst([fst_term("a", "x"), fst_term("a", "x")])) is .Err(.Invalid)
+    assert (try encode_fst([fst_term("a", "xy"), fst_term("a", "x")])) is .Err(.Invalid)
+    assert (try encode_fst([fst_term("b", "x"), fst_term("a", "y")])) is .Err(.Invalid)
+}
+
+test "FST validation covers truncation, changed keys, unreachable bytes and damaged arcs" {
+    let terms: Vec<Term> = [fst_term("f", "a"), fst_term("f", "b")]
+    let bytes = encode_fst(terms)?
+    for cut in 0..bytes.len() {
+        let data = bytes.view_of()[0..cut]
+        assert (try validate_fst(data, terms)) is .Err(.Corrupt)
+        assert (try fst_expand(data, terms, "", "a", "fuzzy")) is .Err(.Corrupt)
+    }
+    for i in 0..bytes.len() {
+        let changed = bytes.clone()
+        changed[i] = changed[i] ^ 1
+        assert (try validate_fst(changed.view_of(), terms)) is .Err(.Corrupt)
+    }
+    let other: Vec<Term> = [fst_term("f", "a"), fst_term("f", "c")]
+    assert (try validate_fst(bytes.view_of(), other)) is .Err(.Corrupt)
+    // Root at 2; reject a back edge to itself, a repeated label and a bad count.
+    let bad = bytes.clone()
+    bad[5] = 2
+    assert (try fst_expand(bad.view_of(), terms, "", "a", "term")) is .Err(.Corrupt)
+    bad[5] = 0
+    bad[6] = 97
+    assert (try fst_expand(bad.view_of(), terms, "", "b", "term")) is .Err(.Corrupt)
+    bad[6] = 98
+    bad[2] = 6
+    assert (try fst_expand(bad.view_of(), terms, "", "b", "prefix")) is .Err(.Corrupt)
+    bad = bytes.clone()
+    bad.push(0)
+    assert (try validate_fst(bad.view_of(), terms)) is .Err(.Corrupt)
+}

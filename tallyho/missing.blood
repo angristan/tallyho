@@ -1,0 +1,24 @@
+namespace tallyho
+
+/// Count live query matches with no indexed value for field.
+pub fn missing_bucket(index: Index, query: Query, field: str,
+                      nested: Option<Aggregation>) -> FilterBucket fails { Error } {
+    if field.len() > 1024 { fail .Limit }
+    let absent = Query { clauses: [Clause { kind: "exists", field: field.clone(), occur: "not" }] }
+    if index.schema is .Some(schema) {
+        let f = schema_query_field(schema, field)?
+        if f.kind is .Json {
+            absent.clauses[0].kind = "json"
+            absent.clauses[0].json = .Some(.Exists([]))
+        }
+    }
+    let request = FilterBuckets {
+        filters: [NamedFilter { name: field.clone(), query: move absent }],
+        nested: nested.clone(),
+    }
+    let plan = plan_filters(index, query, request)?
+    // Slot zero holds the missing count. Nested groups occupy slots 1..=max_buckets.
+    let last_slot = plan.nested.max_buckets
+    let results = run_filters(index, query, request, move plan, last_slot)?
+    results.pop() catch { _ => fail .Invalid }
+}

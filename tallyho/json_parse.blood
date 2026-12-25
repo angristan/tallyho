@@ -1,0 +1,134 @@
+namespace tallyho
+
+priv fn json_key_space(text: str, mut at: u64) {
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break }
+        at += 1
+    }
+}
+
+// Decode one string at a time so nested containers never reach the decoder.
+priv fn json_query_key(text: str, mut at: u64) -> str fails { Error } {
+    let start = at
+    if !query_take(text, mut at, '"') { fail .Invalid }
+    while at < text.len() {
+        if query_take(text, mut at, '"') {
+            return std.json.decode<str>(text[start..at]) catch { _ => fail .Invalid }
+        }
+        if query_take(text, mut at, '\\') { json_check_escape(text, mut at)? }
+        else { at += std.text.scalar_len(text.byte(at)) }
+    }
+    fail .Invalid
+}
+
+priv fn json_query_keys(text: str, mut at: u64) -> Vec<str> fails { Error } {
+    if !query_take(text, mut at, '[') { fail .Invalid }
+    let keys: Vec<str> = []
+    let remaining = JSON_PATH_BYTES
+    loop {
+        json_key_space(text, mut at)
+        if keys.len() >= JSON_DEPTH { fail .Limit }
+        let key = json_query_key(text, mut at)?
+        // json_child adds one separator and two hex digits per decoded byte.
+        let size = 1 + key.len() * 2
+        if size > remaining { fail .Limit }
+        remaining -= size
+        keys.push(move key)
+        json_key_space(text, mut at)
+        if query_take(text, mut at, ']') { break }
+        if !query_take(text, mut at, ',') { fail .Invalid }
+    }
+    move keys
+}
+
+priv fn json_query_bound(text: str, mut at: u64, kind: FieldKind) -> Option<TypedValue> fails { Error } {
+    let start = at
+    let result = try typed_bound_value(text, mut at, kind)
+    let quotes: u64 = if start < text.len() && text.byte(start) == '"' { 2 } else { 0 }
+    if at - start > 256 + quotes { fail .Limit }
+    match result {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn json_query_range(move keys: Vec<str>, kind: FieldKind, text: str, mut at: u64) -> JsonPredicate fails { Error } {
+    let lower: Option<TypedValue> = .None
+    let upper: Option<TypedValue> = .None
+    let include_lower = true
+    let include_upper = true
+    let greater = query_take(text, mut at, '>')
+    if greater || query_take(text, mut at, '<') {
+        let inclusive = query_take(text, mut at, '=')
+        let value = json_query_bound(text, mut at, kind)?
+        if greater {
+            lower = move value
+            include_lower = inclusive
+        } else {
+            upper = move value
+            include_upper = inclusive
+        }
+    } else if at < text.len() && (text.byte(at) == '[' || text.byte(at) == '{') {
+        include_lower = text.byte(at) == '['
+        at += 1
+        let _ = query_space(text, mut at)
+        lower = json_query_bound(text, mut at, kind)?
+        if !query_space(text, mut at) || !query_keyword(text, mut at, "TO") { fail .Invalid }
+        upper = json_query_bound(text, mut at, kind)?
+        let _ = query_space(text, mut at)
+        include_upper = query_take(text, mut at, ']')
+        if !include_upper && !query_take(text, mut at, '}') { fail .Invalid }
+    } else {
+        lower = json_query_bound(text, mut at, kind)?
+        upper = lower.clone()
+    }
+    if lower.is_none() && upper.is_none() { fail .Invalid }
+    // Apply the same finiteness and ordering checks as ordinary typed ranges.
+    let _ = schema_range(SchemaField { name: "", kind }, lower, upper, include_lower, include_upper)?
+    .Range { keys: move keys, lower: move lower, upper: move upper, include_lower, include_upper }
+}
+
+priv fn typed_json_operand(f: SchemaField, text: str, mut at: u64) -> Clause fails { Error } {
+    let clause = Clause { kind: "json", field: f.name.clone() }
+    if query_take(text, mut at, '*') {
+        clause.json = .Some(.Exists([]))
+        return move clause
+    }
+    let keys = json_query_keys(text, mut at)?
+    if !query_take(text, mut at, '@') { fail .Invalid }
+    let start = at
+    while at < text.len() {
+        let b = text.byte(at)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { break }
+        at += 1
+    }
+    let op = text[start..at]
+    if op == "exists" {
+        clause.json = .Some(.Exists(move keys))
+    } else if op == "null" {
+        clause.json = .Some(.Null(move keys))
+    } else {
+        if !query_take(text, mut at, ':') { fail .Invalid }
+        if op == "exact" {
+            if !query_take(text, mut at, '"') { fail .Invalid }
+            clause.json = .Some(.Exact { keys: move keys, value: query_quoted(text, mut at)? })
+        } else if op == "text" {
+            if at == text.len() || text.byte(at) != '"' { fail .Invalid }
+            let phrase = query_clause(text, mut at, f.name, false, .Analyzed)?
+            if phrase.kind != "phrase" { fail .Invalid }
+            clause.slop = phrase.slop
+            clause.json = .Some(.Text { keys: move keys, text: phrase.text.clone() })
+        } else {
+            let kind: FieldKind = match op {
+                "i64" => .I64,
+                "u64" => .U64,
+                "f64" => .F64,
+                "bool" => .Bool,
+                _ => fail .Invalid,
+            }
+            clause.json = .Some(json_query_range(move keys, kind, text, mut at)?)
+        }
+    }
+    move clause
+}

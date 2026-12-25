@@ -1,0 +1,323 @@
+namespace tallyho
+
+@derive(std.Json, bind.Pack)
+pub struct Tokenizer {
+    pub kind: str = "simple"
+    pub min_gram: u64 = 2
+    pub max_gram: u64 = 3
+    pub prefix_only: bool = false
+    pub pattern: str = ""
+    pub lowercase: bool = true
+    pub ascii_folding: bool = false
+    pub stopwords: Vec<str> = []
+    pub max_token_bytes: u64 = 0
+    pub language: str = "simple"
+}
+
+@derive(std.Json)
+pub struct Token {
+    pub text: str
+    pub start: u64
+    pub end: u64
+    pub position: u64
+    pub position_length: u64 = 1
+}
+
+priv struct TokenStream {
+    output: Vec<Token> = []
+    candidates: u64 = 262_144
+    source_bytes: u64 = 16_777_216
+    output_bytes: u64 = 16_777_216
+    synonym_bytes: u64 = 16_777_216
+}
+
+priv struct TokenPlan {
+    tokenizer: Tokenizer
+    pattern: Option<regex.Matcher>
+    stops: Set<str>
+}
+
+priv fn token_plan(move config: Tokenizer) -> TokenPlan fails { Error } {
+    let pattern = tokenizer_pattern(config)?
+    let stops = stop_set(config)
+    TokenPlan { tokenizer: move config, pattern: move pattern, stops: move stops }
+}
+
+priv fn tokenizer_pattern(tokenizer: Tokenizer) -> Option<regex.Matcher> fails { Error } {
+    let kind = tokenizer.kind
+    if kind != "simple" && kind != "raw" && kind != "raw_nonempty" &&
+       kind != "whitespace" && kind != "ngram" && kind != "regex" {
+        fail .Invalid
+    }
+    if tokenizer.language != "simple" && tokenizer.language != "en" && tokenizer.language != "fr" {
+        fail .Invalid
+    }
+    if tokenizer.min_gram == 0 || tokenizer.max_gram < tokenizer.min_gram { fail .Invalid }
+    if tokenizer.max_gram > 256 || tokenizer.stopwords.len() > 1024 || tokenizer.pattern.len() > 256 {
+        fail .Limit
+    }
+    for word in tokenizer.stopwords {
+        if word.is_empty() { fail .Invalid }
+        if word.len() > 256 { fail .Limit }
+    }
+    if kind == "regex" {
+        if tokenizer.pattern.is_empty() { fail .Invalid }
+        let matcher = regex.Matcher.compile(tokenizer.pattern, regex.CompileOptions { budget: .Runtime }) catch {
+            regex.Refused { .. } => fail .Invalid,
+        }
+        return .Some(move matcher)
+    }
+    if !tokenizer.pattern.is_empty() || tokenizer.prefix_only && kind != "ngram" { fail .Invalid }
+    .None
+}
+
+priv fn validate_tokenizer(tokenizer: Tokenizer) fails { Error } {
+    let _ = tokenizer_pattern(tokenizer)?
+}
+
+priv fn append_folded(mut word: str, c: std.text.Char) {
+    let letter: str = ""
+    letter.push_char(c)
+    let folded = match letter {
+        "à" => "a",
+        "À" => "A",
+        "á" => "a",
+        "Á" => "A",
+        "â" => "a",
+        "Â" => "A",
+        "ã" => "a",
+        "Ã" => "A",
+        "ä" => "a",
+        "Ä" => "A",
+        "å" => "a",
+        "Å" => "A",
+        "ā" => "a",
+        "Ā" => "A",
+        "ă" => "a",
+        "Ă" => "A",
+        "ą" => "a",
+        "Ą" => "A",
+        "ç" => "c",
+        "Ç" => "C",
+        "ć" => "c",
+        "Ć" => "C",
+        "č" => "c",
+        "Č" => "C",
+        "ð" => "d",
+        "Ð" => "D",
+        "ď" => "d",
+        "Ď" => "D",
+        "đ" => "d",
+        "Đ" => "D",
+        "è" => "e",
+        "È" => "E",
+        "é" => "e",
+        "É" => "E",
+        "ê" => "e",
+        "Ê" => "E",
+        "ë" => "e",
+        "Ë" => "E",
+        "ē" => "e",
+        "Ē" => "E",
+        "ė" => "e",
+        "Ė" => "E",
+        "ę" => "e",
+        "Ę" => "E",
+        "ě" => "e",
+        "Ě" => "E",
+        "ğ" => "g",
+        "Ğ" => "G",
+        "ì" => "i",
+        "Ì" => "I",
+        "í" => "i",
+        "Í" => "I",
+        "î" => "i",
+        "Î" => "I",
+        "ï" => "i",
+        "Ï" => "I",
+        "ī" => "i",
+        "Ī" => "I",
+        "ł" => "l",
+        "Ł" => "L",
+        "ñ" => "n",
+        "Ñ" => "N",
+        "ń" => "n",
+        "Ń" => "N",
+        "ň" => "n",
+        "Ň" => "N",
+        "ò" => "o",
+        "Ò" => "O",
+        "ó" => "o",
+        "Ó" => "O",
+        "ô" => "o",
+        "Ô" => "O",
+        "õ" => "o",
+        "Õ" => "O",
+        "ö" => "o",
+        "Ö" => "O",
+        "ø" => "o",
+        "Ø" => "O",
+        "ō" => "o",
+        "Ō" => "O",
+        "ő" => "o",
+        "Ő" => "O",
+        "ř" => "r",
+        "Ř" => "R",
+        "ś" => "s",
+        "Ś" => "S",
+        "š" => "s",
+        "Š" => "S",
+        "ş" => "s",
+        "Ş" => "S",
+        "ť" => "t",
+        "Ť" => "T",
+        "ù" => "u",
+        "Ù" => "U",
+        "ú" => "u",
+        "Ú" => "U",
+        "û" => "u",
+        "Û" => "U",
+        "ü" => "u",
+        "Ü" => "U",
+        "ū" => "u",
+        "Ū" => "U",
+        "ů" => "u",
+        "Ů" => "U",
+        "ű" => "u",
+        "Ű" => "U",
+        "ý" => "y",
+        "Ý" => "Y",
+        "ÿ" => "y",
+        "Ÿ" => "Y",
+        "ź" => "z",
+        "Ź" => "Z",
+        "ż" => "z",
+        "Ż" => "Z",
+        "ž" => "z",
+        "Ž" => "Z",
+        "æ" => "ae",
+        "Æ" => "AE",
+        "œ" => "oe",
+        "Œ" => "OE",
+        "þ" => "th",
+        "Þ" => "TH",
+        "ß" => "ss",
+        "ẞ" => "SS",
+        _ => letter,
+    }
+    word.push(folded)
+}
+
+priv fn normalize_token(text: str, start: u64, end: u64, tokenizer: Tokenizer) -> str {
+    let source = text[start..end]
+    if !tokenizer.lowercase && !tokenizer.ascii_folding { return source.clone() }
+    let word: str = ""
+    for scalar: u32 in source.chars() {
+        let c = std.text.Char(scalar)
+        if tokenizer.lowercase { c = std.text.lower_char(c) }
+        if tokenizer.ascii_folding && scalar >= 128 {
+            if scalar >= 768 && scalar <= 879 { continue }
+            append_folded(mut word, c)
+        } else {
+            word.push_char(c)
+        }
+    }
+    word
+}
+
+priv fn emit_token(mut stream: TokenStream, text: str, plan: TokenPlan, start: u64, end: u64, position: u64) fails { Error } {
+    let tokenizer = plan.tokenizer
+    // Charge before filtering so discarded and overlapping spans count too.
+    if stream.candidates == 0 || end - start > stream.source_bytes { fail .Limit }
+    stream.candidates -= 1
+    stream.source_bytes -= end - start
+    if tokenizer.max_token_bytes != 0 && end - start > tokenizer.max_token_bytes { return }
+    let word = normalize_token(text, start, end, tokenizer)
+    if (word.is_empty() && start != end) || plan.stops.contains(word) { return }
+    if tokenizer.language != "simple" { word = stem_word(word, tokenizer.language) }
+    if word.len() > stream.output_bytes { fail .Limit }
+    stream.output_bytes -= word.len()
+    stream.output.push(Token { text: move word, start: start, end: end, position: position })
+}
+
+priv fn gram_tokens(mut stream: TokenStream, text: str, plan: TokenPlan) fails { Error } {
+    let tokenizer = plan.tokenizer
+    let start: u64 = 0
+    let shortest: u64 = 0
+    for i in 0..tokenizer.min_gram {
+        if shortest == text.len() { return }
+        shortest += std.text.scalar_len(text.byte(shortest))
+    }
+    let position: u64 = 0
+    loop {
+        let end = shortest
+        let size = tokenizer.min_gram
+        loop {
+            emit_token(mut stream, text, plan, start, end, position)?
+            if size == tokenizer.max_gram || end == text.len() { break }
+            end += std.text.scalar_len(text.byte(end))
+            size += 1
+        }
+        if tokenizer.prefix_only || shortest == text.len() { return }
+        start += std.text.scalar_len(text.byte(start))
+        shortest += std.text.scalar_len(text.byte(shortest))
+        position += 1
+    }
+}
+
+pub fn tokenize(text: str, tokenizer: Tokenizer) -> Vec<Token> fails { Error } {
+    let stream = TokenStream {}
+    token_stream(text, token_plan(tokenizer.clone())?, mut stream)?
+}
+
+priv fn stop_set(tokenizer: Tokenizer) -> Set<str> {
+    let stops = Set.new<str>()
+    for word in tokenizer.stopwords {
+        let _ = stops.insert(normalize_token(word, 0, word.len(), tokenizer))
+    }
+    stops
+}
+
+// Positions and offsets restart for each value. Candidate and byte limits
+// apply to the entire field, including discarded tokens and overlapping grams.
+priv fn token_stream(text: str, plan: TokenPlan, mut stream: TokenStream) -> Vec<Token> fails { Error } {
+    let tokenizer = plan.tokenizer
+    if text.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    let position: u64 = 0
+    if plan.pattern is .Some(matcher) {
+        // find_all materializes every span, including empty matches.
+        if text.len() > 8192 { fail .Limit }
+        let spans = regex.find_all(matcher, text)
+        for i in 0..spans.len() {
+            let span = spans[i]
+            if span.lo == span.hi { continue }
+            if !text.is_char_boundary(span.lo) || !text.is_char_boundary(span.hi) { fail .Invalid }
+            emit_token(mut stream, text, plan, span.lo, span.hi, position)?
+            position += 1
+        }
+    } else if tokenizer.kind == "ngram" {
+        gram_tokens(mut stream, text, plan)?
+    } else if tokenizer.kind == "raw" || tokenizer.kind == "raw_nonempty" {
+        if !text.is_empty() || tokenizer.kind == "raw" {
+            emit_token(mut stream, text, plan, 0, text.len(), 0)?
+        }
+    } else {
+        let whitespace = tokenizer.kind == "whitespace"
+        let start: u64 = 0
+        let at: u64 = 0
+        while at < text.len() {
+            let next = std.text.decode_char(text, at)
+            let keep = if whitespace { !std.text.is_whitespace(next.c) } else { std.text.is_alphanumeric(next.c) }
+            if !keep {
+                if start < at {
+                    emit_token(mut stream, text, plan, start, at, position)?
+                    position += 1
+                }
+                start = at + next.len
+            }
+            at += next.len
+        }
+        if start < at { emit_token(mut stream, text, plan, start, at, position)? }
+    }
+    std.mem.take(mut stream.output)
+}

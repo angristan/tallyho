@@ -1,0 +1,195 @@
+namespace tallyho
+
+priv struct FieldStats {
+    documents: u64 = 0
+    tantivy_norms: bool = false
+    length: u64 = 0
+    physical_length: u64 = 0
+    frequency: Map<str, u64>
+}
+
+// A suffix constrains phrase membership. Only the complete words score.
+priv fn scoring_terms(c: SearchClause) -> [str] {
+    let n = c.words.len()
+    if c.kind == "phrase_prefix" { return c.words.view_of()[0..n - 1] }
+    c.words.view_of()
+}
+
+priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { Error } {
+    if all_live { return seg.meta.terms[term].df }
+    let count: u64 = 0
+    let _ = scan_frequencies(seg, term, .None) { item =>
+        if seg.live[item.row] { count += 1 }
+        true
+    }?
+    count
+}
+
+// A phrase needs each word's df even in segments that lack the rest of the phrase.
+priv fn collect_stats(index: Index, plan: SearchPlan) -> Map<str, FieldStats> fails { Error } {
+    if !plan.needs_bm25 { return Map.new() }
+    let fields = Map.new<str, FieldStats>()
+    for seg in index.segments {
+        if !seg.has_live { continue }
+        let seen: Set<u64> = Set.new()
+        for leaf in plan.clauses {
+            for k in 0..part_count(leaf) {
+                let clause = clause_part(leaf, k)
+                if !clause.lexical || clause.boost == 0.0 { continue }
+                for word in scoring_terms(clause) {
+                    for term in lookup_terms(seg, clause.field, word, "term")? {
+                        if !seen.insert(term) { continue }
+                        let df = live_frequency(seg, term, seg.all_live || plan.tantivy_stats)?
+                        if df == 0 { continue }
+                        let field = seg.meta.terms[term].field
+                        let slot = fields.ensure_str(field, FieldStats { frequency: Map.new() })
+                        let values = fields.values_view_mut()
+                        if values[slot].documents == 0 {
+                            let .Some(info) = index.fields.get_view(field) else { fail .Corrupt }
+                            values[slot].documents = if plan.tantivy_stats { index.physical_rows } else { info.documents }
+                            values[slot].length = if plan.tantivy_stats { info.physical_length } else { info.length }
+                            values[slot].tantivy_norms = plan.tantivy_norms
+                        }
+                        let at = values[slot].frequency.ensure_str(word, 0)
+                        let counts = values[slot].frequency.values_view_mut()
+                        counts[at] += df
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+@derive(Copy)
+priv struct Weight {
+    idf: f64 = 0.0
+    average: f64 = 0.0
+    tantivy_norms: bool = false
+}
+
+priv fn field_weight(fields: Map<str, FieldStats>, field: str, words: [str]) -> Weight fails { Error } {
+    // A term can survive in the dictionary after all its rows have been deleted.
+    let .Some(stats) = fields.get_view(field) else { return Weight {} }
+    let idf: f64 = 0.0
+    for word in words {
+        let df = stats.frequency.lookup(word) ?? 0
+        if df > stats.documents { fail .Corrupt }
+        idf += std.f64.log1p(((stats.documents - df).to_f64() + 0.5) / (df.to_f64() + 0.5))
+    }
+    Weight { idf, tantivy_norms: stats.tantivy_norms, average: stats.length.to_f64() / stats.documents.to_f64() }
+}
+
+priv fn bm25(weight: Weight, row: Row, field: str, frequency: u64) -> f64 fails { Error } {
+    let .Some(length) = number_value(row.lengths, field) else { fail .Corrupt }
+    if length <= 0 { fail .Corrupt }
+    bm25_length(weight, length.to_u64(), frequency)?
+}
+
+@inline
+priv fn bm25_length(weight: Weight, length: u64, frequency: u64) -> f64 fails { Error } {
+    if weight.average <= 0.0 { fail .Corrupt }
+    let tf = frequency.to_f64()
+    let dl = if weight.tantivy_norms { tantivy_norm(length) } else { length }
+    let norm = 1.2 * (0.25 + 0.75 * dl.to_f64() / weight.average)
+    weight.idf * (tf * 2.2 / (tf + norm))
+}
+
+priv struct Ranked {
+    tie: Option<i64>
+    sort: Option<i64>
+    hit: Hit
+}
+
+priv fn compare_keys(a: Option<i64>, b: Option<i64>) -> Ordering {
+    if a is .Some(x) {
+        let .Some(y) = b else { return .Less }
+        return y.cmp(x)
+    }
+    if b is .Some(_) { .Greater } else { .Equal }
+}
+
+priv fn compare_hit(key: Option<i64>, score: f64, tie: Option<i64>, id: str, other: Ranked) -> Ordering {
+    let order = compare_keys(key, other.sort)
+    if !(order is .Equal) { return order }
+    if score > other.hit.score { return .Less }
+    if score < other.hit.score { return .Greater }
+    compare_keys(tie, other.tie).then(id.cmp(other.hit.id))
+}
+
+// Best first, so the max-heap exposes the worst retained hit.
+impl Ord for Ranked {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        compare_hit(a.sort, a.hit.score, a.tie, a.hit.id, b)
+    }
+
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn retain_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, id: str,
+                   key: Option<i64>, tie: Option<i64>, score: f64) fails { Error } {
+    if !score.is_finite() { fail .Invalid }
+    if k == 0 { return }
+    if heap.len() == k && heap.peek_view() is .Some(worst) &&
+       !(compare_hit(key, score, tie, id, worst) is .Less) { return }
+    let item = Ranked { sort: key, tie, hit: Hit { id: id.clone(), score } }
+    if heap.len() < k {
+        heap.push(move item)
+    } else {
+        let _ = heap.replace_top(move item)
+    }
+}
+
+priv fn offer(mut heap: std.BinaryHeap<Ranked>, k: u64, row: Row, sort: str, score: f64) fails { Error } {
+    let key: Option<i64> = if sort.is_empty() { .None } else { number_value(row.numbers, sort) }
+    retain_hit(mut heap, k, row.id, key, .None, score)?
+}
+
+priv fn decay_factor(seg: Segment, row: u64, query: Query) -> f64 {
+    if query.decay.field.is_empty() || query.decay.amplitude == 0.0 { return 1.0 }
+    let .Some(timestamp) = column_sort_number(seg.columns, row, query.decay.field, false) else { return 1.0 }
+    let age = std.num.max<f64>(0.0, numeric_delta(query.decay.now, timestamp))
+    1.0 + query.decay.amplitude * std.f64.exp2(-age / query.decay.half_life)
+}
+
+priv fn checked_score(seg: Segment, row: u64, query: Query, base: f64) -> f64 fails { Error } {
+    let score = base * decay_factor(seg, row, query)
+    if !score.is_finite() { fail .Invalid }
+    score
+}
+
+priv fn rank_keys(seg: Segment, row: u64, query: Query) -> (Option<i64>, Option<i64>) {
+    let key: Option<i64> = if query.sort.is_empty() { .None }
+        else { column_sort_number(seg.columns, row, query.sort, query.ascending) }
+    // Reverse the signed integer order without overflowing at MIN. Missing keys stay last.
+    if query.ascending && key is .Some(n) { key = .Some(-1 - n) }
+    let tie: Option<i64> = if query.tie_break.is_empty() { .None }
+        else { column_sort_number(seg.columns, row, query.tie_break, false) }
+    (key, tie)
+}
+
+priv fn ranked_row(seg: Segment, row: u64, query: Query, score: f64) -> Ranked {
+    let (key, tie) = rank_keys(seg, row, query)
+    Ranked { sort: key, tie, hit: Hit { id: seg.meta.rows[row].id.clone(), score } }
+}
+
+priv fn offer_row(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u64, query: Query, base: f64) fails { Error } {
+    let score = base * decay_factor(seg, row, query)
+    let (key, tie) = rank_keys(seg, row, query)
+    retain_hit(mut heap, k, seg.meta.rows[row].id, key, tie, score)?
+}
+
+priv fn page_hits(move heap: std.BinaryHeap<Ranked>, offset: u64) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if offset >= heap.len() { return hits }
+    let sorted = std.BinaryHeap.into_sorted_vec(move heap)
+    let skip = offset
+    for item in move sorted {
+        if skip > 0 {
+            skip -= 1
+        } else {
+            hits.push(move item.hit)
+        }
+    }
+    hits
+}

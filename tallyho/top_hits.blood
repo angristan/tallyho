@@ -1,0 +1,128 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct TopHits {
+    pub key: str
+    pub count: u64
+    pub hits: Vec<Hit>
+}
+
+priv struct HitGroup {
+    count: u64 = 0
+    last: u64 = 0
+    heap: std.BinaryHeap<Ranked>
+}
+
+@derive(Copy)
+priv struct HitBudget {
+    work: u64 = AGG_WORK
+    bytes: u64 = AGG_BYTES
+    output: u64 = 16_777_216
+    remaining: u64 = AGG_BUCKET_LIMIT
+}
+
+priv fn charge_hit(mut budget: HitBudget, bytes: u64) fails { Error } {
+    if budget.work == 0 || bytes > budget.bytes { fail .Limit }
+    budget.work -= 1
+    budget.bytes -= bytes
+}
+
+priv fn keep_hit(mut heap: std.BinaryHeap<Ranked>, item: Ranked, k: u64,
+                 mut budget: HitBudget) fails { Error } {
+    if heap.len() == k {
+        let .Some(worst) = heap.peek_view() else { fail .Corrupt }
+        if !(item.cmp(worst) is .Less) { return }
+        budget.output += worst.hit.id.len()
+    } else {
+        if budget.remaining == 0 { fail .Limit }
+        budget.remaining -= 1
+    }
+    if item.hit.id.len() > budget.output { fail .Limit }
+    budget.output -= item.hit.id.len()
+    if heap.len() == k {
+        let _ = heap.replace_top(item.clone())
+    } else {
+        heap.push(item.clone())
+    }
+}
+
+priv fn grouped_hits(index: Index, query: Query, field: str, prefix: str, facet: bool,
+                     size: u64, per_group: u64) -> Vec<TopHits> fails { Error } {
+    if field.len() > 1024 || prefix.len() > 1024 { fail .Limit }
+    if !valid_name(field) { fail .Invalid }
+    check_access(index.schema, field, if facet { .FastFacet } else { .FastTag })?
+    if facet && !prefix.is_empty() && prefix != "/" && !facet_path(prefix) { fail .Invalid }
+
+    // Planning enables scoring only for a nonempty page.
+    let request = query.clone()
+    request.offset = 0
+    request.limit = per_group
+    let plan = plan_index(index, request, index.count)?
+    let fields = collect_stats(index, plan)?
+    let slots: Map<str, u64> = Map.new()
+    let groups: Vec<HitGroup> = []
+    let budget = HitBudget {}
+    let serial: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows = match_rows(seg, request, plan, fields, mut json_work)?
+        let .Some(col) = seg.columns.tags.get_view(field) else { continue }
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            charge_hit(mut budget, 0)?
+            serial += 1
+            let candidate: Option<Ranked> = .None
+            for code in tag_ordinals(col, i) {
+                let key = col.dictionary.keys_view()[code.to_u64()]
+                charge_hit(mut budget, key.len())?
+                let slot = if facet {
+                    let end = facet_end(key, prefix)
+                    if end == 0 { continue }
+                    collapse_slot(mut slots, mut budget.output, key[0..end].clone())?
+                } else {
+                    collapse_slot(mut slots, mut budget.output, key)?
+                }
+                if slot == groups.len() { groups.push(HitGroup { heap: std.BinaryHeap.new() }) }
+                // Several paths on one document can share a facet child.
+                if groups[slot].last == serial { continue }
+                groups[slot].last = serial
+                groups[slot].count += 1
+                if per_group == 0 { continue }
+                charge_hit(mut budget, seg.meta.rows[i].id.len())?
+                if candidate.is_none() {
+                    let score = checked_score(seg, i, request, rows[i].score)?
+                    candidate = .Some(ranked_row(seg, i, request, score))
+                }
+                if candidate is .Some(item) {
+                    keep_hit(mut groups[slot].heap, item, per_group, mut budget)?
+                }
+            }
+        }
+    }
+
+    let order: Vec<u64> = []
+    for i in 0..groups.len() { order.push(i) }
+    order.sort_unstable_by({ (a: u64, b: u64) -> Ordering =>
+        groups[b].count.cmp(groups[a].count).then(slots.keys_view()[a].cmp(slots.keys_view()[b]))
+    })
+    let output: Vec<TopHits> = []
+    for slot in order {
+        if size != 0 && output.len() == size { break }
+        let heap = std.mem.replace(mut groups[slot].heap, std.BinaryHeap.new())
+        output.push(TopHits { key: slots.keys_view()[slot].clone(), count: groups[slot].count,
+            hits: page_hits(move heap, 0) })
+    }
+    move output
+}
+
+/// Rank live matches separately for each keyword. Zero size returns all
+/// groups; zero per_group returns only counts. Query pagination is ignored.
+pub fn top_hits(index: Index, query: Query, field: str, size: u64, per_group: u64) -> Vec<TopHits> fails { Error } {
+    grouped_hits(index, query, field, "", false, size, per_group)?
+}
+
+/// Group by the immediate children of a facet path. Use "/" for the root.
+pub fn facet_top_hits(index: Index, query: Query, field: str, prefix: str,
+                      size: u64, per_group: u64) -> Vec<TopHits> fails { Error } {
+    grouped_hits(index, query, field, prefix, true, size, per_group)?
+}

@@ -1,0 +1,110 @@
+namespace tallyho
+
+priv fn check_posting_roundtrip(items: Vec<Posting>, rows: u64) -> Vec<u8> fails { Error } {
+    let bytes = encode_postings(items)?
+    let decoded = decode_postings(bytes.view_of(), rows)?
+    let counts: Vec<Frequency> = []
+    let _ = read_posting_list(bytes.view_of(), rows, .Counts, mut counts)?
+    assert counts.len() == items.len()
+    assert decoded.len() == items.len()
+    for i in 0..items.len() {
+        assert counts[i].row == items[i].row && counts[i].count == items[i].positions.len()
+        assert counts[i].last == items[i].positions[counts[i].count - 1]
+        assert decoded[i].row == items[i].row
+        assert decoded[i].positions == items[i].positions
+    }
+    assert encode_postings(decoded)? == bytes
+    bytes
+}
+
+priv fn check_posting_corruption(data: [u8], rows: u64) {
+    let counts: Vec<Frequency> = []
+    assert (try read_posting_list(data, rows, .Counts, mut counts)) is .Err(.Corrupt)
+    assert (try decode_postings(data, rows)) is .Err(Error.Corrupt)
+}
+
+test "postings pin empty, singleton, sparse and dense wire formats" {
+    assert check_posting_roundtrip([], 0)? == [0u8]
+    let one = check_posting_roundtrip([Posting { row: 0, positions: [0] }], 1)?
+    assert one == [1u8, 0, 1, 0]
+    let sparse = check_posting_roundtrip([
+        Posting { row: 127, positions: [2] },
+        Posting { row: 255, positions: [3] },
+    ], 256)?
+    assert sparse == [2u8, 127, 0, 128, 1, 1, 2, 1, 3]
+    let dense = check_posting_roundtrip([
+        Posting { row: 0, positions: [0, 128] },
+        Posting { row: 1, positions: [5] },
+        Posting { row: 8, positions: [0] },
+    ], 9)?
+    assert dense == [3u8, 0, 1, 129, 2, 0, 128, 1, 1, 5, 1, 0]
+    for cut in 0..dense.len() {
+        check_posting_corruption(dense.view_of()[0..cut], 9)
+    }
+    check_posting_corruption(dense.view_of(), 8)
+}
+
+test "postings reset row bases and switch modes at block boundaries" {
+    let items: Vec<Posting> = []
+    for i in 0..128u64 { items.push(Posting { row: i, positions: [0] }) }
+    let full = check_posting_roundtrip(items, 128)?
+    assert full.len() == 2 + 1 + 1 + 16 + 256
+    assert full[3] == 16 && full[19] == 127
+    items.push(Posting { row: 128, positions: [0] })
+    let tail = check_posting_roundtrip(items, 129)?
+    // Shift the first block up one row, duplicating row 128 across blocks.
+    tail[2] = 1
+    check_posting_corruption(tail.view_of(), 130)
+    for i in 1..129u64 {
+        items.push(Posting { row: 128 + i * 128, positions: [i, i + 1] })
+    }
+    let mixed = check_posting_roundtrip(items, 16_513)?
+    assert mixed[full.len() + 2] == 0
+}
+
+test "postings preserve the largest row and position without wrapping" {
+    let _ = check_posting_roundtrip([
+        Posting { row: 0, positions: [0, std.u64.MAX] },
+        Posting { row: std.u64.MAX - 1, positions: [std.u64.MAX] },
+    ], std.u64.MAX)?
+    let _ = check_posting_roundtrip([
+        Posting { row: std.u64.MAX - 3, positions: [0] },
+        Posting { row: std.u64.MAX - 2, positions: [1] },
+        Posting { row: std.u64.MAX - 1, positions: [2] },
+    ], std.u64.MAX)?
+}
+
+test "postings reject unsorted rows, missing positions and nonpositive deltas" {
+    let duplicate: Vec<Posting> = [
+        Posting { row: 2, positions: [1] }, Posting { row: 2, positions: [0] },
+    ]
+    assert (try encode_postings(duplicate)) is .Err(Error.Invalid)
+    assert (try encode_postings([Posting { row: 0, positions: [] }])) is .Err(Error.Invalid)
+    assert (try encode_postings([Posting { row: 0, positions: [2, 1] }])) is .Err(Error.Invalid)
+    check_posting_corruption([1, 0, 0, 0], 1)
+    check_posting_corruption([1, 0, 2, 1, 0], 1)
+    check_posting_corruption([2, 0, 0, 0, 1, 0, 1, 0], 2)
+    check_posting_corruption([1, 1, 1, 0], 1)
+    check_posting_corruption([1, 0, 1, 0, 0], 1)
+}
+
+test "postings reject noncanonical modes, bad bit counts and padded bitmaps" {
+    check_posting_corruption([2, 0, 1, 1, 1, 0, 1, 0], 2)
+    check_posting_corruption([3, 0, 0, 1, 1, 1, 0, 1, 0, 1, 0], 3)
+    check_posting_corruption([3, 0, 1, 1, 1, 0, 1, 0, 1, 0], 4)
+    check_posting_corruption([3, 0, 1, 7, 1, 0, 1, 0, 1, 0], 4)
+    check_posting_corruption([3, 0, 2, 3, 0, 1, 0, 1, 0, 1, 0], 4)
+    check_posting_corruption([3, 0, 255, 3, 1, 0, 1, 0, 1, 0], 4)
+}
+
+test "postings reject overlong integers, count bombs and overflowing sums" {
+    check_posting_corruption([128, 0], 0)
+    check_posting_corruption([1, 0, 1, 128, 0], 1)
+    check_posting_corruption([128, 128, 128, 128, 128, 128, 128, 128, 128, 2], std.u64.MAX)
+    check_posting_corruption([255, 255, 255, 255, 255, 255, 255, 255, 255, 1], std.u64.MAX)
+    check_posting_corruption([1, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1], 1)
+    check_posting_corruption([1, 0, 2, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1], 1)
+    check_posting_corruption([
+        2, 1, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 1, 0, 1, 0,
+    ], std.u64.MAX)
+}

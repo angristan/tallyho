@@ -1,0 +1,173 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct MultiTerms {
+    pub fields: Vec<str>
+    pub size: u64 = 10
+    pub max_buckets: u64 = 10_000
+    pub max_work: u64 = 16_777_216
+}
+
+@derive(std.Json)
+pub struct MultiTermBucket {
+    pub key: Vec<TypedValue>
+    pub count: u64
+}
+
+priv struct MultiCollector {
+    tags: Map<str, u64>
+    slots: Map<Vec<i64>, u64>
+    counts: Vec<u64> = []
+    work: u64
+    inputs: u64 = AGG_WORK
+    bytes: u64 = AGG_BYTES
+}
+
+priv fn multi_plans(index: Index, request: MultiTerms) -> Vec<FastPlan> fails { Error } {
+    if request.fields.len() < 2 || request.max_buckets == 0 || request.max_work == 0 { fail .Invalid }
+    if request.fields.len() > AGG_DEPTH_LIMIT || request.max_buckets > AGG_BUCKET_LIMIT ||
+       request.max_work > AGG_WORK { fail .Limit }
+    let names = Set.new<str>()
+    let plans: Vec<FastPlan> = []
+    for name in request.fields {
+        if name.len() > 1024 { fail .Limit }
+        if !names.insert_str_view(name) { fail .Invalid }
+        let field: FastField = if index.schema.is_some() { .Typed(name.clone()) } else { .Keyword(name.clone()) }
+        plans.push(fast_plan(index, field)?)
+    }
+    move plans
+}
+
+// Check presence before expanding any dimension, even for a missing last field.
+priv fn multi_present(columns: Columns, row: u64, plan: FastPlan) -> bool {
+    if plan.numeric {
+        let .Some(col) = columns.numbers.get_view(plan.name) else { return false }
+        return numeric_span(col, row).len != 0
+    }
+    let .Some(col) = columns.tags.get_view(plan.name) else { return false }
+    tag_ordinals(col, row).len() != 0
+}
+
+priv fn multi_values(mut state: MultiCollector, columns: Columns, row: u64,
+                     plan: FastPlan, limit: u64) -> Vec<i64> fails { Error } {
+    let values: Vec<i64> = []
+    if plan.numeric {
+        let .Some(col) = columns.numbers.get_view(plan.name) else { fail .Corrupt }
+        let span = numeric_span(col, row)
+        if span.len > state.inputs { fail .Limit }
+        state.inputs -= span.len
+        let seen = Set.new<i64>()
+        for i in 0..span.len {
+            let key = numeric_at(col, span, i)
+            if seen.insert(key) {
+                if values.len() >= limit { fail .Limit }
+                values.push(key)
+            }
+        }
+    } else {
+        let .Some(col) = columns.tags.get_view(plan.name) else { fail .Corrupt }
+        let codes = tag_ordinals(col, row)
+        if codes.len() > limit || codes.len() > state.inputs { fail .Limit }
+        state.inputs -= codes.len()
+        // Tag ordinals are distinct per row but local to a segment.
+        let keys = col.dictionary.keys_view()
+        for code in codes {
+            let i = code.to_u64()
+            if keys[i].len() > state.bytes { fail .Limit }
+            state.bytes -= keys[i].len()
+            values.push(state.tags.ensure_str(keys[i], 0).to_i64())
+        }
+    }
+    move values
+}
+
+priv fn collect_multi(mut state: MultiCollector, columns: Columns, row: u64,
+                      plans: Vec<FastPlan>, limit: u64) fails { Error } {
+    for plan in plans {
+        if !multi_present(columns, row, plan) { return }
+    }
+    let dimensions: Vec<Vec<i64>> = []
+    let product: u64 = 1
+    let cap = std.num.min(limit, state.work)
+    for plan in plans {
+        let values = multi_values(mut state, columns, row, plan, cap / product)?
+        product *= values.len()
+        dimensions.push(move values)
+    }
+    state.work -= product
+    // Mixed-radix positions enumerate the product without storing partial tuples.
+    let key: Vec<i64> = Vec.with_capacity(plans.len())
+    for position in 0..product {
+        key.clear()
+        let n = position
+        for values in dimensions {
+            key.push(values[n % values.len()])
+            n /= values.len()
+        }
+        if state.slots.lookup(key) is .Some(slot) {
+            state.counts[slot] += 1
+        } else {
+            if state.counts.len() >= limit { fail .Limit }
+            state.slots.insert(key.clone(), state.counts.len())
+            state.counts.push(1)
+        }
+    }
+}
+
+priv fn multi_order(state: MultiCollector, plans: Vec<FastPlan>, a: u64, b: u64) -> Ordering {
+    if state.counts[a] != state.counts[b] { return std.Ord.cmp(state.counts[b], state.counts[a]) }
+    let keys = state.slots.keys_view()
+    let tags = state.tags.keys_view()
+    for i in 0..plans.len() {
+        let x = keys[a][i]
+        let y = keys[b][i]
+        if x == y { continue }
+        if plans[i].numeric { return std.Ord.cmp(x, y) }
+        return std.Ord.cmp(tags[x.to_u64()], tags[y.to_u64()])
+    }
+    .Equal
+}
+
+priv fn emit_multi(state: MultiCollector, plans: Vec<FastPlan>, size: u64) -> Vec<MultiTermBucket> fails { Error } {
+    let order: Vec<u64> = []
+    for i in 0..state.counts.len() { order.push(i) }
+    order.sort_unstable_by({ (a: u64, b: u64) -> Ordering => multi_order(state, plans, a, b) })
+    let output: Vec<MultiTermBucket> = []
+    let bytes: u64 = 16_777_216
+    let tags = state.tags.keys_view()
+    for slot in order {
+        if size != 0 && output.len() >= size { break }
+        let key: Vec<TypedValue> = []
+        for i in 0..plans.len() {
+            let n = state.slots.keys_view()[slot][i]
+            if plans[i].numeric {
+                key.push(typed_key_number(plans[i].kind, n)?)
+            } else {
+                let j = n.to_u64()
+                if tags[j].len() > bytes { fail .Limit }
+                bytes -= tags[j].len()
+                key.push(fast_tag(plans[i].kind, tags[j])?)
+            }
+        }
+        output.push(MultiTermBucket { key: move key, count: state.counts[slot] })
+    }
+    move output
+}
+
+/// Count each distinct tuple once per matching live document, across all pages.
+pub fn multi_terms(index: Index, query: Query, request: MultiTerms) -> Vec<MultiTermBucket> fails { Error } {
+    let plans = multi_plans(index, request)?
+    let state = MultiCollector { tags: Map.new(), slots: Map.new(), work: request.max_work }
+    let plan = plan_index(index, query, 0)?
+    let fields = Map.new<str, FieldStats>()
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        for row in 0..rows.len() {
+            if !rows[row].blocked {
+                collect_multi(mut state, seg.columns, row, plans, request.max_buckets)?
+            }
+        }
+    }
+    emit_multi(state, plans, request.size)?
+}

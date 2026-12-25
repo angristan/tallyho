@@ -1,0 +1,203 @@
+namespace tallyho
+
+priv struct PhraseCursor {
+    term: u64
+    table: BlockTable
+    values: [Frequency; 128]
+    block: u64 = 0
+    at: u64 = 0
+    n: u64 = 0
+    pos: u64 = 0
+    end: u64 = 0
+    byte_deltas: bool = false
+    row: u64 = 0
+    begin: u64 = 0
+    limit: u64 = 0
+}
+
+priv fn phrase_block(seg: Segment, mut c: PhraseCursor) fails { Error } {
+    if c.block == c.table.blocks {
+        c.row = c.table.rows
+        return
+    }
+    // term_bytes checked the range and checksum when opening this cursor.
+    let t = seg.meta.terms[c.term]
+    let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+    let f = block_frame(data, c.table, c.block)?
+    frame_counts(data, f, mut c.values)?
+    for i in 0..f.n {
+        let v = c.values[i]
+        check_last(seg, v.row, t.field, v.last, v.count)?
+        if v.last >= BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    }
+    c.block += 1
+    c.at = 0
+    c.n = f.n
+    c.pos = t.offset + f.pos
+    c.end = t.offset + f.end
+    // Each non-final position takes at least one byte.
+    c.byte_deltas = f.end - f.pos == f.occurrences - f.n
+    c.row = c.values[0].row
+}
+
+// Consume and validate one row. Only shared rows need position storage.
+priv fn phrase_advance(seg: Segment, mut c: PhraseCursor, save: bool, mut positions: Vec<u32>) fails { Error } {
+    let v = c.values[c.at]
+    c.begin = positions.len()
+    if save && v.count > BUILDER_DOCUMENT_LIMIT - c.begin { fail .Corrupt }
+    if v.count > 1 && c.byte_deltas {
+        let stream = segment_bytes(seg)[c.pos..c.end]
+        if v.count - 1 > stream.len { fail .Corrupt }
+        let pos: u64 = 0
+        for j in 0..(v.count - 1) {
+            let delta = stream[j].to_u64()
+            if delta >= 128 || (j > 0 && delta == 0) { fail .Corrupt }
+            pos += delta
+            if pos >= v.last { fail .Corrupt }
+            if save { positions.push(pos.to_u32()) }
+        }
+        c.pos += v.count - 1
+    } else if v.count > 1 {
+        let stream = segment_bytes(seg)[c.pos..c.end]
+        let r = bind.reader_with_limit(stream, POSTING_BYTES) catch { bind.TooLarge { .. } => fail .Corrupt }
+        let pos: u64 = 0
+        for j in 0..(v.count - 1) {
+            let delta = posting_uint(stream, mut r, v.last - pos)?
+            if j > 0 && delta == 0 { fail .Corrupt }
+            pos += delta
+            if pos >= v.last { fail .Corrupt }
+            if save { positions.push(pos.to_u32()) }
+        }
+        c.pos += r.at
+    }
+    if save { positions.push(v.last.to_u32()) }
+    c.limit = positions.len()
+    phrase_next(seg, mut c)?
+}
+
+@inline
+priv fn phrase_next(seg: Segment, mut c: PhraseCursor) fails { Error } {
+    c.at += 1
+    if c.at == c.n {
+        if c.pos != c.end { fail .Corrupt }
+        phrase_block(seg, mut c)?
+    } else {
+        c.row = c.values[c.at].row
+    }
+}
+
+// The earliest successor of each prefix is monotone as the start advances.
+// Repeated words have independent offsets into the same position range.
+@inline
+priv fn phrase_at(sequence: Vec<u64>, i: u64) -> u64 {
+    if sequence.is_empty() { i } else { sequence[i] }
+}
+
+priv fn phrase_frequency(cursors: Vec<PhraseCursor>, order: Vec<u64>, positions: Vec<u32>,
+                         mut offsets: Vec<u64>, sequence: Vec<u64>, slop: u64) -> u64 {
+    for i in 1..order.len() { offsets[i] = cursors[order[i]].begin }
+    let count: u64 = 0
+    for start in cursors[0].begin..cursors[0].limit {
+        let first = positions[start].to_u64()
+        let prev = first
+        for i in 1..order.len() {
+            let limit = cursors[order[i]].limit
+            let j = offsets[i]
+            let distance = phrase_at(sequence, i)
+            let target = prev + (distance - phrase_at(sequence, i - 1))
+            while j < limit && positions[j].to_u64() < target { j += 1 }
+            if j == limit { return count }
+            offsets[i] = j
+            prev = positions[j].to_u64()
+            if prev - first - distance > slop { break }
+            if i + 1 == order.len() { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn phrase_counts(seg: Segment, first: u64, words: Vec<str>, slop: u64) -> Vec<Frequency> fails { Error } {
+    phrase_counts_at(seg, first, words, [], slop)?
+}
+
+priv fn phrase_counts_at(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>, slop: u64) -> Vec<Frequency> fails { Error } {
+    let out: Vec<Frequency> = []
+    if seg.version == 1 || words.len() < 2 {
+        for hit in phrase_starts(seg, first, words, sequence, slop, words.len())?.hits {
+            out.push(Frequency { row: hit.row, count: hit.positions.len(), last: 0 })
+        }
+        return out
+    }
+    let cursors: Vec<PhraseCursor> = []
+    let slots = Map.new<u64, u64>()
+    let order: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    let rows = seg.meta.rows.len()
+    let target: u64 = 0
+    for i in 0..words.len() {
+        let term = first
+        if i > 0 {
+            let terms = lookup_terms(seg, seg.meta.terms[first].field, words[i], "term")?
+            if terms.is_empty() {
+                // Validate earlier lists just as phrase_postings does.
+                target = rows
+                break
+            }
+            term = terms[0]
+        }
+        if slots.lookup(term) is .Some(slot) {
+            order.push(slot)
+        } else {
+            let data = term_bytes(seg, term)?
+            let table = open_blocks(data, rows)?
+            if table.df != seg.meta.terms[term].df { fail .Corrupt }
+            let c = PhraseCursor {
+                term, table, values: [Frequency { row: 0, count: 0, last: 0 }; 128]
+            }
+            phrase_block(seg, mut c)?
+            target = std.num.max(target, c.row)
+            slots.insert(term, cursors.len())
+            order.push(cursors.len())
+            cursors.push(move c)
+        }
+        offsets.push(0)
+    }
+    let positions: Vec<u32> = []
+    while target < rows {
+        let row = target
+        let single = slop == 0
+        for c in mut cursors {
+            while c.row < target { phrase_advance(seg, mut c, false, mut positions)? }
+            target = c.row
+            if target == rows { break }
+            if c.values[c.at].count != 1 { single = false }
+        }
+        if target != row { continue }
+        if single {
+            // The checked last positions are the only possible match.
+            if cursors.len() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+            let start = cursors[0].values[cursors[0].at].last
+            let matched = for i in 1..order.len() {
+                let slot = order[i]
+                if cursors[slot].values[cursors[slot].at].last != start + phrase_at(sequence, i) { break false }
+            } else { true }
+            if matched { out.push(Frequency { row, count: 1, last: 0 }) }
+            for c in mut cursors {
+                phrase_next(seg, mut c)?
+                target = std.num.max(target, c.row)
+            }
+            continue
+        }
+        positions.clear()
+        for c in mut cursors {
+            phrase_advance(seg, mut c, true, mut positions)?
+            target = std.num.max(target, c.row)
+        }
+        let count = phrase_frequency(cursors, order, positions, mut offsets, sequence, slop)
+        if count > 0 { out.push(Frequency { row, count, last: 0 }) }
+    }
+    for c in mut cursors {
+        while c.row < rows { phrase_advance(seg, mut c, false, mut positions)? }
+    }
+    out
+}

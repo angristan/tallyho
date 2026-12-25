@@ -1,0 +1,195 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct FieldWords {
+    pub field: str
+    pub words: Vec<str>
+    pub positions: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct Contribution {
+    pub clause: Clause
+    pub words: Vec<str>
+    @std.Json(omit_empty: true) pub field_words: Vec<FieldWords> = []
+    pub matched: bool
+    pub score: f64
+    pub overflowed: bool = false
+}
+
+@derive(std.Json)
+pub struct NodeScore {
+    pub node: Node
+    pub matched: bool
+    pub score: f64
+    pub overflowed: bool = false
+}
+
+@derive(std.Json)
+pub struct Explanation {
+    pub generation: u64
+    pub id: str
+    pub passed_filters: bool
+    pub matched: bool
+    pub clauses: Vec<Contribution> = []
+    pub nodes: Vec<NodeScore> = []
+    pub base: f64 = 0.0
+    pub decay_factor: f64 = 1.0
+    pub score: f64 = 0.0
+}
+
+priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
+                        fields: Map<str, FieldStats>, generation: u64) -> Explanation fails { Error } {
+    let out = Explanation {
+        generation, id: seg.meta.rows[row].id.clone(), passed_filters: allowed(seg, row, query, plan),
+        matched: false, decay_factor: decay_factor(seg, row, query)
+    }
+    let flat = RowMatch { blocked: false }
+    let json_work = JSON_QUERY_WORK
+    let hits: Vec<Vec<LeafHit>> = []
+    for i in 0..plan.clauses.len() {
+        let state = RowMatch { blocked: false }
+        let c = plan.clauses[i]
+        let analyzed: Vec<FieldWords> = []
+        for k in 0..part_count(c) {
+            let part = clause_part(c, k)
+            if !c.variants.is_empty() {
+                analyzed.push(FieldWords { field: part.field.clone(), words: part.words.clone(),
+                                           positions: part.positions.clone() })
+            }
+            scan_clause(seg, part, fields, .Some(row), mut json_work) { _, group, field, weight, count =>
+                // Isolate each clause from filters and earlier prohibitions.
+                record_match(mut state, seg.meta.rows[row], part, i + 1, group, field, weight, count)?
+                if query.nodes.is_empty() {
+                    // Add each field directly to preserve the scorer's rounding.
+                    record_match(mut flat, seg.meta.rows[row], part, i + 1, group, field, weight, count)?
+                }
+            }?
+        }
+        let matched = state.blocked || state.required > 0 || state.optional != 0
+        out.clauses.push(Contribution {
+            clause: query.clauses[i].clone(), words: c.words.clone(), field_words: move analyzed, matched,
+            score: if state.score.is_finite() { state.score } else { 0.0 },
+            overflowed: !state.score.is_finite()
+        })
+        if !query.nodes.is_empty() {
+            if matched { hits.push([LeafHit { row, score: state.score }]) }
+            else { hits.push([]) }
+        }
+    }
+    let result = Evaluation { matched: flat_match(flat, plan), score: flat.score }
+    if !query.nodes.is_empty() {
+        let offsets = Vec.filled<u64>(hits.len(), 0)
+        let values = Vec.filled<Evaluation>(query.nodes.len(), Evaluation {})
+        result = evaluate_tree(query, plan.score_nodes, row, hits, mut offsets, mut values)
+        for i in 0..values.len() {
+            let score = values[i].score
+            out.nodes.push(NodeScore {
+                node: query.nodes[i].clone(), matched: values[i].matched,
+                score: if score.is_finite() { score } else { 0.0 }, overflowed: !score.is_finite()
+            })
+        }
+    }
+    out.matched = out.passed_filters && result.matched
+    if out.matched {
+        out.base = result.score
+        out.score = out.base * out.decay_factor
+        if !out.score.is_finite() { fail .Invalid }
+    }
+    out
+}
+
+/// Explain membership and relevance in this snapshot, independently of pagination.
+pub fn explain(index: Index, query: Query, id: str) -> Explanation fails { Error } {
+    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let ranked = query.clone()
+    ranked.offset = 0
+    ranked.limit = 1
+    let plan = plan_index(index, ranked, index.count)?
+    let fields = collect_stats(index, plan)?
+    explain_segment(index.segments[at.segment], at.row, ranked, plan, fields, index.generation)?
+}
+
+@derive(std.Json)
+pub struct Similarity {
+    pub fields: Vec<str> = []
+    pub max_terms: u64 = 12
+    pub min_tf: u64 = 1
+    pub min_df: u64 = 2
+    pub max_df: u64 = std.u64.MAX
+    pub min_word_len: u64 = 0
+    pub max_word_len: u64 = std.u64.MAX
+    pub exclude_terms: Vec<str> = []
+    pub boost: f64 = 1.0
+}
+
+priv fn similarity_order(a: Clause, b: Clause) -> Ordering {
+    if a.boost > b.boost { return .Less }
+    if a.boost < b.boost { return .Greater }
+    a.field.cmp(b.field).then(a.text.cmp(b.text))
+}
+
+/// Build a field-specific disjunction weighted by seed term frequency and live IDF.
+pub fn more_like_this(index: Index, id: str, options: Similarity) -> Query fails { Error } {
+    let excluded = similarity_exclusions(options)?
+    let vector = vector_for(index, id, options.fields)?
+    similarity_query(index, vector, options, excluded)?
+}
+
+priv fn similarity_query(index: Index, vector: TermVector, options: Similarity,
+                         excluded: Set<str>) -> Query fails { Error } {
+    let plan = SearchPlan { allowed: Set.new(), needs_bm25: true }
+    vector_clauses(vector, mut plan)
+    let fields = collect_stats(index, plan)?
+    let clauses: Vec<Clause> = []
+    for i in 0..vector.terms.len() {
+        let term = vector.terms[i]
+        if term.frequency < options.min_tf { continue }
+        if term.term.len() > 65536 { fail .Limit }
+        if excluded.contains(term.term) || !similar_length(term.term, options) { continue }
+        let c = plan.clauses[i]
+        let .Some(stats) = fields.get_view(c.field) else {
+            if vector.id.is_empty() { continue }
+            fail .Corrupt
+        }
+        let df = stats.frequency.lookup(c.words[0]) ?? 0
+        if df < options.min_df || df > options.max_df { continue }
+        let weight = field_weight(fields, c.field, c.words)?
+        let boost = (1.0 + std.f64.ln(term.frequency.to_f64())) * weight.idf
+        clauses.push(Clause { kind: "raw_term", field: c.field.clone(), text: term.term.clone(), boost })
+    }
+    clauses.sort_unstable_by(similarity_order)
+    if clauses.len() > options.max_terms { clauses.truncate(options.max_terms) }
+    for clause in mut clauses { clause.boost *= options.boost }
+
+    let query = Query { clauses: move clauses }
+    query.allowed_ids = .Some(similar_ids(index, vector.id, query)?)
+    query
+}
+
+// Restrict the allowlist to live candidates. An empty list also prevents a
+// seed with no eligible terms from turning into a match-all query.
+priv fn similar_ids(index: Index, seed: str, query: Query) -> Vec<str> fails { Error } {
+    let ids: Vec<str> = []
+    if query.clauses.is_empty() { return ids }
+    let plan = plan_index(index, query, 0)?
+    let remaining: u64 = 4194304
+    for seg in index.segments {
+        let seen: Set<u64> = Set.new()
+        for c in plan.clauses {
+            for term in lookup_terms(seg, c.field, c.words[0], "term")? {
+                let _ = scan_frequencies(seg, term, .None) { hit =>
+                    if !seg.live[hit.row] || !seen.insert(hit.row) { return true }
+                    let id = seg.meta.rows[hit.row].id
+                    if id == seed { return true }
+                    if ids.len() >= 65536 || id.len() > remaining { fail .Limit }
+                    remaining -= id.len()
+                    ids.push(id.clone())
+                    true
+                }?
+            }
+        }
+    }
+    ids.sort()
+    ids
+}

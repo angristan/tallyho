@@ -1,0 +1,185 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct NumericBounds {
+    pub min: f64
+    pub max: f64
+}
+
+@derive(std.Json)
+pub struct NumericBuckets {
+    pub field: str
+    pub interval: Option<f64> = .None
+    pub offset: f64 = 0.0
+    pub min_doc_count: u64 = 1
+    pub hard_bounds: Option<NumericBounds> = .None
+    pub extended_bounds: Option<NumericBounds> = .None
+    pub max_buckets: u64 = 100_000
+    pub max_work: u64 = 16_777_216
+    pub count_values: bool = false
+}
+
+@derive(std.Json)
+pub struct NumericBucket {
+    pub key: TypedValue
+    pub count: u64
+}
+
+@derive(Copy)
+priv struct NumericCount {
+    key: i64
+    last_document: u64
+    count: u64 = 1
+}
+
+priv struct NumericCounts {
+    slots: Map<i64, u64> = Map.new()
+    groups: Vec<NumericCount> = []
+    work: u64 = 0
+    document: u64 = 0
+}
+
+@derive(Copy)
+priv struct BinRange {
+    first: i64
+    last: i64
+}
+
+priv fn bin_edge(n: i64, width: f64, offset: f64) -> f64 {
+    let edge = n.to_f64() * width + offset
+    if edge == 0.0 { 0.0 } else { edge }
+}
+
+priv fn checked_bin_edge(n: i64, width: f64, offset: f64) -> f64 fails { Error } {
+    if n <= -9007199254740992 || n >= 9007199254740992 { fail .Limit }
+    let low = bin_edge(n, width, offset)
+    let high = bin_edge(n + 1, width, offset)
+    if !low.is_finite() || !high.is_finite() || low >= high ||
+        bin_edge(n - 1, width, offset) >= low { fail .Limit }
+    low
+}
+
+// Division can round across a boundary. Check the reconstructed edges.
+priv fn bin_number(x: f64, width: f64, offset: f64) -> i64 fails { Error } {
+    let estimate = ((x - offset) / width).floor()
+    if !estimate.is_finite() || estimate.abs() >= 9007199254740992.0 { fail .Limit }
+    let n = estimate.to_i64()
+    if x < bin_edge(n, width, offset) {
+        n -= 1
+    } else if x >= bin_edge(n + 1, width, offset) {
+        n += 1
+    }
+    let low = checked_bin_edge(n, width, offset)?
+    if x < low || x >= bin_edge(n + 1, width, offset) { fail .Limit }
+    n
+}
+
+priv fn bin_range(bounds: NumericBounds, width: f64, offset: f64) -> BinRange fails { Error } {
+    if !bounds.min.is_finite() || !bounds.max.is_finite() || bounds.min > bounds.max { fail .Invalid }
+    BinRange { first: bin_number(bounds.min, width, offset)?, last: bin_number(bounds.max, width, offset)? }
+}
+
+priv fn filled_bins(state: NumericCounts, request: NumericBuckets, width: f64,
+                    extended: Option<BinRange>, hard: Option<BinRange>) -> Vec<NumericBucket> fails { Error } {
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    if extended is .Some(range) {
+        first = range.first
+        last = range.last
+    }
+    for group in state.groups {
+        first = std.num.min(first, group.key)
+        last = std.num.max(last, group.key)
+    }
+    if hard is .Some(range) {
+        first = std.num.max(first, range.first)
+        last = std.num.min(last, range.last)
+    }
+    if first > last { return [] }
+    // Both endpoints are strictly inside +/-2^53. Charge only new bins.
+    let size = (last - first + 1).to_u64()
+    if size > request.max_buckets || size - state.groups.len() > request.max_work - state.work { fail .Limit }
+    let bins: Vec<NumericBucket> = Vec.with_capacity(size)
+    for i in 0..size {
+        let n = first + i.to_i64()
+        let count: u64 = if state.slots.lookup(n) is .Some(slot) { state.groups[slot].count } else { 0 }
+        let edge = checked_bin_edge(n, width, request.offset)?
+        bins.push(NumericBucket { key: .F64(edge), count })
+    }
+    move bins
+}
+
+priv fn count_numeric(mut state: NumericCounts, field: SchemaField, request: NumericBuckets,
+                      hard: Option<BinRange>, values: Vec<TypedValue>) fails { Error } {
+    if state.work >= request.max_work { fail .Limit }
+    state.work += 1
+    if values.len() > request.max_work - state.work { fail .Limit }
+    state.work += values.len()
+    state.document += 1
+    for value in values {
+        let key = if request.interval is .Some(width) {
+            let .F64(x) = value else { fail .Corrupt }
+            if hard is .Some(range) {
+                if x < bin_edge(range.first, width, request.offset) ||
+                    x >= bin_edge(range.last + 1, width, request.offset) { continue }
+            }
+            bin_number(x, width, request.offset)?
+        } else {
+            let .Numeric(term) = schema_key(field, value)? else { fail .Corrupt }
+            term
+        }
+        if state.slots.lookup(key) is .Some(i) {
+            if request.count_values || state.groups[i].last_document != state.document {
+                state.groups[i].last_document = state.document
+                state.groups[i].count += 1
+            }
+        } else {
+            if state.groups.len() >= request.max_buckets { fail .Limit }
+            state.slots.insert(key, state.groups.len())
+            state.groups.push(NumericCount { key, last_document: state.document })
+        }
+    }
+}
+
+/// Collect numeric buckets in ascending numeric order, ignoring hit pagination.
+pub fn numeric_buckets(index: Index, query: Query, request: NumericBuckets) -> Vec<NumericBucket> fails { Error } {
+    if request.max_buckets == 0 || request.max_work == 0 { fail .Invalid }
+    if request.max_buckets > AGG_BUCKET_LIMIT || request.max_work > AGG_WORK { fail .Limit }
+    let source: FastField = if index.schema.is_some() {
+        .Typed(request.field.clone())
+    } else { .Number(request.field.clone()) }
+    let plan = fast_plan(index, source)?
+    if !plan.numeric || !request.offset.is_finite() { fail .Invalid }
+    let hard: Option<BinRange> = .None
+    let extended: Option<BinRange> = .None
+    if request.interval is .Some(width) {
+        if !(plan.kind is .F64) || !width.is_finite() || width <= 0.0 { fail .Invalid }
+        if request.extended_bounds.is_some() && request.min_doc_count != 0 { fail .Invalid }
+        if request.hard_bounds is .Some(bounds) { hard = .Some(bin_range(bounds, width, request.offset)?) }
+        if request.extended_bounds is .Some(bounds) { extended = .Some(bin_range(bounds, width, request.offset)?) }
+    } else if request.offset != 0.0 || request.count_values ||
+        request.hard_bounds.is_some() || request.extended_bounds.is_some() { fail .Invalid }
+    let field = SchemaField { name: request.field.clone(), kind: plan.kind }
+    let state = NumericCounts {}
+    let error: Option<Error> = .None
+    let _ = visit_fast(index, query, source) { _id, values =>
+        if (try count_numeric(mut state, field, request, hard, values)) is .Err(e) {
+            error = .Some(e)
+            false
+        } else { true }
+    }?
+    if error is .Some(e) { fail e }
+    if request.interval is .Some(width) && request.min_doc_count == 0 {
+        return filled_bins(state, request, width, extended, hard)?
+    }
+    state.groups.sort_by { a, b => std.Ord.cmp(a.key, b.key) }
+    let buckets: Vec<NumericBucket> = []
+    for group in state.groups {
+        if group.count < request.min_doc_count { continue }
+        let key: TypedValue = if request.interval is .Some(width) {
+            .F64(bin_edge(group.key, width, request.offset))
+        } else { typed_key_number(plan.kind, group.key)? }
+        buckets.push(NumericBucket { key: move key, count: group.count })
+    }
+    move buckets
+}

@@ -1,0 +1,200 @@
+namespace tallyho
+
+/// Visit live stable IDs in segment and row order. Return false to stop.
+/// The count includes the ID that stopped the visit.
+pub fn visit_ids(index: Index, query: Query, visit: str -> bool) -> u64 fails { Error } {
+    let plan = plan_index(index, query, 0)?
+    visit_planned(index, query, plan, visit)?
+}
+
+priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -> bool) -> u64 fails { Error } {
+    let fields = Map.new<str, FieldStats>()
+    let total: u64 = 0
+    let single = query.nodes.is_empty() && plan.clauses.len() == 1 &&
+        plan.clauses[0].kind == "term" && plan.clauses[0].words.len() == 1 &&
+        !(plan.clauses[0].occur is .Prohibited)
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        if plan.clauses.is_empty() && query.nodes.is_empty() {
+            for i in 0..seg.meta.rows.len() {
+                if !allowed(seg, i, query, plan) { continue }
+                total += 1
+                if !visit(seg.meta.rows[i].id) { return total }
+            }
+            continue
+        }
+        if single {
+            let clause = plan.clauses[0]
+            let terms = lookup_terms(seg, clause.field, clause.words[0], "term")?
+            if terms.is_empty() { continue }
+            // Multiple fields can contain the same row. Let the matcher
+            // deduplicate those hits and restore row order.
+            if terms.len() == 1 {
+                let complete = scan_frequencies(seg, terms[0], .None) { item =>
+                    let i = item.row
+                    if !allowed(seg, i, query, plan) { return true }
+                    total += 1
+                    visit(seg.meta.rows[i].id)
+                }?
+                if !complete { return total }
+                continue
+            }
+        }
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            total += 1
+            if !visit(seg.meta.rows[i].id) { return total }
+        }
+    }
+    total
+}
+
+/// Count all live matches independently of offset and limit.
+pub fn count(index: Index, query: Query) -> u64 fails { Error } {
+    let plan = plan_index(index, query, 0)?
+    if plan.clauses.is_empty() && query.nodes.is_empty() && query.allowed_ids.is_none() &&
+        query.tags.is_empty() && query.ranges.is_empty() { return index.count }
+    visit_planned(index, query, plan) { _id => true }?
+}
+
+/// Own the snapshot and query so even independent indexes with identical
+/// generation numbers cannot exchange continuation keys.
+pub linear struct SearchCursor {
+    priv index: Index
+    priv query: Query
+    priv after: Option<Ranked> = .None
+    priv done: bool = false
+    priv total: u64 = 0
+}
+
+/// Start before the first hit. The first search_after validates the query.
+pub fn pages(move index: Index, query: Query) -> SearchCursor {
+    SearchCursor { index: move index, query: query.clone() }
+}
+
+/// Borrow the captured reader for lookups between pages.
+pub fn cursor_index(cursor: SearchCursor) -> view Index { cursor.index }
+
+/// Return the captured reader, including after a failed page request.
+pub fn into_index(move cursor: SearchCursor) -> Index {
+    let SearchCursor { index, .. } = move cursor
+    move index
+}
+
+/// Advance only after a successful scan. Each page reports the full total.
+pub fn search_after(mut cursor: SearchCursor) -> Page fails { Error } {
+    let generation = cursor.index.generation
+    if cursor.done { return Page { generation, total: cursor.total, hits: [] } }
+    if cursor.query.offset != 0 { fail .Invalid }
+    let plan = plan_index(cursor.index, cursor.query, cursor.index.count)?
+    let fields = collect_stats(cursor.index, plan)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    let remaining: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in cursor.index.segments {
+        let rows = match_rows(seg, cursor.query, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            total += 1
+            if plan.k == 0 { continue }
+            let .Some(key) = cursor.after else {
+                remaining += 1
+                offer_row(mut heap, plan.k, seg, i, cursor.query, rows[i].score)?
+                continue
+            }
+            let score = checked_score(seg, i, cursor.query, rows[i].score)?
+            let item = ranked_row(seg, i, cursor.query, score)
+            if !(item.cmp(key) is .Greater) { continue }
+            remaining += 1
+            if heap.len() < plan.k {
+                heap.push(move item)
+            } else if heap.peek_view() is .Some(worst) && item.cmp(worst) is .Less {
+                let _ = heap.replace_top(move item)
+            }
+        }
+    }
+    cursor.total = total
+    cursor.done = remaining == heap.len()
+    if !cursor.done && heap.peek_view() is .Some(last) { cursor.after = .Some(last.to_owned()) }
+    Page { generation, total, hits: page_hits(move heap, 0) }
+}
+
+pub enum CollapseBy { Keyword(str), Number(str) }
+
+pub struct CollapsedPage {
+    pub generation: u64
+    pub total: u64
+    pub groups: u64
+    pub hits: Vec<Hit>
+}
+
+priv fn collapse_slot(mut slots: Map<str, u64>, mut bytes: u64, value: str) -> u64 fails { Error } {
+    if slots.lookup(value) is .Some(slot) { return slot }
+    if slots.len() >= AGG_BUCKET_LIMIT || value.len() > bytes { fail .Limit }
+    bytes -= value.len()
+    let slot = slots.len()
+    slots.ensure_str(value, slot)
+}
+
+/// Return the best hit per distinct value. Missing values contribute only
+/// to total. Multiple distinct values on a matching row are ambiguous.
+pub fn collapse(index: Index, query: Query, by: CollapseBy) -> CollapsedPage fails { Error } {
+    let field = match by {
+        .Keyword(name) => name.clone(),
+        .Number(name) => name.clone(),
+    }
+    if !valid_name(field) { fail .Invalid }
+    check_access(index.schema, field, if by is .Keyword(_) { .FastTag } else { .FastNumber })?
+    let plan = plan_index(index, query, index.count)?
+    let fields = collect_stats(index, plan)?
+    let slots: Map<str, u64> = Map.new()
+    let bytes: u64 = 16_777_216
+    let winners: Vec<Ranked> = []
+    let total: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            total += 1
+            // Unkeyed matches still contribute to the ranked page's total.
+            let score = if plan.k > 0 { checked_score(seg, i, query, rows[i].score)? } else { 0.0 }
+            let slot = if by is .Keyword(_) {
+                let .Some(col) = seg.columns.tags.get_view(field) else { continue }
+                let codes = tag_ordinals(col, i)
+                if codes.len() == 0 { continue }
+                if codes.len() != 1 { fail .Invalid }
+                collapse_slot(mut slots, mut bytes, col.dictionary.keys_view()[codes[0].to_u64()])?
+            } else {
+                let .Some(col) = seg.columns.numbers.get_view(field) else { continue }
+                let span = numeric_span(col, i)
+                if span.len == 0 { continue }
+                let n = numeric_at(col, span, 0)
+                for j in 1..span.len {
+                    if numeric_at(col, span, j) != n { fail .Invalid }
+                }
+                collapse_slot(mut slots, mut bytes, "$n")?
+            }
+            if plan.k == 0 { continue }
+            let item = ranked_row(seg, i, query, score)
+            if slot < winners.len() {
+                if !(item.cmp(winners[slot]) is .Less) { continue }
+                bytes += winners[slot].hit.id.len()
+            }
+            if item.hit.id.len() > bytes { fail .Limit }
+            bytes -= item.hit.id.len()
+            if slot == winners.len() { winners.push(move item) } else { winners[slot] = move item }
+        }
+    }
+    let groups = slots.len()
+    winners.sort()
+    let hits: Vec<Hit> = []
+    let skip = query.offset
+    for item in move winners {
+        if hits.len() == query.limit { break }
+        if skip > 0 { skip -= 1 } else { hits.push(move item.hit) }
+    }
+    CollapsedPage { generation: index.generation, total, groups, hits: move hits }
+}

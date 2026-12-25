@@ -1,0 +1,51 @@
+namespace tallyho
+
+// Even an empty page needs scores: the callback can reject matches by score.
+// Keep pagination out of the scoring plan and apply it only to accepted hits.
+priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -> u64 fails { Error, E } {
+    let scoring = query.clone()
+    scoring.offset = 0
+    scoring.limit = 1
+    let plan = plan_index(index, scoring, index.count)?
+    let fields = collect_stats(index, plan)?
+    let total: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows = match_rows(seg, scoring, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            let score = checked_score(seg, i, scoring, rows[i].score)?
+            let item = ranked_row(seg, i, scoring, score)
+            total += 1
+            if !visit(item)? { return total }
+        }
+    }
+    total
+}
+
+/// Visit each live match in snapshot order with its stable ID and score after decay.
+/// Ignore pagination. Returning false stops the scan and counts that visit.
+pub fn visit_ranked(index: Index, query: Query,
+                    visit: (str, f64) -> bool fails E) -> u64 fails { Error, E } {
+    scan_ranked(index, query) { item => visit(item.hit.id, item.hit.score)? }?
+}
+
+/// Return None to reject a match or Some(finite score) to rank it.
+/// The total counts accepted matches before pagination.
+pub fn search_custom(index: Index, query: Query,
+                     score: (str, f64) -> Option<f64> fails E) -> Page fails { Error, E } {
+    let k: u64 = 0
+    if query.limit > 0 && query.offset < index.count {
+        k = std.num.min(index.count, std.u64.saturating_add(query.offset, query.limit))
+    }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    let _ = scan_ranked(index, query) { item =>
+        if score(item.hit.id, item.hit.score)? is .Some(value) {
+            retain_hit(mut heap, k, item.hit.id, item.sort, item.tie, value)?
+            total += 1
+        }
+        true
+    }?
+    Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) }
+}

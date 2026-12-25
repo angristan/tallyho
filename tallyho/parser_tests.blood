@@ -1,0 +1,291 @@
+namespace tallyho
+
+priv fn parsed_query(text: str) -> Query {
+    let .Ok(q) = try parse(text) else {
+        assert false
+        return Query {}
+    }
+    q
+}
+
+test "blank queries keep the default page and have no clauses or filters" {
+    assert parsed_query("").clauses.is_empty()
+    let q = parsed_query(" \t\n　\r")
+    assert q.clauses.is_empty() && q.tags.is_empty() && q.ranges.is_empty()
+    assert q.limit == 10 && q.offset == 0 && q.sort == ""
+}
+
+test "plain words are independent optional clauses in input order" {
+    let q = parsed_query("  red\t東京　red\n")
+    assert q.clauses.len() == 3
+    assert q.clauses[0].text == "red"
+    assert q.clauses[1].text == "東京"
+    assert q.clauses[2].text == "red"
+    for c in q.clauses {
+        assert c.kind == "term" && c.occur == "should"
+        assert c.field == "" && c.boost == 1.0
+    }
+}
+
+test "occurrence and field apply to exactly one clause with its suffix" {
+    let q = parsed_query("+Title_2:Café* -old~ _body:移行~* +today")
+    assert q.clauses.len() == 4
+    assert q.clauses[0].field == "Title_2" && q.clauses[0].occur == "must"
+    assert q.clauses[0].kind == "prefix" && q.clauses[0].text == "Café"
+    assert q.clauses[1].field == "" && q.clauses[1].occur == "not"
+    assert q.clauses[1].kind == "fuzzy" && q.clauses[1].text == "old"
+    assert q.clauses[2].field == "_body" && q.clauses[2].occur == "should"
+    assert q.clauses[2].kind == "fuzzy_prefix" && q.clauses[2].text == "移行"
+    assert q.clauses[3].kind == "term" && q.clauses[3].occur == "must"
+}
+
+test "quoted phrases preserve spacing and decode escaped quotes and backslashes" {
+    let q = parsed_query("+title:\"東京  \\\"café\\\" \\\\fin: *~\" -\"old news\" next")
+    assert q.clauses.len() == 3
+    assert q.clauses[0].field == "title" && q.clauses[0].occur == "must"
+    assert q.clauses[0].kind == "phrase"
+    assert q.clauses[0].text == "東京  \"café\" \\fin: *~"
+    assert q.clauses[1].kind == "phrase" && q.clauses[1].occur == "not"
+    assert q.clauses[1].text == "old news" && q.clauses[1].field == ""
+    assert q.clauses[2].text == "next" && q.clauses[2].kind == "term"
+}
+
+test "malformed clauses reject the whole query with Invalid" {
+    let bad: Vec<str> = [
+        "+", "-", "++a", "+-a", "- a", "a+b", "good -",
+        ":word", "field:", "field: value", "9name:a", "é:a", "bad-name:a", "a:b:c",
+        "**", "~", "~*", "a**", "a~~", "a*~", "a~*b", "東*京", "a~3",
+        "\"\"", "\"  \"", "\"!?\"", "\"unclosed", "\"東京\\", "\"bad\\q\"",
+        "\"a\"b", "a\"b\"", "\"a\"\"b\"", "f:\"two words\"**", "a\\b",
+    ]
+    for text in bad {
+        let result = try parse(text)
+        assert result is .Err(.Invalid)
+    }
+}
+
+test "phrase gaps and boosts keep simple queries flat" {
+    let q = parsed_query("a^2 \"a\"~ \"red fox\"~3^0.5 東~*^0")
+    assert q.nodes.is_empty() && q.clauses.len() == 4
+    assert q.clauses[0].boost == 2.0 && q.clauses[1].slop == 1
+    assert q.clauses[2].slop == 3 && q.clauses[2].boost == 0.5
+    assert q.clauses[3].kind == "fuzzy_prefix" && q.clauses[3].boost == 0.0
+}
+
+test "NOT binds before AND and explicit and implicit OR share precedence" {
+    let q = parsed_query("a OR b AND NOT c d")
+    assert q.nodes.len() == 7
+    assert q.nodes[0].kind == "leaf" && q.nodes[0].clause == 0
+    assert q.nodes[1].clause == 1 && q.nodes[2].clause == 2
+    assert q.nodes[3].kind == "not" && q.nodes[3].children.len() == 1
+    assert q.nodes[3].children[0] == 2
+    assert q.nodes[4].kind == "and" && q.nodes[4].children[0] == 1
+    assert q.nodes[4].children[1] == 3 && q.nodes[5].clause == 3
+    assert q.nodes[6].kind == "or" && q.nodes[6].children.len() == 3
+    assert q.nodes[6].children[0] == 0 && q.nodes[6].children[1] == 4
+    assert q.nodes[6].children[2] == 5
+}
+
+test "groups scope fields and boosts and lower occurrence to nodes" {
+    let q = parsed_query("+title:(東京 OR body:café*)^2 -old")
+    assert q.clauses[0].field == "title" && q.clauses[1].field == "body"
+    assert q.clauses[2].field == ""
+    for c in q.clauses { assert c.occur == "should" }
+    assert q.nodes.len() == 6 && q.nodes[2].kind == "or"
+    assert q.nodes[2].boost == 2.0 && q.nodes[4].kind == "not"
+    assert q.nodes[5].kind == "and" && q.nodes[5].children[0] == 2
+    assert q.nodes[5].children[1] == 4
+    let optional = parsed_query("(+cat dog)")
+    assert optional.nodes[2].kind == "or" && optional.nodes[2].minimum == 0
+    assert optional.nodes[3].kind == "and"
+}
+
+test "regex preserves engine escapes and ignores query punctuation" {
+    let q = parsed_query("body:/東(京|西):a\\/b\\d+/^1.5")
+    assert q.clauses.len() == 1 && q.clauses[0].kind == "regex"
+    assert q.clauses[0].text == "東(京|西):a/b\\d+"
+    assert q.clauses[0].field == "body" && q.clauses[0].boost == 1.5
+}
+
+test "inclusive signed ranges apply to the entire expression" {
+    let q = parsed_query("(a OR b) AND year:[-4 TO 0] size:[1 TO *]")
+    assert q.nodes.len() == 3 && q.nodes[2].kind == "or"
+    assert q.ranges.len() == 2 && q.ranges[0].name == "year"
+    assert q.ranges[0].low == -4 && q.ranges[0].high == 0
+    assert q.ranges[1].low == 1 && q.ranges[1].high == std.i64.MAX
+    let only = parsed_query("n:[* TO -1]")
+    assert only.nodes.is_empty() && only.clauses.is_empty()
+    assert only.ranges[0].low == std.i64.MIN
+}
+
+priv fn parser_doc(id: str, text: str, year: i64) -> Document {
+    Document {
+        id: id.clone(),
+        text: [Field { name: "title", value: text.clone() }],
+        numbers: [Number { name: "year", value: year }]
+    }
+}
+
+test "ranges preserve required and excluded operands of AND" {
+    let index = in_memory(Batch { documents: [
+        parser_doc("cat", "cat", 2020),
+        parser_doc("both", "cat dog", 2021),
+        parser_doc("dog", "dog", 2020),
+        parser_doc("other", "bird", 2020),
+        parser_doc("old", "cat dog", 2019),
+        parser_doc("oldDog", "dog", 2019),
+    ] })?
+    defer close(move index)
+    let required = search(index, parse("+cat AND year:[2020 TO *] dog")?)?
+    assert required.total == 2 && required.hits[0].id == "both"
+    assert required.hits[1].id == "cat"
+    let excluded = search(index, parse("-cat AND year:[2020 TO *] dog")?)?
+    assert excluded.total == 1 && excluded.hits[0].id == "dog"
+    let reversed = search(index, parse("year:[2020 TO *] AND -cat dog")?)?
+    assert reversed.total == 1 && reversed.hits[0].id == "dog"
+    let grouped = search(index, parse("+(cat OR bird) AND year:[2020 TO *] dog")?)?
+    assert grouped.total == 3
+    for hit in grouped.hits { assert hit.id == "cat" || hit.id == "both" || hit.id == "other" }
+    let negative = search(index, parse("-cat AND -dog AND year:[2020 TO *]")?)?
+    assert negative.total == 1 && negative.hits[0].id == "other"
+}
+
+test "signs constrain implicit and explicit alternatives at the same depth" {
+    let index = in_memory(Batch { documents: [
+        parser_doc("cat", "cat", 2020),
+        parser_doc("both", "cat dog", 2020),
+        parser_doc("dog", "dog", 2020),
+        parser_doc("bird", "bird", 2020),
+        parser_doc("mixed", "cat bird", 2020),
+        parser_doc("other", "fox", 2020),
+    ] })?
+    defer close(move index)
+    for text in ["+cat AND dog bird", "+cat AND dog OR bird", "bird OR dog AND +cat"] {
+        let page = search(index, parse(text)?)?
+        assert page.total == 1 && page.hits[0].id == "both"
+    }
+    for text in ["-cat AND dog bird", "-cat AND dog OR bird", "bird OR dog AND -cat"] {
+        let page = search(index, parse(text)?)?
+        assert page.total == 2
+        for hit in page.hits { assert hit.id == "dog" || hit.id == "bird" }
+    }
+    let scoped = search(index, parse("(+cat AND dog) OR bird")?)?
+    assert scoped.total == 3
+    let local = search(index, parse("NOT cat AND dog OR bird")?)?
+    assert local.total == 3
+}
+
+test "NOT cannot prefix a sign even at the nesting limit" {
+    let chain = ""
+    for _ in 0..32 { chain.push("NOT ") }
+    chain.push("-a")
+    let result = try parse(chain)
+    assert result is .Err(.Invalid)
+}
+
+test "reject incomplete operators and ambiguous filters" {
+    let bad: Vec<str> = [
+        "()", "(a", "a)", "a(b)", "(x)y", "AND a", "a OR", "a AND OR b", "NOT",
+        "NOT -cat dog", "NOT +cat", "NOT NOT -(cat OR dog)", "NOT +title:cat",
+        "a^", "a^-2", "a^2.", "(a)^NaN", "\"a\"~-1", "//", "/東", "/東\\", "/a/i",
+        "a OR n:[1 TO 2]", "NOT [1 TO 2]", "([1 TO 2])", "-[1 TO 2]",
+        "n:[2 TO 1]", "n:[1 to 2]", "n:[0 TO 9223372036854775808]", "n:[0 TO 東]",
+    ]
+    for text in bad {
+        let result = try parse(text)
+        assert result is .Err(.Invalid)
+    }
+}
+
+test "limit recursion, clause count and phrase gaps" {
+    let deep = ""
+    for _ in 0..33 { deep.push("(") }
+    deep.push("a")
+    for _ in 0..33 { deep.push(")") }
+    let many = ""
+    for _ in 0..257 { many.push("a ") }
+    let nesting = try parse(deep)
+    let count = try parse(many)
+    let gaps = try parse("\"one two\"~1025")
+    assert nesting is .Err(.Limit)
+    assert count is .Err(.Limit)
+    assert gaps is .Err(.Limit)
+}
+
+test "fuzzy distances and phrase prefixes preserve input and suffixes" {
+    let q = parsed_query("Cat~0 a~1 a~2 -title:Café~2*^3 \"foo ba\"* \"A-B C\"*~2^0.5 \"X\"~1*")
+    assert q.nodes.is_empty() && q.clauses.len() == 7
+    assert q.clauses[0].text == "Cat" && q.clauses[0].distance == 0
+    assert q.clauses[1].distance == 1
+    assert q.clauses[2].kind == "fuzzy" && q.clauses[2].distance == 2
+    let c = q.clauses[3]
+    assert c.kind == "fuzzy_prefix" && c.distance == 2 && c.transpose
+    assert c.field == "title" && c.occur == "not" && c.boost == 3.0
+    assert q.clauses[4].kind == "phrase_prefix" && q.clauses[4].slop == 0
+    assert q.clauses[5].text == "A-B C" && q.clauses[5].boost == 0.5
+    assert q.clauses[5].kind == "phrase_prefix" && q.clauses[5].slop == 2
+    assert q.clauses[6].kind == "phrase_prefix" && q.clauses[6].slop == 1
+}
+
+test "all exists and term sets respect fields and literal IN" {
+    let q = parsed_query("* -title:* +body:IN [Café　東京 \"C++\" OR]^2 title:IN next")
+    assert q.nodes.is_empty() && q.clauses.len() == 5
+    assert q.clauses[0].kind == "all" && q.clauses[0].field == ""
+    assert q.clauses[1].kind == "exists" && q.clauses[1].occur == "not"
+    let c = q.clauses[2]
+    assert c.kind == "term_set" && c.field == "body" && c.occur == "must" && c.boost == 2.0
+    assert c.terms.len() == 4 && c.terms[0] == "Café" && c.terms[1] == "東京"
+    assert c.terms[2] == "C++" && c.terms[3] == "OR"
+    assert q.clauses[3].kind == "term" && q.clauses[3].text == "IN"
+    let scoped = parsed_query("title:(* AND IN [A B])")
+    assert scoped.clauses[0].kind == "exists" && scoped.clauses[0].field == "title"
+    assert scoped.clauses[1].kind == "term_set" && scoped.clauses[1].field == "title"
+}
+
+test "only positive top-level inclusive numeric ranges become filters" {
+    let q = parsed_query("+n:[* TO *] -n:[1 TO 2] n:{-5 TO *] n:[* TO 7} n:{2 TO 9}^2")
+    assert q.ranges.len() == 1 && q.ranges[0].low == std.i64.MIN && q.ranges[0].high == std.i64.MAX
+    assert q.nodes.is_empty() && q.clauses.len() == 4
+    for c in q.clauses { assert c.kind == "number_range" && c.field == "n" }
+    assert q.clauses[0].occur == "not" && q.clauses[0].include_lower && q.clauses[0].include_upper
+    assert (q.clauses[1].low ?? 0) == -5 && q.clauses[1].high.is_none()
+    assert !q.clauses[1].include_lower && q.clauses[1].include_upper
+    assert q.clauses[2].low.is_none() && q.clauses[2].high is .Some(7)
+    assert q.clauses[2].include_lower && !q.clauses[2].include_upper
+    assert !q.clauses[3].include_lower && !q.clauses[3].include_upper && q.clauses[3].boost == 2.0
+    let tree = parsed_query("NOT n:[1 TO 2] OR (n:[* TO 4])")
+    assert tree.ranges.is_empty() && tree.nodes.len() == 4
+    assert tree.nodes[1].kind == "not" && tree.nodes[3].kind == "or"
+    assert tree.clauses[1].low.is_none() && tree.clauses[1].field == "n"
+    let scoped = parsed_query("n:({-9223372036854775808 TO 9223372036854775807} OR [1 TO 2])")
+    assert scoped.ranges.is_empty() && scoped.nodes[2].kind == "or"
+    assert (scoped.clauses[0].low ?? 0) == std.i64.MIN
+    assert (scoped.clauses[0].high ?? 0) == std.i64.MAX
+    assert scoped.clauses[1].field == "n"
+}
+
+test "quoted bounds preserve keyword case punctuation and escapes" {
+    let q = parsed_query("tag:[\"A \\\"!\" TO \"Z\"] tag:{* TO \"*\"} tag:[\"2\" TO *]")
+    assert q.ranges.is_empty() && q.clauses.len() == 3
+    for c in q.clauses { assert c.kind == "tag_range" && c.field == "tag" }
+    assert (q.clauses[0].lower ?? "") == "A \"!" && (q.clauses[0].upper ?? "") == "Z"
+    assert q.clauses[1].lower.is_none() && (q.clauses[1].upper ?? "") == "*"
+    assert !q.clauses[1].include_upper && !q.clauses[1].include_lower
+    assert (q.clauses[2].lower ?? "") == "2" && q.clauses[2].upper.is_none()
+}
+
+test "reject malformed extensions and cap term sets and prefix slop" {
+    for text in ["a~01", "a~3*", "a~20", "a~-1", "**", "f:*~", "\"ab\"*~2*",
+        "IN [a b]", "f:IN []", "f:IN [a", "f:IN [a,b]", "f:IN [a*]", "f:IN [\" \"]",
+        "f:IN [a\"b\"]", "{1 TO 3}", "f:{1 TO 3)", "f:{3 TO 1]", "f:[1 TO 2]^2",
+        "f:[\"a\" TO 3]", "f:{1 TO \"2\"}", "f:[\"b\" TO \"a\"]", "f:[* TO ]"] {
+        let result = try parse(text)
+        assert result is .Err(.Invalid)
+    }
+    let many = "f:IN ["
+    for _ in 0..256 { many.push("a ") }
+    assert parsed_query("$many]").clauses[0].terms.len() == 256
+    let count = try parse("${many}b]")
+    let gaps = try parse("\"one two\"*~1025")
+    assert count is .Err(.Limit) && gaps is .Err(.Limit)
+}

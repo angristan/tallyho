@@ -1,0 +1,226 @@
+namespace tallyho
+
+priv struct Execution {
+    page: Page
+    decoded_blocks: u64 = 0
+    skipped_blocks: u64 = 0
+    pruned_windows: u64 = 0
+    scored_rows: u64 = 0
+    sparse_windows: u64 = 0
+    dense_windows: u64 = 0
+}
+
+priv struct ScoreCursor {
+    term: u64
+    weight: Weight
+    boost: f64
+    table: BlockTable
+    frame: BlockFrame
+    block: u64 = 0
+    items: Vec<Frequency> = []
+    at: u64 = 0
+    next_row: u64 = 0
+    essential: bool = false
+}
+
+priv fn score_cursors(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStats>) -> Vec<ScoreCursor> fails { Error } {
+    let cursors: Vec<ScoreCursor> = []
+    for leaf in plan.clauses {
+        for k in 0..part_count(leaf) {
+            let clause = clause_part(leaf, k)
+            for term in lookup_terms(seg, clause.field, clause.words[0], "term")? {
+                // Validate the entire list CRC once, even if every block loses.
+                let data = term_bytes(seg, term)?
+                let table = open_blocks(data, seg.meta.rows.len())?
+                if table.df == 0 || table.df != seg.meta.terms[term].df { fail .Corrupt }
+                let frame = block_frame(data, table, 0)?
+                let weight = if clause.boost > 0.0 {
+                    field_weight(fields, seg.meta.terms[term].field, clause.words)?
+                } else { Weight {} }
+                cursors.push(ScoreCursor { term, weight, boost: clause.boost, table, frame })
+            }
+        }
+    }
+    cursors
+}
+
+priv fn load_score_block(seg: Segment, mut cursor: ScoreCursor, mut execution: Execution) fails { Error } {
+    if !cursor.items.is_empty() { return }
+    let t = seg.meta.terms[cursor.term]
+    let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+    let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    frame_counts(data, cursor.frame, mut items)?
+    for i in 0..cursor.frame.n {
+        let item = items[i]
+        check_last(seg, item.row, t.field, item.last, item.count)?
+        cursor.items.push(item)
+    }
+    execution.decoded_blocks += 1
+}
+
+// The smallest possible BM25 norm is 0.3. Round the bound outward before
+// multiplying by IDF and boost, including when those products are subnormal.
+priv fn block_ceiling(cursor: ScoreCursor) -> f64 {
+    if cursor.boost == 0.0 { return 0.0 }
+    let tf = cursor.frame.bound.max_tf.to_f64()
+    let factor = (tf * 2.2 / (tf + 0.3)) * 1.000000000001
+    cursor.weight.idf * factor * cursor.boost
+}
+
+// Return the earliest possible match, jumping over gaps in decoded blocks.
+priv fn advance_scores(seg: Segment, mut cursors: Vec<ScoreCursor>, start: u64, mut execution: Execution) -> u64 fails { Error } {
+    let first = seg.meta.rows.len()
+    for c in mut cursors {
+        while c.block < c.table.blocks && c.frame.bound.last < start {
+            if c.items.is_empty() { execution.skipped_blocks += 1 }
+            c.block += 1
+            c.items.clear()
+            c.at = 0
+            if c.block < c.table.blocks {
+                let t = seg.meta.terms[c.term]
+                let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+                c.frame = block_frame(data, c.table, c.block)?
+            }
+        }
+        if c.block == c.table.blocks { continue }
+        while c.at < c.items.len() && c.items[c.at].row < start { c.at += 1 }
+        c.next_row = if c.at < c.items.len() { c.items[c.at].row } else { std.num.max(start, c.frame.bound.first) }
+        first = std.num.min(first, c.next_row)
+    }
+    first
+}
+
+priv fn score_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query, k: u64,
+                      exact: bool, mut heap: std.BinaryHeap<Ranked>, mut execution: Execution) fails { Error } {
+    let rows = seg.meta.rows.len()
+    let start: u64 = 0
+    loop {
+        start = advance_scores(seg, mut cursors, start, mut execution)?
+        if start == rows { break }
+        let end = std.num.min(rows, start + 128)
+        for c in cursors {
+            if c.block < c.table.blocks { end = std.num.min(end, c.frame.bound.last + 1) }
+        }
+        let threshold: f64 = 0.0
+        if k > 0 && heap.len() == k && heap.peek_view() is .Some(worst) {
+            threshold = worst.hit.score
+        }
+
+        // Block-Max MaxScore: greedily admit lists to the nonessential
+        // set in scoring order. A match confined to this set cannot win.
+        let weak: f64 = 0.0
+        let rank = false
+        let boundary = rows
+        for c in mut cursors {
+            c.essential = false
+            if c.block == c.table.blocks { continue }
+            let b = c.frame.bound
+            if c.next_row >= end {
+                boundary = std.num.min(boundary, c.next_row)
+                continue
+            }
+            boundary = std.num.min(boundary, b.last + 1)
+            if k == 0 { continue }
+            let bound = weak + block_ceiling(c)
+            if bound < threshold {
+                weak = bound
+            } else {
+                c.essential = true
+                rank = true
+            }
+        }
+        if !rank && k > 0 { execution.pruned_windows += 1 }
+        if !rank && !exact {
+            start = boundary
+            continue
+        }
+
+        // The sparse list holds only the first 32 candidate offsets. Beyond
+        // that point enumerate the dense membership array directly.
+        let seen: [bool; 128] = [false; 128]
+        let candidate: [bool; 128] = [false; 128]
+        let sparse: [u64; 32] = [0; 32]
+        let count: u64 = 0
+        let last_candidate = start
+        for c in mut cursors {
+            if c.block == c.table.blocks || c.next_row >= end { continue }
+            if !exact && !c.essential { continue }
+            load_score_block(seg, mut c, mut execution)?
+            for i in c.at..c.items.len() {
+                let row = c.items[i].row
+                if row >= end { break }
+                if row < start || !seg.live[row] { continue }
+                let slot = row - start
+                if exact && !seen[slot] {
+                    seen[slot] = true
+                    execution.page.total += 1
+                }
+                if c.essential && !candidate[slot] {
+                    candidate[slot] = true
+                    last_candidate = std.num.max(last_candidate, row)
+                    if count < 32 { sparse[count] = slot }
+                    count += 1
+                }
+            }
+        }
+        if count > 0 {
+            // A weak list can start inside the window but after every live
+            // candidate. Leave its frame available for the next window.
+            let scores: [f64; 128] = [0.0; 128]
+            for c in mut cursors {
+                if c.boost == 0.0 || c.block == c.table.blocks || c.next_row > last_candidate { continue }
+                load_score_block(seg, mut c, mut execution)?
+                for i in c.at..c.items.len() {
+                    let item = c.items[i]
+                    if item.row > last_candidate { break }
+                    if item.row < start || !candidate[item.row - start] { continue }
+                    let value = bm25(c.weight, seg.meta.rows[item.row], seg.meta.terms[c.term].field, item.count)?
+                    scores[item.row - start] += value * c.boost
+                }
+            }
+            execution.scored_rows += count
+            let dense = count > 32
+            if dense { execution.dense_windows += 1 } else { execution.sparse_windows += 1 }
+            let n = if dense { end - start } else { count }
+            for i in 0..n {
+                let slot = if dense { i } else { sparse[i] }
+                if !candidate[slot] { continue }
+                let score = scores[slot]
+                if heap.len() == k && heap.peek_view() is .Some(worst) && score < worst.hit.score { continue }
+                offer(mut heap, k, seg.meta.rows[start + slot], query.sort, score)?
+            }
+        }
+        start = end
+    }
+}
+
+priv fn competitive_execution(index: Index, query: Query, exact: bool) -> Option<Execution> fails { Error } {
+    if !same_analysis(index.analyzer, Analyzer {}) ||
+       query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
+       !query.tie_break.is_empty() || query.allowed_ids.is_some() || !query.tags.is_empty() ||
+       !query.ranges.is_empty() || !query.decay.field.is_empty() || query.decay.now != 0 ||
+       query.decay.amplitude != 0.0 || query.decay.half_life != 1.0 { return .None }
+    for clause in query.clauses {
+        if clause.kind != "term" || clause.occur != "should" || clause.slop != 0 { return .None }
+    }
+    for seg in index.segments {
+        if seg.version == 1 { return .None }
+    }
+    let plan = plan_index(index, query, index.count)?
+    let fields = collect_stats(index, plan)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let execution = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
+    for seg in index.segments {
+        let cursors = score_cursors(seg, plan, fields)?
+        if exact && dense_segment(seg, mut cursors, plan, mut heap, mut execution)? { continue }
+        score_segment(seg, mut cursors, query, plan.k, exact, mut heap, mut execution)?
+    }
+    execution.page.hits = page_hits(move heap, query.offset)
+    .Some(move execution)
+}
+
+priv fn competitive(index: Index, query: Query, exact: bool) -> Option<Page> fails { Error } {
+    let .Some(execution) = competitive_execution(index, query, exact)? else { return .None }
+    let Execution { page, .. } = move execution
+    .Some(move page)
+}

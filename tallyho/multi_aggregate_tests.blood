@@ -1,0 +1,139 @@
+namespace tallyho
+
+priv fn multi_metric_doc(id: str, numbers: Vec<i64>, dates: Vec<i64>, values: Vec<f64>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone() }
+    for n in numbers { doc.fields.push(TypedField { name: "n", value: .I64(n) }) }
+    for ms in dates { doc.fields.push(TypedField { name: "when", value: .Date(ms) }) }
+    for x in values { doc.fields.push(TypedField { name: "x", value: .F64(x) }) }
+    move doc
+}
+
+priv fn multi_metric_index(move docs: Vec<TypedDocument>) -> Index fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "n", kind: .I64, multiple: true },
+        SchemaField { name: "when", kind: .Date, multiple: true },
+        SchemaField { name: "x", kind: .F64, multiple: true },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+}
+
+priv fn multi_metric_shards(a: TypedDocument, b: TypedDocument, request: Aggregation) -> Vec<ShardAggregation> fails { Error } {
+    let left = multi_metric_index([a.clone()])?
+    defer close(move left)
+    let right = multi_metric_index([b.clone()])?
+    defer close(move right)
+    [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?]
+}
+
+priv fn multi_metric_direct(move docs: Vec<TypedDocument>, request: Aggregation) -> Vec<Bucket> fails { Error } {
+    let index = multi_metric_index(move docs)?
+    defer close(move index)
+    aggregate(index, Query {}, request)?
+}
+
+priv fn multi_metric_rows(request: Aggregation) -> Vec<Bucket> fails { Error } {
+    let a = multi_metric_doc("a", [1, 11, 1, 2], [-1, 0, 1, -1], [-1.5, -1.5, 1.5, 1.5])
+    let b = multi_metric_doc("b", [11, 12, 11], [0, 0], [1.5, 1.5, 4.5, 4.5])
+    let shards = multi_metric_shards(a, b, request)?
+    let rows = multi_metric_direct([move a, move b], request)?
+    let reduced = reduce_aggregations(shards, request)?
+    assert rows.len() == reduced.len()
+    for i in 0..rows.len() {
+        assert rows[i].path == reduced[i].path && rows[i].count == reduced[i].count
+        assert rows[i].percentiles == reduced[i].percentiles
+        assert rows[i].sum == reduced[i].sum && rows[i].avg == reduced[i].avg
+        assert rows[i].min_f64 == reduced[i].min_f64 && rows[i].max_f64 == reduced[i].max_f64
+        assert ((rows[i].variance ?? -1.0) - (reduced[i].variance ?? -1.0)).abs() < 1.0e-12
+        assert ((rows[i].variance_sampling ?? -1.0) - (reduced[i].variance_sampling ?? -1.0)).abs() < 1.0e-12
+    }
+    move rows
+}
+
+test "overlapping ranges count each document once per month and retain all child samples" {
+    let request = Aggregation { max_buckets: 10, levels: [
+        Level { kind: "range", field: "n", ranges: [
+            BucketRange { key: "low", to_value: .Some(11) },
+            BucketRange { key: "high", from_value: .Some(2) },
+        ] },
+        Level { kind: "date_histogram", field: "when", calendar: "month" },
+        Level { kind: "percentiles", field: "x", percentiles: [75.0, 25.0, 50.0] },
+    ] }
+    let rows = multi_metric_rows(request)?
+    assert rows.len() == 10
+    for i in 0..2u64 {
+        let start = i * 5
+        let key = if i == 0 { "low" } else { "high" }
+        assert rows[start].path == [key.clone()] && rows[start].count == i + 1
+        assert rows[start + 1].path == [key.clone(), "-2678400000"] && rows[start + 1].count == 1
+        assert rows[start + 2].path == [key.clone(), "-2678400000", "x"] && rows[start + 2].count == 4
+        assert rows[start + 2].percentiles == [1.5, -1.5, 0.0]
+        assert rows[start + 3].path == [key.clone(), "0"] && rows[start + 3].count == i + 1
+        assert rows[start + 4].path == [key.clone(), "0", "x"] && rows[start + 4].count == 4 * (i + 1)
+    }
+    assert rows[4].percentiles == [1.5, -1.5, 0.0]
+    assert rows[9].percentiles == [2.25, 0.75, 1.5]
+}
+
+test "histograms aggregate every row value under each distinct parent" {
+    let request = Aggregation { levels: [
+        Level { kind: "histogram", field: "n", interval: 10 },
+        Level { kind: "extended_stats", field: "x" },
+    ] }
+    let rows = multi_metric_rows(request)?
+    assert rows.len() == 4
+    assert rows[0].path == ["0"] && rows[0].count == 1
+    assert rows[1].count == 4 && rows[1].avg == 0.0 && rows[1].variance == .Some(2.25)
+    assert rows[2].path == ["10"] && rows[2].count == 2
+    assert rows[3].count == 8 && rows[3].sum == 12.0 && rows[3].avg == 1.5
+    assert rows[3].min_f64 == .Some(-1.5) && rows[3].max_f64 == .Some(4.5)
+    assert ((rows[3].variance ?? 0.0) - 4.5).abs() < 1.0e-12
+    assert ((rows[3].variance_sampling ?? 0.0) - 36.0 / 7.0).abs() < 1.0e-12
+
+    request.levels[1] = Level { kind: "numeric_cardinality", field: "n" }
+    let distinct = multi_metric_rows(request)?
+    assert distinct.len() == 4
+    assert distinct[1].path == ["0", "n"] && distinct[1].count == 3
+    assert distinct[3].path == ["10", "n"] && distinct[3].count == 4
+    request.levels[1].field = "x"
+    let floats = multi_metric_rows(request)?
+    assert floats[1].count == 2 && floats[3].count == 3
+}
+
+test "merged bucket limit counts unique paths across disjoint dates" {
+    let a = multi_metric_doc("a", [1, 1], [-1, -1], [])
+    let b = multi_metric_doc("b", [1, 1], [0, 1], [])
+    let request = Aggregation { max_buckets: 2, levels: [
+        Level { kind: "histogram", field: "n" },
+        Level { kind: "date_histogram", field: "when", interval: 1000 },
+    ] }
+    let shards = multi_metric_shards(a, b, request)?
+    let both = multi_metric_index([move a, move b])?
+    defer close(move both)
+    assert (try aggregate(both, Query {}, request)) is .Err(.Limit)
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+    request.max_buckets = 3
+    let rows = reduce_aggregations(shards, request)?
+    assert rows.len() == 3 && rows[0].count == 2
+    assert rows[1].path == ["1", "-1000"] && rows[1].count == 1
+    assert rows[2].path == ["1", "0"] && rows[2].count == 1
+    assert std.json.encode(rows) == std.json.encode(aggregate(both, Query {}, request)?)
+}
+
+test "overlapping parents share the percentile sample budget across shards" {
+    let values: Vec<f64> = []
+    for _ in 0..500 { values.push(1.5) }
+    let a = multi_metric_doc("a", [1, 1], [], values)
+    let b = multi_metric_doc("b", [1, 1], [], values)
+    // Each shard retains 500,500 samples. Together they exceed one million.
+    let ranges: Vec<BucketRange> = []
+    for i in 0..1001u64 { ranges.push(BucketRange { key: "r$i" }) }
+    let request = Aggregation { levels: [
+        Level { kind: "range", field: "n", ranges: move ranges },
+        Level { kind: "percentiles", field: "x", percentiles: [50.0] },
+    ] }
+    let shards = multi_metric_shards(a, b, request)?
+    let both = multi_metric_index([move a, move b])?
+    defer close(move both)
+    assert (try aggregate(both, Query {}, request)) is .Err(.Limit)
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+}

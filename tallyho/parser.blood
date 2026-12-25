@@ -1,0 +1,608 @@
+namespace tallyho
+
+priv fn query_take(text: str, mut at: u64, byte: u8) -> bool {
+    if at == text.len() || text.byte(at) != byte { return false }
+    at += 1
+    true
+}
+
+priv fn query_field(text: str, mut at: u64) -> str fails { Error } {
+    let end = at
+    while end < text.len() {
+        if text.byte(end) == ':' {
+            if !valid_name(text[at..end]) { fail .Invalid }
+            let name = text[at..end].clone()
+            at = end + 1
+            return name
+        }
+        let next = std.text.decode_char(text, end)
+        let b = text.byte(end)
+        if b == '"' || b == '(' || b == ')' || b == '/' || b == '[' || b == '{' || std.text.is_whitespace(next.c) { break }
+        end += next.len
+    }
+    ""
+}
+
+// The opening quote has been consumed. Copy whole UTF-8 spans between escapes.
+priv fn query_quoted(text: str, mut at: u64) -> str fails { Error } {
+    let value = ""
+    let start = at
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '"' {
+            value.push(text[start..at])
+            at += 1
+            return value
+        }
+        if b == '\\' {
+            value.push(text[start..at])
+            at += 1
+            if at == text.len() || (text.byte(at) != '"' && text.byte(at) != '\\') {
+                fail .Invalid
+            }
+            start = at
+        }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    fail .Invalid
+}
+
+priv fn query_space(text: str, mut at: u64) -> bool {
+    let start = at
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+    at != start
+}
+
+priv fn query_keyword(text: str, mut at: u64, word: str) -> bool {
+    if !text[at..text.len()].starts_with(word) { return false }
+    let end = at + word.len()
+    if end < text.len() && text.byte(end) != '(' && text.byte(end) != ')' &&
+        !std.text.is_whitespace(std.text.decode_char(text, end).c) { return false }
+    at = end
+    let _ = query_space(text, mut at)
+    true
+}
+
+priv fn query_digits(text: str, mut at: u64) fails { Error } {
+    let start = at
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        at += 1
+    }
+    if at == start { fail .Invalid }
+}
+
+priv fn query_boost(text: str, mut at: u64) -> f64 fails { Error } {
+    if !query_take(text, mut at, '^') { return 1.0 }
+    let start = at
+    query_digits(text, mut at)?
+    if query_take(text, mut at, '.') { query_digits(text, mut at)? }
+    if at - start > 320 { fail .Limit }
+    let value = std.num.parse_f64(text[start..at]) catch { _ => fail .Invalid }
+    if !value.is_finite() { fail .Invalid }
+    value
+}
+
+priv struct QueryBound {
+    number: Option<i64> = .None
+    keyword: Option<str> = .None
+}
+
+priv fn query_bound(text: str, mut at: u64) -> QueryBound fails { Error } {
+    if query_take(text, mut at, '*') { return QueryBound {} }
+    if query_take(text, mut at, '"') {
+        return QueryBound { keyword: .Some(query_quoted(text, mut at)?) }
+    }
+    let start = at
+    let _ = query_take(text, mut at, '-')
+    query_digits(text, mut at)?
+    let number = std.num.parse_i64(text[start..at]) catch { _ => fail .Invalid }
+    QueryBound { number: .Some(number) }
+}
+
+priv fn query_range(text: str, mut at: u64, field: str, include_lower: bool) -> Clause fails { Error } {
+    if field.is_empty() { fail .Invalid }
+    let _ = query_space(text, mut at)
+    let low = query_bound(text, mut at)?
+    if !query_space(text, mut at) || !query_keyword(text, mut at, "TO") { fail .Invalid }
+    let high = query_bound(text, mut at)?
+    let _ = query_space(text, mut at)
+    let include_upper = query_take(text, mut at, ']')
+    if !include_upper && !query_take(text, mut at, '}') { fail .Invalid }
+    if low.keyword.is_some() || high.keyword.is_some() {
+        if low.number.is_some() || high.number.is_some() { fail .Invalid }
+        if low.keyword is .Some(a) {
+            if high.keyword is .Some(b) {
+                if std.text.cmp(a, b) is .Greater { fail .Invalid }
+            }
+        }
+        return Clause { kind: "tag_range", field: field.clone(), lower: low.keyword,
+            upper: high.keyword, include_lower, include_upper }
+    }
+    if (low.number ?? std.i64.MIN) > (high.number ?? std.i64.MAX) { fail .Invalid }
+    Clause { kind: "number_range", field: field.clone(), low: low.number,
+        high: high.number, include_lower, include_upper }
+}
+
+priv fn query_word(text: str, mut at: u64) -> str fails { Error } {
+    let start = at
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !std.text.is_alphanumeric(next.c) { break }
+        at += next.len
+    }
+    if start == at { fail .Invalid }
+    text[start..at].clone()
+}
+
+// Schema-aware parsing leaves quoted literals to the field analyzer.
+// The simple grammar still rejects phrases with no alphanumeric words.
+@derive(Copy)
+priv enum QuotedSyntax { Simple, Analyzed }
+
+priv fn query_set(text: str, mut at: u64, field: str, quoted: QuotedSyntax) -> Clause fails { Error } {
+    let terms: Vec<str> = []
+    let _ = query_space(text, mut at)
+    loop {
+        if terms.len() >= 256 { fail .Limit }
+        let term = if query_take(text, mut at, '"') { query_quoted(text, mut at)? }
+            else { query_word(text, mut at)? }
+        if quoted is .Simple && term.trim().is_empty() { fail .Invalid }
+        terms.push(move term)
+        let spaced = query_space(text, mut at)
+        if query_take(text, mut at, ']') { break }
+        if !spaced { fail .Invalid }
+    }
+    Clause { kind: "term_set", field: field.clone(), terms: move terms }
+}
+
+// Only unescape the delimiter. Pass regex escapes through to the engine.
+priv fn query_regex(text: str, mut at: u64) -> str fails { Error } {
+    let value = ""
+    let start = at
+    while at < text.len() {
+        if text.byte(at) == '/' {
+            value.push(text[start..at])
+            at += 1
+            if value.is_empty() { fail .Invalid }
+            return value
+        }
+        if text.byte(at) == '\\' {
+            at += 1
+            if at == text.len() { fail .Invalid }
+            if text.byte(at) == '/' {
+                value.push(text[start..at - 1])
+                start = at
+            }
+        }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    fail .Invalid
+}
+
+// Keep query delimiters structural. A compound with several alphanumeric
+// runs uses the same positional semantics as a quoted phrase.
+priv fn query_literal(text: str, mut at: u64) -> Clause fails { Error } {
+    let start = at
+    let first = at
+    let end = at
+    let runs: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let b = text.byte(at)
+        if std.text.is_whitespace(c.c) || b == '(' || b == ')' || b == ':' || b == '"' ||
+            b == '[' || b == ']' || b == '{' || b == '}' || b == '\\' || b == '~' ||
+            b == '^' || b == '*' || (at == start && (b == '+' || b == '-')) { break }
+        if std.text.is_alphanumeric(c.c) {
+            if runs == 0 { first = at }
+            if runs == 0 || end != at { runs += 1 }
+            end = at + c.len
+        }
+        at += c.len
+    }
+    if runs == 0 { fail .Invalid }
+    if runs == 1 { return Clause { text: text[first..end].clone() } }
+    Clause { kind: "phrase", text: text[start..at].clone() }
+}
+
+priv fn query_clause(text: str, mut at: u64, field: str, punctuation: bool, quoted: QuotedSyntax) -> Clause fails { Error } {
+    if query_take(text, mut at, '"') {
+        let phrase = query_quoted(text, mut at)?
+        if quoted is .Simple && tokens(phrase).is_empty() { fail .Invalid }
+        let prefix = query_take(text, mut at, '*')
+        let slop: u64 = 0
+        if query_take(text, mut at, '~') {
+            let start = at
+            slop = 1
+            if at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+                query_digits(text, mut at)?
+                slop = std.num.parse_u64(text[start..at]) catch { _ => fail .Invalid }
+            }
+            if slop > 1024 { fail .Limit }
+            if !prefix { prefix = query_take(text, mut at, '*') }
+        }
+        let kind = if prefix { "phrase_prefix" } else { "phrase" }
+        return Clause { field: field.clone(), kind, text: phrase, slop }
+    }
+    if query_take(text, mut at, '/') {
+        let pattern = query_regex(text, mut at)?
+        return Clause { field: field.clone(), kind: "regex", text: pattern }
+    }
+    if query_take(text, mut at, '*') {
+        let kind = if field.is_empty() { "all" } else { "exists" }
+        return Clause { kind, field: field.clone() }
+    }
+    let include_lower = query_take(text, mut at, '[')
+    if include_lower || query_take(text, mut at, '{') {
+        return query_range(text, mut at, field, include_lower)?
+    }
+    // Preserve the literal term IN unless the set opener follows it.
+    let look = at
+    if !field.is_empty() && query_keyword(text, mut look, "IN") && query_take(text, mut look, '[') {
+        at = look
+        return query_set(text, mut at, field, quoted)?
+    }
+    let literal = if punctuation { query_literal(text, mut at)? }
+        else { Clause { text: query_word(text, mut at)? } }
+    if literal.kind == "phrase" {
+        literal.field = field.clone()
+        if query_take(text, mut at, '*') { literal.kind = "phrase_prefix" }
+        return move literal
+    }
+    let fuzzy = query_take(text, mut at, '~')
+    let distance: u64 = 1
+    if fuzzy && at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '2' {
+        distance = (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    let prefix = query_take(text, mut at, '*')
+    let kind = if fuzzy && prefix { "fuzzy_prefix" }
+        else if fuzzy { "fuzzy" }
+        else if prefix { "prefix" }
+        else { "term" }
+    Clause { field: field.clone(), kind, text: literal.text, distance }
+}
+
+priv struct QueryParser {
+    query: Query = Query {}
+    nested: bool = false
+    options: ParseOptions
+    lenient: bool
+    warnings: Vec<ParseWarning> = []
+    typed: TypedContext = TypedContext {}
+}
+
+@derive(Copy)
+priv struct QueryPart {
+    root: u64 = 0
+    filter: bool = false
+    required: bool = false
+    excluded: bool = false
+}
+
+priv fn query_node(mut p: QueryParser, move node: Node) -> u64 fails { Error } {
+    let id = p.query.nodes.len()
+    if id >= 1024 { fail .Limit }
+    p.query.nodes.push(move node)
+    id
+}
+
+priv fn query_join(mut p: QueryParser, kind: str, move children: Vec<u64>, minimum: u64) -> u64 fails { Error } {
+    if children.len() == 1 && minimum == 1 { return children[0] }
+    query_node(mut p, Node { kind: kind.clone(), children: move children, minimum })?
+}
+
+priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> QueryPart fails { Error } {
+    let negations: u64 = 0
+    while query_keyword(text, mut at, "NOT") {
+        p.nested = true
+        negations += 1
+        if depth + negations > 32 { fail .Limit }
+    }
+    if query_keyword(text, mut at, "AND") || query_keyword(text, mut at, "OR") { fail .Invalid }
+    let required = query_take(text, mut at, '+')
+    let excluded = !required && query_take(text, mut at, '-')
+    if negations != 0 && (required || excluded) { fail .Invalid }
+    let inherited = p.typed.enabled && !scope.is_empty() &&
+        scoped_literal(text, at, typed_parse_kind(p.typed.schema, p.typed.names, scope)?)
+    let field = if inherited { "" } else { query_field(text, mut at)? }
+    if field.is_empty() { field = scope.clone() }
+    let kind: FieldKind = if p.typed.enabled && !field.is_empty() {
+        typed_parse_kind(p.typed.schema, p.typed.names, field)?
+    } else { .Text }
+    let root: u64 = 0
+    if query_take(text, mut at, '(') {
+        if kind is .Json { fail .Invalid }
+        p.nested = true
+        root = query_group(text, mut at, mut p, field, depth + negations + 1)?
+        if !query_take(text, mut at, ')') { query_warn(mut p, at, "missing closing parenthesis")? }
+        let boost = query_boost(text, mut at)?
+        p.query.nodes[root].boost *= boost
+        if !p.query.nodes[root].boost.is_finite() { fail .Invalid }
+    } else if !(kind is .Text) {
+        root = typed_configured_operand(text, mut at, mut p, field, required, excluded)?
+    } else {
+        let clause = if p.typed.enabled { typed_text_clause(text, mut at, field, p)? }
+            else { query_clause(text, mut at, field, p.options.punctuation, .Simple)? }
+        if depth == 0 && !excluded && negations == 0 && clause.kind == "number_range" &&
+            clause.include_lower && clause.include_upper {
+            p.query.ranges.push(Range { name: field.clone(), low: clause.low ?? std.i64.MIN,
+                high: clause.high ?? std.i64.MAX })
+            return QueryPart { filter: true }
+        }
+        clause.boost = query_boost(text, mut at)?
+        if required { clause.occur = "must" }
+        if excluded { clause.occur = "not" }
+        root = configured_operand(mut p, move clause)?
+    }
+    if excluded { negations += 1 }
+    for _ in 0..negations {
+        root = query_node(mut p, Node { kind: "not", children: [root] })?
+    }
+    QueryPart { root, required, excluded }
+}
+
+// Exclusions constrain the group even when another alternative matches.
+// A required operand makes its entire AND run required.
+priv fn query_run(mut p: QueryParser, run: Vec<QueryPart>, mut parts: Vec<QueryPart>) fails { Error } {
+    if run.len() == 1 {
+        if !run[0].filter { parts.push(run[0]) }
+        return
+    }
+    let ids: Vec<u64> = []
+    let required = false
+    for part in run {
+        if part.filter { continue }
+        if part.excluded {
+            parts.push(part)
+            continue
+        }
+        if part.required { required = true }
+        ids.push(part.root)
+    }
+    if ids.is_empty() { return }
+    let root = query_join(mut p, "and", move ids, 1)?
+    parts.push(QueryPart { root, required })
+}
+
+priv fn query_alternatives(mut p: QueryParser, parts: Vec<QueryPart>) -> u64 fails { Error } {
+    let constraints: Vec<u64> = []
+    let choices: Vec<u64> = []
+    let required = false
+    for part in parts {
+        if part.excluded {
+            constraints.push(part.root)
+        } else if part.required {
+            required = true
+            constraints.push(part.root)
+        } else {
+            choices.push(part.root)
+        }
+    }
+    if !choices.is_empty() {
+        let minimum: u64 = if required { 0 } else { 1 }
+        constraints.push(query_join(mut p, "or", move choices, minimum)?)
+    }
+    if constraints.is_empty() { return 0 }
+    query_join(mut p, "and", move constraints, 1)?
+}
+
+priv fn query_warn(mut p: QueryParser, offset: u64, message: str) fails { Error } {
+    if !p.lenient { fail .Invalid }
+    if p.warnings.len() >= 32 { fail .Limit }
+    p.warnings.push(ParseWarning { offset, message: message.clone() })
+}
+
+priv fn checked_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> QueryPart fails { Error } {
+    let part = query_atom(text, mut at, mut p, scope, depth)?
+    if at < text.len() && text.byte(at) != ')' && !std.text.is_whitespace(std.text.decode_char(text, at).c) {
+        fail .Invalid
+    }
+    part
+}
+
+priv fn recovery_kind(context: TypedContext, field: str) -> Option<FieldKind> {
+    if field.is_empty() { return .Some(.Text) }
+    let .Some(id) = context.names.lookup(field) else { return .None }
+    .Some(context.schema.fields[id].kind)
+}
+
+// An unknown group can contain either paths or regexes. Only accept a
+// complete regex there, so /a) cannot take the slash from title:/ok/.
+priv fn recovery_regex(text: str, start: u64, kind: Option<FieldKind>, grouped: bool) -> u64 {
+    if kind is .Some(k) && !(k is .Text) { return start }
+    let end = start + 1
+    let parsed = try query_regex(text, mut end)
+    if grouped && kind.is_none() {
+        if parsed.is_err() { return start }
+        if end < text.len() && text.byte(end) != ')' && text.byte(end) != '^' &&
+            !std.text.is_whitespace(std.text.decode_char(text, end).c) { return start }
+    }
+    end
+}
+
+// Resume at the next operand boundary. Keep quoted text and broken ranges
+// together so their contents cannot turn into independent search terms.
+priv fn skip_invalid_operand(text: str, start: u64, mut at: u64, context: TypedContext, scope: str, depth: u64) fails { Error } {
+    let typed = context.enabled
+    let look = start
+    while query_keyword(text, mut look, "NOT") {}
+    if query_keyword(text, mut look, "AND") || query_keyword(text, mut look, "OR") {
+        at = look
+        return
+    }
+    let quote: u8 = 0
+    let brackets: u64 = 0
+    let groups: Vec<Option<FieldKind>> = []
+    let operand = typed
+    let inherited = recovery_kind(context, scope)
+    let kind = inherited
+    // An unknown typed field can fail before the parser sees its IN list.
+    if typed {
+        let list = at
+        if query_keyword(text, mut list, "IN") && query_take(text, mut list, '[') { at = list }
+    }
+    let i = look
+    while i < text.len() {
+        // Only a leading slash can open a regex. Nested groups inherit
+        // their field until an explicit field overrides it.
+        if operand {
+            operand = false
+            let _ = query_take(text, mut i, '+') || query_take(text, mut i, '-')
+            let field = query_field(text, mut i) ?? ""
+            kind = if !field.is_empty() { recovery_kind(context, field) }
+                else if groups.is_empty() { inherited }
+                else { groups[groups.len() - 1] }
+            if i == text.len() { break }
+            if text.byte(i) == '/' {
+                let end = recovery_regex(text, i, kind, !groups.is_empty())
+                i = if end == i { i + 1 } else { end }
+                continue
+            }
+        }
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+            if b == '\\' && i + 1 < text.len() { i += 1 }
+        } else if b == '"' {
+            quote = b
+        } else if b == '[' || b == '{' {
+            if typed { brackets += 1 } else { brackets = 1 }
+        } else if b == ']' || b == '}' {
+            if brackets > 0 { brackets -= 1 }
+        } else if typed && brackets > 0 {
+            // Parentheses inside a broken list belong to the list.
+            i += std.text.scalar_len(b)
+            continue
+        } else if typed && b == '(' {
+            groups.push(kind)
+            if depth + groups.len() > 32 { fail .Limit }
+            operand = true
+        } else if typed && b == ')' && !groups.is_empty() {
+            let _ = groups.pop() catch { _ => fail .Invalid }
+        } else if b == '(' || b == ')' {
+            break
+        } else if brackets == 0 && std.text.is_whitespace(std.text.decode_char(text, i).c) {
+            if groups.is_empty() && i >= at { break }
+            operand = typed
+        }
+        i += std.text.scalar_len(text.byte(i))
+    }
+    if i > at { at = i }
+    // A group or set can extend beyond the first whitespace in its operand.
+    while at < text.len() && text.byte(at) != ')' && !std.text.is_whitespace(std.text.decode_char(text, at).c) {
+        at += std.text.scalar_len(text.byte(at))
+    }
+}
+
+// Discard an entire malformed operand, including any leaves already emitted.
+// Always consume a scalar, a delimiter or the rest of the input before retrying.
+priv fn next_operand(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> Option<QueryPart> fails { Error } {
+    loop {
+        if p.query.clauses.len() + p.query.ranges.len() >= 256 { fail .Limit }
+        let start = at
+        let clauses = p.query.clauses.len()
+        let nodes = p.query.nodes.len()
+        let ranges = p.query.ranges.len()
+        let nested = p.nested
+        let result = try checked_atom(text, mut at, mut p, scope, depth)
+        if result is .Ok(part) { return .Some(part) }
+        if result is .Err(e) && !(e is .Invalid) { fail e }
+        query_warn(mut p, start, "expected a valid operand")?
+        p.query.clauses.truncate(clauses)
+        p.query.nodes.truncate(nodes)
+        p.query.ranges.truncate(ranges)
+        p.nested = nested
+        skip_invalid_operand(text, start, mut at, p.typed, scope, depth)?
+        let _ = query_space(text, mut at)
+        // Keep the pending join to the left of a discarded typed operand.
+        if p.typed.enabled {
+            let _ = query_keyword(text, mut at, "AND") || query_keyword(text, mut at, "OR")
+        }
+        if at == text.len() { return .None }
+        if text.byte(at) == ')' {
+            if depth != 0 { return .None }
+            at += 1
+            let _ = query_space(text, mut at)
+            if at == text.len() { return .None }
+        }
+    }
+}
+
+priv fn query_group(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> u64 fails { Error } {
+    if depth > 32 { fail .Limit }
+    let _ = query_space(text, mut at)
+    let parts: Vec<QueryPart> = []
+    let run: Vec<QueryPart> = []
+    let explicit_or = false
+    loop {
+        let .Some(part) = next_operand(text, mut at, mut p, scope, depth)? else {
+            query_run(mut p, run, mut parts)?
+            break
+        }
+        run.push(part)
+        let _ = query_space(text, mut at)
+        while depth == 0 && query_take(text, mut at, ')') {
+            query_warn(mut p, at - 1, "unexpected closing parenthesis")?
+            let _ = query_space(text, mut at)
+        }
+        let done = at == text.len() || text.byte(at) == ')'
+        if !done && query_keyword(text, mut at, "AND") {
+            p.nested = true
+            continue
+        }
+        let alternative = !done && query_keyword(text, mut at, "OR")
+        if !done && !alternative && p.options.conjunction_by_default {
+            p.nested = true
+            continue
+        }
+        query_run(mut p, run, mut parts)?
+        run.clear()
+        if done { break }
+        if alternative {
+            explicit_or = true
+            p.nested = true
+        }
+    }
+    if depth == 0 && explicit_or && !p.query.ranges.is_empty() {
+        query_warn(mut p, at, "inclusive numeric filters apply to all alternatives")?
+    }
+    if depth != 0 && parts.is_empty() {
+        let _ = query_take(text, mut at, ')')
+        fail .Invalid
+    }
+    if !p.nested { return 0 }
+    query_alternatives(mut p, parts)?
+}
+
+priv fn parse_configured(text: str, options: ParseOptions, lenient: bool) -> LenientQuery fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    check_parse_options(options)?
+    parse_input(text, QueryParser { options: options.clone(), lenient })?
+}
+
+priv fn parse_input(text: str, move p: QueryParser) -> LenientQuery fails { Error } {
+    let at: u64 = 0
+    let _ = query_space(text, mut at)
+    if at != text.len() {
+        let _ = query_group(text, mut at, mut p, "", 0)?
+        if at != text.len() { fail .Invalid }
+        if p.query.clauses.is_empty() && p.query.ranges.is_empty() {
+            p.query.clauses.push(Clause { kind: "none" })
+        }
+    }
+    if p.nested {
+        for clause in mut p.query.clauses { clause.occur = "should" }
+    } else {
+        p.query.nodes.clear()
+    }
+    LenientQuery { query: p.query, warnings: p.warnings }
+}
+
+/// Preserve flat occurrence queries. Boolean syntax uses postorder nodes.
+pub fn parse(text: str) -> Query fails { Error } {
+    parse_with_options(text, ParseOptions { punctuation: false })?
+}

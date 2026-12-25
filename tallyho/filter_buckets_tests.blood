@@ -1,0 +1,130 @@
+namespace tallyho
+
+test "filters overlap inside the base and collect the complement and empty buckets" {
+    let docs: Vec<Document> = []
+    for i in 1..6 {
+        docs.push(Document { id: "$i", numbers: [Number { name: "n", value: i.to_i64() }],
+            text: [Field { name: "body", value: if i <= 3 { "red" } else { "blue" } }] })
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let base = Query { ranges: [Range { name: "n", low: 2, high: 5 }], limit: 0 }
+    let req = FilterBuckets { filters: [
+        NamedFilter { name: "red", query: Query { clauses: [Clause { text: "red" }], offset: 100 } },
+        NamedFilter { name: "middle", query: Query { allowed_ids: .Some(["3", "4"]) } },
+        NamedFilter { name: "empty", query: Query { allowed_ids: .Some(["1"]) } },
+    ], other: .Some("rest"), nested: .Some(Aggregation { levels: [Level { field: "n", kind: "stats" }] }) }
+    let b = filter_buckets(index, base, req)?
+    assert b.len() == 4 && b[0].name == "red" && b[0].count == 2 && b[0].buckets[0].sum == 5.0
+    assert b[1].count == 2 && b[1].buckets[0].sum == 7.0
+    assert b[2].count == 0 && b[2].buckets.is_empty()
+    assert b[3].name == "rest" && b[3].count == 1 && b[3].buckets[0].sum == 5.0
+}
+
+test "filter validation runs on empty indexes" {
+    let index = empty()
+    defer close(move index)
+    let bad = Query { ascending: true }
+    let r = FilterBuckets { filters: [] }
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Invalid)
+    r.filters.push(NamedFilter { name: "all", query: Query {} })
+    assert (try plan_filters(index, bad, r)) is .Err(.Invalid)
+    r.other = .Some("all")
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Invalid)
+    r.other = .None
+    r.filters.push(NamedFilter { name: "all", query: Query {} })
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Invalid)
+    r.filters[1].name = "bad name"
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Invalid)
+    r.filters[1].name = "second"
+    r.filters[1].query = bad.clone()
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Invalid)
+    r.filters[1].query = Query {}
+    r.nested = .Some(Aggregation { levels: [] })
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Invalid)
+    r.nested = .None
+    for i in 2..65 { r.filters.push(NamedFilter { name: "f$i", query: Query {} }) }
+    assert (try plan_filters(index, Query {}, r)) is .Err(.Limit)
+}
+
+test "filter budgets include roots, physical scans and untrimmed groups" {
+    let index = in_memory(Batch { documents: [Document { id: "x", tags: [
+        Field { name: "t", value: "a" }, Field { name: "t", value: "b" }] }] })?
+    defer close(move index)
+    let r = FilterBuckets { filters: [NamedFilter { name: "all", query: Query {} }],
+        other: .Some("none"), max_work: 1 }
+    assert (try filter_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_work = 2
+    assert filter_buckets(index, Query {}, r)?[1].count == 0
+    let agg = Aggregation { levels: [Level { kind: "terms", field: "t", size: 1 }] }
+    r.nested = .Some(agg.clone())
+    assert (try filter_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_work = 100
+    r.max_buckets = 100_001
+    assert (try filter_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_buckets = 3
+    assert (try filter_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_buckets = 4
+    assert filter_buckets(index, Query {}, r)?[0].buckets.len() == 1
+    agg.max_buckets = 1
+    r.nested = .Some(move agg)
+    assert (try filter_buckets(index, Query {}, r)) is .Err(.Limit)
+}
+
+test "filter roots share the collector but track separate nested limits" {
+    let columns = build_columns([Row { id: "x", lengths: [], tags: [], numbers: [
+        Number { name: "n", value: 7 }], offset: 0, length: 0, compressed: false }])
+    let levels: Vec<Level> = [Level { kind: "stats", field: "n" }]
+    let state = Collector { groups: [Group { children: Map.new() }, Group { children: Map.new() }], limit: 3 }
+    let remaining = Vec.filled<u64>(2, 1)
+    for i in 0..2 {
+        collect_filter(mut state, i, mut remaining[i], levels, columns, 0)?
+        assert remaining[i] == 0
+    }
+    collect_filter(mut state, 0, mut remaining[0], levels, columns, 0)?
+    assert state.groups.len() == 4 && state.groups[0].count == 2 && state.groups[1].count == 1
+    let buckets: Vec<Bucket> = []
+    emit_groups(mut state, levels, 0, [], mut buckets)?
+    emit_groups(mut state, levels, 1, [], mut buckets)?
+    assert buckets.len() == 2 && buckets[0].sum == 14.0 && buckets[1].sum == 7.0
+}
+
+priv fn filter_segments() -> Index fails { Error } {
+    let index = empty()
+    errdefer close(move index)
+    index.segments.push_linear(build_segment(Batch { documents: [
+        Document { id: "deleted" }, Document { id: "updated" }, Document { id: "live" }] }, 1)?)
+    index.segments[0].live[0] = false
+    index.segments[0].live[1] = false
+    index.segments.push_linear(build_segment(Batch { documents: [Document { id: "updated" }],
+        deletes: ["deleted"] }, 2)?)
+    move index
+}
+
+test "filter scans ignore deleted and superseded rows and never decode stored documents" {
+    let reader = finish_index(filter_segments()?)?
+    defer close(move reader)
+    reader.segments[0].meta.rows[2].length = 0
+    assert (try get(reader, "live")) is .Err(.Corrupt)
+    let r = FilterBuckets { filters: [NamedFilter { name: "selected",
+        query: Query { allowed_ids: .Some(["updated", "deleted"]) } }], other: .Some("rest") }
+    let b = filter_buckets(reader, Query {}, r)?
+    assert b.len() == 2 && b[0].count == 1 && b[1].count == 1
+}
+
+test "filter plans suppress scoring and nested metrics resolve the index schema" {
+    let schema = Schema { fields: [SchemaField { name: "u", kind: .U64 }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [TypedField { name: "u", value: .U64(std.u64.MAX) }] }] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "red" }] }
+    let r = FilterBuckets { filters: [NamedFilter { name: "red", query: q.clone() }],
+        other: .Some("rest"), nested: .Some(Aggregation { levels: [Level { field: "u", kind: "stats" }] }) }
+    let plan = plan_filters(index, q, r)?
+    assert !plan.base.needs_bm25 && !plan.plans[0].needs_bm25
+    assert plan.base.clauses[0].boost == 0.0 && plan.plans[0].clauses[0].boost == 0.0
+    let result = filter_buckets(index, Query {}, r)?
+    assert result[1].buckets[0].max_u64 == .Some(std.u64.MAX)
+    r.nested = .Some(Aggregation { levels: [Level { field: "unknown", kind: "stats" }] })
+    assert (try filter_buckets(index, q, r)) is .Err(.Invalid)
+}

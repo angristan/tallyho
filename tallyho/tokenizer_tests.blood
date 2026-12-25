@@ -1,0 +1,130 @@
+namespace tallyho
+
+test "default tokenizer matches legacy tokens on synthetic mixed scripts" {
+    let source: str = ""
+    for i in 0..64 {
+        source.push("ÉCOLE_42_日本語; Straße K$i 🐈 ÁBC /Καλημέρα! ")
+    }
+    for text in ["", " --- 🐈", "A A", "KK École", source] {
+        let expected = tokens(text)
+        let actual = tokenize(text, Tokenizer {})?
+        assert actual.len() == expected.len()
+        for i in 0..expected.len() {
+            let item = actual[i]
+            assert item.text == expected[i] && item.position == i && item.position_length == 1
+            assert tokens(text[item.start..item.end]) == [expected[i].clone()]
+        }
+    }
+}
+
+test "raw and whitespace preserve punctuation and source bytes" {
+    let text = " Café!　A_B\t"
+    let raw = Tokenizer { kind: "raw", lowercase: false }
+    let blank = tokenize("", raw)?
+    assert blank.len() == 1 && blank[0].text.is_empty() && blank[0].start == 0 && blank[0].end == 0
+    assert tokenize("", Tokenizer { kind: "raw_nonempty" })?.is_empty()
+    let whole = tokenize(text, raw)?
+    assert whole.len() == 1 && whole[0].text == text
+    assert whole[0].start == 0 && whole[0].end == text.len()
+    let words = tokenize(text, Tokenizer { kind: "whitespace", ascii_folding: true })?
+    assert words.len() == 2 && words[0].text == "cafe!" && words[1].text == "a_b"
+    assert words[0].start == 1 && words[0].end == 7 && words[1].start == 10
+    let folded = tokenize("Œuf Straße Été 東京", Tokenizer { kind: "raw", ascii_folding: true, lowercase: false })?
+    assert folded[0].text == "OEuf Strasse Ete 東京"
+}
+
+test "token filters leave gaps and compare normalized stopwords before stemming" {
+    let config = Tokenizer {
+        language: "en", ascii_folding: true, stopwords: ["CAFÉ", "runs"], max_token_bytes: 7,
+    }
+    let items = tokenize("Cafe Running éééé RUNS runs Run", config)?
+    assert items.len() == 2 && items[0].text == "run" && items[1].text == "run"
+    assert items[0].position == 1 && items[0].start == 5 && items[0].end == 12
+    assert items[1].position == 5
+    let fr = tokenize("Chevaux chantées", Tokenizer { language: "fr" })?
+    assert fr[0].text == "cheval" && fr[1].text == "chant"
+}
+
+test "overlapping grams share positions at each scalar start" {
+    let config = Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }
+    let grams = tokenize("É🐈É", config)?
+    assert grams.len() == 5
+    assert grams[0].position == 0 && grams[0].text == "é" && grams[0].end == 2
+    assert grams[1].position == 0 && grams[1].text == "é🐈" && grams[1].end == 6
+    assert grams[2].start == 2 && grams[2].end == 6 && grams[2].position == 1
+    assert grams[3].position == 1 && grams[3].text == "🐈é" && grams[3].position_length == 1
+    assert grams[4].position == 2 && grams[4].text == grams[0].text
+    config.prefix_only = true
+    assert tokenize("É🐈É", config)?.len() == 2
+    config.min_gram = 2
+    assert tokenize("🐈", config)?.is_empty()
+    config.prefix_only = false
+    config.stopwords.push("aa")
+    let kept = tokenize("aaab", config)?
+    assert kept.len() == 1 && kept[0].position == 2 && kept[0].text == "ab"
+}
+
+test "regex emits nonempty original matches" {
+    let config = Tokenizer { kind: "regex", pattern: "[A-Z]+", stopwords: ["x"] }
+    let result = tokenize("éAB X 🐈CD", config)?
+    assert result.len() == 2 && result[0].text == "ab" && result[1].text == "cd"
+    assert result[0].start == 2 && result[0].end == 4 && result[1].position == 2
+    assert result[1].start == 11 && result[1].end == 13
+    assert tokenize("xyz", Tokenizer { kind: "regex", pattern: "a*" })?.is_empty()
+    // Older indexes can declare this unused gram option on a regex.
+    let other = config.clone()
+    other.prefix_only = true
+    assert same_analysis(Analyzer { tokenizer: .Some(config.clone()) }, Analyzer { tokenizer: .Some(other.clone()) })
+    assert std.json.encode(tokenize("AB CD", config)?) == std.json.encode(tokenize("AB CD", other)?)
+}
+
+test "tokenizer rejects invalid settings even for empty input" {
+    for config in [
+        Tokenizer { kind: "unknown" }, Tokenizer { language: "other" },
+        Tokenizer { kind: "ngram", min_gram: 0 }, Tokenizer { min_gram: 4 },
+        Tokenizer { kind: "regex", pattern: "[" }, Tokenizer { kind: "regex" },
+        Tokenizer { pattern: "a" }, Tokenizer { prefix_only: true }, Tokenizer { stopwords: [""] },
+    ] {
+        assert (try validate_tokenizer(config)) is .Err(.Invalid)
+        assert (try tokenize("", config)) is .Err(.Invalid)
+    }
+}
+
+test "tokenizer bounds overlapping work before filtering and avoids overflow" {
+    let huge = Tokenizer { kind: "ngram", min_gram: std.u64.MAX, max_gram: std.u64.MAX }
+    assert (try tokenize("abc", huge)) is .Err(.Limit)
+    assert tokenize("abc", Tokenizer { max_token_bytes: std.u64.MAX })?.len() == 1
+    let text: str = "abcdefghijklmnop"
+    for i in 0..10 { text.push(text.clone()) }
+    assert (try tokenize(text, Tokenizer { kind: "regex", pattern: "." })) is .Err(.Limit)
+    assert (try tokenize("", Tokenizer { stopwords: [text.clone()] })) is .Err(.Limit)
+    let many = Tokenizer { kind: "ngram", max_gram: 20, max_token_bytes: 1 }
+    assert (try tokenize(text, many)) is .Err(.Limit)
+    let wide = Tokenizer { kind: "ngram", min_gram: 128, max_gram: 256, max_token_bytes: 1 }
+    assert (try tokenize(text, wide)) is .Err(.Limit)
+}
+
+test "tokenizer and token JSON round trip" {
+    let config: Tokenizer = std.json.decode("{\"kind\":\"raw\",\"lowercase\":false}")?
+    assert config.language == "simple" && config.min_gram == 2 && config.max_gram == 3
+    let encoded = std.json.encode(tokenize("Hi!", config)?)
+    let decoded: Vec<Token> = std.json.decode(encoded)?
+    assert decoded[0].text == "Hi!" && decoded[0].position_length == 1
+}
+
+test "tokenizer accepts inclusive limits and rejects the next entry" {
+    let text: str = "abcdefghijklmnop"
+    for i in 0..4 { text.push(text.clone()) }
+    let one = Tokenizer { kind: "ngram", min_gram: 256, max_gram: 256, max_token_bytes: 256 }
+    assert tokenize(text, one)?.len() == 1
+    let config = Tokenizer {}
+    for i in 0..1024 { config.stopwords.push("a$i") }
+    validate_tokenizer(config)?
+    config.stopwords.push("extra")
+    assert (try validate_tokenizer(config)) is .Err(.Limit)
+    for i in 0..5 { text.push(text.clone()) }
+    let pattern = Tokenizer { kind: "regex", pattern: "z" }
+    assert tokenize(text, pattern)?.is_empty()
+    text.push("z")
+    assert (try tokenize(text, pattern)) is .Err(.Limit)
+}

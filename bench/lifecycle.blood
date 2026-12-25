@@ -1,0 +1,221 @@
+namespace measure
+
+@derive(Copy, std.Json)
+priv struct Phase {
+    segments: u64
+    bytes: u64
+    open_ns: u64
+    first_query_ns: u64
+    matches: u64
+    p50_ns: u64
+    p95_ns: u64
+    p99_ns: u64
+}
+
+@derive(std.Json)
+priv struct Lifecycle {
+    profile: str
+    documents: u64
+    repeats: u64
+    append_batches: u64
+    append_ns: u64
+    append_docs_per_s: u64
+    append_bytes: u64
+    patch_documents: u64
+    patch_ns: u64
+    patch_docs_per_s: u64
+    patch_segment_bytes: u64
+    patch_manifest_bytes: u64
+    patch_bytes: u64
+    patched: Phase
+    compact_ns: u64
+    reclaimed_bytes: i64
+    compacted: Phase
+    pinned_matches: u64
+    refresh_ns: u64
+    pinned_rss_kib: Option<u64>
+    refreshed_rss_kib: Option<u64>
+    peak_rss_kib: Option<u64>
+}
+
+priv fn synthetic(id: u64, extended: bool, patch: bool) -> tallyho.Document {
+    let topic = if id % 10 == 0 { "migration" } else { "release" }
+    let state = if patch { "revised" } else { "original" }
+    let body = "$state database constraint component$id group${id % 97}"
+    if extended {
+        for j in 0..32 {
+            body.push(" check schema before deployment verify storage and restore backup shard${(id + j) % 257}")
+        }
+    }
+    tallyho.Document {
+        id: "doc$id", text: [
+            tallyho.Field { name: "title", value: "Review $topic" },
+            tallyho.Field { name: "body", value: move body },
+        ]
+    }
+}
+
+priv fn timed_commit(root: str, offset: u64, count: u64, extended: bool, patch: bool)
+    -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
+    let batch = tallyho.Batch { documents: Vec.with_capacity(count) }
+    for i in 0..count {
+        let id = if patch { i * 100 } else { offset + i }
+        batch.documents.push(synthetic(id, extended, patch))
+    }
+    let begin = std.perf.now_ns()
+    let _ = tallyho.commit(root, batch)?
+    std.perf.now_ns() - begin
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail .Io }
+    if !(st.kind is .File) { fail .Corrupt }
+    st.len
+}
+
+priv fn segment_size(root: str, expected: u64) -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
+    let files = std.sys.Fs.list(root) catch { e => fail .Io }
+    let size: u64 = 0
+    let count: u64 = 0
+    for file in files {
+        if file.name.starts_with("seg-") && file.name.ends_with(".th") {
+            size += file_size("$root/${file.name}")?
+            count += 1
+        }
+    }
+    // A successful merge can still leave retired files if unlink failed.
+    if count != expected { fail .Corrupt }
+    size
+}
+
+priv fn memory(key: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(status) = (try std.sys.Fs.read_text("/proc/self/status")).ok() else { return .None }
+    for line in status.lines() {
+        if line.starts_with(key) {
+            let value = line[key.len()..line.len()].clone()
+            return (try std.num.parse_u64(value.replace("kB", "").trim())).ok()
+        }
+    }
+    .None
+}
+
+priv fn nearest_rank(sorted: Vec<u64>, percent: u64) -> u64 {
+    sorted[(percent * sorted.len() - 1) / 100]
+}
+
+priv fn probe(root: str, n: u64, repeats: u64) -> Phase needs { std.sys.Fs } fails { tallyho.Error } {
+    let query = tallyho.parse("migration")?
+    query.limit = 10
+    let samples: Vec<u64> = Vec.with_capacity(repeats)
+    let begin = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let opened = std.perf.now_ns()
+    let first = tallyho.search(index, query)?
+    let elapsed = std.perf.now_ns() - opened
+    let stats = tallyho.stats(index)
+    if stats.documents != n || first.total != (n + 9) / 10 || first.hits.len() != 10 { fail .Corrupt }
+    for _ in 0..repeats {
+        let start = std.perf.now_ns()
+        let page = tallyho.search(index, query)?
+        samples.push(std.perf.now_ns() - start)
+        if page.total != first.total || page.hits.len() != 10 { fail .Corrupt }
+    }
+    samples.sort()
+    let revised = tallyho.parse("revised")?
+    if tallyho.search(index, revised)?.total != (n + 99) / 100 { fail .Corrupt }
+    Phase {
+        segments: stats.segments, bytes: segment_size(root, stats.segments)? + file_size("$root/CURRENT")?,
+        open_ns: opened - begin, first_query_ns: elapsed, matches: first.total,
+        p50_ns: nearest_rank(samples, 50),
+        p95_ns: nearest_rank(samples, 95),
+        p99_ns: nearest_rank(samples, 99)
+    }
+}
+
+priv fn rate(n: u64, ns: u64) -> u64 {
+    n * 1_000_000_000 / std.num.max<u64>(1, ns)
+}
+
+priv fn cycle(root: str, profile: str, n: u64, repeats: u64)
+    -> Lifecycle needs { std.sys.Fs } fails { tallyho.Error } {
+    let extended = profile == "long"
+    let elapsed: u64 = 0
+    let offset: u64 = 0
+    let batches: u64 = 0
+    while offset < n {
+        let count = std.num.min<u64>(1000, n - offset)
+        elapsed += timed_commit(root, offset, count, extended, false)?
+        offset += count
+        batches += 1
+    }
+    let manifest = file_size("$root/CURRENT")?
+    let reader = tallyho.open_index(root)?
+    defer tallyho.close(move reader)
+    let initial = segment_size(root, tallyho.stats(reader).segments)?
+    let changes = (n + 99) / 100
+    let patch = timed_commit(root, 0, changes, extended, true)?
+    let patched = probe(root, n, repeats)?
+    let current = file_size("$root/CURRENT")?
+    let updated = patched.bytes - current
+    if updated <= initial { fail .Corrupt }
+    let start = std.perf.now_ns()
+    let generation = tallyho.compact(root)?
+    let compact = std.perf.now_ns() - start
+    let revised = tallyho.parse("revised")?
+    let pinned = tallyho.search(reader, revised)?.total
+    if pinned != 0 || !tallyho.get(reader, "doc0")?.text[1].value.starts_with("original") { fail .Corrupt }
+    let rss = memory("VmRSS:")
+    let compacted = probe(root, n, repeats)?
+    let before = std.perf.now_ns()
+    let changed = tallyho.reload_if_changed(root, mut reader)?
+    let refresh = std.perf.now_ns() - before
+    if !changed || tallyho.stats(reader).generation != generation ||
+        tallyho.search(reader, revised)?.total != changes ||
+        !tallyho.get(reader, "doc0")?.text[1].value.starts_with("revised") { fail .Corrupt }
+    let reclaimed = patched.bytes.to_i64() - compacted.bytes.to_i64()
+    Lifecycle {
+        profile: profile.clone(), documents: n, repeats, append_batches: batches,
+        append_ns: elapsed, append_docs_per_s: rate(n, elapsed), append_bytes: initial + manifest,
+        patch_documents: changes, patch_ns: patch, patch_docs_per_s: rate(changes, patch),
+        patch_segment_bytes: updated - initial, patch_manifest_bytes: current,
+        patch_bytes: updated - initial + current,
+        patched: move patched, compact_ns: compact, reclaimed_bytes: reclaimed, compacted: move compacted,
+        pinned_matches: pinned, refresh_ns: refresh, pinned_rss_kib: rss,
+        refreshed_rss_kib: memory("VmRSS:"), peak_rss_kib: memory("VmHWM:")
+    }
+}
+
+priv fn temporary_cycle(profile: str, n: u64, repeats: u64)
+    -> Lifecycle needs { std.sys.Fs, std.sys.Env } fails { tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-life") catch { e => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "index") catch { e => fail .Io }
+    cycle(root, profile, n, repeats)?
+}
+
+pub fn lifecycle(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args.len() > 3 { return 2 }
+    let n = (try std.num.parse_u64(args[1])).ok() ?? 0
+    let repeats: u64 = if args.len() == 3 { (try std.num.parse_u64(args[2])).ok() ?? 0 } else { 101 }
+    if (args[0] != "short" && args[0] != "long") || n < 100 || n > 100000 ||
+        repeats < 1 || repeats > 100000 { return 2 }
+    let result = temporary_cycle(args[0], n, repeats) catch {
+        e => {
+            let reason = match e {
+                .Invalid => "invalid document or query",
+                .Corrupt => "corrupt index or unexpected benchmark result",
+                .Unsupported => "unsupported index",
+                .Limit => "size limit exceeded",
+                .Io => "I/O failure",
+                .Missing => "missing index or document",
+                .Uncertain => "publication outcome uncertain",
+            }
+            std.sys.Stdio.eprintln("lifecycle: $reason")
+            return 1
+        }
+    }
+    let output = std.json.encode(result)
+    std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

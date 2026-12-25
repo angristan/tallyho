@@ -1,0 +1,207 @@
+namespace tallyho
+
+priv fn text_value(name: str, value: str) -> TypedField {
+    TypedField { name: name.clone(), value: .Text(value.clone()) }
+}
+
+priv fn text_values_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "rank", kind: .I64, multiple: true },
+        SchemaField { name: "title", kind: .Text, multiple: true },
+        SchemaField { name: "body", kind: .Text, multiple: true },
+        SchemaField { name: "tag", kind: .Keyword },
+    ] }
+}
+
+test "compressed repeated text preserves interleaving within the projection and retained source" {
+    let source = TypedDocument { id: "x", stored: std.text.repeat("payload ", 512), fields: [
+        text_value("body", "café"), TypedField { name: "rank", value: .I64(4) },
+        text_value("title", "snow"), text_value("body", ""),
+        TypedField { name: "tag", value: .Keyword("blue") }, text_value("body", "café"),
+        TypedField { name: "rank", value: .I64(-2) }, text_value("title", "雪"),
+    ] }
+    for retain in [false, true] {
+        let schema = text_values_schema()
+        schema.retain_source = retain
+        let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [source.clone()] })?
+        defer close(move index)
+        verify(index)?
+        assert index.segments[0].meta.rows[0].compressed
+        assert index.segments[0].meta.value_order[0] == [0, 1, 0, 0, 1]
+        assert std.json.encode(get(index, "x")?) == std.json.encode(typed_document(schema, source)?)
+        let expected = TypedDocument { id: "x", stored: source.stored.clone() }
+        let order: Vec<u64> = if retain { [0, 1, 2, 3, 4, 5, 6, 7] } else { [0, 2, 3, 5, 7, 4, 1, 6] }
+        for i in order { expected.fields.push(source.fields[i].clone()) }
+        assert std.json.encode(get_typed(index, "x")?) == std.json.encode(expected)
+    }
+}
+
+test "text fields advance independently through filtered values and count only emitted tokens" {
+    let index = in_memory_typed(TypedBatch {
+        schema: text_values_schema(), analyzer: Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) },
+        documents: [
+            TypedDocument { id: "x", fields: [
+                text_value("body", "fox the the"), text_value("title", "fox fox"),
+                text_value("body", ""), text_value("body", "the the"), text_value("title", "fox"),
+                text_value("body", "the the fox"), text_value("body", "fox"), text_value("body", ""),
+            ] },
+            TypedDocument { id: "empty", fields: [text_value("body", ""), text_value("body", "the")] },
+            TypedDocument { id: "single", fields: [text_value("title", "owl")] },
+        ],
+    })?
+    defer close(move index)
+    verify(index)?
+    let meta = index.segments[0].meta
+    assert meta.value_order[2].is_empty()
+    assert meta.extents[0] == [9, 4] && meta.extents[1] == [0]
+    assert meta.rows[0].lengths.len() == 2 && meta.rows[0].lengths[0].name == "body"
+    assert meta.rows[0].lengths[0].value == 3 && meta.rows[0].lengths[1].value == 3
+    let field = field_stats(index, "body")?
+    assert field.documents == 2 && field.tokens == 3
+    let stats = term_stats(index, "body", "fox")?
+    assert stats.documents == 1 && stats.occurrences == 3
+    let vector = term_vector(index, VectorRequest { id: "x" })?
+    assert vector.tokens == 6 && vector.terms.len() == 2
+    assert vector.terms[0].field == "body" && vector.terms[0].positions == [0, 6, 8]
+    assert vector.terms[1].field == "title" && vector.terms[1].positions == [0, 1, 3]
+    for term in vector.terms {
+        let hits: Vec<LivePosting> = []
+        let n = visit_postings(index, term.field, term.term) { p => hits.push(p.clone()); true }?
+        assert n == 1 && hits[0].id == "x" && hits[0].positions.len() == 3
+        for i in 0..3 { assert hits[0].positions[i].to_u64() == term.positions[i] }
+    }
+    let phrase = Query { clauses: [Clause { kind: "phrase", field: "body", text: "fox fox" }] }
+    assert count(index, phrase)? == 0
+    phrase.clauses[0].slop = 1
+    assert count(index, phrase)? == 1
+}
+
+test "filtered candidates and bytes are charged across text values" {
+    let plan = analysis_plan(Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) })?
+    let cursor = TextCursor { stream: TokenStream { candidates: 2 } }
+    assert next_text(mut cursor, "the", plan)?.is_empty()
+    let items = next_text(mut cursor, "fox", plan)?
+    assert items[0].position == 1
+    assert (try next_text(mut cursor, "fox", plan)) is .Err(.Limit)
+    let bytes = TextCursor { stream: TokenStream { source_bytes: 5 } }
+    assert next_text(mut bytes, "the", plan)?.is_empty()
+    assert (try next_text(mut bytes, "fox", plan)) is .Err(.Limit)
+}
+
+test "text directory rejects invalid sequences, counts and extents before record replay" {
+    let schema = text_values_schema()
+    schema.fields[1].multiple = false
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "x", fields: [text_value("body", "a"), text_value("title", "b"), text_value("body", "")] },
+    ] })?
+    defer close(move index)
+    let size = index.segments[0].size
+    let header = encode_metadata(index.segments[0].meta, BUILDER_SEGMENT_LIMIT - size)?
+    // Two extents, then the explicit value count and ordinals.
+    assert header.len() >= 6
+    let start = header.len() - 6
+    assert header.slice(start, header.len()) == [1, 1, 3, 0, 1, 0]
+    assert decode_directory(header, size, TEXT_FORMAT)?.value_order[0] == [0, 1, 0]
+    let malformed: Vec<Vec<u8>> = [
+        [1, 1, 3, 1, 0, 0], [1, 1, 3, 0, 0, 0], [1, 1, 3, 0, 1, 2],
+        [1, 1, 2, 0, 1], [1, 1, 4, 0, 1, 0], [1, 1, 131, 0, 0, 1, 0],
+        [1, 1, 3, 0, 129, 0, 0], [0, 1, 3, 0, 1, 0], [3, 1, 3, 0, 1, 0],
+    ]
+    for suffix in malformed {
+        let bytes = header.slice(0, start)
+        bytes.push_bytes(suffix.view_of())
+        assert (try decode_directory(bytes, size, TEXT_FORMAT)) is .Err(.Corrupt)
+    }
+    index.segments[0].meta.value_order[0] = [0, 1, 1]
+    assert (try check_schema_rows(index, schema)) is .Err(.Corrupt)
+    index.segments[0].meta.value_order[0] = [0, 1, 0]
+    // Two is plausible for two values, but the last value is empty.
+    index.segments[0].meta.extents[0][0] = 2
+    assert (try term_vector(index, VectorRequest { id: "x" })) is .Err(.Corrupt)
+}
+
+test "text repetition requires a declaration and shares the typed field count with numbers" {
+    let schema = text_values_schema()
+    let doc = TypedDocument { id: "x", fields: [text_value("body", ""), text_value("body", "")] }
+    let plain = typed_document(schema, doc)?
+    assert (try builder_validate(Batch { documents: [move plain] }, .None)) is .Err(.Invalid)
+    schema.fields[2].multiple = false
+    assert (try typed_document(schema, doc)) is .Err(.Invalid)
+    schema.fields[2].multiple = true
+    while doc.fields.len() < 65535 { doc.fields.push(text_value("body", "")) }
+    doc.fields.push(TypedField { name: "rank", value: .I64(1) })
+    assert typed_document(schema, doc)?.text.len() == 65535
+    doc.fields.push(text_value("body", ""))
+    assert (try typed_document(schema, doc)) is .Err(.Limit)
+}
+
+test "stored-only repeated text selects manifest seven without requiring a text directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stored-text")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { retain_source: true, fields: [
+            SchemaField { name: "body", kind: .Text, indexed: false, multiple: true },
+            SchemaField { name: "rank", kind: .I64, multiple: true },
+        ] }
+        let doc = TypedDocument { id: "x", fields: [
+            text_value("body", "hidden"), TypedField { name: "rank", value: .I64(1) }, text_value("body", ""),
+        ] }
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [doc.clone()] })? == 1
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        assert std.bytes.load_u32_le(raw.view_of(), 4) == 7
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert index.segments[0].version == FORMAT && get(index, "x")?.text.is_empty()
+        assert std.json.encode(get_typed(index, "x")?) == std.json.encode(doc)
+        schema.fields[0].indexed = true
+        assert (try open_typed_writer(root, Analyzer {}, schema)) is .Err(.Invalid)
+    }
+}
+
+test "staged repeated text survives deletion-only publication and compaction with pinned readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-text-values")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = text_values_schema()
+        let analyzer = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+        let writer = open_typed_writer(root, analyzer, schema)?
+        let doc = TypedDocument { id: "keep", fields: [
+            text_value("body", "fox"), text_value("title", "owl"), text_value("body", "the fox"),
+        ] }
+        upsert_typed(mut writer, doc)?
+        upsert_typed(mut writer, TypedDocument { id: "gone", fields: [text_value("body", "fox")] })?
+        let prepared = prepare(writer, .Some("first"))?
+        assert publish_prepared(move prepared)? is .Some(1)
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        assert std.bytes.load_u32_le(raw.view_of(), 4) == 7
+        writer = open_typed_writer(root, analyzer, schema)?
+        delete_id(mut writer, "gone")?
+        assert commit_writer(mut writer)? is .Some(2)
+        let deleted = open_index(root)?
+        defer close(move deleted)
+        assert deleted.segments.len() == 2 && deleted.segments[0].version == 7
+        assert deleted.segments[0].meta.rows.is_empty() && deleted.segments[0].meta.deletes == ["gone"]
+        assert compact(root)? == 3
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(pinned)?
+        verify(deleted)?
+        verify(fresh)?
+        assert fresh.segments.len() == 1 && fresh.segments[0].version == 7
+        assert payload(fresh) == "first"
+        assert term_stats(pinned, "body", "fox")?.documents == 2
+        assert term_stats(deleted, "body", "fox")?.documents == 1
+        assert term_stats(fresh, "body", "fox")?.documents == 1
+        assert get_typed(pinned, "gone")?.id == "gone"
+        assert (try get_typed(fresh, "gone")) is .Err(.Missing)
+        assert std.json.encode(get_typed(fresh, "keep")?) == std.json.encode(doc)
+        let request = VectorRequest { id: "keep", fields: ["body"] }
+        assert term_vector(pinned, request)?.terms[0].positions == [0, 3]
+        assert term_vector(fresh, request)?.terms[0].positions == [0, 3]
+    }
+}

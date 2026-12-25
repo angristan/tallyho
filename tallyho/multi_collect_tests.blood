@@ -1,0 +1,145 @@
+namespace tallyho
+
+priv fn sibling(name: str, kind: str, field: str) -> NamedAggregation {
+    NamedAggregation { name: name.clone(), aggregation: Aggregation {
+        levels: [Level { kind: kind.clone(), field: field.clone() }],
+    } }
+}
+
+priv fn check_multi(index: Index, request: MultiRequest) fails { Error } {
+    let result = multi_collect(index, request)?
+    assert std.json.encode(result.page) == std.json.encode(search(index, request.query)?)
+    assert result.page.total == count(index, request.query)?
+    assert result.aggregations.len() == request.aggregations.len()
+    for i in 0..request.aggregations.len() {
+        let expected = aggregate(index, request.query, request.aggregations[i].aggregation)?
+        assert result.aggregations[i].name == request.aggregations[i].name
+        assert std.json.encode(result.aggregations[i].buckets) == std.json.encode(expected)
+    }
+}
+
+test "multi collection shares live matches across segments, deletes, filters and pages" {
+    let index = collector_index()?
+    defer close(move index)
+    let request = MultiRequest { query: collector_query(), aggregations: [
+        sibling("teams", "terms", "team"), sibling("distribution", "histogram", "key"),
+        sibling("distinct", "cardinality", "team"),
+    ] }
+    request.aggregations[0].aggregation.levels[0].size = 1
+    request.aggregations[0].aggregation.levels.push(Level { kind: "stats", field: "tick" })
+    request.query.offset = 2
+    request.query.limit = 1
+    check_multi(index, request)?
+    let result = multi_collect(index, request)?
+    assert result.page.total == 6 && result.page.hits.len() == 1
+    assert result.aggregations[0].buckets[0].path == ["shared"]
+    assert result.aggregations[0].buckets[0].count == 2
+    assert result.aggregations[2].buckets[0].count == 4
+    request.query.limit = 0
+    check_multi(index, request)?
+    request.query = Query { clauses: [Clause { text: "red" }], tags: [Field { name: "team", value: "shared" }] }
+    check_multi(index, request)?
+    request.query.offset = std.u64.MAX
+    check_multi(index, request)?
+    request.query.allowed_ids = .Some([])
+    check_multi(index, request)?
+    check_multi(index, MultiRequest { query: Query {} })?
+}
+
+test "multi collection resolves schema types and round trips both JSON shapes" {
+    let index = in_memory_typed(TypedBatch { schema: catalog_schema(), documents: [catalog_input("a")] })?
+    defer close(move index)
+    let request = MultiRequest { query: Query {}, aggregations: [
+        sibling("amounts", "max", "amount"), sibling("ratings", "stats", "rating"),
+    ] }
+    check_multi(index, std.json.decode<MultiRequest>(std.json.encode(request))?)?
+    let result = std.json.decode<MultiResult>(std.json.encode(multi_collect(index, request)?))?
+    assert (result.aggregations[0].buckets[0].max_u64 ?? 0) == std.u64.MAX
+    assert result.aggregations[1].buckets[0].avg == -2.25
+    request.aggregations[1].aggregation.levels[0].numeric_type = "i64"
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+}
+
+test "multi collection validates only final scores when ranking" {
+    let index = in_memory(Batch { documents: [collected_doc("a", "one", 0, 0), collected_doc("b", "two", 1, 1)] })?
+    defer close(move index)
+    let request = MultiRequest { query: overflow_query(), aggregations: [sibling("teams", "terms", "team")] }
+    check_multi(index, request)?
+    request.query.nodes[2].kind = "or"
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+    request.query.limit = 0
+    check_multi(index, request)?
+    request.query.limit = 1
+    request.query.nodes[2].boost = 0.0
+    check_multi(index, request)?
+    assert multi_collect(index, request)?.page.hits[0].score == 0.0
+}
+
+test "multi collection validates siblings and query even without rows" {
+    let index = empty()
+    defer close(move index)
+    let request = MultiRequest { query: Query {}, aggregations: [
+        sibling("a", "terms", "team"), sibling("b", "stats", "key"),
+    ] }
+    for name in ["", "a", "bad name"] {
+        request.aggregations[1].name = name.clone()
+        assert (try multi_collect(index, request)) is .Err(.Invalid)
+    }
+    request.aggregations[1].name = "b"
+    request.query.ascending = true
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+    request.query.ascending = false
+    request.max_buckets = 0
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+    request.max_buckets = AGG_BUCKET_LIMIT + 1
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+    request.max_buckets = AGG_BUCKET_LIMIT
+    request.aggregations[1].aggregation.levels.clear()
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+    request.aggregations.clear()
+    for i in 0..65 { request.aggregations.push(sibling("a$i", "terms", "team")) }
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+}
+
+test "multi collection caps actual untrimmed buckets across siblings" {
+    let index = collector_index()?
+    defer close(move index)
+    let request = MultiRequest { query: Query {}, max_buckets: 5, aggregations: [
+        sibling("teams", "terms", "team"), sibling("stats", "stats", "key"),
+    ] }
+    request.aggregations[0].aggregation.levels[0].size = 1
+    check_multi(index, request)?
+    request.max_buckets = 4
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+    request.max_buckets = AGG_BUCKET_LIMIT
+    request.aggregations[0].aggregation.max_buckets = 3
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+}
+
+test "sibling work, input bytes and output paths draw from shared counters" {
+    let index = in_memory(Batch { documents: [collected_doc("a", "x", 1, 0)] })?
+    defer close(move index)
+    let agg = Aggregation { levels: [Level { kind: "terms", field: "team" }] }
+    for initial in [MultiBudget { buckets: 2, work: 3 }, MultiBudget { buckets: 2, bytes: 9 },
+                    MultiBudget { buckets: 2, output: 1 }] {
+        let budget = initial.clone()
+        let first = new_collector(agg)
+        let second = new_collector(agg)
+        collect_sibling(mut first, agg, mut budget, index.segments[0].columns, 0)?
+        assert (try collect_sibling(mut second, agg, mut budget, index.segments[0].columns, 0)) is .Err(.Limit)
+    }
+}
+
+test "sibling metrics share sample and distinct entry limits" {
+    let index = in_memory(Batch { documents: [collected_doc("a", "x", 1, 0)] })?
+    defer close(move index)
+    for level in [Level { kind: "percentiles", field: "key", percentiles: [50.0] },
+                  Level { kind: "cardinality", field: "team" }] {
+        let agg = Aggregation { levels: [level.clone()] }
+        let budget = MultiBudget { buckets: 2, samples: 999_999, distinct: AGG_BUCKET_LIMIT - 1 }
+        let first = new_collector(agg)
+        let second = new_collector(agg)
+        collect_sibling(mut first, agg, mut budget, index.segments[0].columns, 0)?
+        assert (try collect_sibling(mut second, agg, mut budget, index.segments[0].columns, 0)) is .Err(.Limit)
+    }
+}

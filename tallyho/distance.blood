@@ -1,0 +1,82 @@
+namespace tallyho
+
+// Slot 3 is the diagonal (query column == dictionary depth). Slots 0
+// and 6 are guards. Three denotes any cost beyond the supported radius.
+@derive(Copy)
+priv struct DistanceState {
+    depth: u64 = 0
+    last: u32 = 0
+    row: [u8; 7] = [3, 3, 3, 0, 1, 2, 3]
+    prior: [u8; 7] = [3; 7]
+}
+
+priv fn distance_scalars(text: str) -> Vec<u32> {
+    let q: Vec<u32> = []
+    for c: u32 in text.chars() { q.push(c) }
+    q
+}
+
+priv fn distance_accepts(s: DistanceState, length: u64, distance: u64) -> bool {
+    length + 2 >= s.depth && length <= s.depth + 2 &&
+        s.row[length + 3 - s.depth].to_u64() <= distance
+}
+
+priv fn distance_step(s: DistanceState, q: Vec<u32>, c: u32, distance: u64,
+                      transpose: bool) -> Option<DistanceState> {
+    let d = s.depth + 1
+    let next = DistanceState { depth: d, last: c, row: [3; 7], prior: s.row }
+    let live = false
+    for slot in 3 - distance..=3 + distance {
+        if d + slot < 3 { continue }
+        let j = d + slot - 3
+        if j > q.len() { break }
+        let cost = std.num.min(s.row[slot + 1], next.row[slot - 1]) + 1
+        if j > 0 {
+            let diagonal = s.row[slot]
+            if q[j - 1] != c { diagonal += 1 }
+            cost = std.num.min(cost, diagonal)
+            // Taking both scalars at once prevents overlapping swaps.
+            if transpose && d >= 2 && j >= 2 && q[j - 2] == c && q[j - 1] == s.last {
+                cost = std.num.min(cost, s.prior[slot] + 1)
+            }
+        }
+        if cost.to_u64() <= distance {
+            next.row[slot] = cost
+            live = true
+        }
+    }
+    if live { .Some(next) } else { .None }
+}
+
+priv fn distance_word(q: Vec<u32>, word: str, prefix: bool, distance: u64, transpose: bool) -> bool {
+    let state = DistanceState {}
+    if prefix && distance_accepts(state, q.len(), distance) { return true }
+    for c: u32 in word.chars() {
+        let .Some(next) = distance_step(state, q, c, distance, transpose) else { return false }
+        state = next
+        if prefix && distance_accepts(state, q.len(), distance) { return true }
+    }
+    distance_accepts(state, q.len(), distance)
+}
+
+priv fn distance_matches(query: str, word: str, prefix: bool, distance: u64, transpose: bool) -> bool {
+    distance <= 2 && distance_word(distance_scalars(query), word, prefix, distance, transpose)
+}
+
+priv fn distance_expand(seg: Segment, field: str, word: str, prefix: bool, distance: u64,
+                        transpose: bool) -> Vec<u64> fails { Error } {
+    if distance > 2 { fail .Invalid }
+    if seg.meta.terms.is_empty() { return [] }
+    let q = distance_scalars(word)
+    if seg.version == 1 {
+        let hits: Vec<u64> = []
+        for i in 0..seg.meta.terms.len() {
+            if (field.is_empty() || field == seg.meta.terms[i].field) &&
+                distance_word(q, seg.meta.terms[i].word, prefix, distance, transpose) { hits.push(i) }
+        }
+        return hits
+    }
+    fst_traverse(fst_bytes(seg), seg.meta.terms, field, true, prefix, DistanceState {},
+        { state => distance_accepts(state, q.len(), distance) },
+        { state, c => distance_step(state, q, c, distance, transpose) })?
+}

@@ -1,0 +1,121 @@
+namespace tallyho
+
+test "traditional typed schemas retain permissive raw column selectors" {
+    let schema = Schema { fields: [SchemaField { name: "body", kind: .Text }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    assert fast_stats(index, .Keyword("body"))?.count == 0
+    assert (try fast_stats(index, .Typed("body"))) is .Err(.Invalid)
+    assert search_sorted(index, Query {}, [SortKey { field: "unknown" }])?.total == 0
+    assert collapse(index, Query {}, .Number("body"))?.groups == 0
+    assert top_hits(index, Query {}, "unknown", 0, 0)?.is_empty()
+}
+
+test "fast text preserves occurrences and groups distinct keys per row" {
+    let schema = Schema { fields: [
+        SchemaField { name: "title", kind: .Text, indexed: false, fast: .Some(true), multiple: true },
+        SchemaField { name: "rank", kind: .I64, indexed: false, fast: .Some(true) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "z", fields: [
+            TypedField { name: "title", value: .Text("Two Words") },
+            TypedField { name: "rank", value: .I64(5) },
+            TypedField { name: "title", value: .Text("") },
+            TypedField { name: "title", value: .Text("Two Words") },
+        ] },
+        TypedDocument { id: "b", fields: [TypedField { name: "title", value: .Text("Two Words") }] },
+        TypedDocument { id: "a" },
+    ] })?
+    defer close(move index)
+    let values = fast_values(index, "z", .Typed("title"))?
+    assert values.len() == 3 && values[0] is .Text("Two Words")
+    assert values[1] is .Text("") && values[2] is .Text("Two Words")
+    let keys = fast_values(index, "z", .Keyword("title"))?
+    assert keys.len() == 2 && keys[0] is .Keyword("Two Words") && keys[1] is .Keyword("")
+    let stats = fast_stats(index, .Typed("title"))?
+    assert stats.count == 4 && stats.cardinality == 2 && stats.max_per_document == 3 && stats.missing == 1
+    assert stats.min is .Some(.Text("")) && stats.max is .Some(.Text("Two Words"))
+    let visited = visit_fast(index, Query {}, .Typed("title")) { id, items =>
+        if id == "z" { assert items.len() == 3 && items[2] is .Text("Two Words") }
+        if id == "a" { assert items.is_empty() }
+        true
+    }?
+    assert visited == 3
+    assert fast_number(index, "z", "rank")? == .Some(5)
+    let bins = numeric_buckets(index, Query {}, NumericBuckets { field: "rank" })?
+    assert bins.len() == 1 && bins[0].key is .I64(5)
+    let tuples = multi_terms(index, Query {}, MultiTerms { fields: ["title", "rank"] })?
+    assert tuples.len() == 2 && tuples[0].key[0] is .Text("") && tuples[1].key[0] is .Text("Two Words")
+    assert tuples[1].count == 1 && tuples[1].key[1] is .I64(5)
+    let sorted = search_sorted(index, Query {}, [SortKey { field: "title", kind: "keyword", ascending: true }])?
+    assert sorted.hits[0].id == "z" && sorted.hits[1].id == "b" && sorted.hits[2].id == "a"
+    let grouped = top_hits(index, Query {}, "title", 0, 0)?
+    assert grouped.len() == 2 && grouped[0].key == "Two Words" && grouped[0].count == 2
+    let page = collapse(index, Query { allowed_ids: .Some(["b", "a"]) }, .Keyword("title"))?
+    assert page.groups == 1 && page.hits[0].id == "b"
+    let terms = Aggregation { levels: [Level { field: "title", kind: "terms", order: "key_asc" }] }
+    let buckets = aggregate(index, Query {}, terms)?
+    assert buckets.len() == 2 && buckets[0].path[0] == "" && buckets[1].count == 2
+    terms.levels[0].missing = .Some("missing")
+    assert (try aggregate(index, Query {}, terms)) is .Err(.Invalid)
+    let unique = aggregate(index, Query {}, Aggregation { levels: [Level { field: "title", kind: "cardinality" }] })?
+    assert unique.len() == 1 && unique[0].count == 2
+}
+
+test "fast columns reject disabled and incompatible selectors before reading rows" {
+    let schema = Schema { fields: [
+        SchemaField { name: "n", kind: .I64, fast: .Some(false) },
+        SchemaField { name: "tag", kind: .Keyword, fast: .Some(false) },
+        SchemaField { name: "price", kind: .I64 },
+        SchemaField { name: "group", kind: .Keyword },
+        SchemaField { name: "body", kind: .Text },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let q = Query { limit: 0 }
+    for field in ["n", "group", "unknown"] {
+        assert (try fast_number(index, "absent", field)) is .Err(.Invalid)
+        assert (try fast_values(index, "absent", .Number(field.clone()))) is .Err(.Invalid)
+        assert (try numeric_buckets(index, q, NumericBuckets { field: field.clone() })) is .Err(.Invalid)
+        assert (try collapse(index, q, .Number(field.clone()))) is .Err(.Invalid)
+        assert (try search_sorted(index, q, [SortKey { field: field.clone() }])) is .Err(.Invalid)
+    }
+    for field in ["tag", "price", "body", "unknown"] {
+        assert (try fast_stats(index, .Keyword(field.clone()))) is .Err(.Invalid)
+        assert (try collapse(index, q, .Keyword(field.clone()))) is .Err(.Invalid)
+        assert (try top_hits(index, q, field, 0, 0)) is .Err(.Invalid)
+        let keys: Vec<SortKey> = [SortKey { field: "price" }, SortKey { field: field.clone(), kind: "keyword" }]
+        assert (try search_sorted(index, q, keys)) is .Err(.Invalid)
+    }
+    assert (try fast_stats(index, .Typed("body"))) is .Err(.Invalid)
+    assert (try multi_terms(index, q, MultiTerms { fields: ["price", "tag"] })) is .Err(.Invalid)
+    let nested = Aggregation { levels: [Level { field: "group", kind: "terms" }, Level { field: "n", kind: "sum" }] }
+    assert (try aggregate(index, q, nested)) is .Err(.Invalid)
+}
+
+test "facet matching and collection require independent permissions" {
+    let schema = Schema { fields: [
+        SchemaField { name: "match_path", kind: .Facet, fast: .Some(false) },
+        SchemaField { name: "group_path", kind: .Facet, indexed: false, fast: .Some(true) },
+        SchemaField { name: "tag", kind: .Keyword },
+    ] }
+    let doc = TypedDocument { id: "a", fields: [
+        TypedField { name: "match_path", value: .Facet("/a/b") },
+        TypedField { name: "group_path", value: .Facet("/x/y") },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let q = facet_filter(index, "match_path", "/a")?
+    assert count(index, q)? == 1
+    assert (try facet_filter(index, "group_path", "/x")) is .Err(.Invalid)
+    assert (try facet_filter(index, "tag", "/x")) is .Err(.Invalid)
+    let result = collect_facets(index, q, FacetRequest { field: "group_path", roots: ["/"] })?
+    assert result[0].children[0].path == "/x"
+    let groups = facet_top_hits(index, q, "group_path", "/", 0, 1)?
+    assert groups.len() == 1 && groups[0].key == "/x" && groups[0].hits[0].id == "a"
+    for field in ["match_path", "tag"] {
+        let request = FacetRequest { field: field.clone(), roots: ["/"] }
+        assert (try collect_facets(index, q, request)) is .Err(.Invalid)
+        assert (try facet_top_hits(index, q, field, "/", 0, 0)) is .Err(.Invalid)
+    }
+}

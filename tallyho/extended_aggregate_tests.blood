@@ -1,0 +1,163 @@
+namespace tallyho
+
+test "extended statistics keep adjacent signed integers distinct" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", std.i64.MAX, []),
+        analytics_doc("b", std.i64.MAX - 2, []),
+    ] })?
+    defer close(move index)
+    let rows = aggregate(index, Query {}, Aggregation { levels: [
+        Level { kind: "extended_stats", field: "n" },
+    ] })?
+    assert (rows[0].variance ?? 0.0) == 1.0 && (rows[0].variance_sampling ?? 0.0) == 2.0
+}
+
+test "range keys keep declaration order and count overlapping values in each branch" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -1, []), analytics_doc("b", 0, []),
+        analytics_doc("c", 1, []), Document { id: "missing" },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "range", field: "n", ranges: [
+            BucketRange { key: "positive", from_value: .Some(1) },
+            BucketRange { key: "middle", from_value: .Some(-1), to_value: .Some(1) },
+            BucketRange { key: "negative", to_value: .Some(0) },
+            BucketRange { key: "empty", from_value: .Some(3) },
+        ] },
+        Level { kind: "extended_stats", field: "n" },
+    ] }
+    let rows = aggregate(index, Query {}, request)?
+    assert rows.len() == 6 && rows[0].path[0] == "positive"
+    assert rows[1].variance == .Some(0.0) && rows[1].variance_sampling.is_none()
+    assert rows[1].std_deviation_sampling.is_none()
+    assert rows[2].path[0] == "middle" && rows[2].count == 2 && rows[3].avg == -0.5
+    assert rows[4].path[0] == "negative" && rows[5].sum == -1.0
+    request.max_buckets = 5
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "UTC histograms floor negative timestamps and handle leap days and centuries" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -1, []), analytics_doc("b", 0, []),
+        analytics_doc("c", 951782400000, []), analytics_doc("d", 951868799999, []),
+        analytics_doc("e", 951868800000, []), analytics_doc("f", -2203891200000, []),
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "date_histogram", field: "n", calendar: "month" },
+    ] }
+    let months = aggregate(index, Query {}, request)?
+    assert months.len() == 5 && months[0].path[0] == "-2203891200000"
+    assert months[1].path[0] == "-2678400000" && months[2].path[0] == "0"
+    assert months[3].path[0] == "949363200000" && months[3].count == 2
+    assert months[4].path[0] == "951868800000"
+    request.levels[0].calendar = "year"
+    let years = aggregate(index, Query {}, request)?
+    assert years.len() == 4 && years[0].path[0] == "-2208988800000"
+    assert years[1].path[0] == "-31536000000" && years[2].path[0] == "0"
+    assert years[3].path[0] == "946684800000" && years[3].count == 3
+    request.levels[0].calendar = ""
+    request.levels[0].interval = 86_400_000
+    let days = aggregate(index, Query {}, request)?
+    assert days[1].path[0] == "-86400000" && days[3].count == 2
+}
+
+test "shards merge moments distinct numbers and exact samples before finalizing" {
+    let left = in_memory(Batch { documents: [
+        analytics_doc("a", 0, []), analytics_doc("b", 2, []),
+    ] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("c", 2, []), analytics_doc("d", 4, []),
+    ] })?
+    defer close(move right)
+    for kind in ["numeric_cardinality", "extended_stats", "percentiles"] {
+        let request = Aggregation { levels: [
+            Level { kind: "date_histogram", field: "n", calendar: "year" },
+            Level { kind: "range", field: "n", ranges: [BucketRange { key: "all" }] },
+            Level { kind: kind.clone(), field: "n" },
+        ] }
+        if kind == "percentiles" { request.levels[2].percentiles = [100.0, 25.0, 0.0, 50.0, 25.0] }
+        let shards: Vec<ShardAggregation> = []
+        shards.push(aggregate_shard(left, Query {}, request)?)
+        shards.push(aggregate_shard(right, Query {}, request)?)
+        let rows = reduce_aggregations(shards, request)?
+        assert rows.len() == 3 && rows[1].count == 4
+        assert std.json.encode(rows) == std.json.encode(reduce_aggregations(shards, request)?)
+        if kind == "numeric_cardinality" {
+            assert rows[2].count == 3
+        } else if kind == "extended_stats" {
+            assert rows[2].variance == .Some(2.0) && rows[2].variance_sampling == .Some(8.0 / 3.0)
+            let variance: f64 = 2.0
+            let sample: f64 = 8.0 / 3.0
+            assert rows[2].std_deviation == .Some(variance.sqrt())
+            assert rows[2].std_deviation_sampling == .Some(sample.sqrt())
+            assert rows[2].min == .Some(0) && rows[2].max == .Some(4) && rows[2].sum == 8.0
+        } else {
+            assert rows[2].count == 4 && rows[2].percentiles.len() == 5
+            assert rows[2].percentiles[0] == 4.0 && rows[2].percentiles[1] == 1.5
+            assert rows[2].percentiles[2] == 0.0 && rows[2].percentiles[3] == 2.0
+            assert rows[2].percentiles[4] == 1.5
+            request.levels[2].percentiles[0] = 90.0
+            assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+            request.levels[2].percentiles[0] = 100.0
+        }
+        request.levels[0].calendar = "month"
+        assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+        request.levels[0].calendar = "year"
+        request.levels[1].ranges[0].from_value = .Some(0)
+        assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    }
+}
+
+test "percentiles preserve the midpoint across signed extremes" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", std.i64.MIN, []), analytics_doc("b", std.i64.MAX, []),
+    ] })?
+    defer close(move index)
+    let rows = aggregate(index, Query {}, Aggregation { levels: [
+        Level { kind: "percentiles", field: "n", percentiles: [50.0] },
+    ] })?
+    assert rows[0].percentiles[0] == -0.5
+}
+
+test "invalid aggregation options fail even without matches" {
+    let index = empty()
+    defer close(move index)
+    for level in [
+        Level { kind: "date_histogram", field: "n", interval: 0 },
+        Level { kind: "date_histogram", field: "n", interval: 2, calendar: "year" },
+        Level { kind: "date_histogram", field: "n", calendar: "bad" },
+        Level { kind: "range", field: "n" },
+        Level { kind: "range", field: "n", ranges: [BucketRange { key: "" }] },
+        Level { kind: "range", field: "n", ranges: [BucketRange { key: "a" }, BucketRange { key: "a" }] },
+        Level { kind: "range", field: "n", ranges: [
+            BucketRange { key: "a", from_value: .Some(0), to_value: .Some(0) },
+        ] },
+        Level { kind: "percentiles", field: "n" },
+        Level { kind: "percentiles", field: "n", percentiles: [-0.1] },
+        Level { kind: "percentiles", field: "n", percentiles: [100.1] },
+        Level { kind: "stats", field: "n", percentiles: [50.0] },
+    ] {
+        let request = Aggregation { levels: [level.clone()] }
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    }
+    let request = Aggregation { levels: [Level { kind: "percentiles", field: "n" }] }
+    for _ in 0..1001 { request.levels[0].percentiles.push(50.0) }
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "percentile sample and result budgets reject excess before allocation" {
+    let request = Aggregation { levels: [
+        Level { kind: "percentiles", field: "n", percentiles: [50.0] },
+    ] }
+    let state = new_collector(request)
+    let slot = ensure_group(mut state, 0, "n", 0)?
+    state.output = 7
+    assert (try reserve_samples(mut state, slot, 1, 1)) is .Err(.Limit)
+    let other = new_collector(request)
+    let second = ensure_group(mut other, 0, "n", 0)?
+    reserve_samples(mut other, second, 1_000_000, 1)?
+    assert (try reserve_samples(mut other, second, 1, 1)) is .Err(.Limit)
+}

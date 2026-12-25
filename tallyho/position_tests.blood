@@ -1,0 +1,167 @@
+namespace tallyho
+
+test "configured analysis compares effective language and normalized stop sets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-normalize")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let a = Analyzer { language: "en", tokenizer: .Some(Tokenizer {
+            stopwords: ["the", "CAFÉ"], ascii_folding: true,
+        }) }
+        let b = Analyzer { tokenizer: .Some(Tokenizer {
+            language: "en", stopwords: ["cafe", "The", "the"], ascii_folding: true, max_gram: 5,
+        }) }
+        let changed = Analyzer { tokenizer: .Some(Tokenizer {
+            language: "en", stopwords: ["cafe"], ascii_folding: true,
+        }) }
+        assert commit(root, Batch { analyzer: a.clone(), documents: [search_doc("a", "the running café")] })? == 1
+        let writer = open_writer(root, b)?
+        upsert(mut writer, search_doc("b", "cafe runs"))?
+        assert commit_writer(mut writer)? is .Some(2)
+        assert (try open_writer(root, changed)) is .Err(.Invalid)
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert count(index, parse("run")?)? == 2
+        assert std.json.encode(index_analyzer(index)) == std.json.encode(a)
+        assert commit(root, Batch { analyzer: b.clone(), documents: [search_doc("c", "runs")] })? == 3
+        assert compact(root)? == 4
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(fresh)?
+        assert std.json.encode(index_analyzer(fresh)) == std.json.encode(a)
+        assert std.json.encode(index_analyzer(index)) == std.json.encode(a)
+        assert count(fresh, parse("run")?)? == 3 && count(index, parse("run")?)? == 2
+        assert !same_analysis(Analyzer {}, Analyzer { tokenizer: .Some(Tokenizer {}) })
+        assert !same_analysis(Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram" }) },
+            Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1 }) })
+    }
+}
+
+test "legacy token replay permits UTF-8 lowercase expansion beyond the configured byte budget" {
+    let n = BUILDER_DOCUMENT_LIMIT / 3 + 1
+    let text = std.text.repeat("Ⱥ", n)
+    let items = analyze_tokens(text, Analyzer {})?
+    assert items.len() == 1 && items[0].start == 0 && items[0].end == 2 * n
+    assert items[0].text.len() == 3 * n && items[0].text.starts_with("ⱥ")
+    assert (try tokenize(text, Tokenizer {})) is .Err(.Limit)
+}
+
+test "configured analysis persists gaps across replacement, compaction and pinned readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tokenizer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let config = Analyzer { language: "en", synonyms: [Field { name: "hares", value: "rabbit" }],
+            tokenizer: .Some(Tokenizer { ascii_folding: true, stopwords: ["the"] }) }
+        let a = Batch { analyzer: config.clone(), documents: [
+            search_doc("a", "The Café the hares"), search_doc("b", "cafe rabbits"), search_doc("c", "the"),
+            Document { id: "empty" }
+        ] }
+        assert commit_with_payload(root, a, "1234")? == 1
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.segments[0].version == POSITION_FORMAT
+        verify(reader)?
+        let q = Query { clauses: [Clause { kind: "phrase", text: "the café the rabbits" }] }
+        let first = search(reader, q)?
+        assert first.total == 1 && first.hits[0].id == "a"
+        assert explain(reader, q, "a")?.score == first.hits[0].score
+        let q2 = Query { clauses: [Clause { kind: "phrase", text: "café rabbits" }] }
+        assert search(reader, q2)?.hits[0].id == "b"
+        assert field_stats(reader, "title")?.tokens == 4
+        let vector = term_vector(reader, VectorRequest { id: "a" })?
+        assert vector.tokens == 2 && vector.terms[0].positions == [1] && vector.terms[1].positions == [3]
+        let preview = snippet(reader, "a", "title", q, 80)?
+        assert preview.html == "The <mark>Café</mark> the <mark>hares</mark>"
+        assert snippet(reader, "b", "title", q, 80)?.spans.is_empty()
+        let similar = more_like_this(reader, "a", Similarity {})?
+        assert similar.clauses.len() == 2 && search(reader, similar)?.hits[0].id == "b"
+        assert (try commit(root, Batch { deletes: ["b"] })) is .Err(.Invalid)
+        let other = Analyzer { tokenizer: .Some(Tokenizer { kind: "whitespace" }) }
+        assert (try commit(root, Batch { analyzer: move other })) is .Err(.Invalid)
+        assert commit(root, Batch { analyzer: config.clone(), documents: [search_doc("a", "Café hares")] })? == 2
+        assert compact(root)? == 3
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(fresh)?
+        assert payload(fresh) == "1234" && stats(fresh).segments == 1
+        assert count(fresh, q)? == 0 && count(fresh, q2)? == 2
+        assert count(reader, q)? == 1
+    }
+}
+
+test "overlapping grams keep unique posting positions, token lengths and merged source spans" {
+    let config = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }) }
+    let index = in_memory(Batch { analyzer: move config, documents: [search_doc("a", "aba"), search_doc("b", "abba")] })?
+    defer close(move index)
+    verify(index)?
+    assert get(index, "a")?.text[0].value == "aba"
+    assert field_stats(index, "title")?.tokens == 12
+    let vector = term_vector(index, VectorRequest { id: "a" })?
+    assert vector.tokens == 5 && vector.terms[0].positions == [0, 2]
+    let q = Query { clauses: [Clause { kind: "phrase", text: "aba" }] }
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a"
+    assert snippet(index, "a", "title", q, 10)?.html == "<mark>aba</mark>"
+    let set = Query { clauses: [Clause { kind: "raw_term_set", field: "title", terms: ["ab", "ba", "ab"] }] }
+    assert count(index, set)? == 2
+    assert snippet(index, "a", "title", set, 10)?.html == "<mark>aba</mark>"
+    let folded = Analyzer { tokenizer: .Some(Tokenizer {
+        kind: "ngram", min_gram: 1, max_gram: 2, ascii_folding: true
+    }) }
+    assert analyze("Á", folded)? == ["a"]
+}
+
+test "stored configured tokenizer directory rejects malformed extents and truncation" {
+    let config = Analyzer { tokenizer: .Some(Tokenizer { kind: "whitespace", lowercase: false, stopwords: ["-"] }) }
+    let seg = build_segment(Batch { analyzer: config, documents: [search_doc("a", "FOO - C++")] }, 1)?
+    defer close_segment(move seg)
+    let encoded = seg.directory.view_of()
+    let decoded = decode_directory(encoded, seg.size, POSITION_FORMAT)?
+    assert decoded.extents[0] == [3] && decoded.rows[0].lengths[0].value == 2
+    assert std.json.encode(decoded) == std.json.encode(seg.meta)
+    assert (try decode_metadata(encoded, seg.size)) is .Err(.Corrupt)
+    for i in 0..encoded.len {
+        assert (try decode_directory(encoded[0..i], seg.size, POSITION_FORMAT)) is .Err(.Corrupt)
+    }
+    let bad = seg.directory.clone()
+    bad[bad.len() - 1] = 0
+    assert (try decode_directory(bad, seg.size, POSITION_FORMAT)) is .Err(.Corrupt)
+    seg.meta.extents[0][0] = 2
+    assert (try postings(seg, 0)) is .Err(.Corrupt)
+}
+
+test "snippets highlight only positive text predicates using the planned terms" {
+    let index = in_memory(Batch { documents: [search_doc("a", "A <C++> edit red quick foxes")] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { kind: "all" }, Clause { kind: "exists", field: "title" }, Clause { kind: "id", text: "a" },
+        Clause { kind: "number_range", field: "score" }, Clause { kind: "tag_range", field: "title" },
+        Clause { kind: "raw_phrase_prefix", terms: ["red", "fox"], positions: [0, 2] },
+        Clause { kind: "raw_fuzzy", text: "edti", transpose: false },
+    ] }
+    assert snippet(index, "a", "title", q, 100)?.html ==
+        "A &lt;C++&gt; edit <mark>red</mark> quick <mark>foxes</mark>"
+    q.clauses[6].transpose = true
+    assert snippet(index, "a", "title", q, 100)?.spans.len() == 3
+    q.clauses[6].distance = 0
+    assert snippet(index, "a", "title", q, 100)?.spans.len() == 2
+    let bad = Analyzer { language: "fr", tokenizer: .Some(Tokenizer { language: "en" }) }
+    assert (try analyze("flowers", bad)) is .Err(.Invalid)
+}
+
+test "raw and regex indexes preserve actual source spans and normalized replay" {
+    let config = Analyzer { tokenizer: .Some(Tokenizer { kind: "regex", pattern: "[A-Z]+" }) }
+    let index = in_memory(Batch { analyzer: config, documents: [search_doc("a", "abcHELLO!"), search_doc("b", "HELLO")] })?
+    defer close(move index)
+    let related = more_like_this(index, "a", Similarity {})?
+    assert search(index, related)?.hits[0].id == "b"
+    assert snippet(index, "a", "title", related, 24)?.html == "abc<mark>HELLO</mark>!"
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw", lowercase: false }) }
+    let second = in_memory(Batch { analyzer: raw, documents: [search_doc("x", "Two & Three.")] })?
+    defer close(move second)
+    let q = Query { clauses: [Clause { text: "Two & Three." }] }
+    assert count(second, q)? == 1
+    assert snippet(second, "x", "title", q, 64)?.html == "<mark>Two &amp; Three.</mark>"
+}

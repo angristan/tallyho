@@ -1,0 +1,295 @@
+namespace tallyho
+
+// JsonProjection is the schemaless helper's scratch state.
+@derive(std.Json, bind.Pack)
+priv struct TypedJsonProjection {
+    name: str
+    roots: u64
+    groups: Vec<JsonGroup> = []
+}
+
+@derive(std.Json, bind.Pack)
+priv struct JsonGroup {
+    path: str
+    has_null: bool = false
+    signed: Vec<i64> = []
+    unsigned: Vec<i64> = []
+    floats: Vec<i64> = []
+    booleans: Vec<i64> = []
+    strings: Vec<JsonString> = []
+}
+
+@derive(std.Json, bind.Pack)
+priv struct JsonString {
+    value: str
+    ordinal: u64
+    extent: u64 = 0
+    tokens: Vec<JsonToken> = []
+}
+
+@derive(std.Json, bind.Pack)
+priv struct JsonToken { text: str, position: u64 }
+
+priv fn json_group_index(row: TypedJsonProjection, path: str) -> Option<u64> {
+    let i = row.groups.view_of().partition_point { group => std.text.cmp(group.path, path) is .Less }
+    if i < row.groups.len() && row.groups[i].path == path { return .Some(i) }
+    .None
+}
+
+// Root presence is row.roots != 0. Only nonempty paths have groups.
+priv fn json_group(row: TypedJsonProjection, keys: Vec<str>) -> Option<u64> fails { Error } {
+    json_group_index(row, json_path(keys)?)
+}
+
+// Share one budget across all JSON declarations in a document.
+@derive(Copy)
+priv struct JsonBudget {
+    source: u64 = 1_048_576
+    values: u64 = 4096
+    occurrences: u64 = 65536
+    scratch: u64 = BUILDER_DOCUMENT_LIMIT
+    bytes: u64 = BUILDER_DOCUMENT_LIMIT
+    tokens: u64 = 262_144
+}
+
+priv fn json_charge(mut remaining: u64, amount: u64) fails { Error } {
+    if amount > remaining { fail .Limit }
+    remaining -= amount
+}
+
+@derive(Copy)
+priv enum JsonEventKind { Present, Null, Signed(i64), Unsigned(i64), Float(i64), Boolean(i64), String(u64) }
+
+priv struct JsonEvent {
+    path: str
+    order: u64
+    kind: JsonEventKind
+}
+
+priv struct JsonTraversal {
+    indexed: bool
+    events: Vec<JsonEvent> = []
+    strings: Vec<JsonString> = []
+}
+
+// Bound the sort input before deduplicating markers. Only strings need
+// separate storage: their analysis must run in source order across paths.
+priv fn json_event(mut out: JsonTraversal, mut budget: JsonBudget, path: str, kind: JsonEventKind) fails { Error } {
+    if !out.indexed { return }
+    json_charge(mut budget.occurrences, 1)?
+    json_charge(mut budget.scratch, 128 + path.len())?
+    json_charge(mut budget.bytes, 8)?
+    let order = out.events.len()
+    out.events.push(JsonEvent { path: path.clone(), order, kind })
+}
+
+priv fn json_scalar_key(kind: FieldKind, value: TypedValue) -> i64 fails { Error } {
+    let .Numeric(key) = schema_key(SchemaField { name: "", kind }, value)? else { fail .Invalid }
+    key
+}
+
+priv fn json_number_events(mut out: JsonTraversal, mut budget: JsonBudget, path: str, c: std.json.Cursor)
+    fails { Error, std.json.Bad } {
+    let raw = c.raw()?
+    if raw.len > 256 { fail .Limit }
+    for ch in raw {
+        if ch == '.' || ch == 'e' || ch == 'E' {
+            let key = json_scalar_key(.F64, .F64(c.as_f64()?))?
+            json_event(mut out, mut budget, path, .Float(key))?
+            return
+        }
+    }
+    if raw[0] == '-' {
+        let n = c.as_i64()?
+        json_event(mut out, mut budget, path, .Signed(n))?
+        if n == 0 {
+            let key = json_scalar_key(.U64, .U64(0))?
+            json_event(mut out, mut budget, path, .Unsigned(key))?
+        }
+    } else {
+        let n = c.as_u64()?
+        let key = json_scalar_key(.U64, .U64(n))?
+        json_event(mut out, mut budget, path, .Unsigned(key))?
+        if n <= std.i64.MAX.to_u64() {
+            json_event(mut out, mut budget, path, .Signed(n.to_i64()))?
+        }
+    }
+}
+
+priv fn json_traverse(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
+                      cursor: std.json.Cursor, depth: u64) fails { Error, std.json.Bad } {
+    if depth > JSON_DEPTH { fail .Limit }
+    json_charge(mut budget.values, 1)?
+    let c = cursor
+    match c.kind()? {
+        .Object => {
+            loop {
+                let .Some(member) = c.next_field()? else { break }
+                let child = json_child(path, member.key_str()?)?
+                json_event(mut out, mut budget, child, .Present)?
+                json_traverse(mut out, mut budget, child, member.value, depth + 1)?
+            }
+        },
+        .Array => {
+            loop {
+                let .Some(item) = c.next_elem()? else { break }
+                json_traverse(mut out, mut budget, path, item, depth + 1)?
+            }
+        },
+        .Str => {
+            let value = c.as_str()?
+            if value.len() > 65536 { fail .Limit }
+            if out.indexed {
+                let ordinal = out.strings.len()
+                json_charge(mut budget.occurrences, 1)?
+                json_charge(mut budget.bytes, 48 + value.len())?
+                json_event(mut out, mut budget, path, .String(ordinal))?
+                out.strings.push(JsonString { value: move value, ordinal })
+            }
+        },
+        .Number => json_number_events(mut out, mut budget, path, c)?,
+        .Bool => {
+            let key = json_scalar_key(.Bool, .Bool(c.as_bool()?))?
+            json_event(mut out, mut budget, path, .Boolean(key))?
+        },
+        .Null => json_event(mut out, mut budget, path, .Null)?,
+    }
+}
+
+// The standard cursor replaces isolated UTF-16 surrogates. Reject them
+// before decoding so they cannot alias a literal replacement character.
+priv fn json_code_unit(text: str, mut at: u64) -> u64 fails { Error } {
+    if text.len() - at < 4 { fail .Invalid }
+    let value: u64 = 0
+    for _ in 0..4 {
+        let b = text.byte(at)
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { fail .Invalid }
+        value = value * 16 + digit.to_u64()
+        at += 1
+    }
+    value
+}
+
+priv fn json_check_escape(text: str, mut at: u64) fails { Error } {
+    if at == text.len() { fail .Invalid }
+    let b = text.byte(at)
+    at += 1
+    if b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't' { return }
+    if b != 'u' { fail .Invalid }
+    let first = json_code_unit(text, mut at)?
+    if first < 0xd800 || first > 0xdfff { return }
+    if first >= 0xdc00 || text.len() - at < 6 || text.byte(at) != '\\' || text.byte(at + 1) != 'u' {
+        fail .Invalid
+    }
+    at += 2
+    let second = json_code_unit(text, mut at)?
+    if second < 0xdc00 || second > 0xdfff { fail .Invalid }
+}
+
+// Bound nesting before any cursor operation that may skip a whole subtree.
+priv fn json_preflight(source: str) fails { Error } {
+    let quoted = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let b = source.byte(i)
+        i += 1
+        if quoted && b == '\\' { json_check_escape(source, mut i)? }
+        else if b == '"' { quoted = !quoted }
+        else if !quoted && (b == '{' || b == '[') {
+            if depth > JSON_DEPTH { fail .Limit }
+            depth += 1
+        } else if !quoted && (b == '}' || b == ']') {
+            if depth == 0 { fail .Invalid }
+            depth -= 1
+        }
+    }
+    if quoted || depth != 0 { fail .Invalid }
+}
+
+priv fn json_root(mut out: JsonTraversal, mut budget: JsonBudget, value: str) fails { Error } {
+    json_charge(mut budget.source, value.len())?
+    json_preflight(value)?
+    let root = std.json.Cursor.new(value)
+    try {
+        if !(root.kind()? is .Object) { fail Error.Invalid }
+        let check = root
+        check.skip_value()?
+        if !check.at_end() { fail Error.Invalid }
+        json_traverse(mut out, mut budget, "", root, 0)?
+    } catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
+}
+
+priv fn validate_json_source_with_budget(value: str, mut budget: JsonBudget) fails { Error } {
+    let out = JsonTraversal { indexed: false }
+    json_root(mut out, mut budget, value)?
+}
+
+priv fn validate_json_source(value: str) fails { Error } {
+    let budget = JsonBudget {}
+    validate_json_source_with_budget(value, mut budget)?
+}
+
+priv fn json_analyze(mut strings: Vec<JsonString>, plan: AnalysisPlan, mut budget: JsonBudget) fails { Error } {
+    let stream = analysis_stream(plan)
+    for item in mut strings {
+        // One value can contain discarded candidates too. The analyzer
+        // charges those against its own field-wide limit before filtering.
+        stream.candidates = std.num.min(stream.candidates, budget.scratch / 56)
+        stream.output_bytes = std.num.min(stream.output_bytes, budget.bytes)
+        stream.synonym_bytes = std.num.min(stream.synonym_bytes, budget.bytes)
+        let words = analyze_value(item.value, plan, mut stream)?
+        json_charge(mut budget.tokens, words.len())?
+        json_charge(mut budget.bytes, words.len() * 16)?
+        item.tokens = Vec.with_capacity(words.len())
+        for word in move words {
+            let Token { text, position, position_length, .. } = move word
+            json_charge(mut budget.bytes, text.len())?
+            item.extent = std.num.max(item.extent, position + position_length)
+            item.tokens.push(JsonToken { text: move text, position })
+        }
+    }
+}
+
+priv fn project_json_with_budget(name: str, values: Vec<str>, plan: AnalysisPlan,
+                                 mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
+    json_charge(mut budget.bytes, 24)?
+    json_charge(mut budget.bytes, name.len())?
+    let out = JsonTraversal { indexed: true }
+    for value in values { json_root(mut out, mut budget, value)? }
+    json_analyze(mut out.strings, plan, mut budget)?
+    let JsonTraversal { events, strings, .. } = move out
+    events.sort_unstable_by { a, b =>
+        if a.path == b.path { std.Ord.cmp(a.order, b.order) } else { std.text.cmp(a.path, b.path) }
+    }
+    let groups: Vec<JsonGroup> = []
+    for event in move events {
+        let JsonEvent { path, kind, .. } = move event
+        if groups.is_empty() || groups[groups.len() - 1].path != path {
+            json_charge(mut budget.bytes, 56 + path.len())?
+            groups.push(JsonGroup { path: move path })
+        }
+        let i = groups.len() - 1
+        match kind {
+            .Present => (),
+            .Null => groups[i].has_null = true,
+            .String(n) => {
+                let item = std.mem.replace(mut strings[n], JsonString { value: "", ordinal: 0 })
+                groups[i].strings.push(move item)
+            },
+            .Signed(n) => groups[i].signed.push(n),
+            .Unsigned(n) => groups[i].unsigned.push(n),
+            .Float(n) => groups[i].floats.push(n),
+            .Boolean(n) => groups[i].booleans.push(n),
+        }
+    }
+    TypedJsonProjection { name: name.clone(), roots: values.len(), groups: move groups }
+}
+
+priv fn project_json(name: str, values: Vec<str>, plan: AnalysisPlan) -> TypedJsonProjection fails { Error } {
+    let budget = JsonBudget {}
+    project_json_with_budget(name, values, plan, mut budget)?
+}

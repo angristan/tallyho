@@ -1,0 +1,118 @@
+namespace tallyho
+
+test "JSON options expand each operand before AND and preserve explicit OR" {
+    let options = std.json.decode<ParseOptions>("{\"default_fields\":[\"title\",\"body\"],\"conjunction_by_default\":true,\"field_boosts\":[{\"field\":\"title\",\"boost\":2}],\"fuzzy_fields\":[{\"field\":\"body\",\"distance\":2,\"prefix\":true,\"transpose\":false}]}")?
+    let q = parse_with_options("Cat^3 bird OR title:fox", options)?
+    check_nodes(q)?
+    assert q.clauses.len() == 5 && q.nodes.len() == 9
+    assert q.clauses[0].field == "title" && q.clauses[0].boost == 6.0
+    let body = q.clauses[1]
+    assert body.field == "body" && body.text == "Cat" && body.kind == "fuzzy_prefix"
+    assert body.distance == 2 && !body.transpose && body.boost == 3.0
+    assert q.nodes[2].kind == "or" && q.nodes[5].kind == "or"
+    assert q.nodes[6].kind == "and" && q.nodes[8].kind == "or"
+    assert q.clauses[4].field == "title" && q.clauses[4].boost == 2.0
+    let result = parse_lenient("Cat^3 bird OR title:fox", options)?
+    assert result.warnings.is_empty() && std.json.encode(result.query) == std.json.encode(q)
+}
+
+test "field defaults respect explicit suffixes groups and wildcard scope" {
+    let options = ParseOptions {
+        default_fields: ["title"],
+        fuzzy_fields: [FuzzyField { field: "title", distance: 2, transpose: false }]
+    }
+    let q = parse_with_options("cat cat~0 cat* cat~* \"cat dog\" * title:* body:(cat title:dog)", options)?
+    assert q.clauses.len() == 9
+    assert q.clauses[0].kind == "fuzzy" && q.clauses[0].distance == 2 && !q.clauses[0].transpose
+    assert q.clauses[1].distance == 0 && q.clauses[1].transpose
+    assert q.clauses[2].kind == "prefix" && q.clauses[3].kind == "fuzzy_prefix"
+    assert q.clauses[3].distance == 1 && q.clauses[4].kind == "phrase"
+    assert q.clauses[5].kind == "all" && q.clauses[5].field == ""
+    assert q.clauses[6].kind == "exists" && q.clauses[7].kind == "term"
+    assert q.clauses[8].kind == "fuzzy"
+}
+
+test "search applies signs to field alternatives and ranks boosted matches" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", text: [Field { name: "body", value: "red" }, Field { name: "title", value: "fox" }] },
+        Document { id: "b", text: [Field { name: "title", value: "red" }, Field { name: "body", value: "fox" }] },
+        Document { id: "c", text: [Field { name: "other", value: "red fox" }] },
+        Document { id: "d", text: [Field { name: "body", value: "red bird" }] }
+    ] })?
+    defer close(move index)
+    let options = ParseOptions { default_fields: ["title", "body"], field_boosts: [FieldBoost { field: "title", boost: 10.0 }] }
+    let page = search(index, parse_with_options("+red -bird", options)?)?
+    assert page.total == 2 && page.hits[0].id == "b"
+    options.conjunction_by_default = true
+    assert search(index, parse_with_options("red fox", options)?)?.total == 2
+    assert search(index, parse_with_options("red-fox", options)?)?.total == 0
+    assert search(index, parse_lenient("!!!", options)?.query)?.total == 0
+}
+
+test "punctuation produces one term or a phrase and preserves spelling" {
+    let q = parse_with_options("C++ café, title:東京-駅^2 foo.bar* a/b", ParseOptions {})?
+    assert q.clauses.len() == 5 && q.clauses[0].text == "C" && q.clauses[1].text == "café"
+    assert q.clauses[2].kind == "phrase" && q.clauses[2].text == "東京-駅" && q.clauses[2].boost == 2.0
+    assert q.clauses[3].kind == "phrase_prefix" && q.clauses[4].kind == "phrase"
+    for text in ["!!!", "x-y~2", "++bad", "a**", "x:y:z"] {
+        let result = try parse_with_options(text, ParseOptions {})
+        assert result is .Err(.Invalid)
+    }
+    let strict = try parse_with_options("red-fox", ParseOptions { punctuation: false })
+    assert strict is .Err(.Invalid)
+}
+
+test "recovery skips bad operands and restores nodes filters and field scope" {
+    let options = ParseOptions { default_fields: ["title", "body"] }
+    let result = parse_lenient("猫　bad~3 year:[x TO 10] (bird OR dog)^oops title:ok AND", options)?
+    check_nodes(result.query)?
+    assert result.warnings.len() == 4 && result.warnings[0].offset == 6
+    assert result.query.clauses.len() == 3 && result.query.clauses[2].text == "ok"
+    let fixed = parse_lenient("a year:[0 TO 1]^3 OR body:(b AND OR c", options)?
+    assert fixed.query.ranges.is_empty() && fixed.query.clauses.len() == 4
+    assert fixed.warnings.len() == 4
+    assert fixed.warnings[0].offset == 2 && fixed.warnings[1].offset == 18
+    assert fixed.warnings[2].offset == 33 && fixed.warnings[3].offset == 37
+    let broken = parse_lenient("body:IN [a,b stray words] ok", ParseOptions {})?
+    assert broken.query.clauses.len() == 1 && broken.query.clauses[0].text == "ok"
+    check_nodes(fixed.query)?
+    let unmatched = parse_lenient("a ) \"unclosed", options)?
+    assert unmatched.warnings.len() == 2 && unmatched.query.clauses.len() == 2
+    let blank = parse_lenient("　", options)?
+    assert blank.query.clauses.is_empty() && blank.warnings.is_empty()
+}
+
+test "limits and invalid options survive lenient parsing" {
+    for options in [
+        ParseOptions { default_fields: ["title", "title"] },
+        ParseOptions { field_boosts: [FieldBoost { field: "bad-name", boost: 1.0 }] },
+        ParseOptions { field_boosts: [FieldBoost { field: "title", boost: -1.0 }] },
+        ParseOptions { fuzzy_fields: [FuzzyField { field: "title", distance: 3 }] }
+    ] {
+        let invalid = try parse_lenient("x", options)
+        assert invalid is .Err(.Invalid)
+    }
+    let options = ParseOptions { default_fields: ["title", "body"] }
+    let many = ""
+    for _ in 0..128 { many.push("a ") }
+    assert parse_with_options(many, options)?.clauses.len() == 256
+    let warnings = ""
+    for _ in 0..32 { warnings.push("! ") }
+    assert parse_lenient(warnings, options)?.warnings.len() == 32
+    for text in ["${many}b", "${warnings}!", "\"a b\"~1025"] {
+        let excessive = try parse_lenient(text, options)
+        assert excessive is .Err(.Limit)
+    }
+}
+
+test "short malformed Unicode inputs terminate and produce connected trees" {
+    let fragments = ["(", ")", "()", ":", "-", "NOT ", "AND ", "OR ", "猫", "　", "!", "^", "\"", "\\", "[", "*"]
+    for first in fragments {
+        for second in fragments {
+            for third in fragments {
+                let result = parse_lenient("$first$second$third", ParseOptions {})?
+                check_nodes(result.query)?
+            }
+        }
+    }
+}

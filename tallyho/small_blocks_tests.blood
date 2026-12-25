@@ -1,0 +1,122 @@
+namespace tallyho
+
+test "v3 singleton and dense lists save header bytes" {
+    let one: Vec<Posting> = [Posting { row: 7, positions: [5] }]
+    let data = encode_list(one)?
+    assert data == [1u8, 84, 255, 7, 1, 3, 0, 1, 5]
+    assert encode_blocks(one)?.len() == 47
+    let items: Vec<Posting> = []
+    for i in 0..128u64 { items.push(Posting { row: i, positions: [i] }) }
+    assert encode_list(items)?.len() == 267
+    assert encode_blocks(items)?.len() == 301
+    items.push(Posting { row: 128, positions: [0] })
+    assert encode_list(items)? == encode_blocks(items)?
+    assert encode_list([])? == encode_blocks([])?
+    let far: Vec<Posting> = [Posting { row: std.u64.MAX - 1, positions: [0] }]
+    let late: Vec<Posting> = [Posting { row: 1, positions: [std.u64.MAX] }]
+    assert encode_list(far)? == encode_blocks(far)?
+    assert encode_list(late)? == encode_blocks(late)?
+    assert (try encode_list([Posting { row: 0, positions: [] }])) is .Err(.Invalid)
+    assert (try encode_list([Posting { row: 1, positions: [2, 2] }])) is .Err(.Invalid)
+}
+
+test "v3 reads agree with v2 for every short list length" {
+    let items: Vec<Posting> = []
+    let row: u64 = 126
+    for i in 0..128u64 {
+        row += 1 + i * 19 % 31
+        let p: Vec<u64> = [i]
+        if i % 3 == 1 { p.push(i + 1) }
+        if i % 5 == 3 { p.push(16384 + i) }
+        if i == 127 {
+            for j in 0..130u64 { p.push(20000 + j) }
+        }
+        items.push(Posting { row, positions: move p })
+        let rows = row + 2
+        let small = encode_list(items)?
+        let full = encode_blocks(items)?
+        assert small.len() < full.len()
+        let decoded = decode_blocks(small.view_of(), rows)?
+        assert encode_blocks(decoded)? == full
+        let bounds = block_bounds(small.view_of(), rows)?
+        let old = block_bounds(full.view_of(), rows)?
+        assert bounds.len() == 1 && bounds[0].first == old[0].first
+        assert bounds[0].last == row && bounds[0].max_tf == old[0].max_tf
+        for start in [0u64, row / 2, row, row + 1] {
+            let hits = skip_blocks(small.view_of(), rows, start, rows)?
+            let expected = skip_blocks(full.view_of(), rows, start, rows)?
+            assert hits.len() == expected.len()
+            for k in 0..hits.len() {
+                assert hits[k].row == expected[k].row && hits[k].count == expected[k].count
+                assert hits[k].last == expected[k].last
+            }
+        }
+    }
+}
+
+test "v3 rejects malformed headers, counts and deltas" {
+    let data = encode_list([
+        Posting { row: 2, positions: [0, 1, 3] },
+        Posting { row: 4, positions: [2] },
+    ])?
+    assert data == [2u8, 84, 255, 2, 2, 3, 4, 6, 1, 1, 3, 3, 1, 2, 0, 1]
+    for cut in 0..data.len() {
+        assert (try decode_blocks(data.view_of()[0..cut], 5)) is .Err(.Corrupt)
+    }
+    for i in 0..data.len() {
+        let bad = data.clone()
+        bad[i] = if i == 2 { 0 } else { 255 }
+        assert (try decode_blocks(bad.view_of(), 5)) is .Err(.Corrupt)
+    }
+    for i in 3..8u64 {
+        let bad = data.slice(0, i)
+        bad.push(data[i] | 128)
+        bad.push(0)
+        bad.push_bytes(data.view_of()[(i + 1)..data.len()])
+        assert (try open_blocks(bad.view_of(), 5)) is .Err(.Corrupt)
+    }
+    assert (try open_blocks(data.view_of(), 4)) is .Err(.Corrupt)
+    data[15] = 0
+    assert block_counts(data.view_of(), 5)?.len() == 2
+    assert (try decode_blocks(data.view_of(), 5)) is .Err(.Corrupt)
+}
+
+test "one-byte pairs reject continuation bits, invalid counts and impossible positions" {
+    let items: Vec<Posting> = [Posting { row: 0, positions: [0, 127] }]
+    for data in [encode_list(items)?, encode_blocks(items)?] {
+        let t = open_blocks(data.view_of(), 1)?
+        for v in 0..256u64 {
+            let bad = data.clone()
+            bad[t.payload + 1] = v.to_u8()
+            assert (try block_counts(bad.view_of(), 1)).is_ok() == (v == 2)
+            bad[t.payload + 1] = 2
+            bad[t.payload + 2] = v.to_u8()
+            assert (try block_counts(bad.view_of(), 1)).is_ok() == (v > 0 && v < 128)
+        }
+    }
+}
+
+test "v3 u32 endpoints and multibyte frequencies round trip" {
+    let high = std.u32.MAX.to_u64()
+    let positions: Vec<u64> = []
+    for i in 0..128u64 { positions.push(i) }
+    let one: Vec<Posting> = [Posting { row: high, positions: move positions }]
+    let data = encode_list(one)?
+    let t = open_blocks(data.view_of(), high + 1)?
+    assert t.small.is_some()
+    let decoded = decode_blocks(data.view_of(), high + 1)?
+    assert decoded[0].row == high && decoded[0].positions == one[0].positions
+    // Remove the second byte of frequency 128. Its low byte would pass
+    // numeric checks if treated as a literal count instead of a continuation.
+    let bad = data.slice(0, t.payload + 2)
+    bad[t.payload - 1] = 3
+    bad.push_bytes(data.view_of()[(t.payload + 3)..data.len()])
+    assert (try block_counts(bad.view_of(), high + 1)) is .Err(.Corrupt)
+    let pair: Vec<Posting> = [
+        Posting { row: 0, positions: [0] },
+        Posting { row: high, positions: [128, high] },
+    ]
+    let bytes = encode_list(pair)?
+    let out = decode_blocks(bytes.view_of(), high + 1)?
+    assert out[1].row == high && out[1].positions == pair[1].positions
+}

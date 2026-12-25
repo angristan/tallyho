@@ -1,0 +1,203 @@
+namespace tallyho
+
+priv fn competitive_doc(id: str, words: str) -> Document {
+    Document { id: id.clone(), text: [Field { name: "body", value: words.clone() }] }
+}
+
+priv fn check_competitive(index: Index, query: Query, exact: bool) -> Execution fails { Error } {
+    let reference = search_exhaustive(index, query)?
+    let .Some(run) = competitive_execution(index, query, exact)? else { fail .Invalid }
+    assert run.page.generation == reference.generation
+    if exact { assert run.page.total == reference.total }
+    assert run.page.hits.len() == reference.hits.len()
+    for i in 0..reference.hits.len() {
+        assert run.page.hits[i].id == reference.hits[i].id
+        assert run.page.hits[i].score == reference.hits[i].score
+    }
+    move run
+}
+
+test "MaxScore counts the live union but skips losing blocks for top k" {
+    let docs: Vec<Document> = [competitive_doc("winner", "rare common")]
+    for i in 1..513u64 { docs.push(competitive_doc("other$i", "common")) }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let query = Query { clauses: [Clause { text: "common" }, Clause { text: "rare" }], limit: 1 }
+    let counted = check_competitive(index, query, true)?
+    let ranked = check_competitive(index, query, false)?
+    assert counted.page.total == 513 && counted.page.hits[0].id == "winner"
+    assert counted.pruned_windows > 0 && counted.scored_rows == 1
+    assert ranked.skipped_blocks >= 4 && ranked.decoded_blocks < counted.decoded_blocks
+    assert ranked.scored_rows == 1
+}
+
+test "a weak list still contributes to a late winner after a sparse gap" {
+    let docs: Vec<Document> = [competitive_doc("first", "rare filler")]
+    for i in 1..384u64 { docs.push(competitive_doc("other$i", "common filler")) }
+    docs.push(competitive_doc("last", "rare common"))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "common" }, Clause { text: "rare" }], limit: 1 }
+    let run = check_competitive(index, q, false)?
+    assert run.page.hits[0].id == "last" && run.skipped_blocks > 0
+    let _ = check_competitive(index, q, true)?
+}
+
+test "dense and sparse windows admit later ties and deduplicate matching fields" {
+    let docs: Vec<Document> = []
+    for i in 0..260u64 {
+        let doc = competitive_doc("z$i", "red blue")
+        doc.text.push(Field { name: "title", value: "red" })
+        docs.push(move doc)
+    }
+    docs.push(competitive_doc("a", "blue"))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "red", boost: 0.0 }, Clause { text: "blue", boost: 0.0 }], limit: 3 }
+    let run = check_competitive(index, q, true)?
+    assert run.page.total == 261 && run.page.hits[0].id == "a"
+    assert run.dense_windows > 0 && run.sparse_windows > 0
+    assert run.pruned_windows == 0
+    let _ = check_competitive(index, q, false)?
+    q.limit = 0
+    assert check_competitive(index, q, true)?.scored_rows == 0
+    q.offset = std.u64.MAX
+    q.limit = std.u64.MAX
+    let _ = check_competitive(index, q, true)?
+    let _ = check_competitive(index, q, false)?
+}
+
+test "MaxScore shares the heap across mapped segments with updates and deletes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-score")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = commit(root, Batch { documents: [
+            competitive_doc("first", "rare"), competitive_doc("gone", "rare rare"),
+            competitive_doc("changed", "rare"),
+        ] })?
+        let _ = commit(root, Batch { deletes: ["gone"], documents: [
+            competitive_doc("changed", "common"), competitive_doc("more", "common"),
+        ] })?
+        let _ = commit(root, Batch { documents: [competitive_doc("best", "rare rare rare")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let query = Query { clauses: [Clause { text: "common", boost: 0.01 }, Clause { text: "rare" }], limit: 1 }
+        let counted = check_competitive(index, query, true)?
+        let ranked = check_competitive(index, query, false)?
+        assert counted.page.total == 4 && counted.page.hits[0].id == "best"
+        assert ranked.skipped_blocks > 0
+        let _ = compact(root)?
+        let merged = open_index(root)?
+        defer close(move merged)
+        let again = check_competitive(merged, query, true)?
+        assert again.page.total == counted.page.total
+        assert again.page.hits[0].score == counted.page.hits[0].score
+    }
+}
+
+test "a deleted candidate lets MaxScore skip a weak block before a late tie" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-jump")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let docs: Vec<Document> = [competitive_doc("z", "rare common")]
+        for i in 1..128u64 { docs.push(competitive_doc("other$i", "common")) }
+        docs.push(competitive_doc("first", "rare filler"))
+        docs.push(competitive_doc("gone", "rare common"))
+        for i in 130..642u64 { docs.push(competitive_doc("other$i", "common")) }
+        docs.push(competitive_doc("a", "rare common"))
+        let _ = commit(root, Batch { documents: move docs })?
+        let _ = commit(root, Batch { deletes: ["gone"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { text: "common" }, Clause { text: "rare" }], limit: 1 }
+        let ranked = check_competitive(index, q, false)?
+        let counted = check_competitive(index, q, true)?
+        assert ranked.page.hits[0].id == "a" && counted.page.total == 642
+        // One rare block and only the first and final common blocks.
+        assert ranked.decoded_blocks == 3 && ranked.skipped_blocks == 4
+        assert counted.decoded_blocks == 7
+    }
+}
+
+test "a deferred weak frame contributes at the next window boundary" {
+    let docs: Vec<Document> = [competitive_doc("seed", "rare filler")]
+    for i in 1..129u64 { docs.push(competitive_doc("other$i", "common")) }
+    docs.push(competitive_doc("early", "rare filler"))
+    for i in 130..257u64 { docs.push(competitive_doc("other$i", "common")) }
+    docs.push(competitive_doc("winner", "rare common"))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "common" }, Clause { text: "rare" }], limit: 1 }
+    let ranked = check_competitive(index, q, false)?
+    assert ranked.page.hits[0].id == "winner" && ranked.decoded_blocks == 3
+    let _ = check_competitive(index, q, true)?
+}
+
+priv fn competitive_random(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed % n
+}
+
+test "random disjunctions preserve scores, repeated terms, offsets and sparse gaps" {
+    let words: Vec<str> = ["red", "green", "blue", "pink", "gold", "white", "gray", "missing"]
+    let seed: u64 = 2412
+    let docs: Vec<Document> = []
+    for i in 0..397u64 {
+        let doc = Document { id: "doc$i" }
+        for field in ["title", "body"] {
+            let text = ""
+            let n = competitive_random(mut seed, 10)
+            for _ in 0..n {
+                text.push(words[competitive_random(mut seed, 7)])
+                text.push(" ")
+            }
+            if n > 0 { doc.text.push(Field { name: field.clone(), value: move text }) }
+        }
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    for _ in 0..32u64 {
+        let query = Query { limit: competitive_random(mut seed, 15), offset: competitive_random(mut seed, 12) }
+        let n = 2 + competitive_random(mut seed, 5)
+        for _ in 0..n {
+            let field = if competitive_random(mut seed, 3) == 0 { "title" } else { "" }
+            let word = competitive_random(mut seed, words.len())
+            let boost = competitive_random(mut seed, 9).to_f64() / 3.0
+            query.clauses.push(Clause { field: move field, text: words[word].clone(), boost })
+        }
+        let _ = check_competitive(index, query, true)?
+        let _ = check_competitive(index, query, false)?
+    }
+}
+
+test "competitive dispatch declines unsupported plans and propagates bad list metadata" {
+    let index = in_memory(Batch { documents: [competitive_doc("a", "word")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "word" }] }
+    q.allowed_ids = .Some([])
+    assert competitive(index, q, false)?.is_none()
+    q.allowed_ids = .None
+    q.tie_break = "time"
+    assert competitive(index, q, true)?.is_none()
+    q.tie_break = ""
+    q.decay.field = "time"
+    assert competitive(index, q, false)?.is_none()
+    q.decay.field = ""
+    q.sort = "time"
+    assert competitive(index, q, true)?.is_none()
+    q.sort = ""
+    q.clauses[0].occur = "must"
+    assert competitive(index, q, true)?.is_none()
+    q.clauses[0].occur = "should"
+    index.analyzer.language = "other"
+    assert competitive(index, q, true)?.is_none()
+    index.analyzer.language = "simple"
+    index.segments[0].version = 1
+    assert competitive(index, q, true)?.is_none()
+    index.segments[0].version = 2
+    index.segments[0].meta.terms[0].df = 2
+    assert (try competitive(index, q, false)) is .Err(.Corrupt)
+}

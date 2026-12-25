@@ -1,0 +1,174 @@
+namespace tallyho
+
+priv fn json_index_fixture(retain: bool) -> TypedBatch {
+    let schema = json_query_schema()
+    schema.retain_source = retain
+    if !retain { schema.fields[0].stored = .Some(false) }
+    schema.fields.push(SchemaField { name: "title", kind: .Text, multiple: true, fast: .Some(true) })
+    schema.fields.push(SchemaField { name: "price", kind: .U64 })
+    let a = json_query_doc("a", "{\"items\":[{\"name\":\"Ruby the fox\",\"n\":[1,2]}, {\"n\":15}],\"ok\":true}")
+    a.stored = "app"
+    a.fields.push(text_value("title", "first"))
+    a.fields.push(TypedField { name: "json_p", value: .Keyword("blue") })
+    a.fields.push(TypedField { name: "meta", value: .Json("{\"x\":0,\"x\":null,\"a.b\":{\"\":1.25}}") })
+    a.fields.push(TypedField { name: "raw", value: .Json("{\"n\":\"\",\"X\":\"Ruby\"}") })
+    a.fields.push(TypedField { name: "saved", value: .Json("{\"password\":\"unindexed\"}") })
+    a.fields.push(TypedField { name: "price", value: .U64(9) })
+    a.fields.push(text_value("title", "last"))
+    let b = json_query_doc("b", "{\"items\":[{\"name\":[\"red\",\"fox\"],\"n\":4}],\"x\":12}")
+    b.fields.push(text_value("title", "second"))
+    b.fields.push(TypedField { name: "price", value: .U64(12) })
+    TypedBatch { schema: move schema, documents: [move a, move b, TypedDocument { id: "c" }] }
+}
+
+priv fn check_json_snapshot(index: Index, input: TypedBatch) fails { Error } {
+    let schema = input.schema
+    verify(index)?
+    assert stats(index).documents == 3
+    assert same_schema(index_schema(index), .Some(schema.clone()))
+    for seg in index.segments {
+        assert seg.version == JSON_FORMAT && seg.meta.json_rows.len() == seg.meta.rows.len()
+        for term in seg.meta.terms { assert term.field == "title" }
+    }
+    let result = get_typed(index, "a")?
+    let raw = get(index, "a")?
+    assert result.stored == "app" && raw.stored == "app"
+    if schema.retain_source {
+        assert std.json.encode(result) == std.json.encode(input.documents[0])
+        assert raw.text.len() == 6
+    } else {
+        for field in result.fields { assert field.name != "meta" }
+        for field in raw.text { assert field.name != "meta" }
+        assert result.fields.len() == 6 && raw.text.len() == 4
+    }
+    assert json_query_count(index, typed_json_exists(schema, "meta", [])?)? == 2
+    assert missing_bucket(index, Query {}, "meta", .None)?.count == 1
+    assert json_query_count(index, typed_json_text(schema, "raw", ["n"], "")?)? == 1
+    assert json_query_count(index, typed_json_exact(schema, "raw", ["X"], "Ruby")?)? == 1
+    assert count(index, parse_typed(schema, "meta:[\"a.b\",\"\"]@f64:1.25", ParseOptions {})?)? == 1
+    assert count(index, parse_typed(schema, "meta:[\"x\"]@null", ParseOptions {})?)? == 1
+    assert count(index, parse_typed(schema, "ruby OR fox", ParseOptions {})?)? == 0
+    assert count(index, parse_typed(schema, "title:first AND meta:[\"ok\"]@bool:true", ParseOptions {})?)? == 1
+    let phrase = parse_typed(schema, "meta:[\"items\",\"name\"]@text:\"red fox\"~1024^3", ParseOptions {})?
+    let page = search(index, phrase)?
+    assert page.total == 1 && page.hits[0].id == "a" && page.hits[0].score == 3.0
+    let e = explain(index, phrase, "a")?
+    assert e.matched && e.score == 3.0 && e.clauses.len() == 1 && e.clauses[0].matched
+    assert !explain(index, phrase, "b")?.matched
+    let nested = "(meta:[\"items\",\"n\"]@i64:[1 TO 5] AND meta:*) OR (title:second AND NOT meta:*)"
+    let q = parse_typed(schema, nested, ParseOptions {})?
+    assert std.json.encode(search(index, q)?) == std.json.encode(search_exhaustive(index, q)?)
+    assert count(index, q)? == 2
+    assert top_k(index, q)?.len() == 2
+    let sorted = search_sorted(index, q, [SortKey { field: "price" }])?
+    assert sorted.total == 2 && sorted.hits[0].id == "b" && sorted.hits[1].id == "a"
+    assert explain(index, q, "a")?.score == 2.0
+    let tagged = parse_typed(schema, "meta:* AND json_p:blue", ParseOptions {})?
+    assert count(index, tagged)? == 1
+    assert (try fast_values(index, "a", .Typed("meta"))) is .Err(.Invalid)
+    assert (try parse_typed(schema, "saved:*", ParseOptions {})) is .Err(.Invalid)
+    assert (try terms(index, TermQuery { field: "meta" })) is .Err(.Invalid)
+}
+
+test "registered JSON paths compose with ordinary fields in memory with either storage policy" {
+    for retain in [false, true] {
+        let input = json_index_fixture(retain)
+        let index = in_memory_typed(input)?
+        defer close(move index)
+        check_json_snapshot(index, input)?
+    }
+}
+
+priv fn json_index_lifecycle(root: str, input: TypedBatch) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let writer = open_typed_writer(root, Analyzer {}, input.schema)?
+    let q = parse_typed(input.schema, "meta:[\"x\"]@null", ParseOptions {})?
+    assert delete_query(mut writer, q)? is .Some(0)
+    for doc in input.documents { upsert_typed(mut writer, doc)? }
+    assert commit_checkpoint(mut writer, "initial")? is .Some(1)
+    let manifest_bytes = std.sys.Fs.read("$root/CURRENT")?
+    assert std.bytes.load_u32_le(manifest_bytes.view_of(), 4) == JSON_FORMAT
+    let pinned = open_index(root)?
+    defer close(move pinned)
+    check_json_snapshot(pinned, input)?
+    json_index_delete(root, input, pinned, mut writer, q)?
+    let reader = open_index(root)?
+    defer close(move reader)
+    json_index_merge(root, input, pinned, mut reader, mut writer, q)?
+}
+
+priv fn json_index_delete(root: str, input: TypedBatch, pinned: Index, mut writer: Writer, q: Query)
+    needs { std.sys.Fs } fails { Error } {
+    let other = input.schema.clone()
+    other.fields[0].analyzer = .None
+    assert (try open_typed_writer(root, Analyzer {}, other)) is .Err(.Invalid)
+    assert count(pinned, q)? == 1
+    assert delete_query(mut writer, q)? is .Some(1)
+    assert commit_writer(mut writer)? is .Some(2)
+}
+
+priv fn json_index_merge(root: str, input: TypedBatch, pinned: Index, mut reader: Index, mut writer: Writer, q: Query)
+    needs { std.sys.Fs } fails { Error } {
+    assert reader.segments[0].version == JSON_FORMAT && reader.segments[0].meta.rows.is_empty()
+    assert count(reader, q)? == 0 && count(pinned, q)? == 1
+    assert (try get_typed(reader, "a")) is .Err(.Missing)
+    verify(reader)?
+    upsert_typed(mut writer, input.documents[0])?
+    assert commit_writer(mut writer)? is .Some(3)
+    assert compact(root)? == 4
+    assert reload_if_changed(root, mut reader)?
+    assert payload(reader) == "initial" && reader.segments.len() == 1
+    check_json_snapshot(reader, input)?
+    check_json_snapshot(pinned, input)?
+}
+
+test "JSON declarations and repeated roots survive pinned readers deletion and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        json_index_lifecycle(std.r#test.TempDir.join(temp, "projected")?, json_index_fixture(false))?
+        json_index_lifecycle(std.r#test.TempDir.join(temp, "retained")?, json_index_fixture(true))?
+    }
+}
+
+test "JSON values are checked without ordinary projections and cannot use ordinary predicates" {
+    let schema = Schema { fields: [SchemaField { name: "meta", kind: .Json, required: true }] }
+    let item = json_query_doc("a", "{}")
+    assert (try typed_document(schema, item)) is .Err(.Invalid)
+    assert (try typed_clause(schema, "meta", .Json("{}"))) is .Err(.Invalid)
+    assert (try typed_range(schema, "meta", .None, .None, true, true)) is .Err(.Invalid)
+    let input = TypedBatch { schema: schema.clone(), documents: [item.clone()] }
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    verify(index)?
+    assert count(index, parse_typed(schema, "meta:*", ParseOptions {})?)? == 1
+    let bad = input.clone()
+    bad.schema.fields[0].fast = .Some(true)
+    assert (try typed_projection(bad)) is .Err(.Invalid)
+    bad = input.clone()
+    bad.documents.push(TypedDocument { id: "missing" })
+    assert (try typed_projection(bad)) is .Err(.Invalid)
+    bad.documents[1] = json_query_doc("b", "[]")
+    assert (try typed_projection(bad)) is .Err(.Invalid)
+    bad.schema.fields[0].indexed = false
+    bad.schema.fields[0].stored = .Some(true)
+    assert (try typed_projection(bad)) is .Err(.Invalid)
+    bad.documents[1] = json_query_doc("b", "{}")
+    bad.documents[1].fields.push(item.fields[0].clone())
+    assert (try typed_projection(bad)) is .Err(.Invalid)
+    for kind in ["term", "tag", "number_range", "exists", "json"] {
+        let query = Query { limit: 0, clauses: [Clause { field: "meta", kind: kind.clone() }] }
+        assert (try count(index, query)) is .Err(.Invalid)
+    }
+}
+
+test "registered JSON queries can read intact projections despite damaged private records" {
+    let input = json_index_fixture(false)
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    let offset = index.segments[0].meta.rows[0].offset
+    index.segments[0].data[offset] ^= 1
+    assert count(index, parse_typed(input.schema, "meta:[\"x\"]@null", ParseOptions {})?)? == 1
+    assert (try get(index, "a")) is .Err(.Corrupt)
+    assert (try get_typed(index, "a")) is .Err(.Corrupt)
+    assert (try verify(index)) is .Err(.Corrupt)
+}

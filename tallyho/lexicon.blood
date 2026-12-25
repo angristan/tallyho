@@ -1,0 +1,94 @@
+namespace tallyho
+
+priv fn tokens(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word: str = ""
+    for scalar: u32 in text.chars() {
+        let c = std.text.Char(scalar)
+        if std.text.is_alphanumeric(c) {
+            word.push_char(std.text.lower_char(c))
+        } else if !word.is_empty() {
+            words.push(move word)
+            word = ""
+        }
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+priv fn edit_tail(query: str, i: u64, word: str, j: u64, prefix: bool) -> bool {
+    if !prefix && query.len() - i != word.len() - j { return false }
+    word.matches_at(j, query[i..query.len()])
+}
+
+// At the first mismatch, spend the one edit and compare the remaining bytes.
+// Only the edited scalars need decoding, even for long dictionary words.
+priv fn within_one_edit(query: str, word: str, prefix: bool) -> bool {
+    if query.len() > word.len() + 4 || (!prefix && word.len() > query.len() + 4) {
+        return false
+    }
+    let i: u64 = 0
+    while i < query.len() && i < word.len() && query.byte(i) == word.byte(i) {
+        i += 1
+    }
+    if i == query.len() {
+        return prefix || i == word.len() || i + std.text.scalar_len(word.byte(i)) == word.len()
+    }
+    if i == word.len() { return i + std.text.scalar_len(query.byte(i)) == query.len() }
+
+    // For two ASCII leads, every edit must align at least one of these pairs.
+    if i + 1 < query.len() && i + 1 < word.len() && query.byte(i) < 128 && word.byte(i) < 128 &&
+        query.byte(i + 1) != word.byte(i) && query.byte(i) != word.byte(i + 1) &&
+        query.byte(i + 1) != word.byte(i + 1) { return false }
+
+    // Two different scalars can share the first bytes of their UTF-8 encoding.
+    i = query.floor_char_boundary(i)
+    let a = std.text.decode_char_bounded(query, i, query.len())
+    let b = std.text.decode_char_bounded(word, i, word.len())
+    let x = i + a.len
+    let y = i + b.len
+    if edit_tail(query, x, word, y, prefix) ||
+        edit_tail(query, x, word, i, prefix) ||
+        edit_tail(query, i, word, y, prefix) { return true }
+
+    if x == query.len() || y == word.len() { return false }
+    let c = std.text.decode_char_bounded(query, x, query.len())
+    let d = std.text.decode_char_bounded(word, y, word.len())
+    a.c == d.c && b.c == c.c && edit_tail(query, x + c.len, word, y + d.len, prefix)
+}
+
+priv fn expand(terms: Vec<Term>, field: str, word: str, kind: str) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let dict = terms.view_of()
+    let start: u64 = 0
+    if !field.is_empty() {
+        start = dict.partition_point { item => std.text.cmp(item.field, field) is .Less }
+        if start == dict.len() || dict[start].field != field { return hits }
+    }
+    let fuzzy = kind == "fuzzy" || kind == "fuzzy_prefix"
+    let prefix = kind == "prefix" || kind == "fuzzy_prefix"
+    while start < dict.len() {
+        // Field names form contiguous runs. Seek within each run independently.
+        let rest = dict[start..dict.len()]
+        let count = rest.partition_point { item => item.field == rest[0].field }
+        let group = rest[0..count]
+        if fuzzy {
+            for i in 0..count {
+                if within_one_edit(word, group[i].word, prefix) { hits.push(start + i) }
+            }
+        } else {
+            let i = group.partition_point { item => std.text.cmp(item.word, word) is .Less }
+            if prefix {
+                while i < count && group[i].word.starts_with(word) {
+                    hits.push(start + i)
+                    i += 1
+                }
+            } else if i < count && group[i].word == word {
+                hits.push(start + i)
+            }
+        }
+        if !field.is_empty() { break }
+        start += count
+    }
+    hits
+}

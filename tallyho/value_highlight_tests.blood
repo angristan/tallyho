@@ -1,0 +1,102 @@
+namespace tallyho
+
+priv fn highlight_fixture(values: Vec<str>) -> Index fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "body", kind: .Text, multiple: true },
+        SchemaField { name: "title", kind: .Text },
+    ] }
+    let doc = TypedDocument { id: "x" }
+    for i in 0..values.len() {
+        if i == 1 { doc.fields.push(TypedField { name: "title", value: .Text("café café café") }) }
+        doc.fields.push(TypedField { name: "body", value: .Text(values[i].clone()) })
+    }
+    in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+}
+
+test "snippet picks first highlighted value and passage picks first highest score" {
+    let index = highlight_fixture(["none", "é café", "🐈café café", "café café"])?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "café" }] }
+    let s = snippet(index, "x", "body", q, 11)?
+    assert s.value_index == 1 && s.html == "é <mark>café</mark>"
+    assert s.spans[0].start == 3 && s.spans[0].end == 8
+    let p = best_passage(index, PassageRequest { id: "x", field: "body", query: move q, width: 11 })?
+    assert p.value_index == 2 && p.start == 4 && p.end == 15
+    assert p.html == "<mark>café</mark> <mark>café</mark>"
+    assert p.spans[1].start == 6 && p.spans[1].end == 11
+}
+
+test "phrases spanning values leave the first value unmarked" {
+    let index = highlight_fixture(["red", "fox"])?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase", text: "red fox", slop: 4 }] }
+    let s = snippet(index, "x", "body", q, 20)?
+    assert s.value_index == 0 && s.html == "red" && s.spans.is_empty()
+    let p = best_passage(index, PassageRequest { id: "x", field: "body", query: move q })?
+    assert p.value_index == 0 && p.text == "red" && p.score == 0.0 && p.spans.is_empty()
+}
+
+test "highlight selection shares work and passage source limits across interleaved values" {
+    let doc = Document { id: "x", text: [
+        Field { name: "body", value: "red" }, Field { name: "title", value: "fox" },
+        Field { name: "body", value: "fox" },
+    ] }
+    let index = in_memory(Batch { documents: [
+        Document { id: "x", text: [Field { name: "body", value: "fox" }] },
+    ] })?
+    defer close(move index)
+    let request = PassageRequest { id: "x", field: "body", query: Query { clauses: [Clause { text: "fox" }] } }
+    let plan = plan_query(request.query, 0, index.analyzer)?
+    let s = snippet_values(index.segments[0], doc, "body", request.query, plan, index.analyzer, 10)?
+    assert s.value_index == 1 && s.html == "<mark>fox</mark>"
+    let p = passage_values(index, index.segments[0], doc, request, plan, PassageBudget { source: 6 })?
+    assert p.value_index == 1 && p.text == "fox" && p.score > 0.0
+    assert (try passage_values(index, index.segments[0], doc, request, plan, PassageBudget { source: 5 })) is .Err(.Limit)
+    assert (try passage_values(index, index.segments[0], doc, request, plan, PassageBudget { work: 14 })) is .Err(.Limit)
+}
+
+test "value windows skip a wide scalar, reuse weights and keep the first tie" {
+    let doc = Document { id: "x", text: [
+        Field { name: "body", value: "é" }, Field { name: "body", value: "x" },
+        Field { name: "body", value: "🐈x x" }, Field { name: "body", value: "x x" },
+    ] }
+    let index = in_memory(Batch { documents: [
+        Document { id: "x", text: [Field { name: "body", value: "x" }] },
+    ] })?
+    defer close(move index)
+    let request = PassageRequest { id: "x", field: "body", width: 3,
+        query: Query { clauses: [Clause { kind: "regex", text: ".+" }] } }
+    let plan = plan_query(request.query, 0, index.analyzer)?
+    let s = snippet_values(index.segments[0], doc, "body", request.query, plan, index.analyzer, 1)?
+    assert s.value_index == 1 && s.html == "<mark>x</mark>"
+    request.query = Query { clauses: [Clause { text: "x" }] }
+    let exact = plan_query(request.query, 0, index.analyzer)?
+    let p = passage_values(index, index.segments[0], doc, request, exact, PassageBudget { probes: 1 })?
+    assert p.value_index == 2 && p.start == 4 && p.end == 7 && p.spans.len() == 2
+    assert p.html == "<mark>x</mark> <mark>x</mark>"
+}
+
+test "local windows keep the earliest tied value and never join phrase tokens" {
+    let doc = Document { id: "x", text: [
+        Field { name: "body", value: "red" }, Field { name: "title", value: "fox" },
+        Field { name: "body", value: "fox" }, Field { name: "body", value: "🐈fox fox" },
+        Field { name: "body", value: "fox fox" },
+    ] }
+    let index = in_memory(Batch { documents: [
+        Document { id: "x", text: [Field { name: "body", value: "fox" }] },
+    ] })?
+    defer close(move index)
+    let request = PassageRequest { id: "x", field: "body", width: 7,
+        query: Query { clauses: [Clause { text: "fox" }] } }
+    let plan = plan_query(request.query, 0, index.analyzer)?
+    let s = snippet_values(index.segments[0], doc, "body", request.query, plan, index.analyzer, 7)?
+    assert s.value_index == 1 && s.text == "fox"
+    let p = passage_values(index, index.segments[0], doc, request, plan, PassageBudget { probes: 1 })?
+    assert p.value_index == 2 && p.start == 4 && p.end == 11 && p.text == "fox fox"
+    request.query.clauses[0] = Clause { kind: "phrase", text: "red fox", slop: 4 }
+    let phrase = plan_query(request.query, 0, index.analyzer)?
+    let preview = snippet_values(index.segments[0], doc, "body", request.query, phrase, index.analyzer, 7)?
+    assert preview.value_index == 0 && preview.html == "red"
+    let fallback = passage_values(index, index.segments[0], doc, request, phrase, PassageBudget {})?
+    assert fallback.value_index == 0 && fallback.html == "red" && fallback.score == 0.0
+}

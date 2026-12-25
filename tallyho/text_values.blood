@@ -1,0 +1,91 @@
+namespace tallyho
+
+// Each field of a document has one stream. Values have independent lexical
+// boundaries and byte offsets. Only emitted tokens contribute to BM25.
+priv struct TextCursor {
+    stream: TokenStream
+    tokens: u64 = 0
+    next: u64 = 0
+    extent: u64 = 0
+}
+
+priv fn next_text(mut cursor: TextCursor, value: str, plan: AnalysisPlan) -> Vec<Token> fails { Error } {
+    let items = analyze_value(value, plan, mut cursor.stream)?
+    if items.len() > BUILDER_DOCUMENT_LIMIT - cursor.tokens { fail .Limit }
+    cursor.tokens += items.len()
+    let base = cursor.next
+    let end = base
+    for token in mut items {
+        token.position += base
+        end = std.num.max(end, token.position + token.position_length)
+    }
+    if end > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    if !items.is_empty() { cursor.extent = end }
+    // A fully filtered value contributes just the separator. Filtered
+    // words following the last emitted token do not advance the end.
+    cursor.next = end + 1
+    items
+}
+
+// Store an explicit sequence only if at least one field actually repeats.
+priv fn build_text_values(doc: Document, row: u64, plans: AnalysisPlans,
+                          mut lists: Map<str, Map<str, Vec<u64>>>,
+                          mut lengths: Vec<Number>, mut bounds: Vec<u64>) -> Vec<u64> fails { Error } {
+    let names = Map.new<str, u64>()
+    let cursors: Vec<TextCursor> = []
+    let order: Vec<u64> = Vec.with_capacity(doc.text.len())
+    for value in doc.text {
+        let plan = plans.plans[plan_slot(plans, value.name)]
+        let ordinal = names.ensure_str(value.name, 0)
+        if ordinal == cursors.len() {
+            cursors.push(TextCursor { stream: analysis_stream(plan) })
+        }
+        order.push(ordinal)
+        let items = next_text(mut cursors[ordinal], value.value, plan)?
+        let slot = lists.ensure_str(value.name, Map.new())
+        let fields = lists.values_view_mut()
+        for item in move items {
+            let Token { text, position, .. } = move item
+            fields[slot].push_entry(move text, (row << 32) | position)
+        }
+    }
+    for i in 0..cursors.len() {
+        lengths.push(Number { name: names.keys_view()[i].clone(), value: cursors[i].tokens.to_i64() })
+        bounds.push(cursors[i].extent)
+    }
+    if order.len() == lengths.len() { return [] }
+    order
+}
+
+// Group by ordinal in one pass so interleaving never requires a full row
+// scan per field. Rows with one value per name use the implicit order.
+priv fn group_text(meta: Metadata, row: u64) -> Vec<Vec<u64>> fails { Error } {
+    if !meta.multi_text || meta.value_order[row].is_empty() { return [] }
+    let groups: Vec<Vec<u64>> = []
+    let order = meta.value_order[row]
+    for i in 0..order.len() {
+        let field = order[i]
+        if field > groups.len() { fail .Corrupt }
+        if field == groups.len() { groups.push([]) }
+        groups[field].push(i)
+    }
+    if groups.len() != meta.rows[row].lengths.len() { fail .Corrupt }
+    groups
+}
+
+priv fn replay_field(meta: Metadata, row: u64, doc: Document, plan: AnalysisPlan,
+                     groups: Vec<Vec<u64>>, i: u64, visit: Vec<Token> -> () fails E) fails { Error, E } {
+    let length = meta.rows[row].lengths[i]
+    let cursor = TextCursor { stream: analysis_stream(plan) }
+    let n = if groups.is_empty() { 1u64 } else { groups[i].len() }
+    for j in 0..n {
+        let k = if groups.is_empty() { i } else { groups[i][j] }
+        if k >= doc.text.len() || doc.text[k].name != length.name { fail .Corrupt }
+        let items = next_text(mut cursor, doc.text[k].value, plan) catch { _ => fail .Corrupt }
+        visit(items)?
+    }
+    if length.value != cursor.tokens.to_i64() { fail .Corrupt }
+    if !meta.extents.is_empty() && meta.extents[row][i] != cursor.extent {
+        fail .Corrupt
+    }
+}

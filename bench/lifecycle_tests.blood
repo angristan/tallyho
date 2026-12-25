@@ -1,0 +1,52 @@
+namespace measure
+
+test "run synthetic lifecycle workload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        assert lifecycle(["unknown", "100"]) == 2
+        if std.sys.Env.var("TALLYHO_LIFECYCLE") is .Some(runs) {
+            for args in runs.split(",") {
+                assert lifecycle(args.split(" ")) == 0
+            }
+        }
+    }
+}
+
+test "nearest ranks round up for small samples and preserve exact boundaries" {
+    let times: Vec<u64> = [1]
+    assert nearest_rank(times, 99) == 1
+    for i in 2..101 { times.push(i) }
+    assert nearest_rank(times, 50) == 50
+    assert nearest_rank(times, 95) == 95
+    assert nearest_rank(times, 99) == 99
+    times.push(101)
+    assert nearest_rank(times, 95) == 96
+}
+
+test "synthetic profiles preserve stable IDs and vary text deterministically" {
+    let short = synthetic(100, false, false)
+    let extended = synthetic(100, true, true)
+    assert short.id == extended.id && short.id == "doc100"
+    assert short.text[0].value == "Review migration"
+    assert short.text[1].value == "original database constraint component100 group3"
+    assert extended.text[1].value.starts_with("revised database")
+    assert extended.text[1].value.ends_with("shard131")
+    assert extended.text[1].value.len() > 2000
+    assert synthetic(101, false, false).text[0].value == "Review release"
+}
+
+test "lifecycle accounts for partial patch batches and refreshes the pinned snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let report = temporary_cycle("short", 101, 3)?
+        assert report.patch_documents == 2 && report.pinned_matches == 0
+        assert report.patch_segment_bytes > 0 && report.patch_manifest_bytes > 0
+        assert report.patch_bytes == report.patch_segment_bytes + report.patch_manifest_bytes
+        assert report.patched.bytes > report.append_bytes
+        assert report.patched.bytes < report.append_bytes + report.patch_bytes
+        assert report.patched.segments == 2 && report.compacted.segments == 1
+        assert report.patched.matches == 11 && report.compacted.matches == 11
+        assert report.patched.p50_ns <= report.patched.p95_ns
+        assert report.patched.p95_ns <= report.patched.p99_ns
+        assert report.reclaimed_bytes == report.patched.bytes.to_i64() - report.compacted.bytes.to_i64()
+        assert rate(50, 250000000) == 200
+    }
+}

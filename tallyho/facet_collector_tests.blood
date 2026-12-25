@@ -1,0 +1,137 @@
+namespace tallyho
+
+priv fn category_doc(id: str, paths: Vec<str>) -> Document {
+    let doc = Document { id: id.clone() }
+    for path in paths { doc.tags.push(Field { name: "category", value: path.clone() }) }
+    move doc
+}
+
+test "facet groups count each live document once per root and child across segments" {
+    let old = build_segment(Batch { documents: [
+        category_doc("gone", ["/a/deleted"]),
+        category_doc("one", ["/a/z", "/a/z", "/a/z/deep", "/a/z/other", "/a/b", "/a"]),
+        Document { id: "missing" },
+    ] }, 1)?
+    old.live[0] = false
+    let fresh = build_segment(Batch { documents: [
+        category_doc("two", ["/a/z", "/a/c"]), category_doc("three", ["/a"]),
+        category_doc("excluded", ["/a/x"]),
+    ], deletes: ["gone"] }, 2) catch { e => {
+        close_segment(move old)
+        fail e
+    } }
+    let snapshot = empty()
+    snapshot.generation = 2
+    snapshot.segments.push_linear(move old)
+    snapshot.segments.push_linear(move fresh)
+    let index = finish_index(move snapshot)?
+    defer close(move index)
+    let q = Query { offset: std.u64.MAX, limit: 0,
+        allowed_ids: .Some(["one", "two", "three", "missing", "gone"]) }
+    let req = FacetRequest { field: "category", roots: ["/a", "/", "/no"], size: 0,
+        max_buckets: 4, max_work: 30 }
+    let groups = collect_facets(index, q, req)?
+    assert groups.len() == 3 && groups[0].root == "/a" && groups[0].count == 3
+    assert groups[0].children.len() == 3 && groups[0].children[0].count == 2
+    assert groups[0].children[0].path == "/a/z" && groups[0].children[1].path == "/a/b"
+    assert groups[0].children[2].path == "/a/c" && groups[0].children[2].count == 1
+    assert groups[1].root == "/" && groups[1].count == 3 && groups[1].children.len() == 1
+    assert groups[1].children[0].path == "/a" && groups[1].children[0].count == 3
+    assert groups[2].count == 0 && groups[2].children.is_empty()
+    req.size = 1
+    let top = collect_facets(index, q, req)?
+    assert top[0].children.len() == 1 && top[0].children[0].path == "/a/z"
+    // Six physical rows plus eight distinct matching row/tag pairs across three roots.
+    req.max_work = 29
+    assert (try collect_facets(index, q, req)) is .Err(.Limit)
+    req.max_work = 30
+    req.max_buckets = 3
+    assert (try collect_facets(index, q, req)) is .Err(.Limit)
+}
+
+test "facet scans charge physical rows even when the entire column is absent" {
+    let index = in_memory(Batch { documents: [Document { id: "x" }, Document { id: "y" }] })?
+    defer close(move index)
+    let req = FacetRequest { field: "category", roots: ["/", "/a"], max_work: 2 }
+    assert collect_facets(index, Query {}, req)?[0].count == 0
+    req.max_work = 1
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Limit)
+}
+
+test "facet filters exclude the bare descendant prefix" {
+    let index = in_memory(Batch { documents: [
+        category_doc("bad", ["/a/"]), category_doc("child", ["/a/b"]),
+    ] })?
+    defer close(move index)
+    let query = facet_filter(index, "category", "/a")?
+    assert count(index, query)? == 1
+    assert collect_facets(index, query, FacetRequest { field: "category", roots: ["/a"] })?[0].count == 1
+}
+
+test "facet filters preserve exact paths and slash boundaries" {
+    let index = in_memory(Batch { documents: [
+        category_doc("exact", ["/a"]), category_doc("deep", ["/a/é/x"]),
+        category_doc("both", ["/a", "/a/b"]), category_doc("prefix", ["/ab", "/a!", "/a0"]),
+        category_doc("literal", ["/a\\/b"]), Document { id: "missing" },
+    ] })?
+    defer close(move index)
+    let query = facet_filter(index, "category", "/a")?
+    assert count(index, query)? == 3
+    for hit in search(index, query)?.hits { assert hit.score == 1.0 }
+    assert count(index, facet_filter(index, "category", "/")?)? == 5
+    assert count(index, facet_filter(index, "category", "/a/é")?)? == 1
+    assert count(index, facet_filter(index, "category", "/a\\")?)? == 1
+    let groups = collect_facets(index, query, FacetRequest { field: "category", roots: ["/"] })?
+    assert groups[0].children.len() == 1 && groups[0].children[0].path == "/a"
+    assert groups[0].count == 3
+}
+
+test "facet requests require indexed typed facets and validate boundaries before matching" {
+    let index = in_memory_typed(TypedBatch { schema: Schema { retain_source: true, fields: [
+        SchemaField { name: "cat", kind: .Facet }, SchemaField { name: "plain", kind: .Keyword },
+        SchemaField { name: "hidden", kind: .Facet, indexed: false },
+    ] }, documents: [TypedDocument { id: "x", fields: [TypedField { name: "cat", value: .Facet("/x/y") }] }] })?
+    defer close(move index)
+    let req = FacetRequest { field: "cat", roots: ["/x"] }
+    assert collect_facets(index, facet_filter(index, "cat", "/x")?, req)?[0].count == 1
+    for name in ["plain", "hidden", "unknown", "", "a.b"] {
+        req.field = name.clone()
+        assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+        assert (try facet_filter(index, name, "/")) is .Err(.Invalid)
+    }
+    req.field = "cat"
+    for path in ["", "a", "//", "/a/", "/a//b"] {
+        req.roots = [path.clone()]
+        assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+        assert (try facet_filter(index, "cat", path)) is .Err(.Invalid)
+    }
+    req.roots = []
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+    req.roots = ["/", "/"]
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+    req.roots = ["/${std.text.repeat("x", 1023)}"]
+    assert collect_facets(index, Query {}, req)?[0].count == 0
+    req.roots[0].push("x")
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Limit)
+    assert (try facet_filter(index, "cat", req.roots[0])) is .Err(.Limit)
+    assert (try facet_filter(index, std.text.repeat("a", 1025), "/")) is .Err(.Limit)
+}
+
+test "facet collection fails on malformed input and oversized budgets" {
+    let index = in_memory(Batch { documents: [category_doc("bad", ["/a//b"])] })?
+    defer close(move index)
+    let req = FacetRequest { field: "category", roots: ["/"] }
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+    req.field = "absent"
+    assert collect_facets(index, Query {}, req)?[0].count == 0
+    req.max_work = 0
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+    req.max_work = std.u64.MAX
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Limit)
+    req.max_work = 1
+    req.max_buckets = 100_001
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Limit)
+    req.max_buckets = 1
+    for i in 0..64u64 { req.roots.push("/$i") }
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Limit)
+}

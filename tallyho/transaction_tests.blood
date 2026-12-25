@@ -1,0 +1,209 @@
+namespace tallyho
+
+test "escaped checkpoints cannot initialize a fresh index or install orphan segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let huge = std.text.repeat("\"", MAX_LIST / 2)
+        let batch = Batch { documents: [search_doc("a", "foo"), search_doc("b", "bar")] }
+        assert (try commit_with_payload(root, batch, huge)) is .Err(.Limit)
+        assert (try pin_stats(root)) is .Err(.Missing)
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        assert (try append_budget(root, batch, .Some(huge.clone()), 1)) is .Err(.Limit)
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        assert !std.sys.Fs.exists("$root/seg-1.th")? && !std.sys.Fs.exists("$root/seg-2.th")?
+        let writer = open_writer(root, Analyzer { language: "en" })?
+        upsert(mut writer, search_doc("x", "dogs"))?
+        assert (try commit_checkpoint(mut writer, huge)) is .Err(.Limit)
+        assert !std.sys.Fs.exists("$root/CURRENT")? && !std.sys.Fs.exists("$root/seg-1.th")?
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let fits = std.text.repeat("x", MAX_LIST / 2)
+        assert commit_checkpoint(mut writer, fits)? is .Some(1)
+        assert (try commit_checkpoint(mut writer, huge)) is .Err(.Limit)
+        let bytes = std.sys.Fs.read("$root/CURRENT")?
+        upsert(mut writer, search_doc("y", "more dogs"))?
+        assert (try commit_checkpoint(mut writer, huge)) is .Err(.Limit)
+        assert !std.sys.Fs.exists("$root/seg-2.th")? && std.sys.Fs.read("$root/CURRENT")? == bytes
+        let index = open_index(root)?
+        defer close(move index)
+        assert stats(index).generation == 1 && payload(index) == fits && count(index, parse("dog")?)? == 1
+        assert commit_writer(mut writer)? is .Some(2)
+        let retried = open_index(root)?
+        defer close(move retried)
+        assert payload(retried) == fits && count(retried, parse("dog")?)? == 2
+    }
+}
+
+test "schema, analyzer and checkpoint share the encoded manifest budget" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-typed-limit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [] }
+        let prefix = std.text.repeat("x", 960)
+        for i in 0..550 { schema.fields.push(SchemaField { name: "$prefix$i", kind: .Text }) }
+        let input = TypedBatch { schema: schema.clone(), documents: [TypedDocument { id: "doc" }] }
+        let large = std.text.repeat("x", MAX_LIST / 2)
+        assert (try commit_typed_with_payload(root, input, large)) is .Err(.Limit)
+        assert !std.sys.Fs.exists("$root/CURRENT")? && !std.sys.Fs.exists("$root/seg-1.th")?
+        let retry = std.r#test.TempDir.join(temp, "retry")?
+        assert (try commit_typed_with_payload(retry, input, large)) is .Err(.Limit)
+        assert commit(retry, Batch {})? == 1
+        assert commit_typed_with_payload(root, input, "ok")? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        assert payload(index) == "ok" && get_typed(index, "doc")?.id == "doc"
+    }
+}
+
+test "a stale first prepared writer yields to a winning schema before checking compatibility" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-first-writer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer { language: "fr" })?
+        upsert(mut writer, search_doc("x", "stale"))?
+        let copy = prepare(writer, .Some("stale"))?
+        let input = TypedBatch { schema: catalog_schema(), documents: [catalog_input("winner")] }
+        let won = try commit_typed_with_payload(root, input, "winner")
+        assert publish_prepared(move copy)? is .None
+        assert won is .Ok(1)
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/seg-2.th")?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "winner" && stats(reader).documents == 1
+        assert get_typed(reader, "winner")?.id == "winner"
+    }
+}
+
+test "stale first publications check the generation before comparing schemas" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-race")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_typed_writer(root, Analyzer {}, catalog_schema())?
+        upsert_typed(mut writer, catalog_input("a"))?
+        let tx = prepare(writer, .Some("stale"))?
+        let won = try commit_with_payload(root, Batch { analyzer: Analyzer { language: "fr" } }, "winner")
+        assert publish_prepared(move tx)? is .None
+        assert won is .Ok(1) && !std.sys.Fs.exists("$root/.txn-0")?
+        assert commit_writer(mut writer)? is .None
+        let index = open_index(root)?
+        defer close(move index)
+        assert stats(index).documents == 0 && payload(index) == "winner" && index_schema(index).is_none()
+    }
+}
+
+test "split commits and suffix rewrites preserve checkpoints, tombstones and pinned readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let first = Batch { documents: [search_doc("gone", "obsolete"), search_doc("back", "old")] }
+        assert commit_with_payload(root, first, "first")? == 1
+        let batch = Batch { documents: [search_doc("a", "fresh"), search_doc("b", "fresh")],
+                            deletes: ["gone", "back"] }
+        assert append_budget(root, batch, .Some("second"), 1)? == 5
+        let stale = open_index(root)?
+        defer close(move stale)
+        assert stats(stale).segments == 5 && payload(stale) == "second"
+        assert commit_with_payload(root, Batch { documents: [search_doc("back", "fresh")] }, "third")? == 6
+        assert merge_budget(root, stale, 5, 1)? is .None
+        let before = open_index(root)?
+        defer close(move before)
+        assert stats(before).generation == 6 && payload(before) == "third"
+        assert merge_budget(root, before, 5, 1)? is .Some(10)
+        let suffix = open_index(root)?
+        defer close(move suffix)
+        assert stats(suffix).segments == 5 && stats(suffix).documents == 3
+        assert (try get(suffix, "gone")) is .Err(.Missing)
+        assert get(suffix, "back")?.text[0].value == "fresh"
+        assert merge_budget(root, suffix, 5, 1)? is .Some(13)
+        let after = open_index(root)?
+        defer close(move after)
+        verify(after)?
+        assert payload(after) == "third" && stats(after).segments == 3
+        assert search(after, parse("fresh")?)?.total == 3
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        assert !std.sys.Fs.exists("$root/seg-6.th")?
+        assert get(before, "back")?.text[0].value == "fresh"
+        assert (try get(stale, "back")) is .Err(.Missing)
+        assert get(stale, "a")?.text[0].value == "fresh"
+    }
+}
+
+test "duplicate IDs and a failed second rename leave CURRENT intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        assert commit_with_payload(root, Batch { documents: [Document { id: "keep" }] }, "old")? == 1
+        let batch = Batch { documents: [Document { id: "a" }, Document { id: "b" }] }
+        let conflict = Batch { documents: batch.documents.clone(), deletes: ["a"] }
+        assert (try append_budget(root, conflict, .None, 1)) is .Err(.Invalid)
+        let dup = Batch { deletes: ["x", "y", "x"] }
+        assert (try append_budget(root, dup, .None, 1)) is .Err(.Invalid)
+        std.sys.Fs.make_dir_all("$root/seg-3.th")?
+        assert (try append_budget(root, batch, .Some("new"), 1)) is .Err(.Io)
+        assert std.sys.Fs.exists("$root/seg-2.th")?
+        let old = open_index(root)?
+        defer close(move old)
+        assert stats(old).generation == 1 && payload(old) == "old"
+        assert (try get(old, "a")) is .Err(.Missing)
+        std.sys.Fs.remove("$root/seg-3.th")?
+        assert append_budget(root, batch, .None, 1)? == 3
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "old" && stats(current).documents == 3
+    }
+}
+
+test "a split append cannot wrap generation numbers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ensure_root(root)?
+        let base = std.u64.MAX - 1
+        {
+            let lock = lease(root, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move lock)
+            write_chunk(root, Batch {}, base, .None)?
+            save_manifest(root, Manifest { segments: [base], payload: "old" })?
+        }
+        let batch = Batch { deletes: ["a", "b"] }
+        assert (try append_budget(root, batch, .Some("new"), 1)) is .Err(.Limit)
+        let index = open_index(root)?
+        defer close(move index)
+        assert stats(index).generation == base && payload(index) == "old"
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+    }
+}
+
+test "compressed documents split by decoded size and an empty rewrite advances generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ensure_root(root)?
+        let batch = Batch {}
+        for i in 0..5 {
+            batch.documents.push(Document { id: "doc$i", stored: std.text.repeat("abc", 1000) })
+        }
+        let budget = 2 * builder_json_size(batch.documents[0])
+        assert append_budget(root, batch, .Some("offset"), budget)? == 3
+        let first = open_index(root)?
+        defer close(move first)
+        assert stats(first).segments == 3 && stats(first).documents == 5
+        assert merge_budget(root, first, 3, budget)? is .Some(6)
+        let deletes = Batch { deletes: ["doc0", "doc1", "doc2", "doc3", "doc4"] }
+        assert append_segments(root, deletes, .None)? == 7
+        assert compact(root)? == 8
+        let after = open_index(root)?
+        defer close(move after)
+        assert stats(after).documents == 0 && stats(after).segments == 1
+        assert payload(after) == "offset" && get(first, "doc4")?.stored.len() == 3000
+    }
+}

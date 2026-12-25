@@ -1,0 +1,121 @@
+namespace tallyho
+
+// Bound fan-out before compiling analyzers and bound expanded token storage
+// independently. A large synonym replacement may dwarf the input.
+priv struct VariantBudget {
+    fields: u64 = 8192
+    input: u64 = 16_777_216
+    output: u64 = 16_777_216
+}
+
+priv fn field_dependent(c: Clause) -> bool {
+    match c.kind {
+        "term" | "phrase" | "prefix" | "fuzzy" | "fuzzy_prefix" | "phrase_prefix" => true,
+        "raw_term" => c.text.is_empty(),
+        "raw_phrase" | "raw_phrase_prefix" => c.terms.contains(""),
+        _ => false,
+    }
+}
+
+priv fn plan_text_field(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer, field: SchemaField)
+    -> SearchClause fails { Error } {
+    if field.analyzer is .Some(config) { return plan_clause(c, occur, boost, config)? }
+    plan_clause(c, occur, boost, defaults)?
+}
+
+priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer,
+                    schema: Schema, mut budget: VariantBudget) -> SearchClause fails { Error } {
+    if c.kind == "json" {
+        require_access(schema, c.field, .JsonIndex)?
+        if c.slop > 1024 { fail .Limit }
+        if !c.text.is_empty() || !c.terms.is_empty() || !c.positions.is_empty() ||
+           c.distance != 1 || !c.transpose { fail .Invalid }
+        check_bounds(c)?
+        let input = builder_json_size(c)
+        if input > budget.input { fail .Limit }
+        budget.input -= input
+        for field in schema.fields {
+            if field.name != c.field { continue }
+            let json = if field.analyzer is .Some(a) { plan_json(c, a)? } else { plan_json(c, defaults)? }
+            let bytes = json.path.len() + json.exact.len() + (json.order.len() + json.positions.len()) * 8 +
+                        json.words.len() * 24
+            for word in json.words { bytes += word.len() }
+            if bytes > budget.output { fail .Limit }
+            budget.output -= bytes
+            return SearchClause { field: c.field.clone(), kind: "json", json: .Some(move json),
+                                  words: [], occur, boost, lexical: false, slop: c.slop }
+        }
+        fail .Invalid
+    }
+    if !c.field.is_empty() {
+        for field in schema.fields {
+            if field.name == c.field && field.analyzer is .Some(custom) {
+                return plan_clause(c, occur, boost, custom)?
+            }
+        }
+        return plan_clause(c, occur, boost, defaults)?
+    }
+    if !field_dependent(c) { return plan_clause(c, occur, boost, defaults)? }
+    let custom = false
+    for field in schema.fields {
+        if field.kind is .Text && field.analyzer.is_some() { custom = true; break }
+    }
+    if !custom { return plan_clause(c, occur, boost, defaults)? }
+    if c.terms.len() > 1024 || c.positions.len() > 1024 || c.text.len() > 65536 { fail .Limit }
+    let bytes = c.text.len() + c.positions.len() * 8 + c.terms.len() * 24
+    for term in c.terms {
+        if term.len() > 65536 { fail .Limit }
+        bytes += term.len()
+    }
+    let result = SearchClause { field: "", kind: "fields", words: [], occur, boost, slop: 0, lexical: false }
+    for field in schema.fields {
+        if !(field.kind is .Text) || !field.indexed { continue }
+        if budget.fields == 0 || bytes > budget.input { fail .Limit }
+        budget.fields -= 1
+        budget.input -= bytes
+        // A stopword, multi-token term or explicit position sequence may
+        // be unusable in one field and valid in another. Structural errors
+        // fail every field. Resource errors always reject the whole query.
+        let part = plan_text_field(c, occur, boost, defaults, field) catch {
+            Error.Invalid => continue,
+            e => fail e,
+        }
+        let size = field.name.len() + part.words.len() * 24 + part.positions.len() * 8
+        for word in part.words { size += word.len() }
+        if size > budget.output { fail .Limit }
+        budget.output -= size
+        part.field = field.name.clone()
+        if part.lexical { result.lexical = true }
+        result.variants.push(move part)
+    }
+    if result.variants.is_empty() { fail .Invalid }
+    // Keep dictionary order for floating point addition, regardless of
+    // declaration order. The group IDs come from that same dictionary.
+    result.variants.sort_unstable_by { x, y => x.field.cmp(y.field) }
+    move result
+}
+
+@inline
+priv fn part_count(clause: SearchClause) -> u64 { std.num.max(1, clause.variants.len()) }
+
+@inline
+priv fn clause_part(clause: SearchClause, i: u64) -> view SearchClause from { clause } {
+    if clause.variants.is_empty() { return clause }
+    clause.variants[i]
+}
+
+// Narrow a validated plan to the one field being rendered. Keep an entry
+// for each input leaf so the Boolean polarity mask stays aligned.
+priv fn highlight_plan(index: Index, query: Query, name: str) -> SearchPlan fails { Error } {
+    check_access(index.schema, name, .StoredText)?
+    let plan = plan_index(index, query, 0)?
+    for clause in mut plan.clauses {
+        if clause.variants.is_empty() { continue }
+        let parts = std.mem.take(mut clause.variants)
+        clause.kind = "none"
+        for part in move parts {
+            if part.field == name { clause = move part; break }
+        }
+    }
+    move plan
+}

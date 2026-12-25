@@ -1,0 +1,142 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct VectorRequest {
+    pub id: str
+    pub fields: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct VectorTerm {
+    pub field: str
+    pub term: str
+    pub frequency: u64
+    pub positions: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct TermVector {
+    pub generation: u64
+    pub id: str
+    pub tokens: u64 = 0
+    pub terms: Vec<VectorTerm> = []
+}
+
+priv fn vector_order(a: VectorTerm, b: VectorTerm) -> Ordering {
+    a.field.cmp(b.field).then(a.term.cmp(b.term))
+}
+
+/// Reanalyze one live record, with zero-based positions local to each text field.
+pub fn term_vector(index: Index, request: VectorRequest) -> TermVector fails { Error } {
+    vector_for(index, request.id, request.fields)?
+}
+
+priv fn vector_for(index: Index, id: str, fields: Vec<str>) -> TermVector fails { Error } {
+    if fields.len() > 64 { fail .Limit }
+    for name in fields {
+        if name.len() > 256 { fail .Limit }
+        if !valid_name(name) { fail .Invalid }
+        check_access(index.schema, name, .TextIndex)?
+    }
+    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let doc = stored_document(index.segments[at.segment], at.row)?
+    let result = TermVector { generation: index.generation, id: doc.id.clone() }
+    let remaining: u64 = 262144
+    for field in doc.text {
+        if !fields.is_empty() && !fields.contains(field.name) { continue }
+        let size = field.value.len() + field.name.len()
+        if field.name.len() > 256 || size > remaining { fail .Limit }
+        remaining -= size
+    }
+    let meta = index.segments[at.segment].meta
+    let plans = compile_analysis(index.analyzer, meta.field_analyzers)?
+    let groups = group_text(meta, at.row)?
+    for i in 0..meta.rows[at.row].lengths.len() {
+        let field = meta.rows[at.row].lengths[i]
+        if !fields.is_empty() && !fields.contains(field.name) { continue }
+        let plan = plans.plans[plan_slot(plans, field.name)]
+        let positions = Map.new<str, Vec<u64>>()
+        replay_field(meta, at.row, doc, plan, groups, i) { words =>
+            result.tokens += words.len()
+            for item in words {
+                let slot = positions.ensure_str(item.text, [])
+                if positions.len() + result.terms.len() > 4096 { fail Error.Limit }
+                let offsets = positions.values_view_mut()
+                offsets[slot].push(item.position)
+            }
+        }?
+        for pair in move positions.into_entries() {
+            let (word, offsets) = move pair
+            result.terms.push(VectorTerm {
+                field: field.name.clone(), term: move word,
+                frequency: offsets.len(), positions: move offsets
+            })
+        }
+    }
+    result.terms.sort_unstable_by(vector_order)
+    move result
+}
+
+@derive(std.Json)
+pub struct SimilarityRequest {
+    pub left: str
+    pub right: str
+    pub fields: Vec<str> = []
+}
+
+@derive(Copy, std.Json)
+pub struct DocumentSimilarity {
+    pub generation: u64
+    pub score: f64
+    pub shared_terms: u64
+}
+
+priv fn vector_clauses(vector: TermVector, mut plan: SearchPlan) {
+    for t in vector.terms {
+        plan.clauses.push(SearchClause {
+            field: t.field.clone(), words: [t.term.clone()], kind: "term",
+            occur: .Optional, lexical: true, boost: 1.0, slop: 0
+        })
+    }
+}
+
+/// Cosine over (field, normalized term) coordinates using more_like_this weights.
+pub fn document_similarity(index: Index, request: SimilarityRequest) -> DocumentSimilarity fails { Error } {
+    let a = vector_for(index, request.left, request.fields)?
+    let b = vector_for(index, request.right, request.fields)?
+    let plan = SearchPlan { allowed: Set.new(), needs_bm25: true }
+    vector_clauses(a, mut plan)
+    vector_clauses(b, mut plan)
+    let fields = collect_stats(index, plan)?
+    let weights: Vec<f64> = []
+    let aa = 0.0
+    let bb = 0.0
+    let split = a.terms.len()
+    for i in 0..plan.clauses.len() {
+        let c = plan.clauses[i]
+        let .Some(stats) = fields.get_view(c.field) else { fail .Corrupt }
+        if !stats.frequency.contains(c.words[0]) { fail .Corrupt }
+        let tf = if i < split { a.terms[i].frequency } else { b.terms[i - split].frequency }
+        let weight = (1.0 + std.f64.ln(tf.to_f64())) * field_weight(fields, c.field, c.words)?.idf
+        weights.push(weight)
+        if i < split { aa += weight * weight } else { bb += weight * weight }
+    }
+    let dot = 0.0
+    let shared: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < split && j < b.terms.len() {
+        match vector_order(a.terms[i], b.terms[j]) {
+            .Less => { i += 1 },
+            .Greater => { j += 1 },
+            .Equal => {
+                dot += weights[i] * weights[split + j]
+                shared += 1
+                i += 1
+                j += 1
+            }
+        }
+    }
+    let score = if shared == 0 { 0.0 } else { std.num.min(1.0, dot / std.f64.sqrt(aa * bb)) }
+    DocumentSimilarity { generation: index.generation, score, shared_terms: shared }
+}

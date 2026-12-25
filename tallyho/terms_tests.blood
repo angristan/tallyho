@@ -1,0 +1,87 @@
+namespace tallyho
+
+test "term vectors use the snapshot analyzer and field-local positions" {
+    let index = in_memory(Batch {
+        analyzer: Analyzer { language: "en", synonyms: [Field { name: "hares", value: "rabbit" }] },
+        documents: [Document { id: "x", text: [
+            Field { name: "title", value: "Hares, foxes rabbits" },
+            Field { name: "body", value: "rabbit" }
+        ] }]
+    })?
+    defer close(move index)
+    let request: VectorRequest = std.json.decode("{\"id\":\"x\"}")?
+    let v: TermVector = std.json.decode(std.json.encode(term_vector(index, request)?))?
+    assert v.id == "x" && v.generation == 1 && v.tokens == 4 && v.terms.len() == 3
+    assert v.terms[0].field == "body" && v.terms[0].positions == [0]
+    assert v.terms[1].term == "fox" && v.terms[1].positions == [1]
+    assert v.terms[2].term == "rabbit" && v.terms[2].frequency == 2 && v.terms[2].positions == [0, 2]
+    request.fields = ["title", "title"]
+    assert term_vector(index, request)?.tokens == 3
+    request.fields = ["missing"]
+    assert term_vector(index, request)?.terms.is_empty()
+    request.fields = ["bad-name"]
+    assert (try term_vector(index, request)) is .Err(.Invalid)
+    request.fields = []
+    for i in 0..65 { request.fields.push("field$i") }
+    assert (try term_vector(index, request)) is .Err(.Limit)
+}
+
+test "cosine uses live field IDF and log TF" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", text: [Field { name: "title", value: "fox fox owl" }] },
+        Document { id: "b", text: [Field { name: "title", value: "fox" }] },
+        Document { id: "c", text: [Field { name: "body", value: "fox" }] }
+    ] })?
+    defer close(move index)
+    let r: SimilarityRequest = std.json.decode("{\"left\":\"a\",\"right\":\"b\"}")?
+    let x: DocumentSimilarity = std.json.decode(std.json.encode(document_similarity(index, r)?))?
+    let fox = (1.0 + std.f64.ln(2.0)) * std.f64.ln(1.2)
+    let owl = std.f64.ln(2.0)
+    let expected = fox / std.f64.sqrt(fox * fox + owl * owl)
+    assert x.shared_terms == 1 && x.generation == 1
+    assert x.score > expected - 0.000001 && x.score < expected + 0.000001
+    r.right = "a"
+    assert document_similarity(index, r)?.score > 0.999999
+    r.right = "c"
+    assert document_similarity(index, r)?.score == 0.0
+    r.fields = ["body"]
+    assert document_similarity(index, r)?.score == 0.0
+    r.left = "gone"
+    assert (try document_similarity(index, r)) is .Err(.Missing)
+}
+
+test "vectors and cosine follow live rows in each pinned generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let a = Document { id: "a", text: [Field { name: "title", value: "fox owl" }] }
+        let b = Document { id: "b", text: [Field { name: "title", value: "owl" }] }
+        let c = Document { id: "c", text: [Field { name: "title", value: "owl" }] }
+        assert commit(root, Batch { documents: [a, b.clone(), c] })? == 1
+        let first = open_index(root)?
+        defer close(move first)
+        b.text[0].value = "fox"
+        assert commit(root, Batch { documents: [b], deletes: ["c"] })? == 2
+        let current = open_index(root)?
+        defer close(move current)
+        let request = VectorRequest { id: "b" }
+        assert term_vector(first, request)?.terms[0].term == "owl"
+        assert term_vector(current, request)?.terms[0].term == "fox"
+        assert (try term_vector(current, VectorRequest { id: "c" })) is .Err(.Missing)
+        let pair = SimilarityRequest { left: "a", right: "b" }
+        let score = document_similarity(current, pair)?
+        assert score.generation == 2 && score.score > 0.254 && score.score < 0.255
+    }
+}
+
+test "vector limits apply only to selected fields and never truncate terms" {
+    let text = ""
+    for i in 0..4097 { text.push(" word$i") }
+    let index = in_memory(Batch { documents: [Document { id: "d", text: [
+        Field { name: "body", value: move text }, Field { name: "title", value: "title" }
+    ] }] })?
+    defer close(move index)
+    assert (try term_vector(index, VectorRequest { id: "d" })) is .Err(.Limit)
+    assert term_vector(index, VectorRequest { id: "d", fields: ["title"] })?.tokens == 1
+}

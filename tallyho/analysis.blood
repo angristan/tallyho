@@ -1,0 +1,207 @@
+namespace tallyho
+
+priv fn english_stem(word: str) -> str {
+    let n = word.len()
+    if n > 4 && word.ends_with("ies") { return "${word[0..n - 3]}y" }
+    if word.ends_with("ches") || word.ends_with("shes") || word.ends_with("xes") ||
+        word.ends_with("sses") || word.ends_with("zzes") {
+        return word[0..n - 2].clone()
+    }
+    let end = n
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") &&
+        !word.ends_with("us") && !word.ends_with("is") { end -= 1 }
+    let base = word[0..end]
+    if end >= 6 && base.ends_with("ing") { end -= 3 }
+    else if end >= 5 && base.ends_with("ed") && !base.ends_with("eed") { end -= 2 }
+    else { return base.clone() }
+    let last = word.byte(end - 1)
+    if last == word.byte(end - 2) && (last == 'b' || last == 'd' || last == 'g' ||
+        last == 'm' || last == 'n' || last == 'p' || last == 'r' || last == 't') {
+        end -= 1
+    }
+    let root = word[0..end]
+    if root.ends_with("at") || root.ends_with("iz") || root.ends_with("ak") ||
+        root.ends_with("iv") || root.ends_with("ov") { return "${root}e" }
+    root.clone()
+}
+
+priv fn french_stem(word: str) -> str {
+    let n = word.len()
+    if n > 5 && word.ends_with("aux") && !word.ends_with("eaux") {
+        return "${word[0..n - 3]}al"
+    }
+    let end = n
+    if n > 3 && (word.ends_with("s") || word.ends_with("x")) { end -= 1 }
+    let base = word[0..end]
+    if end >= 8 && (base.ends_with("aient") || base.ends_with("eront")) {
+        return base[0..end - 5].clone()
+    }
+    if end >= 6 && (base.ends_with("ent") || base.ends_with("ant") || base.ends_with("ée")) {
+        return base[0..end - 3].clone()
+    }
+    if end >= 5 && (base.ends_with("er") || base.ends_with("ez") ||
+        base.ends_with("é") || (base.ends_with("on") && word.ends_with("ons"))) {
+        return base[0..end - 2].clone()
+    }
+    if end >= 4 && base.ends_with("e") { return base[0..end - 1].clone() }
+    base.clone()
+}
+
+priv fn stem_word(word: str, language: str) -> str {
+    if language == "en" { return english_stem(word) }
+    if language == "fr" { return french_stem(word) }
+    word.clone()
+}
+
+priv fn effective_tokenizer(analyzer: Analyzer) -> Tokenizer fails { Error } {
+    let config = analyzer.tokenizer.clone() ?? Tokenizer {}
+    if analyzer.language != "simple" {
+        if config.language != "simple" && config.language != analyzer.language { fail .Invalid }
+        config.language = analyzer.language.clone()
+    }
+    move config
+}
+
+priv fn synonym_word(text: str, plan: TokenPlan) -> str fails { Error } {
+    if text.is_empty() { fail .Invalid }
+    if text.len() > 256 { fail .Limit }
+    let stream = TokenStream {}
+    let words = token_stream(text, plan, mut stream)?
+    if words.len() != 1 { fail .Invalid }
+    words[0].text.clone()
+}
+
+priv fn raw_empty(analyzer: Analyzer) -> bool {
+    analyzer.tokenizer is .Some(config) && config.kind == "raw"
+}
+
+// Before format 8 the on-disk name "raw" meant "drop empty values".
+// Keep that behavior on replay, append and compaction of old indexes.
+priv fn legacy_analysis(mut analyzer: Analyzer) {
+    if raw_empty(analyzer) {
+        let .Some(config) = std.mem.take(mut analyzer.tokenizer) else { return }
+        config.kind = "raw_nonempty"
+        analyzer.tokenizer = .Some(move config)
+    }
+}
+
+priv fn legacy_declaration(analyzer: Analyzer) -> Analyzer {
+    if analyzer.tokenizer is .Some(config) && config.kind == "raw_nonempty" {
+        let out = analyzer.clone()
+        let old = config.clone()
+        old.kind = "raw"
+        out.tokenizer = .Some(move old)
+        return move out
+    }
+    analyzer.clone()
+}
+
+priv struct AnalysisPlan {
+    tokens: TokenPlan
+    aliases: Map<str, str>
+    configured: bool
+}
+
+priv fn analysis_plan(analyzer: Analyzer) -> AnalysisPlan fails { Error } {
+    if analyzer.language != "simple" && analyzer.language != "en" && analyzer.language != "fr" {
+        fail .Invalid
+    }
+    if analyzer.synonyms.len() > 256 { fail .Limit }
+    let plan = token_plan(effective_tokenizer(analyzer)?)?
+    let aliases: Map<str, str> = Map.new()
+    for pair in analyzer.synonyms {
+        let source = synonym_word(pair.name, plan)?
+        let target = synonym_word(pair.value, plan)?
+        if source == target { continue }
+        if aliases.get_view(source) is .Some(previous) {
+            if previous != target { fail .Invalid }
+        } else {
+            aliases.insert(move source, move target)
+        }
+    }
+    // Require canonical targets so declaration order cannot change a result.
+    for source in aliases.keys_view() {
+        if aliases.get_view(source) is .Some(target) {
+            if aliases.contains(target) { fail .Invalid }
+        }
+    }
+    AnalysisPlan { tokens: move plan, aliases: move aliases, configured: analyzer.tokenizer.is_some() }
+}
+
+priv fn synonym_map(analyzer: Analyzer) -> Map<str, str> fails { Error } {
+    let plan = analysis_plan(analyzer)?
+    plan.aliases
+}
+
+priv fn validate_analyzer(analyzer: Analyzer) fails { Error } {
+    let _ = analysis_plan(analyzer)?
+}
+
+/// The indexed spelling, original byte span and pre-filter position of each token.
+pub fn analyze_tokens(text: str, analyzer: Analyzer) -> Vec<Token> fails { Error } {
+    let plan = analysis_plan(analyzer)?
+    let stream = analysis_stream(plan)
+    analyze_value(text, plan, mut stream)?
+}
+
+priv fn analysis_stream(plan: AnalysisPlan) -> TokenStream {
+    // Legacy segments index every alphanumeric run. A single lowercase
+    // mapping (e.g. Ⱥ to ⱥ) can expand its original UTF-8 byte length.
+    if plan.configured { TokenStream {} }
+        else { TokenStream { candidates: BUILDER_DOCUMENT_LIMIT, output_bytes: 2 * BUILDER_DOCUMENT_LIMIT } }
+}
+
+priv fn analyze_value(text: str, plan: AnalysisPlan, mut stream: TokenStream) -> Vec<Token> fails { Error } {
+    let config = plan.tokens.tokenizer
+    let items = token_stream(text, plan.tokens, mut stream)?
+    if plan.aliases.len() != 0 {
+        for item in mut items {
+            if plan.aliases.get_view(item.text) is .Some(target) {
+                if target.len() > stream.synonym_bytes { fail .Limit }
+                stream.synonym_bytes -= target.len()
+                item.text = target.to_owned()
+            }
+        }
+    }
+    // Folding, stemming and synonyms can give overlapping grams the same
+    // spelling. Posting positions for a given spelling must increase strictly.
+    if config.kind == "ngram" && config.min_gram != config.max_gram {
+        let seen = Set.new<str>()
+        let position: u64 = 0
+        items.retain { item =>
+            if item.position != position {
+                seen.clear()
+                position = item.position
+            }
+            seen.insert_str_view(item.text)
+        }
+    }
+    items
+}
+
+pub fn analyze(text: str, analyzer: Analyzer) -> Vec<str> fails { Error } {
+    if analyzer.tokenizer.is_some() {
+        let items = analyze_tokens(text, analyzer)?
+        let out: Vec<str> = Vec.with_capacity(items.len())
+        for item in move items {
+            let Token { text: word, .. } = move item
+            out.push(move word)
+        }
+        return out
+    }
+    if analyzer.language == "simple" && analyzer.synonyms.is_empty() { return tokens(text) }
+    let aliases = synonym_map(analyzer)?
+    let words = tokens(text)
+    let remaining: u64 = 16_777_216
+    for word in mut words {
+        let stem = stem_word(word, analyzer.language)
+        if aliases.get_view(stem) is .Some(target) {
+            if target.len() > remaining { fail .Limit }
+            remaining -= target.len()
+            word = target.to_owned()
+        } else {
+            word = move stem
+        }
+    }
+    words
+}

@@ -1,0 +1,184 @@
+namespace tallyho
+
+test "writer replaces stable IDs, rolls back and reloads a pinned reader" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        assert delete_query(mut writer, Query {})? is .Some(0)
+        upsert(mut writer, Document { id: "x", stored: "old" })?
+        delete_id(mut writer, "x")?
+        upsert(mut writer, Document { id: "x", stored: "new" })?
+        assert (try delete_id(mut writer, "")) is .Err(.Invalid)
+        assert (try upsert(mut writer, Document { id: "" })) is .Err(.Invalid)
+        assert commit_checkpoint(mut writer, "one")? is .Some(1)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert !reload_if_changed(root, mut reader)?
+        assert get(reader, "x")?.stored == "new"
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "y" })?
+        rollback(mut writer)
+        upsert(mut writer, Document { id: "z" })?
+        delete_id(mut writer, "z")?
+        assert commit_writer(mut writer)? is .Some(2)
+        assert stats(reader).generation == 1
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 1 && payload(reader) == "one"
+        assert get(reader, "x")?.stored == "new"
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "after" })?
+        assert commit_writer(mut writer)? is .Some(3)
+        assert get(reader, "x")?.stored == "new"
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).segments == 1 && get(reader, "after")?.id == "after"
+        delete_all(mut writer)
+        assert commit_writer(mut writer)? is .Some(4)
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 0 && payload(reader) == "one"
+    }
+}
+
+test "query deletes cannot overwrite a concurrent replacement before or after prepare" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = Batch { documents: [search_doc("a", "red"), search_doc("b", "red")] }
+        assert commit(root, batch)? == 1
+        let writer = open_writer(root, Analyzer {})?
+        let query = parse("red")?
+        query.limit = 1
+        query.offset = 1
+        assert delete_query(mut writer, query)? is .Some(2)
+        assert (try delete_query(mut writer, query)) is .Err(.Invalid)
+        let tx = prepare(writer, .Some("stale"))?
+        let other = Batch { documents: [search_doc("a", "blue")] }
+        let won = try commit_with_payload(root, other, "winner")
+        assert publish_prepared(move tx)? is .None
+        assert won is .Ok(2)
+        assert commit_writer(mut writer)? is .None
+        rollback(mut writer)
+        assert delete_query(mut writer, query)? is .None
+        writer = open_writer(root, Analyzer {})?
+        assert delete_query(mut writer, query)? is .Some(1)
+        let cancelled = prepare(writer, .None)?
+        abort_prepared(move cancelled)
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let staged = prepare(writer, .None)?
+        assert publish_prepared(move staged)? is .Some(3)
+        assert merge_latest(root, 2)? is .Some(4)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 1 && payload(reader) == "winner"
+        assert get(reader, "a")?.text[0].value == "blue"
+        assert (try get(reader, "b")) is .Err(.Missing)
+        verify(reader)?
+    }
+}
+
+test "writer keeps pending work on size and installation failures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let en = Analyzer { language: "en" }
+        let writer = open_writer(root, en)?
+        upsert(mut writer, search_doc("a", "cars"))?
+        assert commit_checkpoint(mut writer, "old")? is .Some(1)
+        assert (try open_writer(root, Analyzer {})) is .Err(.Invalid)
+        let stale = open_writer(root, en)?
+        delete_all(mut stale)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert delete_query(mut writer, parse("car")?)? is .Some(1)
+        upsert(mut writer, search_doc("a", "boats"))?
+        let large = std.text.repeat("x", MAX_LIST / 2 + 1)
+        assert (try commit_checkpoint(mut writer, large)) is .Err(.Limit)
+        std.sys.Fs.make_dir_all("$root/seg-2.th")?
+        assert (try commit_checkpoint(mut writer, "new")) is .Err(.Io)
+        assert !reload_if_changed(root, mut reader)?
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        std.sys.Fs.remove("$root/seg-2.th")?
+        assert commit_checkpoint(mut writer, "new")? is .Some(2)
+        assert commit_writer(mut stale)? is .None
+        assert reload_if_changed(root, mut reader)?
+        assert payload(reader) == "new" && count(reader, parse("boat")?)? == 1
+        assert (try merge_latest(root, 3)) is .Err(.Invalid)
+    }
+}
+
+test "a split replacement publishes one snapshot and leaves old readers intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, search_doc("old", "old"))?
+        assert commit_checkpoint(mut writer, "initial")? is .Some(1)
+        let reader = open_index(root)?
+        defer close(move reader)
+        upsert(mut writer, search_doc("ignored", "ignored"))?
+        delete_all(mut writer)
+        assert (try delete_query(mut writer, Query {})) is .Err(.Invalid)
+        upsert(mut writer, search_doc("a", "new"))?
+        upsert(mut writer, search_doc("b", "new"))?
+        let tx = prepare_writer_budget(writer, .Some("next"), 1)?
+        rollback(mut writer)
+        let unchanged = try reload_if_changed(root, mut reader)
+        assert publish_prepared(move tx)? is .Some(3)
+        assert unchanged is .Ok(false)
+        assert get(reader, "old")?.id == "old"
+        assert reload_if_changed(root, mut reader)?
+        assert payload(reader) == "next" && stats(reader).segments == 2
+        assert stats(reader).documents == 2 && count(reader, parse("new")?)? == 2
+        verify(reader)?
+    }
+}
+
+priv fn reject_preparation(writer: Writer, value: str) -> bool needs { std.sys.Fs } {
+    let tx = prepare(writer, .Some(value.clone())) catch { e => return e is .Limit }
+    abort_prepared(move tx)
+    false
+}
+
+test "preparation checks escaped bytes before staging and preserves pending changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-preflight")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, search_doc("a", "blue"))?
+        assert reject_preparation(writer, std.text.repeat("\"", MAX_LIST / 2))
+        assert !std.sys.Fs.exists("$root/CURRENT")? && !std.sys.Fs.exists("$root/.txn-0")?
+        assert commit_checkpoint(mut writer, "ok")? is .Some(1)
+        assert reject_preparation(writer, std.text.repeat("\u{0000}", 200000))
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let index = open_index(root)?
+        defer close(move index)
+        assert payload(index) == "ok" && get(index, "a")?.id == "a"
+    }
+}
+
+test "a recovered generation zero enforces schema and analysis on previously opened writers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-writer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let plain = open_writer(root, Analyzer {})?
+        let typed = open_typed_writer(root, Analyzer {}, catalog_schema())?
+        let french = Analyzer { language: "fr" }
+        let compatible = open_typed_writer(root, french, catalog_schema())?
+        let list = Manifest { segments: [], analyzer: french.clone(), schema: .Some(catalog_schema()) }
+        save_manifest(root, list)?
+        assert (try delete_query(mut plain, Query {})) is .Err(.Invalid)
+        assert (try delete_query(mut typed, Query {})) is .Err(.Invalid)
+        assert delete_query(mut compatible, Query {})? is .Some(0)
+        assert (try commit_writer(mut typed)) is .Err(.Invalid)
+        assert (try append_budget(root, Batch { deletes: ["a", "b"] }, .None, 1)) is .Err(.Invalid)
+        assert commit_writer(mut compatible)? is .Some(1)
+        assert delete_query(mut plain, Query {})?.is_none()
+        assert delete_query(mut typed, Query {})?.is_none()
+    }
+}

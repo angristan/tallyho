@@ -1,0 +1,93 @@
+namespace tallyho
+
+test "compound scalar offsets and gaps survive lowercase width changes" {
+    let source = "x KÉTea and 火山"
+    let items = tokenize(source, Tokenizer { stopwords: ["and"] })?
+    let words: Vec<str> = ["ké", "TEA", "火", "山"]
+    let parts = split_compounds(source, items, words, true)?
+    assert parts.len() == 7
+    assert parts[1].text == "kétea" && parts[1].position_length == 2
+    assert parts[2].text == "ké" && parts[2].start == 2 && parts[2].end == 7
+    assert parts[2].position == 1 && parts[3].position == 2 && parts[3].start == 7
+    assert parts[4].position == 4 && parts[5].position == 4 && parts[6].position == 5
+    assert source[parts[6].start..parts[6].end] == "山"
+    let linear = split_compounds(source, items, words, false)?
+    assert shingles(linear, 2, false)?.len() == 3
+    assert (try shingles(parts, 2, false)) is .Err(.Invalid)
+}
+
+test "compound chooses longest viable prefix and requires a complete split" {
+    let source = "ABCDE abcdz"
+    let items = tokenize(source, Tokenizer { lowercase: false })?
+    let dictionaries: Vec<Vec<str>> = [["abcd", "abc", "ab", "cde", "de", "abcde"], ["AB", "DE", "ABC", "CDE", "abcd"]]
+    for words in dictionaries {
+        let parts = split_compounds(source, items, words, false)?
+        assert parts.len() == 3 && parts[0].text == "abc" && parts[1].text == "de"
+        assert parts[2].text == "abcdz" && parts[2].position == 2
+    }
+}
+
+test "shingles overlap windows but never cross filtered positions" {
+    let items = tokenize("Été, sea sun and sky blue", Tokenizer { stopwords: ["and"] })?
+    let pairs = shingles(items, 2, true)?
+    assert pairs.len() == 8 && pairs[0].text == "été" && pairs[1].text == "été sea"
+    assert pairs[1].start == 0 && pairs[1].end == 10 && pairs[1].position_length == 2
+    assert pairs[3].text == "sea sun" && pairs[6].text == "sky blue" && pairs[6].position == 4
+    assert shingles(items, 3, false)?.len() == 1
+    assert shingles(items, 4, false)?.is_empty()
+    let four = shingles(tokenize("a b c d", Tokenizer {})?, 4, false)?
+    assert four[0].text == "a b c d" && four[0].position_length == 4
+}
+
+test "filters reject ambiguous input and invalid configuration" {
+    let grams = tokenize("abc", Tokenizer { kind: "ngram", max_gram: 2 })?
+    assert (try shingles(grams, 2, false)) is .Err(.Invalid)
+    assert (try split_compounds("abc", grams, ["a"], false)) is .Err(.Invalid)
+    let folded = tokenize("Été", Tokenizer { ascii_folding: true })?
+    assert (try split_compounds("Été", folded, ["e"], false)) is .Err(.Invalid)
+    let broken: Vec<Token> = [Token { text: "a", start: 1, end: 2, position: 0 }]
+    assert (try split_compounds("é", broken, ["a"], false)) is .Err(.Invalid)
+    assert (try split_compounds("", [], [""], false)) is .Err(.Invalid)
+    assert (try shingles([], 1, false)) is .Err(.Invalid)
+    assert (try shingles([], std.u64.MAX, false)) is .Err(.Invalid)
+}
+
+test "compound dictionary and position limits" {
+    let words: Vec<str> = []
+    for i in 0..1024 { words.push("a") }
+    assert split_compounds("", [], words, false)?.is_empty()
+    words.push("b")
+    assert (try split_compounds("", [], words, false)) is .Err(.Limit)
+    let items: Vec<Token> = [Token { text: "aa", start: 0, end: 2, position: std.u64.MAX }]
+    assert (try split_compounds("aa", items, ["a"], false)) is .Err(.Limit)
+}
+
+test "filter budgets include preserved tokens and separators" {
+    let stream = TokenStream { candidates: 2, output_bytes: 4 }
+    let items = tokenize("a b", Tokenizer {})?
+    let result = shingles(items, 2, true)?
+    filter_emit(mut stream, result[0].clone())?
+    filter_emit(mut stream, result[1].clone())?
+    assert stream.candidates == 0 && stream.output_bytes == 0
+    assert (try filter_emit(mut stream, result[2].clone())) is .Err(.Limit)
+    let word = "a"
+    for i in 0..8 { word.push(word.clone()) }
+    let long = word.clone()
+    long.push("a")
+    assert (try split_compounds("", [], [long.clone()], false)) is .Err(.Limit)
+    let unchanged = split_compounds(long, tokenize(long, Tokenizer {})?, ["a"], false)?
+    assert unchanged.len() == 1 && unchanged[0].text == long
+    let source = "$word $word $word $word $word $word"
+    assert (try split_compounds(source, tokenize(source, Tokenizer {})?, [word.clone()], false)) is .Err(.Limit)
+}
+
+test "application adds compound shingles to a document" {
+    let source = "Raincoat sale"
+    let items = tokenize(source, Tokenizer {})?
+    let parts = split_compounds(source, items, ["rain", "coat"], false)?
+    let doc = Document { id: "1", text: [Field { name: "title", value: source.clone() }] }
+    for pair in shingles(parts, 2, false)? {
+        doc.tags.push(Field { name: "pair", value: pair.text.clone() })
+    }
+    assert doc.tags.len() == 2 && doc.tags[0].value == "rain coat" && doc.tags[1].value == "coat sale"
+}

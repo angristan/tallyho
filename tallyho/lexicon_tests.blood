@@ -1,0 +1,91 @@
+namespace tallyho
+
+test "tokens preserve positions across case changes and repeated separators" {
+    assert tokens("  CAFÉ_café—Σ42...猫9\nİ!Σ42") == ["café", "café", "σ42", "猫9", "i", "σ42"]
+    assert tokens(" --_🐛 ").is_empty()
+    assert tokens("").is_empty()
+}
+
+test "one edit permits insertion deletion substitution and adjacent swaps" {
+    assert within_one_edit("migration", "migration", false)
+    assert within_one_edit("migartion", "migration", false)
+    assert within_one_edit("migrtion", "migration", false)
+    assert within_one_edit("mmigration", "migration", false)
+    assert within_one_edit("migratien", "migration", false)
+    assert !within_one_edit("migratxxn", "migration", false)
+    assert !within_one_edit("abdc", "acdb", false)
+}
+
+test "fuzzy prefix leaves a suffix only after matching the query" {
+    assert within_one_edit("migart", "migration", true)
+    assert !within_one_edit("migart", "migration", false)
+    assert within_one_edit("migr", "migration", true)
+    assert !within_one_edit("migr", "migration", false)
+    assert within_one_edit("migr", "mig", true)
+    assert !within_one_edit("migra", "mig", true)
+    assert !within_one_edit("migxx", "migration", true)
+}
+
+test "UTF-8 shared lead bytes and unequal scalar widths count as one edit" {
+    assert within_one_edit("caféine", "cafèine", false)
+    assert within_one_edit("a𐐀bc", "a𐐁bc", false)
+    assert within_one_edit("猫éa", "猫aé", false)
+    assert within_one_edit("猫éab", "猫aébcd", true)
+    assert within_one_edit("abc", "ab𐐀c", false)
+    assert within_one_edit("abc𐐀", "abc", false)
+    assert within_one_edit("abc", "abc𐐀", false)
+    assert !within_one_edit("猫éa", "猫aè", false)
+    assert !within_one_edit("éé", "èè", true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lexicon_prefix_without_allocations(query: str, word: str) -> bool {
+    within_one_edit(query, word, true)
+}
+
+test "fuzzy comparison borrows long tails even across a Unicode swap" {
+    let query = "é猫abcdefghijklmnopqrstuvwxyz"
+    assert lexicon_prefix_without_allocations(query, "猫éabcdefghijklmnopqrstuvwxyz123")
+    assert !lexicon_prefix_without_allocations(query, "猫éabcdefghijklmnopqrstuvwxy0123")
+}
+
+priv fn lexicon_entry(field: str, word: str) -> Term {
+    Term { field: field.clone(), word: word.clone(), offset: 0, length: 1, df: 1 }
+}
+
+test "dictionary seeks exact terms and bounds prefixes to their field" {
+    let terms: Vec<Term> = [
+        lexicon_entry("body", "ant"),
+        lexicon_entry("body", "car"),
+        lexicon_entry("body", "cart"),
+        lexicon_entry("body", "cat"),
+        lexicon_entry("name", "cat"),
+        lexicon_entry("title", "car"),
+        lexicon_entry("title", "carbon"),
+        lexicon_entry("title", "猫"),
+    ]
+    assert expand(terms, "body", "ant", "term") == [0]
+    assert expand(terms, "title", "猫", "term") == [7]
+    assert expand(terms, "", "car", "term") == [1, 5]
+    assert expand(terms, "", "car", "prefix") == [1, 2, 5, 6]
+    assert expand(terms, "body", "cat", "prefix") == [3]
+    assert expand(terms, "title", "ca", "prefix") == [5, 6]
+    assert expand(terms, "name", "car", "term").is_empty()
+    assert expand(terms, "body", "z", "prefix").is_empty()
+    assert expand(terms, "other", "car", "prefix").is_empty()
+    assert expand(terms, "zz", "car", "term").is_empty()
+    assert expand([], "", "car", "term").is_empty()
+}
+
+test "fuzzy dictionary expansions retain order and respect field scope" {
+    let terms: Vec<Term> = [
+        lexicon_entry("body", "migration"),
+        lexicon_entry("body", "migrations"),
+        lexicon_entry("body", "motion"),
+        lexicon_entry("title", "migration"),
+    ]
+    assert expand(terms, "", "migartion", "fuzzy") == [0, 3]
+    assert expand(terms, "", "migartion", "fuzzy_prefix") == [0, 1, 3]
+    assert expand(terms, "body", "migart", "fuzzy_prefix") == [0, 1]
+    assert expand(terms, "title", "migration", "fuzzy") == [3]
+}

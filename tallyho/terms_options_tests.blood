@@ -1,0 +1,105 @@
+namespace tallyho
+
+test "terms and facets order siblings by key or count and break count ties by ascending key" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("1", 1, ["/c", "/a", "/d", "/b", "/b"]),
+        analytics_doc("2", 2, ["/d", "/b"]),
+        analytics_doc("3", 3, ["/b"]),
+    ] })?
+    defer close(move index)
+    for kind in ["terms", "facet"] {
+        let request = Aggregation { levels: [Level { kind: kind.clone(), field: "topic" }] }
+        let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+        for order in ["", "count_desc", "count_asc", "key_asc", "key_desc"] {
+            request.levels[0].order = order.clone()
+            let keys: Vec<str> = []
+            for bucket in reduce_aggregations(shards, request)? { keys.push(bucket.path[0].clone()) }
+            match order {
+                "count_asc" => { assert keys == ["/a", "/c", "/d", "/b"] },
+                "key_asc" => { assert keys == ["/a", "/b", "/c", "/d"] },
+                "key_desc" => { assert keys == ["/d", "/c", "/b", "/a"] },
+                _ => { assert keys == ["/b", "/d", "/a", "/c"] },
+            }
+        }
+        request.levels[0].order = "count_asc"
+        request.levels[0].min_doc_count = .Some(2)
+        request.levels[0].size = 1
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 1 && rows[0].path[0] == "/d"
+    }
+}
+
+test "missing terms merge with real keys before trimming and retain nested metrics" {
+    let left = in_memory(Batch { documents: [analytics_doc("1", 4, [])] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("2", 5, ["z", "z", "a"]),
+        analytics_doc("3", 6, [""]),
+        analytics_doc("4", 7, []),
+    ] })?
+    defer close(move right)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic", missing: .Some("z"), order: "key_asc", min_doc_count: .Some(3), size: 1 },
+        Level { kind: "stats", field: "n" },
+    ] }
+    let copy = std.json.decode<Aggregation>(std.json.encode(request))?
+    let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, copy)?]
+    assert aggregate(right, Query {}, request)?.is_empty()
+    let rows = reduce_aggregations(shards, copy)?
+    assert rows.len() == 2 && rows[0].path == ["z"] && rows[0].count == 3
+    assert rows[1].path == ["z", "n"] && rows[1].sum == 16.0 && rows[1].count == 3
+    request.max_buckets = 5
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+    request.max_buckets = 6
+    request.levels[0].missing = .None
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[0].missing = .Some("")
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[0].min_doc_count = .Some(2)
+    let empty = aggregate(right, Query {}, request)?
+    assert empty.len() == 2 && empty[0].path == [""] && empty[1].sum == 13.0
+}
+
+test "typed substitution accepts only Keyword and charges each synthetic key" {
+    let schema = Schema { fields: [SchemaField { name: "tag", kind: .Keyword }] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "1", fields: [] },
+        TypedDocument { id: "2", fields: [TypedField { name: "tag", value: .Keyword("") }] },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "terms", field: "tag", missing: .Some("") }] }
+    let shard = aggregate_shard(index, Query {}, request)?
+    assert shard.state.work == AGG_WORK - 4 && shard.state.bytes == AGG_BYTES - 6
+    let rows = reduce_aggregations([move shard], request)?
+    assert rows.len() == 1 && rows[0].count == 2 && rows[0].path == [""]
+    request.levels[0].missing = .Some("other")
+    let counted = aggregate_shard(index, Query {}, request)?
+    assert counted.state.bytes == AGG_BYTES - 11 && counted.state.output == 16_777_216 - 5
+    let kinds: Vec<FieldKind> = [.Facet, .Ip, .Bytes]
+    for kind in kinds {
+        schema.fields[0].kind = kind
+        assert (try typed_aggregation(schema, request)) is .Err(.Invalid)
+        request.levels[0].missing = .None
+        let _ = typed_aggregation(schema, request)?
+        request.levels[0].missing = .Some("other")
+    }
+}
+
+test "zero shards validate terms options without synthesizing buckets" {
+    let request = Aggregation { levels: [Level { kind: "terms", field: "topic" }] }
+    let encoded = std.json.encode(request)
+    assert !encoded.contains("missing") && !encoded.contains("min_doc_count") && !encoded.contains("order")
+    request.levels[0].missing = .Some(std.text.repeat("x", 65536))
+    assert reduce_aggregations([], request)?.is_empty()
+    request.levels[0].missing = .Some(std.text.repeat("x", 65537))
+    assert (try reduce_aggregations([], request)) is .Err(.Limit)
+    request.levels[0] = Level { kind: "facet", field: "topic", missing: .Some("") }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0] = Level { kind: "terms", field: "topic", order: "asc" }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0] = Level { kind: "stats", field: "n", order: "count_desc" }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0].order = ""
+    request.levels[0].min_doc_count = .Some(1)
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+}

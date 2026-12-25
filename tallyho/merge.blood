@@ -1,0 +1,100 @@
+namespace tallyho
+
+priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
+    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    rewrite_segments(root, index, n, budget, false)?
+}
+
+priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportunistic: bool)
+    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if n > index.segments.len() { fail .Invalid }
+    let path = staging_dir(root)?
+    defer discard_stage(path)
+    let out = Chunks { path: path.clone(), last: index.generation, budget, schema: index.schema.clone(),
+                       batch: Batch { analyzer: index.analyzer.clone() } }
+    let deleted = Set.new<str>()
+    for s in 0..n {
+        for r in 0..index.segments[s].live.len() {
+            if !index.segments[s].live[r] { continue }
+            let doc = stored_document(index.segments[s], r)?
+            check_retained_source(index.schema, doc)?
+            check_json_record(index, Address { segment: s, row: r }, doc)?
+            reserve_chunk(mut out, builder_json_size(doc))?
+            out.batch.documents.push(move doc)
+        }
+        // Only a suffix rewrite can expose older rows. A later reinsertion
+        // is already represented by its live row in this snapshot.
+        if n < index.segments.len() {
+            for id in index.segments[s].meta.deletes {
+                if !index.locations.contains(id) && deleted.insert_str_view(id) {
+                    reserve_chunk(mut out, builder_json_size(id))?
+                    out.batch.deletes.push(id.clone())
+                }
+            }
+        }
+    }
+    // Even an empty rewrite must advance the generation.
+    flush_chunk(mut out)?
+    // Selection measures disk bytes. Count actual staged segments after
+    // uncompressed chunking and any further splits at builder limits.
+    if opportunistic && out.last - index.generation >= n { return .None }
+    install_chunks(root, out, index.generation, n, .None)?
+}
+
+priv fn merge_snapshot(root: str, index: Index, n: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    merge_budget(root, index, n, CHUNK_BYTES)?
+}
+
+/// Rewrite the live set in the latest format. Concurrent publication invalidates any
+/// prepared result. Retry with a new snapshot so no append can disappear.
+pub fn compact(root: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    loop {
+        let index = open_index(root)?
+        defer close(move index)
+        if merge_snapshot(root, index, index.segments.len())? is .Some(id) { return id }
+    }
+}
+
+// Merge at least eight small segments. Include a larger predecessor only
+// when the newer segments together reach one quarter of its size.
+priv fn merge_width(index: Index) -> u64 {
+    let weight: u64 = 0
+    let n: u64 = 0
+    for seg in index.segments {
+        let size = seg.start + seg.size + 4
+        if size > 67_108_864 - weight || (n > 0 && size > std.num.max<u64>(65536, 4 * weight)) { break }
+        weight += size
+        n += 1
+    }
+    if n < 8 { 0 } else { n }
+}
+
+/// Publish only if the selected suffix shrinks. A newer commit also returns None.
+pub fn maintain(root: str) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    maintain_budget(root, CHUNK_BYTES)?
+}
+
+priv fn maintain_budget(root: str, budget: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    {
+        let lock = lease(root, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if manifest(root)?.segments.len() < 8 { return .None }
+    }
+    let index = open_index(root)?
+    defer close(move index)
+    let n = merge_width(index)
+    if n == 0 { return .None }
+    rewrite_segments(root, index, n, budget, true)?
+}
+
+/// Schedule automatic maintenance concurrently with a caller's work.
+/// Join before returning so no file descriptors or workers escape the scope.
+pub fn with_maintenance<T>(root: str, work: || -> T from { work })
+    -> (T, Result<Option<u64>, Error>) needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let task = fork { try maintain(root) }
+        let result = work()
+        let outcome = task.join_ok()
+        (move result, move outcome)
+    }
+}

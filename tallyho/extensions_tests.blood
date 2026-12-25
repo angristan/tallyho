@@ -1,0 +1,203 @@
+namespace tallyho
+
+priv fn clause_ids(index: Index, clause: Clause) -> Vec<str> fails { Error } {
+    let ids: Vec<str> = []
+    let page = search(index, Query { clauses: [clause.clone()] })?
+    for hit in page.hits { ids.push(hit.id.clone()) }
+    ids.sort()
+    ids
+}
+
+test "exists distinguishes empty text and zero from absent fields" {
+    let index = in_memory(Batch { documents: [
+        search_doc("A", ""),
+        Document { id: "a", numbers: [Number { name: "n", value: 0 }] },
+        Document { id: "b", tags: [Field { name: "team", value: "red" }] },
+        Document { id: "c" },
+    ] })?
+    defer close(move index)
+    assert clause_ids(index, Clause { kind: "exists", field: "title" })? == ["A"]
+    assert clause_ids(index, Clause { kind: "exists", field: "n" })? == ["a"]
+    assert clause_ids(index, Clause { kind: "exists", field: "team" })? == ["b"]
+    assert clause_ids(index, Clause { kind: "none" })?.is_empty()
+    let page = search(index, Query { clauses: [
+        Clause { kind: "all", occur: "must", boost: 2.0 },
+        Clause { kind: "id", text: "A", occur: "not" },
+        Clause { kind: "none", boost: 5.0 },
+    ] })?
+    assert page.total == 3 && page.hits[0].id == "a"
+    for hit in page.hits { assert hit.score == 2.0 }
+}
+
+test "typed ranges honor open bounds and score a matching row once" {
+    let b = collected_doc("b", "B", 0, 0)
+    b.tags.push(Field { name: "team", value: "C" })
+    let index = in_memory(Batch { documents: [
+        collected_doc("a", "A", -1, 0), move b, collected_doc("c", "D", 1, 0), Document { id: "d" },
+    ] })?
+    defer close(move index)
+    let number = Clause { kind: "number_range", field: "key", low: .Some(-1), include_lower: false }
+    let tag = Clause { kind: "tag_range", field: "team", upper: .Some("D"), include_upper: false }
+    assert clause_ids(index, number)? == ["b", "c"]
+    assert clause_ids(index, tag)? == ["a", "b"]
+    number.high = .Some(1)
+    number.include_upper = false
+    tag.lower = .Some("A")
+    tag.include_lower = false
+    assert clause_ids(index, number)? == ["b"]
+    assert clause_ids(index, tag)? == ["b"]
+    let q = Query { clauses: [move number, move tag], nodes: [
+        Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "and", children: [0, 1] },
+    ] }
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].score == 2.0
+}
+
+test "term sets analyze each input and score the field union once" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "red red blue"), search_doc("b", "blue"),
+        Document { id: "c", text: [Field { name: "body", value: "red" }] },
+    ] })?
+    defer close(move index)
+    let page = search(index, Query { clauses: [
+        Clause { kind: "term_set", field: "title", terms: ["RED!", "red", "BLUE"], boost: 3.0, occur: "must" },
+    ] })?
+    assert page.total == 2 && page.hits[0].id == "a" && page.hits[1].id == "b"
+    for hit in page.hits { assert hit.score == 3.0 }
+}
+
+test "raw terms and prefixes preserve case and punctuation" {
+    let index = in_memory(Batch { documents: [search_doc("a", "silver fox")] })?
+    defer close(move index)
+    assert clause_ids(index, Clause { kind: "raw_term", text: "silver" })? == ["a"]
+    assert clause_ids(index, Clause { kind: "raw_term", text: "Silver" })?.is_empty()
+    assert clause_ids(index, Clause { kind: "raw_prefix", text: "sil" })? == ["a"]
+    assert clause_ids(index, Clause { kind: "raw_prefix", text: "sil!" })?.is_empty()
+    assert clause_ids(index, Clause { kind: "raw_fuzzy", text: "SILVER", distance: 2 })?.is_empty()
+    let prefix = Clause { kind: "raw_fuzzy_prefix", text: "si-l" }
+    assert clause_ids(index, prefix)? == ["a"]
+    prefix.distance = 0
+    assert clause_ids(index, prefix)?.is_empty()
+}
+
+test "fuzzy distance and transposition settings reach the dictionary" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "boat"), search_doc("b", "baot"), search_doc("c", "boot"), search_doc("d", "book"),
+    ] })?
+    defer close(move index)
+    let c = Clause { kind: "fuzzy", text: "BOAT", distance: 0 }
+    assert clause_ids(index, c)? == ["a"]
+    c.distance = 1
+    assert clause_ids(index, c)? == ["a", "b", "c"]
+    c.transpose = false
+    assert clause_ids(index, c)? == ["a", "c"]
+    c.distance = 2
+    assert clause_ids(index, c)? == ["a", "b", "c", "d"]
+}
+
+test "phrase prefix combines suffixes once per field and reduces one word to a prefix" {
+    let a = search_doc("a", "red fox red forest")
+    a.text.push(Field { name: "body", value: "red fog" })
+    let b = search_doc("b", "red")
+    b.text.push(Field { name: "body", value: "fox" })
+    let index = in_memory(Batch { documents: [move a, move b, search_doc("c", "fox red")] })?
+    defer close(move index)
+    let page = search(index, Query { clauses: [Clause { kind: "phrase_prefix", text: "RED fo" }] })?
+    assert page.total == 1 && page.hits[0].id == "a" && page.hits[0].score == 2.0
+    assert clause_ids(index, Clause { kind: "phrase_prefix", text: "fo" })? == ["a", "b", "c"]
+}
+
+test "explicit phrase offsets require each minimum step and share slop across gaps" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "red x sky fox"), search_doc("b", "red x y sky fox"),
+        search_doc("c", "red x sky y fox"), search_doc("d", "red x y sky z fox"),
+        search_doc("e", "red sky x fox"),
+    ] })?
+    defer close(move index)
+    let clauses: Vec<Clause> = [
+        Clause { kind: "phrase", text: "red sky fox" },
+        Clause { kind: "raw_phrase", terms: ["red", "sky", "fox"] },
+        Clause { kind: "phrase_prefix", text: "red sky fo" },
+    ]
+    for c in move clauses {
+        c.positions = [0, 2, 3]
+        assert clause_ids(index, c)? == ["a"]
+        c.slop = 1
+        assert clause_ids(index, c)? == ["a", "b", "c"]
+    }
+}
+
+test "dismax weights every other matching child and constant replaces the result" {
+    let index = in_memory(Batch { documents: [search_doc("a", "cat"), search_doc("b", "cat"), Document { id: "c" }] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { kind: "exists", field: "title", boost: 2.0 },
+        Clause { kind: "id", text: "a", boost: 8.0 },
+        Clause { kind: "term_set", field: "title", terms: ["cat"], boost: 4.0 },
+    ], nodes: [
+        Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "leaf", clause: 2 },
+        Node { kind: "dismax", children: [0, 1, 2], tie_breaker: 0.25, boost: 2.0 },
+    ] }
+    let page = search(index, q)?
+    assert page.total == 2 && page.hits[0].id == "a" && page.hits[0].score == 19.0
+    assert page.hits[1].id == "b" && page.hits[1].score == 9.0
+    assert explain(index, q, "a")?.score == 19.0
+    q.nodes.push(Node { kind: "constant", children: [3], boost: 3.0 })
+    let flat = search(index, q)?
+    assert flat.total == 2 && flat.hits[0].score == 3.0 && flat.hits[1].score == 3.0
+}
+
+test "overflow below constant, not and zero boost leaves membership intact" {
+    let index = in_memory(Batch { documents: [Document { id: "a" }, Document { id: "b" }] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "id", text: "a", boost: 1.0e308 }],
+                    nodes: [Node { kind: "leaf", boost: 2.0 }] }
+    assert (try search(index, q)) is .Err(.Invalid)
+    q.limit = 0
+    assert search(index, q)?.total == 1
+    q.limit = 10
+    q.nodes.push(Node { kind: "constant", children: [0], boost: 4.0 })
+    let fixed = search(index, q)?
+    assert fixed.total == 1 && fixed.hits[0].id == "a" && fixed.hits[0].score == 4.0
+    assert explain(index, q, "a")?.score == 4.0
+    q.nodes[1] = Node { kind: "not", children: [0] }
+    let inverse = search(index, q)?
+    assert inverse.total == 1 && inverse.hits[0].id == "b" && inverse.hits[0].score == 0.0
+    q.nodes[1] = Node { kind: "and", children: [0], boost: 0.0 }
+    let zero = search(index, q)?
+    assert zero.total == 1 && zero.hits[0].id == "a" && zero.hits[0].score == 0.0
+}
+
+test "constant suppresses overflow while accumulating field scores" {
+    let doc = search_doc("a", "silver")
+    doc.text.push(Field { name: "body", value: "silver" })
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "prefix", text: "sil", boost: 1.0e308 }],
+                    nodes: [Node { kind: "leaf" }] }
+    assert (try search(index, q)) is .Err(.Invalid)
+    q.nodes.push(Node { kind: "constant", children: [0] })
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].score == 1.0
+    assert explain(index, q, "a")?.score == 1.0
+}
+
+test "ascending sort puts missing after both signed extremes and breaks ties before paging" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "absent" }, collected_doc("max", "x", std.i64.MAX, 0),
+        collected_doc("b", "x", 0, 0), collected_doc("a", "x", 0, 0),
+        collected_doc("z", "x", 0, 0), collected_doc("min", "x", std.i64.MIN, 0),
+    ] })?
+    defer close(move index)
+    let q = Query { sort: "key", ascending: true, clauses: [
+        Clause { kind: "all" }, Clause { kind: "id", text: "z" },
+    ] }
+    let page = search(index, q)?
+    let expected = ["min", "z", "a", "b", "max", "absent"]
+    assert page.total == expected.len()
+    for i in 0..expected.len() { assert page.hits[i].id == expected[i] }
+    q.limit = 2
+    q.offset = 1
+    let middle = search(index, q)?
+    assert middle.total == 6 && middle.hits[0].id == "z" && middle.hits[1].id == "a"
+}

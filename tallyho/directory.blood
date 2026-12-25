@@ -1,0 +1,398 @@
+namespace tallyho
+
+// Format 3 stores the generation at a fixed offset. The writer patches it
+// under the lease without changing the validated header size.
+priv const FORMAT: u32 = 3
+priv const POSITION_FORMAT: u32 = 4
+priv const TEXT_FORMAT: u32 = 7
+priv const ANALYSIS_FORMAT: u32 = 8
+priv const CAPABILITY_FORMAT: u32 = 9
+priv const JSON_FORMAT: u32 = 10
+priv const DIRECTORY_BYTES: u64 = 32
+
+priv fn storage_version(meta: Metadata) -> u32 {
+    for f in meta.layout { if f.flags & 256 != 0 { return JSON_FORMAT } }
+    if !meta.layout.is_empty() { return CAPABILITY_FORMAT }
+    if !meta.field_analyzers.is_empty() || raw_empty(meta.analyzer) { return ANALYSIS_FORMAT }
+    if meta.multi_text { return TEXT_FORMAT }
+    if meta.analyzer.tokenizer.is_some() { POSITION_FORMAT } else { FORMAT }
+}
+
+priv fn encode_metadata(meta: Metadata, capacity: u64) -> Vec<u8> fails { Error } {
+    if capacity < DIRECTORY_BYTES || meta.rows.len() > capacity / 10 ||
+       meta.terms.len() > capacity / 9 || meta.deletes.len() > capacity / 2 { fail .Limit }
+    let out: Vec<u8> = Vec.with_capacity(DIRECTORY_BYTES + 10 * (meta.rows.len() + meta.terms.len()))
+    let postings_size = if meta.terms.is_empty() { 0u64 } else {
+        let last = meta.terms[meta.terms.len() - 1]
+        last.offset + last.length
+    }
+    out.push_u64_le(meta.generation)
+    out.push_u32_le(postings_size.to_u32())
+    out.push_u32_le(meta.fst_length.to_u32())
+    out.push_u32_le(meta.fst_crc)
+    out.push_u32_le(meta.rows.len().to_u32())
+    out.push_u32_le(meta.terms.len().to_u32())
+    out.push_u32_le(meta.deletes.len().to_u32())
+    for row in meta.rows {
+        bind.Pack.pack(row.id, mut out.items)
+        bind.Pack.pack(2 * row.length + (if row.compressed { 1u64 } else { 0u64 }), mut out.items)
+        out.push_u32_le(row.crc)
+        bind.Pack.pack(row.lengths, mut out.items)
+        bind.Pack.pack(row.tags, mut out.items)
+        bind.Pack.pack(row.numbers, mut out.items)
+        if out.len() > capacity { fail .Limit }
+    }
+    for term in meta.terms {
+        bind.Pack.pack(term.field, mut out.items)
+        bind.Pack.pack(term.word, mut out.items)
+        bind.Pack.pack(term.length, mut out.items)
+        bind.Pack.pack(term.df, mut out.items)
+        out.push_u32_le(term.crc)
+        if out.len() > capacity { fail .Limit }
+    }
+    for id in meta.deletes {
+        if id.len() > capacity - out.len() { fail .Limit }
+        bind.Pack.pack(id, mut out.items)
+        if out.len() > capacity { fail .Limit }
+    }
+    bind.Pack.pack(meta.analyzer.language, mut out.items)
+    bind.Pack.pack(meta.analyzer.synonyms, mut out.items)
+    let version = storage_version(meta)
+    if meta.multi_text && meta.value_order.len() != meta.rows.len() { fail .Invalid }
+    if version >= ANALYSIS_FORMAT {
+        bind.Pack.pack(meta.analyzer.tokenizer, mut out.items)
+        bind.Pack.pack(meta.multi_text, mut out.items)
+        bind.Pack.pack(meta.field_analyzers, mut out.items)
+        if version >= CAPABILITY_FORMAT { bind.Pack.pack(meta.layout, mut out.items) }
+    } else if meta.multi_text {
+        bind.Pack.pack(legacy_declaration(meta.analyzer).tokenizer, mut out.items)
+    } else if legacy_declaration(meta.analyzer).tokenizer is .Some(config) {
+        bind.Pack.pack(config, mut out.items)
+    }
+    if !meta.multi_text && !meta.value_order.is_empty() { fail .Invalid }
+    if version >= POSITION_FORMAT {
+        if meta.extents.len() != meta.rows.len() { fail .Invalid }
+        for i in 0..meta.rows.len() {
+            if meta.extents[i].len() != meta.rows[i].lengths.len() { fail .Invalid }
+            for extent in meta.extents[i] { bind.Pack.pack(extent, mut out.items) }
+            if meta.multi_text { bind.Pack.pack(meta.value_order[i], mut out.items) }
+            if out.len() > capacity { fail .Limit }
+        }
+    } else if !meta.extents.is_empty() { fail .Invalid }
+    if version >= JSON_FORMAT {
+        if meta.json_rows.len() != meta.rows.len() { fail .Invalid }
+        let packed: Vec<u8> = []
+        for fields in meta.json_rows {
+            packed.clear()
+            bind.Pack.pack(fields, mut packed.items)
+            if packed.len() > BUILDER_DOCUMENT_LIMIT || out.len() + packed.len() > capacity { fail .Limit }
+            bind.Pack.pack(packed.len(), mut out.items)
+            out.push_bytes(packed.view_of())
+        }
+    } else if !meta.json_rows.is_empty() { fail .Invalid }
+    if out.len() > capacity { fail .Limit }
+    out
+}
+
+priv fn directory_crc(bytes: [u8], mut r: bind.Reader) -> u32 fails { Error } {
+    if r.at > bytes.len || bytes.len - r.at < 4 { fail .Corrupt }
+    r.at += 4
+    std.bytes.load_u32_le(bytes, r.at - 4)
+}
+
+priv fn decode_metadata(bytes: [u8], size: u64) -> Metadata fails { Error } {
+    decode_directory(bytes, size, FORMAT)?
+}
+
+// Zero encodes one value per field in order. An explicit sequence must
+// introduce each field exactly once in directory order before reusing it.
+priv fn read_value_order(bytes: [u8], mut r: bind.Reader, row: Row, version: u32) -> Vec<u64> fails { Error } {
+    let fields = row.lengths.len()
+    let count = posting_uint(bytes, mut r, 65536)?
+    // Shared text appears in both streams. Check the exact logical total
+    // against the pinned schema once we know which names share storage.
+    let columns = row.tags.len() + row.numbers.len()
+    if fields > 1024 || columns > 65536 || (version < CAPABILITY_FORMAT && std.num.max(fields, count) + columns > 65536) {
+        fail .Corrupt
+    }
+    if count == 0 { return [] }
+    if fields == 0 || count <= fields || r.at > bytes.len || count > bytes.len - r.at { fail .Corrupt }
+    let order = Vec.with_capacity<u64>(count)
+    let next: u64 = 0
+    let remaining = BUILDER_DOCUMENT_LIMIT
+    for _ in 0..count {
+        let ordinal = posting_uint(bytes, mut r, fields - 1)?
+        if ordinal > next { fail .Corrupt }
+        if ordinal == next { next += 1 }
+        // A short sequence of repeated ordinals can expand into many copies
+        // of a long field name. Bound that expansion before fetching a row.
+        let size = row.lengths[ordinal].name.len()
+        if size > 1024 || size > remaining { fail .Corrupt }
+        remaining -= size
+        order.push(ordinal)
+    }
+    if next != fields { fail .Corrupt }
+    order
+}
+
+priv fn decode_directory(bytes: [u8], size: u64, version: u32) -> Metadata fails { Error } {
+    if version != FORMAT && version != POSITION_FORMAT && version != TEXT_FORMAT &&
+       version != ANALYSIS_FORMAT && version != CAPABILITY_FORMAT && version != JSON_FORMAT { fail .Unsupported }
+    if bytes.len < DIRECTORY_BYTES || bytes.len > MAX_FILE || size > MAX_FILE { fail .Corrupt }
+    let generation = std.bytes.load_u64_le(bytes, 0)
+    let stored = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let fst_length = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let fst_crc = std.bytes.load_u32_le(bytes, 16)
+    let docs = std.bytes.load_u32_le(bytes, 20).to_u64()
+    let words = std.bytes.load_u32_le(bytes, 24).to_u64()
+    let removed = std.bytes.load_u32_le(bytes, 28).to_u64()
+    // An empty raw word uses only its length byte.
+    let term_min = if version >= ANALYSIS_FORMAT { 9u64 } else { 10u64 }
+    if stored + fst_length > size || docs * 10 + words * term_min + removed * 2 > bytes.len - DIRECTORY_BYTES ||
+        docs > size - stored - fst_length || words > stored { fail .Corrupt }
+
+    let rows: Vec<Row> = Vec.with_capacity(std.num.min(docs, 16384))
+    let r = bind.reader_with_budget(DIRECTORY_BYTES, bytes.len * 16, 0)
+    let at = stored
+    let end = size - fst_length
+    for _ in 0..docs {
+        let id: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+        let flags = posting_uint(bytes, mut r, 2 * BUILDER_DOCUMENT_LIMIT + 1)?
+        let length = flags >> 1
+        if id.is_empty() || length == 0 || length > end - at { fail .Corrupt }
+        let crc = directory_crc(bytes, mut r)?
+        let lengths: Vec<Number> = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+        let tags: Vec<Field> = []
+        let numbers: Vec<Number> = []
+        if r.at <= bytes.len && bytes.len - r.at >= 2 && bytes[r.at] == 0 && bytes[r.at + 1] == 0 {
+            // Text-only row: two canonical empty vectors. Each costs one
+            // container and one empty-list charge in bind.open_vec_buf.
+            bind.charge(mut r, 4) catch { e => fail .Corrupt }
+            r.at += 2
+        } else {
+            tags = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+            numbers = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+        }
+        rows.push(Row { id: move id, crc, offset: at, length, compressed: (flags & 1) != 0,
+                        lengths: move lengths, tags: move tags, numbers: move numbers })
+        at += length
+    }
+    if at != end { fail .Corrupt }
+    at = 0
+    let terms: Vec<Term> = Vec.with_capacity(std.num.min(words, 16384))
+    for _ in 0..words {
+        let field: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+        let word: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+        let length = posting_uint(bytes, mut r, stored - at)?
+        let df = posting_uint(bytes, mut r, docs)?
+        let crc = directory_crc(bytes, mut r)?
+        if length == 0 || df == 0 { fail .Corrupt }
+        terms.push(Term { field: move field, word: move word, offset: at, length, df, crc })
+        at += length
+    }
+    if at != stored { fail .Corrupt }
+    let deletes: Vec<str> = Vec.with_capacity(std.num.min(removed, 16384))
+    for _ in 0..removed {
+        let id: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+        if id.is_empty() { fail .Corrupt }
+        deletes.push(move id)
+    }
+    let language: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+    let synonyms: Vec<Field> = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+    let analyzer = Analyzer { language: move language, synonyms: move synonyms }
+    let extents: Vec<Vec<u64>> = []
+    let multi_text = version == TEXT_FORMAT
+    let declarations: Vec<FieldAnalysis> = []
+    let layout: Vec<FieldLayout> = []
+    let value_order: Vec<Vec<u64>> = []
+    if version >= POSITION_FORMAT {
+        if version >= TEXT_FORMAT {
+            if r.at >= bytes.len || bytes[r.at] > 1 { fail .Corrupt }
+            analyzer.tokenizer = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+            if version >= ANALYSIS_FORMAT {
+                if r.at >= bytes.len || bytes[r.at] > 1 { fail .Corrupt }
+                multi_text = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+                let count = posting_uint(bytes, mut r, 1024)?
+                if version == ANALYSIS_FORMAT && count == 0 && !raw_empty(analyzer) { fail .Corrupt }
+                let names = Set.new<str>()
+                for _ in 0..count {
+                    let f: FieldAnalysis = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+                    if f.name.len() > 1024 || !valid_name(f.name) || !names.insert_str_view(f.name) { fail .Corrupt }
+                    validate_analyzer(f.analyzer) catch { _ => fail .Corrupt }
+                    declarations.push(move f)
+                }
+                if version >= CAPABILITY_FORMAT {
+                    let n = posting_uint(bytes, mut r, 1024)?
+                    if n == 0 { fail .Corrupt }
+                    for _ in 0..n {
+                        let f: FieldLayout = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+                        if f.name.len() > 1024 || !valid_name(f.name) || f.kind.len() > 16 || f.flags > 511 {
+                            fail .Corrupt
+                        }
+                        layout.push(move f)
+                    }
+                }
+            }
+            if multi_text { value_order = Vec.with_capacity(rows.len()) }
+        } else {
+            let config: Tokenizer = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+            analyzer.tokenizer = .Some(move config)
+        }
+        if version < ANALYSIS_FORMAT { legacy_analysis(mut analyzer) }
+        validate_analyzer(analyzer) catch { e => fail .Corrupt }
+        let configured = configured_fields(declarations)
+        let default_width = position_width(analyzer)
+        // Reserve only for rows already decoded, never a raw header count.
+        extents = Vec.with_capacity(rows.len())
+        for row in rows {
+            if r.at > bytes.len || row.lengths.len() > bytes.len - r.at ||
+               (multi_text && row.lengths.len() > 1024) { fail .Corrupt }
+            // A single text field is common. Avoid spare slots on every row.
+            let bounds = Vec.filled(row.lengths.len(), 0u64)
+            for i in 0..row.lengths.len() {
+                let length = row.lengths[i]
+                let end = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+                if length.value < 0 || length.value > BUILDER_DOCUMENT_LIMIT.to_i64() ||
+                   (length.value == 0) != (end == 0) {
+                    fail .Corrupt
+                }
+                bounds[i] = end
+            }
+            let counts: Vec<u64> = []
+            if multi_text {
+                let order = read_value_order(bytes, mut r, row, version)?
+                if !order.is_empty() {
+                    counts = Vec.filled(row.lengths.len(), 0u64)
+                    for ordinal in order { counts[ordinal] += 1 }
+                }
+                value_order.push(move order)
+            }
+            for j in 0..bounds.len() {
+                let field = row.lengths[j]
+                let gaps = if counts.is_empty() { 0u64 } else { counts[j] - 1 }
+                let width = configured.lookup(field.name) ?? default_width
+                let length = field.value.to_u64()
+                if width > 0 {
+                    if length > 262144 || bounds[j] > 262144 + gaps || length > bounds[j] * width {
+                        fail .Corrupt
+                    }
+                } else if bounds[j] < length || bounds[j] > length + gaps { fail .Corrupt }
+            }
+            extents.push(move bounds)
+        }
+    }
+    let json_rows: Vec<Vec<TypedJsonProjection>> = []
+    if version >= JSON_FORMAT {
+        json_rows = Vec.with_capacity(rows.len())
+        for _ in 0..rows.len() {
+            let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+            if size == 0 || r.at > bytes.len || size > bytes.len - r.at { fail .Corrupt }
+            json_rows.push(decode_json_groups(bytes[r.at..r.at + size])?)
+            r.at += size
+        }
+    }
+    if r.at != bytes.len { fail .Corrupt }
+    Metadata { generation, fst_length, fst_crc, rows: move rows, terms: move terms, extents: move extents,
+               json_rows: move json_rows,
+               multi_text, value_order: move value_order, field_analyzers: move declarations, layout: move layout,
+               deletes: move deletes, analyzer: move analyzer }
+}
+
+// Header fields live once in the row directory. Bind the independent
+// stored-record checksum to its stable ID so a swapped record is detected.
+priv fn record_crc(id: str, data: [u8]) -> u32 {
+    std.hash.crc32_from(std.hash.crc32(id), data)
+}
+
+priv fn encode_record(doc: Document, mut out: Vec<u8>) {
+    out.clear()
+    out.push(1)
+    for field in doc.text { bind.Pack.pack(field.value, mut out.items) }
+    bind.Pack.pack(doc.stored, mut out.items)
+}
+
+// A fast string is already present in the checksummed row directory.
+// The projection preserves relative order across all shared text fields.
+priv fn encode_selective_record(doc: Document, shared: Set<str>, mut out: Vec<u8>) {
+    out.clear()
+    out.push(2)
+    for field in doc.text {
+        if !shared.contains(field.name) { bind.Pack.pack(field.value, mut out.items) }
+    }
+    bind.Pack.pack(doc.stored, mut out.items)
+}
+
+priv fn decode_record(bytes: [u8], info: Row) -> Document fails { Error } {
+    read_record(bytes, info, [], [], Analyzer {}, [], false)?
+}
+
+priv fn unpack_record(bytes: [u8], meta: Metadata, row: u64) -> Document fails { Error } {
+    if meta.multi_text {
+        return read_record(bytes, meta.rows[row], meta.extents[row], meta.value_order[row],
+                           meta.analyzer, meta.field_analyzers, !meta.layout.is_empty())?
+    }
+    if !meta.extents.is_empty() {
+        return read_record(bytes, meta.rows[row], meta.extents[row], [], meta.analyzer, meta.field_analyzers,
+                           !meta.layout.is_empty())?
+    }
+    decode_record(bytes, meta.rows[row])?
+}
+
+priv fn read_record(bytes: [u8], info: Row, extents: Vec<u64>, order: Vec<u64>,
+                    analyzer: Analyzer, declarations: Vec<FieldAnalysis>, selective: bool) -> Document fails { Error } {
+    let count = if order.is_empty() { info.lengths.len() } else { order.len() }
+    if bytes.len < 2 || bytes.len > BUILDER_DOCUMENT_LIMIT || bytes[0] != (if selective { 2u8 } else { 1u8 }) {
+        fail .Corrupt
+    }
+    let columns = Set.new<str>()
+    if selective {
+        if count > 65536 || count > bytes.len - 2 + info.tags.len() { fail .Corrupt }
+        for tag in info.tags { let _ = columns.insert_str_view(tag.name) }
+    } else if count > bytes.len - 2 { fail .Corrupt }
+    let column: u64 = 0
+    let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
+    let text: Vec<Field> = Vec.with_capacity(count)
+    if !extents.is_empty() && extents.len() != info.lengths.len() { fail .Corrupt }
+    let bounds: Vec<u64> = []
+    let last: Vec<u64> = []
+    if !order.is_empty() {
+        if count <= info.lengths.len() || count > 65536 || extents.len() != info.lengths.len() { fail .Corrupt }
+        bounds = Vec.filled(info.lengths.len(), 0u64)
+        last = Vec.filled(info.lengths.len(), 0u64)
+    }
+    let remaining = BUILDER_DOCUMENT_LIMIT
+    for i in 0..count {
+        let ordinal = if order.is_empty() { i } else { order[i] }
+        let .Some(field) = info.lengths.get_view(ordinal) else { fail .Corrupt }
+        let value: str = if selective && columns.contains(field.name) {
+            while column < info.tags.len() && info.tags[column].name != field.name { column += 1 }
+            if column == info.tags.len() { fail .Corrupt }
+            column += 1
+            info.tags[column - 1].value.clone()
+        } else { bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt } }
+        if field.value < 0 { fail .Corrupt }
+        let size = if value.is_empty() && allows_empty(analyzer, declarations, field.name) { 1u64 } else { value.len() }
+        if order.is_empty() {
+            let extent = if extents.is_empty() { field.value.to_u64() } else { extents[i] }
+            if extent > size { fail .Corrupt }
+        } else {
+            if field.name.len() + value.len() > remaining { fail .Corrupt }
+            remaining -= field.name.len() + value.len()
+            // Empty values contribute a gap but cannot advance the final
+            // emitted position, except under the raw tokenizer.
+            if size > 0 { last[ordinal] = bounds[ordinal] + size }
+            bounds[ordinal] += size + 1
+        }
+        text.push(Field { name: field.name.clone(), value: move value })
+    }
+    for i in 0..bounds.len() {
+        if bounds[i] == 0 || extents[i] > last[i] ||
+           (info.lengths[i].value == 0) != (extents[i] == 0) { fail .Corrupt }
+    }
+    let stored: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
+    if r.at != bytes.len { fail .Corrupt }
+    let doc = Document { id: info.id.clone(), text: move text, tags: info.tags.clone(),
+                         numbers: info.numbers.clone(), stored: move stored }
+    if (selective || !order.is_empty()) && builder_json_size(doc) > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    move doc
+}

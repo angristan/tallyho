@@ -1,0 +1,116 @@
+namespace tallyho
+
+priv fn example_text(id: str, value: str) -> Document {
+    Document { id: id.clone(), text: [Field { name: "title", value: value.clone() }] }
+}
+
+test "explanation reproduces boosted tree and decay scores before pagination" {
+    let a = example_text("a", "silver swift fox")
+    a.numbers.push(Number { name: "time", value: 10 })
+    let index = in_memory(Batch { documents: [move a, example_text("b", "silver owl")] })?
+    defer close(move index)
+    let query = Query {
+        clauses: [Clause { kind: "phrase", text: "silver fox", slop: 1, boost: 2.0 },
+                  Clause { text: "owl" }],
+        nodes: [Node { kind: "leaf", clause: 0, boost: 3.0 },
+                Node { kind: "leaf", clause: 1 },
+                Node { kind: "not", children: [1] },
+                Node { kind: "and", children: [0, 2], boost: 4.0 }],
+        decay: Decay { field: "time", now: 20, half_life: 10.0, amplitude: 2.0 }
+    }
+    let page = search(index, query)?
+    assert page.total == 1
+    query.limit = 0
+    query.offset = 100
+    let x = explain(index, query, "a")?
+    assert x.matched && x.passed_filters && x.score == page.hits[0].score
+    assert x.clauses[0].matched && !x.clauses[1].matched
+    assert x.nodes[0].score == x.clauses[0].score * 3.0
+    assert x.nodes[2].matched && x.nodes[2].score == 0.0
+    assert x.base == x.nodes[0].score * 4.0 && x.decay_factor == 2.0
+    assert x.score == x.base * 2.0
+    let decoded: Explanation = std.json.decode(std.json.encode(x))?
+    assert decoded.nodes[3].matched
+    let y = explain(index, query, "b")?
+    assert !y.matched && !y.nodes[3].matched && y.score == 0.0 && y.decay_factor == 1.0
+}
+
+test "filters, prohibitions, zero scores and absent IDs are distinct" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "fox owl"), example_text("b", "fox"), example_text("c", "elk")
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { text: "owl", occur: "not" }, Clause { text: "fox", occur: "must", boost: 0.0 }
+    ] }
+    let a = explain(index, q, "a")?
+    assert a.passed_filters && !a.matched && a.clauses[0].matched && a.clauses[1].matched
+    let b = explain(index, q, "b")?
+    assert b.matched && b.score == 0.0 && search(index, q)?.total == 1
+    assert !explain(index, q, "c")?.matched
+    q.allowed_ids = .Some([])
+    let x = explain(index, q, "b")?
+    assert !x.passed_filters && !x.matched && x.clauses[1].matched && x.score == 0.0
+    assert (try explain(index, q, "gone")) is .Err(.Missing)
+}
+
+test "similarity ranks by live IDF and TF and excludes the seed" {
+    let index = in_memory(Batch { documents: [
+        example_text("seed", "oak fox fox red"), example_text("a", "fox red"),
+        example_text("b", "oak red"), example_text("c", "red")
+    ] })?
+    defer close(move index)
+    let options: Similarity = std.json.decode("{\"max_terms\":1}")?
+    let q = more_like_this(index, "seed", options)?
+    assert q.clauses.len() == 1 && q.clauses[0].text == "fox"
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a"
+    assert explain(index, q, "a")?.score == page.hits[0].score
+    let none = more_like_this(index, "seed", Similarity { min_tf: 3 })?
+    assert search(index, none)?.total == 0
+    assert (try more_like_this(index, "seed", Similarity { max_terms: 257 })) is .Err(.Limit)
+    assert (try more_like_this(index, "absent", Similarity {})) is .Err(.Missing)
+}
+
+test "similarity uses analyzed seed terms without applying the analyzer twice" {
+    let index = in_memory(Batch {
+        analyzer: Analyzer { language: "en", synonyms: [Field { name: "hares", value: "rabbit" }] },
+        documents: [example_text("seed", "hares rabbits"), example_text("other", "rabbit"),
+                    Document { id: "body", text: [Field { name: "body", value: "rabbit" }] }]
+    })?
+    defer close(move index)
+    let q = more_like_this(index, "seed", Similarity { min_tf: 2, fields: ["title"] })?
+    assert q.clauses.len() == 1 && q.clauses[0].field == "title"
+    assert q.clauses[0].kind == "raw_term" && q.clauses[0].text == "rabbit"
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "other"
+}
+
+test "similarity prefers lower document frequency and respects thresholds" {
+    let index = in_memory(Batch { documents: [
+        example_text("seed", "common rare"), example_text("a", "common rare"),
+        example_text("b", "common"), example_text("c", "common")
+    ] })?
+    defer close(move index)
+    let q = more_like_this(index, "seed", Similarity { max_terms: 1 })?
+    assert q.clauses[0].text == "rare"
+    let ids = q.allowed_ids ?? []
+    assert ids.len() == 1 && ids[0] == "a"
+    let other = more_like_this(index, "seed", Similarity { min_df: 3 })?
+    assert other.clauses.len() == 1 && other.clauses[0].text == "common"
+    assert search(index, other)?.total == 3
+}
+
+test "flat explanation preserves individual scores when a numeric filter rejects the row" {
+    let index = in_memory(Batch { documents: [example_text("a", "fox fox owl")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "fox", boost: 2.0 }, Clause { kind: "prefix", text: "ow" }] }
+    let x = explain(index, q, "a")?
+    assert x.clauses[1].score == 1.0 && x.clauses[0].score > 0.0
+    assert x.score == x.clauses[0].score + x.clauses[1].score
+    assert x.score == search(index, q)?.hits[0].score
+    q.ranges.push(Range { name: "year", low: 0, high: 2026 })
+    let y = explain(index, q, "a")?
+    assert !y.matched && !y.passed_filters && y.base == 0.0 && y.score == 0.0
+    assert y.clauses[0].score == x.clauses[0].score && search(index, q)?.total == 0
+}

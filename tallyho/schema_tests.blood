@@ -1,0 +1,148 @@
+namespace tallyho
+
+test "schema converts typed source and keeps hidden values out of the index" {
+    let schema = Schema { retain_source: true, fields: [
+        SchemaField { name: "title", kind: .Text, required: true },
+        SchemaField { name: "secret", kind: .Text, indexed: false },
+        SchemaField { name: "tag", kind: .Keyword, multiple: true },
+        SchemaField { name: "path", kind: .Facet },
+        SchemaField { name: "active", kind: .Bool },
+        SchemaField { name: "stamp", kind: .Date },
+        SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "data", kind: .Bytes },
+    ] }
+    let copy = std.json.decode<Schema>(std.json.encode(schema))?
+    validate_schema(copy)?
+    let input = TypedDocument { id: "a", stored: "payload", fields: [
+        TypedField { name: "title", value: .Text("Red kite") },
+        TypedField { name: "secret", value: .Text("hidden") },
+        TypedField { name: "tag", value: .Keyword("blue") },
+        TypedField { name: "tag", value: .Keyword("red") },
+        TypedField { name: "path", value: .Facet("/art/print") },
+        TypedField { name: "active", value: .Bool(true) },
+        TypedField { name: "stamp", value: date_value("1970-01-01T00:59:59.999999+01:00")? },
+        TypedField { name: "ip", value: .Ip("2001:db8::1") },
+        TypedField { name: "data", value: .Bytes([0, 255]) },
+    ] }
+    let doc = typed_document(copy, input)?
+    assert doc.text.len() == 1 && doc.tags.len() == 5 && doc.numbers.len() == 2
+    assert doc.numbers[0].value == 1 && doc.numbers[1].value == -1
+    assert doc.tags[4].value == "00ff"
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let groups = aggregate(index, Query {}, Aggregation { levels: [Level { kind: "facet", field: "path" }] })?
+    assert groups.len() == 1 && groups[0].path[0] == "/art"
+    let source = std.json.decode<TypedDocument>(get(index, "a")?.stored)?
+    assert std.json.encode(source) == std.json.encode(input)
+    assert search(index, Query { clauses: [Clause { text: "hidden" }] })?.total == 0
+    assert search(index, Query { clauses: [typed_clause(copy, "title", .Text("kite"))?] })?.total == 1
+    assert search(index, Query { clauses: [typed_clause(copy, "tag", .Keyword("red"))?] })?.total == 1
+    assert search(index, Query { clauses: [typed_clause(copy, "ip", .Ip("2001:db8:0::1"))?] })?.total == 1
+}
+
+test "schema numeric keys preserve order at the sign boundary and finite extremes" {
+    let schema = Schema { fields: [
+        SchemaField { name: "u", kind: .U64 },
+        SchemaField { name: "x", kind: .F64 },
+        SchemaField { name: "i", kind: .I64 },
+    ] }
+    let largest = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    let tiny = std.f64.from_bits(1)
+    let floats: Vec<f64> = [-largest, -2.0, -tiny, 0.0, tiny, 2.0, largest]
+    let unsigned: Vec<u64> = [0, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000,
+                               0x8000_0000_0000_0001, std.u64.MAX - 1, std.u64.MAX]
+    let docs: Vec<Document> = []
+    for i in 0..floats.len() {
+        let doc = typed_document(schema, TypedDocument { id: "$i", stored: "plain", fields: [
+            TypedField { name: "u", value: .U64(unsigned[i]) },
+            TypedField { name: "x", value: .F64(floats[i]) },
+            TypedField { name: "i", value: .I64(std.i64.MIN) },
+        ] })?
+        assert doc.stored == "plain" && doc.numbers[2].value == std.i64.MIN
+        if i > 0 {
+            assert docs[i - 1].numbers[0].value < doc.numbers[0].value
+            assert docs[i - 1].numbers[1].value < doc.numbers[1].value
+        }
+        docs.push(move doc)
+    }
+    assert docs[0].numbers[0].value == std.i64.MIN && docs[6].numbers[0].value == std.i64.MAX
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let between = typed_range(schema, "u", .Some(.U64(unsigned[2])), .Some(.U64(unsigned[5])), false, true)?
+    let page = search(index, Query { clauses: [move between], sort: "x", ascending: true })?
+    assert page.total == 3 && page.hits[0].id == "3" && page.hits[2].id == "5"
+    let at_max = typed_filter(schema, "u", .U64(std.u64.MAX))?
+    let maximum = search(index, Query { clauses: [move at_max] })?
+    assert maximum.total == 1 && maximum.hits[0].id == "6"
+    let zero = typed_filter(schema, "x", .F64(-0.0))?
+    let exact = search(index, Query { clauses: [move zero] })?
+    assert exact.total == 1 && exact.hits[0].id == "3" && exact.hits[0].score == 0.0
+    let neg = typed_range(schema, "x", .None, .Some(.F64(0.0)), true, false)?
+    assert search(index, Query { clauses: [move neg] })?.total == 3
+}
+
+test "schema range keys order IP octets and arbitrary bytes" {
+    let schema = Schema { fields: [
+        SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "data", kind: .Bytes },
+    ] }
+    let doc = typed_document(schema, TypedDocument { id: "host", fields: [
+        TypedField { name: "ip", value: .Ip("192.0.2.10") },
+        TypedField { name: "data", value: .Bytes([0, 255]) },
+    ] })?
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let ip = typed_range(schema, "ip", .Some(.Ip("192.0.2.9")), .Some(.Ip("192.0.2.11")), false, false)?
+    assert search(index, Query { clauses: [move ip] })?.total == 1
+    let data = typed_range(schema, "data", .Some(.Bytes([0])), .Some(.Bytes([0, 255])), true, false)?
+    assert search(index, Query { clauses: [move data] })?.total == 0
+}
+
+test "schema rejects invalid declarations, missing or ill-typed values and bad bounds" {
+    let f = SchemaField { name: "x", kind: .F64, required: true }
+    assert (try validate_schema(Schema { fields: [f.clone(), f.clone()] })).is_err()
+    assert (try validate_schema(Schema { fields: [SchemaField { name: "!", kind: .Text }] })).is_err()
+    assert (try validate_schema(Schema { fields: [SchemaField { name: "a", kind: .Text, indexed: false }] })).is_err()
+    validate_schema(Schema { fields: [SchemaField { name: "a", kind: .Text, multiple: true }] })?
+    let schema = Schema { retain_source: true, fields: [
+        move f, SchemaField { name: "ip", kind: .Ip }, SchemaField { name: "path", kind: .Facet },
+        SchemaField { name: "private", kind: .Bool, indexed: false },
+    ] }
+    let doc = TypedDocument { id: "a" }
+    assert (try typed_document(Schema { fields: [] }, TypedDocument { id: "" })).is_err()
+    assert (try typed_document(schema, doc)).is_err()
+    doc.fields.push(TypedField { name: "x", value: .F64(0.0) })
+    doc.fields.push(TypedField { name: "x", value: .F64(1.0) })
+    assert (try typed_document(schema, doc)).is_err()
+    doc.fields[1].name = "missing"
+    assert (try typed_document(schema, doc)).is_err()
+    doc.fields[1].name = "ip"
+    assert (try typed_document(schema, doc)).is_err()
+    assert (try typed_clause(schema, "x", .F64(std.f64.from_bits(0x7ff0_0000_0000_0000)))).is_err()
+    assert (try typed_clause(schema, "x", .F64(std.f64.from_bits(0x7ff8_0000_0000_0000)))).is_err()
+    assert (try typed_clause(schema, "private", .Bool(true))).is_err()
+    assert (try typed_clause(schema, "ip", .Ip("192.0.2.256"))).is_err()
+    assert (try typed_clause(schema, "path", .Facet("/a//b"))).is_err()
+    assert (try date_value("2023-02-29T00:00:00Z")).is_err()
+    assert (try typed_range(schema, "x", .Some(.F64(2.0)), .Some(.F64(1.0)), true, true)).is_err()
+    assert (try typed_range(schema, "x", .None, .Some(.I64(1)), true, true)).is_err()
+    let big = Vec.filled<u8>(32769, 0)
+    let bytes = Schema { fields: [SchemaField { name: "data", kind: .Bytes }] }
+    assert (try typed_clause(bytes, "data", .Bytes(move big))).is_err()
+}
+
+test "typed JSON preserves integer boundaries and validates stored-only values" {
+    let schema = std.json.decode<Schema>("{\"retain_source\":true,\"fields\":[{\"name\":\"price\",\"kind\":\"U64\"},{\"name\":\"note\",\"kind\":\"I64\",\"required\":true,\"indexed\":false}]}")?
+    let input = TypedDocument { id: "sku", fields: [
+        TypedField { name: "price", value: .U64(std.u64.MAX) },
+        TypedField { name: "note", value: .I64(std.i64.MIN) },
+    ] }
+    let doc = typed_document(schema, input)?
+    assert doc.numbers.len() == 1 && doc.numbers[0].value == std.i64.MAX
+    let restored = std.json.decode<TypedDocument>(doc.stored)?
+    assert std.json.encode(restored) == std.json.encode(input)
+    input.fields[1].value = .Bool(false)
+    assert (try typed_document(schema, input)).is_err()
+    let _ = input.fields.pop()?
+    assert (try typed_document(schema, input)).is_err()
+}

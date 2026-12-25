@@ -1,0 +1,167 @@
+namespace tallyho
+
+// Bound both the stream and the expanded list. Charge eight u64s per
+// posting for the row, vector header and small allocation overhead.
+priv const POSTING_BYTES: u64 = 268_435_456
+priv const POSTING_UNITS: u64 = POSTING_BYTES / 8
+priv const POSTING_COST: u64 = 8
+
+// The first row is explicit in both modes. A zero width selects gaps.
+priv fn posting_bitmap_bytes(ids: [u64], n: u64) -> u64 {
+    if n == 1 { return 0 }
+    let width = (ids[n - 1] - ids[0] - 1) / 8 + 1
+    if width > 255 { return 0 }
+    if width < n - 1 { return width }
+    let gaps: u64 = 0
+    for i in 1..n {
+        gaps += bind.varint_len(ids[i] - ids[i - 1])
+    }
+    if width < gaps { width } else { 0 }
+}
+
+priv fn write_posting_rows(mut out: Vec<u8>, ids: [u64], n: u64) {
+    bind.Pack.pack(ids[0], mut out.items)
+    if n == 1 { return }
+    let width = posting_bitmap_bytes(ids, n)
+    out.push(width.to_u8())
+    if width == 0 {
+        for i in 1..n {
+            bind.Pack.pack(ids[i] - ids[i - 1], mut out.items)
+        }
+    } else {
+        let start = out.len()
+        for _ in 0..width { out.push(0) }
+        for i in 1..n {
+            let bit = ids[i] - ids[0] - 1
+            let at = start + bit / 8
+            out[at] = out[at] | (1u8 << (bit % 8).to_u8())
+        }
+    }
+}
+
+priv fn encode_postings(items: Vec<Posting>) -> Vec<u8> fails { Error } {
+    if items.len() > POSTING_UNITS / POSTING_COST { fail .Limit }
+    let left = POSTING_UNITS - items.len() * POSTING_COST
+    let out: Vec<u8> = []
+    bind.Pack.pack(items.len(), mut out.items)
+    let ids: [u64; 128] = [0; 128]
+    let base: u64 = 0
+    while base < items.len() {
+        let n = std.num.min(items.len() - base, 128)
+        for i in 0..n {
+            let k = base + i
+            let row = items[k].row
+            if row == std.u64.MAX || (k > 0 && row <= items[k - 1].row) { fail .Invalid }
+            ids[i] = row
+        }
+        write_posting_rows(mut out, ids, n)
+        for i in 0..n {
+            let positions = items[base + i].positions.view_of()
+            if positions.len == 0 { fail .Invalid }
+            if positions.len > left { fail .Limit }
+            left -= positions.len
+            bind.Pack.pack(positions.len, mut out.items)
+            bind.Pack.pack(positions[0], mut out.items)
+            for j in 1..positions.len {
+                if positions[j] <= positions[j - 1] { fail .Invalid }
+                bind.Pack.pack(positions[j] - positions[j - 1], mut out.items)
+            }
+        }
+        base += n
+    }
+    if out.len() > POSTING_BYTES { fail .Limit }
+    out
+}
+
+@inline
+priv fn posting_uint(data: [u8], mut r: bind.Reader, max: u64) -> u64 fails { Error } {
+    bind.unsigned(data, mut r, max) catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+priv fn read_posting_rows(data: [u8], mut r: bind.Reader, rows: u64,
+                          mut ids: [u64; 128], n: u64) fails { Error } {
+    // At least one posting remains, so df <= rows guarantees rows > 0.
+    let first = posting_uint(data, mut r, rows - 1)?
+    ids[0] = first
+    if n == 1 { return }
+    if r.at >= data.len { fail .Corrupt }
+    let width = data[r.at].to_u64()
+    r.at += 1
+    if width == 0 {
+        for i in 1..n {
+            let prev = ids[i - 1]
+            let gap = posting_uint(data, mut r, rows - 1 - prev)?
+            if gap == 0 { fail .Corrupt }
+            ids[i] = prev + gap
+        }
+    } else {
+        if width > data.len - r.at { fail .Corrupt }
+        let used: u64 = 1
+        for i in 0..width {
+            let bits = data[r.at + i].to_u64()
+            while bits != 0 {
+                let offset = i * 8 + bits.trailing_zeros() + 1
+                if used >= n || offset >= rows - first { fail .Corrupt }
+                ids[used] = first + offset
+                used += 1
+                bits &= bits - 1
+            }
+        }
+        if used != n { fail .Corrupt }
+        r.at += width
+    }
+    if width != posting_bitmap_bytes(ids, n) { fail .Corrupt }
+}
+
+@derive(Copy)
+priv enum DecodeMode { Validate, Counts, Positions }
+
+@derive(Copy)
+priv struct Frequency { row: u64, count: u64, last: u64 }
+
+priv fn read_posting_list(data: [u8], rows: u64, mode: DecodeMode, mut counts: Vec<Frequency>) -> Vec<Posting> fails { Error } {
+    let emit = mode is .Positions
+    let r = bind.reader_with_limit(data, POSTING_BYTES) catch {
+        bind.TooLarge { .. } => fail .Corrupt
+    }
+    let df = posting_uint(data, mut r, rows)?
+    if df > POSTING_UNITS / POSTING_COST || df > (data.len - r.at) / 2 { fail .Corrupt }
+    let left = POSTING_UNITS - df * POSTING_COST
+    let out: Vec<Posting> = []
+    if emit { out.reserve(df) }
+    let ids: [u64; 128] = [0; 128]
+    let base: u64 = 0
+    let last: u64 = 0
+    while base < df {
+        let n = std.num.min(df - base, 128)
+        read_posting_rows(data, mut r, rows, mut ids, n)?
+        if base > 0 && ids[0] <= last { fail .Corrupt }
+        last = ids[n - 1]
+        for i in 0..n {
+            let freq = posting_uint(data, mut r, left)?
+            if freq == 0 || freq > data.len - r.at { fail .Corrupt }
+            left -= freq
+            let positions: Vec<u64> = []
+            if emit { positions.reserve(freq) }
+            let pos: u64 = 0
+            for j in 0..freq {
+                let gap = posting_uint(data, mut r, std.u64.MAX - pos)?
+                if j > 0 && gap == 0 { fail .Corrupt }
+                pos += gap
+                if emit { positions.push(pos) }
+            }
+            if mode is .Counts { counts.push(Frequency { row: ids[i], count: freq, last: pos }) }
+            if emit { out.push(Posting { row: ids[i], positions: move positions }) }
+        }
+        base += n
+    }
+    if r.at != data.len { fail .Corrupt }
+    out
+}
+
+priv fn decode_postings(data: [u8], rows: u64) -> Vec<Posting> fails { Error } {
+    // Validate the entire borrowed slice before reserving from any wire count.
+    let unused: Vec<Frequency> = []
+    let _ = read_posting_list(data, rows, .Validate, mut unused)?
+    read_posting_list(data, rows, .Positions, mut unused)?
+}

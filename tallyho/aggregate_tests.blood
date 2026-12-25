@@ -1,0 +1,183 @@
+namespace tallyho
+
+priv fn analytics_doc(id: str, n: i64, labels: Vec<str>) -> Document {
+    let doc = Document { id: id.clone(), numbers: [Number { name: "n", value: n }] }
+    for label in labels {
+        doc.tags.push(Field { name: "topic", value: label.clone() })
+    }
+    move doc
+}
+
+test "facets deduplicate per row and ignore pagination while honoring the query" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -1, ["red", "blue", "red"]),
+        analytics_doc("b", 0, ["red", "amber"]),
+        analytics_doc("c", 1, ["blue"]),
+        Document { id: "missing", tags: [Field { name: "topic", value: "amber" }] },
+    ] })?
+    defer close(move index)
+    let query = Query { ranges: [Range { name: "n", low: -1, high: 0 }], offset: std.u64.MAX, limit: 0 }
+    let request = Aggregation { levels: [Level { kind: "terms", field: "topic" }] }
+    let facets = aggregate(index, query, request)?
+    assert facets.len() == 3
+    assert facets[0].path[0] == "red" && facets[0].count == 2
+    assert facets[1].path[0] == "amber" && facets[1].count == 1
+    assert facets[2].path[0] == "blue" && facets[2].count == 1
+    query.offset = 0
+    query.limit = 1
+    let again = aggregate(index, query, request)?
+    assert std.json.encode(again) == std.json.encode(facets)
+}
+
+test "facets merge segment dictionaries and skip superseded rows" {
+    let old = build_segment(Batch { documents: [
+        analytics_doc("a", 9, ["obsolete"]),
+        analytics_doc("b", 2, ["shared"]),
+    ] }, 1)?
+    old.live[0] = false
+    let fresh = build_segment(Batch { documents: [
+        analytics_doc("a", 1, ["shared", "new"]),
+    ] }, 2) catch { e => {
+        close_segment(move old)
+        fail e
+    } }
+    let snapshot = empty()
+    snapshot.generation = 2
+    snapshot.segments.push_linear(move old)
+    snapshot.segments.push_linear(move fresh)
+    let index = finish_index(move snapshot)?
+    defer close(move index)
+    let result = aggregate(index, Query {}, Aggregation { levels: [
+        Level { kind: "terms", field: "topic" },
+        Level { kind: "stats", field: "n" },
+    ] })?
+    assert result.len() == 4 && result[0].path[0] == "shared"
+    assert result[0].count == 2 && result[1].sum == 3.0
+    assert result[2].path[0] == "new" && result[3].count == 1
+}
+
+test "nested buckets use numeric floor order and preserve parent counts with missing children" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -11, ["x"]),
+        analytics_doc("b", -10, ["x"]),
+        analytics_doc("c", -1, ["x", "y"]),
+        analytics_doc("d", 20, ["x"]),
+        analytics_doc("e", 0, ["x"]),
+        Document { id: "f", tags: [Field { name: "topic", value: "x" }] },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic" },
+        Level { kind: "histogram", field: "n", interval: 10 },
+        Level { kind: "stats", field: "n" },
+    ], max_buckets: 12 }
+    let result = aggregate(index, Query {}, request)?
+    assert result.len() == 12 && result[0].count == 6
+    assert result[1].path[1] == "-20"
+    assert result[3].path[1] == "-10" && result[3].count == 2
+    assert result[4].path[0] == "x" && result[4].path[2] == "n"
+    assert (result[4].min ?? 0) == -10
+    assert (result[4].max ?? 0) == -1
+    assert result[4].sum == -11.0 && result[4].avg == -5.5
+    assert result[5].path[1] == "0" && result[7].path[1] == "20"
+    assert result[9].path[0] == "y" && result[11].count == 1
+    request.max_buckets = 11
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "sparse pages distinguish zero missing and both signed extremes" {
+    let docs: Vec<Document> = []
+    for i in 0..130 {
+        let doc = Document { id: "$i" }
+        if i == 0 { doc.numbers.push(Number { name: "n", value: std.i64.MIN }) }
+        if i == 63 { doc.numbers.push(Number { name: "n", value: std.i64.MAX }) }
+        if i == 129 { doc.numbers.push(Number { name: "n", value: 0 }) }
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let page = search(index, Query { ranges: [Range { name: "n", low: std.i64.MIN, high: std.i64.MAX }], sort: "n" })?
+    assert page.total == 3 && page.hits[0].id == "63"
+    assert page.hits[1].id == "129" && page.hits[2].id == "0"
+    let summary = aggregate(index, Query {}, Aggregation { levels: [Level { kind: "stats", field: "n" }] })?
+    assert summary[0].count == 3 && summary[0].sum == -1.0
+    let bins = aggregate(index, Query {}, Aggregation { levels: [
+        Level { kind: "histogram", field: "n", interval: 10 },
+    ] })?
+    assert bins.len() == 3 && bins[0].path[0] == "-9223372036854775810"
+    assert bins[1].path[0] == "0" && bins[2].path[0] == "9223372036854775800"
+}
+
+test "aggregation validates levels and query on an empty snapshot" {
+    let index = empty()
+    defer close(move index)
+    let request = Aggregation { levels: [] }
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    for level in [
+        Level { kind: "histogram", field: "n", interval: 0 },
+        Level { kind: "histogram", field: "n", interval: -1 },
+        Level { kind: "terms", field: "1n" },
+        Level { kind: "bad", field: "n" },
+    ] {
+        request.levels = [level.clone()]
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    }
+    request.levels = [Level { kind: "stats", field: "n" }]
+    let result = aggregate(index, Query {}, request)?
+    assert result.is_empty()
+    assert (try aggregate(index, Query { sort: "?" }, request)) is .Err(.Invalid)
+    request.levels.push(Level { kind: "terms", field: "topic" })
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    request.levels.clear()
+    for _ in 0..9 { request.levels.push(Level { kind: "terms", field: "topic" }) }
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "facet paths use component boundaries and deduplicate descendants per row" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 3, ["/art/été/x", "/art/été/y", "/art/été", "/art/a"]),
+        analytics_doc("b", 7, ["/art/été", "/art", "/arts/b", "/art//bad", "/art/z/", "art/x"]),
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "facet", field: "topic", prefix: "/art" },
+        Level { kind: "sum", field: "n" },
+    ] }
+    let result = aggregate(index, Query {}, request)?
+    assert result.len() == 4 && result[0].path[0] == "/art/été" && result[0].count == 2
+    assert result[1].sum == 10.0 && result[1].count == 2
+    assert result[2].path[0] == "/art/a" && result[3].sum == 3.0
+    request.levels[0].size = 1
+    request.levels[0].prefix = "/"
+    let root = aggregate(index, Query {}, request)?
+    assert root.len() == 2 && root[0].path[0] == "/art" && root[0].count == 2
+    request.levels[0].prefix = ""
+    assert std.json.encode(aggregate(index, Query {}, request)?) == std.json.encode(root)
+    request.max_buckets = 2
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+    for bad in ["relative", "/art/", "/art//x"] {
+        request.levels[0].prefix = bad.clone()
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    }
+}
+
+test "single metrics expose the numeric sample count and requested statistic" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -4, []), analytics_doc("b", 10, []), Document { id: "c" },
+    ] })?
+    defer close(move index)
+    for kind in ["min", "max", "sum", "avg", "count"] {
+        let request = Aggregation { levels: [Level { kind: kind.clone(), field: "n" }] }
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 1 && rows[0].count == 2 && rows[0].path[0] == "n"
+        assert (rows[0].min ?? 0) == (if kind == "min" { -4 } else { 0 })
+        assert (rows[0].max ?? 0) == (if kind == "max" { 10 } else { 0 })
+        assert rows[0].sum == (if kind == "sum" { 6.0 } else { 0.0 })
+        assert rows[0].avg == (if kind == "avg" { 3.0 } else { 0.0 })
+        request.levels[0].size = 1
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+        request.levels[0].size = 0
+        request.levels.push(Level { kind: "terms", field: "topic" })
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    }
+}

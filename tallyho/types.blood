@@ -1,0 +1,266 @@
+namespace tallyho
+
+@derive(Copy)
+pub enum Error { Invalid, Corrupt, Unsupported, Limit, Io, Missing, Uncertain }
+
+@derive(std.Json, bind.Pack)
+pub struct Field { pub name: str, pub value: str }
+
+@derive(std.Json, bind.Pack)
+pub struct Number { pub name: str, pub value: i64 }
+
+@derive(std.Json, bind.Pack)
+pub struct Analyzer {
+    pub language: str = "simple"
+    pub synonyms: Vec<Field> = []
+    pub tokenizer: Option<Tokenizer> = .None
+}
+
+@derive(std.Json)
+pub struct Node {
+    pub kind: str
+    pub clause: u64 = 0
+    pub children: Vec<u64> = []
+    pub minimum: u64 = 1
+    pub boost: f64 = 1.0
+    pub tie_breaker: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Decay {
+    pub field: str = ""
+    pub now: i64 = 0
+    pub half_life: f64 = 1.0
+    pub amplitude: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Header {
+    pub id: str
+    pub tags: Vec<Field>
+    pub numbers: Vec<Number>
+}
+
+@derive(Copy, std.Json)
+pub struct Span { pub start: u64, pub end: u64 }
+
+@derive(std.Json)
+pub struct Snippet {
+    pub value_index: u64 = 0
+    pub text: str
+    pub html: str
+    pub spans: Vec<Span>
+}
+
+@derive(std.Json)
+pub struct BucketRange {
+    pub key: str
+    pub from_value: Option<i64> = .None
+    pub to_value: Option<i64> = .None
+    @std.Json(omit_empty: true) pub from_u64: Option<u64> = .None
+    @std.Json(omit_empty: true) pub to_u64: Option<u64> = .None
+    @std.Json(omit_empty: true) pub from_f64: Option<f64> = .None
+    @std.Json(omit_empty: true) pub to_f64: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Level {
+    pub kind: str
+    pub field: str
+    @std.Json(omit_empty: true) pub numeric_type: str = ""
+    pub interval: i64 = 1
+    pub prefix: str = ""
+    pub size: u64 = 0
+    pub ranges: Vec<BucketRange> = []
+    pub calendar: str = ""
+    pub percentiles: Vec<f64> = []
+    @std.Json(omit_empty: true) pub order: str = ""
+    @std.Json(omit_empty: true) pub min_doc_count: Option<u64> = .None
+    @std.Json(omit_empty: true) pub missing: Option<str> = .None
+    @std.Json(omit_empty: true) pub offset: Option<i64> = .None
+    @std.Json(omit_empty: true) pub hard_bounds: Option<HistogramBounds> = .None
+    @std.Json(omit_empty: true) pub extended_bounds: Option<HistogramBounds> = .None
+    @std.Json(omit_empty: true) pub hard_bounds_u64: Option<UnsignedHistogramBounds> = .None
+    @std.Json(omit_empty: true) pub extended_bounds_u64: Option<UnsignedHistogramBounds> = .None
+}
+
+@derive(std.Json)
+pub struct Aggregation {
+    pub levels: Vec<Level>
+    pub max_buckets: u64 = 10000
+}
+
+@derive(std.Json)
+pub struct Bucket {
+    pub path: Vec<str>
+    pub count: u64
+    pub min: Option<i64> = .None
+    pub max: Option<i64> = .None
+    @std.Json(omit_empty: true) pub min_u64: Option<u64> = .None
+    @std.Json(omit_empty: true) pub max_u64: Option<u64> = .None
+    @std.Json(omit_empty: true) pub min_f64: Option<f64> = .None
+    @std.Json(omit_empty: true) pub max_f64: Option<f64> = .None
+    pub sum: f64 = 0.0
+    pub avg: f64 = 0.0
+    pub variance: Option<f64> = .None
+    pub std_deviation: Option<f64> = .None
+    pub variance_sampling: Option<f64> = .None
+    pub std_deviation_sampling: Option<f64> = .None
+    pub percentiles: Vec<f64> = []
+}
+
+@derive(Copy)
+priv struct Address { segment: u64, row: u64 }
+
+@derive(Copy)
+priv struct BlockBound { first: u64, last: u64, max_tf: u64 }
+
+@derive(std.Json)
+pub struct Document {
+    pub id: str
+    pub text: Vec<Field> = []
+    pub tags: Vec<Field> = []
+    pub numbers: Vec<Number> = []
+    pub stored: str = ""
+}
+
+@derive(std.Json)
+pub struct Batch {
+    pub analyzer: Analyzer = Analyzer {}
+    pub documents: Vec<Document> = []
+    pub deletes: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Clause {
+    @std.Json(omit_empty: true) pub json: Option<JsonPredicate> = .None
+    pub slop: u64 = 0
+    pub tantivy_slop: bool = false
+    pub field: str = ""
+    pub kind: str = "term"
+    pub text: str = ""
+    pub terms: Vec<str> = []
+    pub positions: Vec<u64> = []
+    pub low: Option<i64> = .None
+    pub high: Option<i64> = .None
+    pub lower: Option<str> = .None
+    pub upper: Option<str> = .None
+    pub include_lower: bool = true
+    pub include_upper: bool = true
+    pub distance: u64 = 1
+    pub transpose: bool = true
+    pub occur: str = "should"
+    pub boost: f64 = 1.0
+}
+
+@derive(std.Json)
+pub struct Range {
+    pub name: str
+    pub low: i64
+    pub high: i64
+}
+
+@derive(std.Json)
+pub struct Query {
+    pub tantivy_norms: bool = false
+    pub tantivy_stats: bool = false
+    pub nodes: Vec<Node> = []
+    pub decay: Decay = Decay {}
+    pub tie_break: str = ""
+    pub allowed_ids: Option<Vec<str>> = .None
+    pub clauses: Vec<Clause> = []
+    pub tags: Vec<Field> = []
+    pub ranges: Vec<Range> = []
+    pub sort: str = ""
+    pub ascending: bool = false
+    pub offset: u64 = 0
+    pub limit: u64 = 10
+}
+
+@derive(std.Json)
+pub struct Hit { pub id: str, pub score: f64 }
+
+@derive(std.Json)
+pub struct Page {
+    pub generation: u64
+    pub total: u64
+    pub hits: Vec<Hit>
+}
+
+@derive(Copy, std.Json)
+pub struct Stats {
+    pub generation: u64
+    pub segments: u64
+    pub documents: u64
+    pub bytes: u64
+}
+
+priv struct Posting { row: u64, positions: Vec<u64> }
+
+@derive(std.Json)
+priv struct Term {
+    crc: u32 = 0
+    field: str
+    word: str
+    offset: u64
+    length: u64
+    df: u64
+}
+
+@derive(std.Json)
+priv struct Row {
+    crc: u32 = 0
+    id: str
+    lengths: Vec<Number>
+    tags: Vec<Field>
+    numbers: Vec<Number>
+    offset: u64
+    length: u64
+    compressed: bool
+}
+
+@derive(std.Json)
+priv struct Metadata {
+    analyzer: Analyzer = Analyzer {}
+    layout: Vec<FieldLayout> = []
+    json_rows: Vec<Vec<TypedJsonProjection>> = []
+    field_analyzers: Vec<FieldAnalysis> = []
+    extents: Vec<Vec<u64>> = []
+    // Segment 7 keeps field ordinals separate so single-valued indexes
+    // pay no per-row allocation or extra space in the row directory.
+    multi_text: bool = false
+    value_order: Vec<Vec<u64>> = []
+    fst_length: u64 = 0
+    fst_crc: u32 = 0
+    generation: u64
+    rows: Vec<Row>
+    terms: Vec<Term>
+    deletes: Vec<str>
+}
+
+priv linear struct Segment {
+    directory: Vec<u8> = []
+    map: std.ReadMap
+    start: u64
+    size: u64
+    version: u32
+    columns: Columns
+    meta: Metadata
+    data: Vec<u8>
+    live: Vec<bool>
+    all_live: bool = true
+    has_live: bool = true
+}
+
+pub linear struct Index {
+    priv schema: Option<Schema> = .None
+    priv payload: str
+    priv analyzer: Analyzer
+    priv locations: Map<str, Address>
+    priv generation: u64
+    priv segments: Vec<Segment>
+    priv fields: Map<str, FieldStats>
+    priv count: u64
+    priv physical_rows: u64 = 0
+    priv bytes: u64
+}

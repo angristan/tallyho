@@ -1,0 +1,66 @@
+namespace tallyho
+
+test "external values share field TF and analysis but never add to live DF" {
+    let index = in_memory(Batch {
+        analyzer: Analyzer { language: "en", synonyms: [Field { name: "hares", value: "rabbit" }] },
+        documents: [example_text("a", "rabbit"), example_text("b", "owl"),
+                    Document { id: "c", text: [Field { name: "body", value: "rabbit" }] }]
+    })?
+    defer close(move index)
+    let text: Vec<Field> = [Field { name: "title", value: "Hares" }, Field { name: "body", value: "rabbit" },
+                Field { name: "title", value: "rabbits" }, Field { name: "unknown", value: "owl owl" }]
+    assert search(index, more_like_this_text(index, text, Similarity {})?)?.total == 0
+    let q = more_like_this_text(index, text, Similarity { min_tf: 2, min_df: 1 })?
+    assert q.clauses.len() == 1 && q.clauses[0].text == "rabbit" && q.clauses[0].field == "title"
+    let expected = (1.0 + std.f64.ln(2.0)) * std.f64.ln(2.0)
+    assert std.f64.abs(q.clauses[0].boost - expected) < 0.000001
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a"
+    let body = more_like_this_text(index, text, Similarity { min_df: 1, fields: ["body"] })?
+    assert search(index, body)?.hits[0].id == "c"
+}
+
+test "similarity filters indexed spellings by scalar length before ranking and scales scores" {
+    let index = in_memory(Batch { documents: [
+        example_text("seed", "a café tree tree longer"), example_text("a", "a café tree longer")
+    ] })?
+    defer close(move index)
+    let options: Similarity = std.json.decode("{\"min_word_len\":4,\"max_word_len\":4,\"exclude_terms\":[\"tree\"],\"max_terms\":1,\"boost\":2.0}")?
+    let q = more_like_this(index, "seed", options)?
+    assert q.clauses.len() == 1 && q.clauses[0].text == "café"
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a"
+    let text: Vec<Field> = [Field { name: "title", value: "CAFÉ" }]
+    let basic = more_like_this_text(index, text, Similarity {})?
+    assert search(index, basic)?.total == 2
+    assert page.hits[0].score == 2.0 * explain(index, basic, "a")?.score
+    let zero = more_like_this(index, "seed", Similarity { max_terms: 1, boost: 0.0 })?
+    assert zero.clauses[0].text == "tree" && search(index, zero)?.hits[0].score == 0.0
+}
+
+test "empty and excluded external seeds cannot match all" {
+    let index = in_memory(Batch { documents: [example_text("a", "fox")] })?
+    defer close(move index)
+    assert search(index, more_like_this_text(index, [], Similarity {})?)?.total == 0
+    let options = Similarity { min_df: 1, exclude_terms: ["fox"] }
+    for value in ["   ", "FOX", "absent"] {
+        let q = more_like_this_text(index, [Field { name: "title", value: value.clone() }], options)?
+        assert q.clauses.is_empty() && search(index, q)?.total == 0
+    }
+}
+
+test "similarity validates controls and bounds external work before filtering terms" {
+    let index = in_memory(Batch { documents: [example_text("a", "fox")] })?
+    defer close(move index)
+    assert (try more_like_this_text(index, [], Similarity { boost: -1.0 })) is .Err(.Invalid)
+    assert (try more_like_this(index, "a", Similarity { min_word_len: 4, max_word_len: 3 })) is .Err(.Invalid)
+    assert (try more_like_this(index, "a", Similarity { exclude_terms: [""] })) is .Err(.Invalid)
+    let text: Vec<Field> = [Field { name: "bad-name", value: "" }]
+    assert (try more_like_this_text(index, text, Similarity {})) is .Err(.Invalid)
+    text[0].name = "title"
+    text[0].value = std.text.repeat("x", 262144)
+    assert (try more_like_this_text(index, text, Similarity {})) is .Err(.Limit)
+    text[0].value = ""
+    for i in 0..4097 { text[0].value.push(" w$i") }
+    assert (try more_like_this_text(index, text, Similarity { min_tf: 2 })) is .Err(.Limit)
+}

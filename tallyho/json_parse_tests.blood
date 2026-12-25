@@ -1,0 +1,94 @@
+namespace tallyho
+
+priv fn json_parse_fixture() -> Schema {
+    Schema { retain_source: true, fields: [
+        SchemaField { name: "meta", kind: .Json },
+        SchemaField { name: "title", kind: .Text },
+    ] }
+}
+
+priv fn check_json_parse(text: str, move predicate: JsonPredicate) fails { Error } {
+    let schema = json_parse_fixture()
+    let q = parse_typed(schema, text, ParseOptions {})?
+    let expected = Clause { field: "meta", kind: "json", json: .Some(move predicate) }
+    assert q.clauses.len() == 1
+    assert std.json.encode(q.clauses[0]) == std.json.encode(expected)
+    let recovered = parse_typed_lenient(schema, text, ParseOptions {})?
+    assert recovered.warnings.is_empty()
+    assert std.json.encode(recovered.query) == std.json.encode(q)
+}
+
+test "typed JSON paths use JSON escapes and keep query syntax literal" {
+    check_json_parse("meta:*", .Exists([]))?
+    check_json_parse("meta:[ \"a.b\", \"\", \"a\\\"b\", \"a\\\\b\", \"\\u0061\", \"猫]@ OR *\" ]@exists",
+        .Exists(["a.b", "", "a\"b", "a\\b", "a", "猫]@ OR *"]))?
+    check_json_parse("meta:[\"\\u0000\"]@null", .Null(["\u{0000}"]))?
+    check_json_parse("meta:[\"x\"]@exact:\"\"", .Exact { keys: ["x"], value: "" })?
+    check_json_parse("meta:[\"x\"]@exact:\"a\\\"b\\\\c\"", .Exact { keys: ["x"], value: "a\"b\\c" })?
+}
+
+test "typed JSON phrases consume slop before occurrence and field boosts" {
+    let schema = json_parse_fixture()
+    let options = ParseOptions { field_boosts: [FieldBoost { field: "meta", boost: 2.0 }] }
+    let text = "+meta:[\"name\"]@text:\"red fox\"~2^3 -meta:*^4"
+    let q = parse_typed(schema, text, options)?
+    assert q.clauses.len() == 2
+    let phrase = q.clauses[0]
+    assert phrase.json is .Some(.Text { keys: _, text: "red fox" })
+    assert phrase.slop == 2 && phrase.boost == 6.0 && phrase.occur == "must"
+    assert q.clauses[1].boost == 8.0 && q.clauses[1].occur == "not"
+    let r = parse_typed_lenient(schema, text, options)?
+    assert r.warnings.is_empty() && std.json.encode(r.query) == std.json.encode(q)
+}
+
+test "typed JSON comparisons retain domains and range inclusivity" {
+    check_json_parse("meta:[\"x\"]@i64:-2", .Range { keys: ["x"], lower: .Some(.I64(-2)), upper: .Some(.I64(-2)), include_lower: true, include_upper: true })?
+    check_json_parse("meta:[\"x\"]@bool:true", .Range { keys: ["x"], lower: .Some(.Bool(true)), upper: .Some(.Bool(true)), include_lower: true, include_upper: true })?
+    check_json_parse("meta:[\"x\"]@u64:>=3", .Range { keys: ["x"], lower: .Some(.U64(3)), upper: .None, include_lower: true, include_upper: true })?
+    check_json_parse("meta:[\"x\"]@f64:<1e2", .Range { keys: ["x"], lower: .None, upper: .Some(.F64(100.0)), include_lower: true, include_upper: false })?
+    check_json_parse("meta:[\"x\"]@i64:[10 TO 20}", .Range { keys: ["x"], lower: .Some(.I64(10)), upper: .Some(.I64(20)), include_lower: true, include_upper: false })?
+    check_json_parse("meta:[\"x\"]@bool:{* TO true]", .Range { keys: ["x"], lower: .None, upper: .Some(.Bool(true)), include_lower: false, include_upper: true })?
+    check_json_parse("meta:[\"x\"]@u64:{3 TO *}", .Range { keys: ["x"], lower: .Some(.U64(3)), upper: .None, include_lower: false, include_upper: false })?
+}
+
+test "typed JSON rejects implicit paths, unsupported operators and malformed operands" {
+    let s = json_parse_fixture()
+    for bad in ["meta:x", "meta.x:1", "meta:[]@exists", "meta:[*]@exists", "meta:[1]@null",
+        "meta:[\"x\",]@null", "meta:[\"x\" \"y\"]@null", "meta:[[\"x\"]]@null",
+        "meta:[\"\\q\"]@exists", "meta:[\"\\uD800\"]@exists", "meta:[\"a\nb\"]@null",
+        "meta:[\"x\"]", "meta:[\"x\"]@null:1", "meta:[\"x\"]@exists~1", "meta:[\"x\"]@date:1",
+        "meta:[\"x\"]@text:x", "meta:[\"x\"]@text:\"x\"*", "meta:[\"x\"]@exact:\"x\"~0",
+        "meta:[\"x\"]@exact:\"\\u0061\"", "meta:[\"x\"]@exact:12", "meta:[\"x\"]@bool:1",
+        "meta:[\"x\"]@i64:[* TO *]", "meta:[\"x\"]@i64:[2 TO 1]", "meta:[\"x\"]@u64:-1",
+        "meta:[\"x\"]@i64:>*", "meta:[\"x\"]@f64:1e999", "meta:IN [1 2]", "meta:(*)"] {
+        assert (try parse_typed(s, bad, ParseOptions {})) is .Err(.Invalid)
+    }
+}
+
+test "typed JSON recovery skips complete atoms and warns at original byte offsets" {
+    let s = json_parse_fixture()
+    let prefix = "title:猫　"
+    for bad in ["+meta:[\"a\\q OR *\"]@text:\"foo bar\"~2^3", "meta:[\"x\"]@i64:[bad TO 2}",
+        "unknown:[\"a ] OR *\"]@null", "meta:[\"x\"]@exact:\"bad\\q OR *\""] {
+        let r = parse_typed_lenient(s, "$prefix$bad meta:*", ParseOptions {})?
+        assert r.warnings.len() == 1 && r.warnings[0].offset == prefix.len()
+        assert std.json.encode(r.query) == std.json.encode(parse_typed(s, "title:猫 meta:*", ParseOptions {})?)
+    }
+    let r = parse_typed_lenient(s, "title:猫 meta:[\"unclosed OR meta:*", ParseOptions {})?
+    assert r.warnings.len() == 1 && r.query.clauses.len() == 1
+}
+
+test "typed JSON path and slop limits remain fatal during recovery" {
+    let s = json_parse_fixture()
+    let key = std.text.repeat("a", 511)
+    let path = std.text.repeat("\"\",", 31)
+    check_json_parse("meta:[\"$key\",\"\"]@exists", .Exists([key.clone(), ""]))?
+    let q = parse_typed(s, "meta:[$path\"\"]@null", ParseOptions {})?
+    assert q.clauses.len() == 1
+    let number = std.text.repeat("1", 257)
+    for text in ["meta:[\"${key}a\"]@exists", "meta:[$path\"\",\"\"]@null",
+        "meta:[\"x\"]@text:\"a\"~1025", "meta:[\"x\"]@i64:$number"] {
+        assert (try parse_typed(s, text, ParseOptions {})) is .Err(.Limit)
+        assert (try parse_typed_lenient(s, text, ParseOptions {})) is .Err(.Limit)
+    }
+}

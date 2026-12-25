@@ -1,0 +1,89 @@
+namespace tallyho
+
+test "format ten ties declarations, required JSON and capabilities to the directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-layout")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let input = TypedBatch { schema: Schema { fields: [
+            SchemaField { name: "meta", kind: .Json, required: true },
+            SchemaField { name: "stored", kind: .Json, indexed: false, stored: .Some(true) },
+        ] }, documents: [json_query_doc("a", "{\"a\":\"red\",\"z\":true}")] }
+        assert commit_typed(root, input)? == 1
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        let raw = original.view_of()
+        let start = check_frame(raw, SEG_MAGIC)?
+        let data = raw[start..raw.len - 4]
+        for mode in 0..7 {
+            let meta = decode_directory(raw[12..start], data.len, JSON_FORMAT)?
+            match mode {
+                0 => meta.json_rows[0][0].name = "stored",
+                1 => meta.json_rows[0][0].roots = 2,
+                2 => meta.json_rows[0] = [],
+                3 => meta.json_rows[0][0].groups[0].path = "_FA",
+                4 => meta.json_rows[0][0].groups[0].strings[0].tokens[0].position = 1,
+                5 => meta.layout[0].flags ^= 1,
+                _ => {
+                    meta.layout[0].flags ^= 256
+                    meta.layout[1].flags ^= 256
+                    meta.json_rows = []
+                },
+            }
+            let h = encode_metadata(meta, MAX_FILE)?
+            let forged = seal_version(SEG_MAGIC, storage_version(meta), h.view_of(), data, MAX_FILE)?
+            std.sys.Fs.write(path, forged)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+        }
+        std.sys.Fs.write(path, original)?
+        assert pin_stats(root)?.documents == 1
+        let list = manifest(root)?
+        let empty: Vec<u8> = []
+        let forged = seal_version(LIST_MAGIC, CAPABILITY_FORMAT, std.json.encode(list), empty.view_of(), MAX_LIST)?
+        std.sys.Fs.write("$root/CURRENT", forged)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+    }
+}
+
+test "source replay detects a valid but unrelated JSON projection on reads verification and merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-replay")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for retain in [false, true] {
+            let input = json_index_fixture(retain)
+            let path = if retain { "$root/retained" } else { "$root/private" }
+            std.sys.Fs.make_dir_all(root)?
+            assert commit_typed(path, input)? == 1
+            let original = std.sys.Fs.read("$path/seg-1.th")?
+            let raw = original.view_of()
+            let start = check_frame(raw, SEG_MAGIC)?
+            let data = raw[start..raw.len - 4]
+            let meta = decode_directory(raw[12..start], data.len, JSON_FORMAT)?
+            let .Some(i) = json_group(meta.json_rows[0][0], ["ok"])? else { fail Error.Invalid }
+            meta.json_rows[0][0].groups[i].booleans[0] = 0
+            let h = encode_metadata(meta, MAX_FILE)?
+            let forged = seal_version(SEG_MAGIC, JSON_FORMAT, h.view_of(), data, MAX_FILE)?
+            std.sys.Fs.write("$path/seg-1.th", forged)?
+            let reader = open_index(path)?
+            defer close(move reader)
+            assert (try get(reader, "a")) is .Err(.Corrupt)
+            assert (try get_typed(reader, "a")) is .Err(.Corrupt)
+            assert (try verify(reader)) is .Err(.Corrupt)
+            assert (try compact(path)) is .Err(.Corrupt)
+            assert pin_stats(path)?.generation == 1
+        }
+    }
+}
+
+test "stored and indexed JSON fields share a document limit even for separate names" {
+    let schema = json_query_schema()
+    let prefix = std.text.repeat("0,", 2046)
+    let many = "{\"x\":[${prefix}0]}"
+    let doc = json_query_doc("a", many)
+    doc.fields.push(TypedField { name: "saved", value: .Json(many.clone()) })
+    let input = TypedBatch { schema: move schema, documents: [move doc] }
+    assert (try typed_projection(input)) is .Err(.Limit)
+    input.documents[0].fields[1].value = .Json("{}")
+    let _ = typed_projection(input)?
+}

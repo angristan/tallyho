@@ -1,0 +1,110 @@
+namespace tallyho
+
+// Omitting the options preserves the retrieval and column behavior of
+// indexes through version 8. Explicit false is a declaration in its own right.
+priv fn fast_enabled(field: SchemaField) -> bool {
+    field.fast ?? (field.indexed && !(field.kind is .Text || field.kind is .Json))
+}
+
+priv fn stored_enabled(schema: Schema, field: SchemaField) -> bool {
+    field.stored ?? (schema.retain_source || field.indexed)
+}
+
+priv fn has_capabilities(schema: Schema) -> bool {
+    for field in schema.fields {
+        if field.stored.is_some() || field.fast.is_some() || field.kind is .Json { return true }
+    }
+    false
+}
+
+priv fn projected(field: SchemaField) -> bool { field.indexed || fast_enabled(field) }
+
+priv fn numeric_kind(kind: FieldKind) -> bool {
+    kind is .I64 || kind is .U64 || kind is .F64 || kind is .Bool || kind is .Date
+}
+
+@derive(Copy)
+priv enum FieldAccess {
+    TextIndex, JsonIndex, TagIndex, NumberIndex, Exists, FastNumber, FastTag, FastFacet, StoredText,
+}
+
+priv fn require_access(schema: Schema, name: str, access: FieldAccess) fails { Error } {
+    for f in schema.fields {
+        if f.name != name { continue }
+        let valid = match access {
+            .TextIndex => f.indexed && f.kind is .Text,
+            .JsonIndex => f.indexed && f.kind is .Json,
+            .TagIndex => f.indexed && !(f.kind is .Text || f.kind is .Json) && !numeric_kind(f.kind),
+            .NumberIndex => f.indexed && numeric_kind(f.kind),
+            .Exists => f.indexed && !(f.kind is .Json),
+            .FastNumber => fast_enabled(f) && numeric_kind(f.kind),
+            .FastTag => fast_enabled(f) && !numeric_kind(f.kind),
+            .FastFacet => fast_enabled(f) && f.kind is .Facet,
+            .StoredText => f.indexed && f.kind is .Text && stored_enabled(schema, f),
+        }
+        if !valid { fail .Invalid }
+        return
+    }
+    fail .Invalid
+}
+
+// Older snapshots allow raw selectors for missing fields. New schemas
+// validate before scanning, including on an empty index or a zero-size page.
+priv fn check_access(schema: Option<Schema>, name: str, access: FieldAccess) fails { Error } {
+    if schema is .Some(s) && has_capabilities(s) { require_access(s, name, access)? }
+}
+
+priv fn check_query_access(schema: Schema, query: Query) fails { Error } {
+    if !has_capabilities(schema) { return }
+    for tag in query.tags { require_access(schema, tag.name, .TagIndex)? }
+    for r in query.ranges { require_access(schema, r.name, .NumberIndex)? }
+    if !query.sort.is_empty() { require_access(schema, query.sort, .FastNumber)? }
+    if !query.tie_break.is_empty() { require_access(schema, query.tie_break, .FastNumber)? }
+    if !query.decay.field.is_empty() { require_access(schema, query.decay.field, .FastNumber)? }
+    for c in query.clauses {
+        if c.field.is_empty() { continue }
+        let access: FieldAccess = match c.kind {
+            "exists" => .Exists,
+            "json" => .JsonIndex,
+            "tag" | "tag_range" | "tag_contains" => .TagIndex,
+            "number_range" => .NumberIndex,
+            _ => .TextIndex,
+        }
+        require_access(schema, c.field, access)?
+    }
+}
+
+// Mirror layout declarations on every segment so a changed CURRENT cannot
+// reinterpret indexed keys as fast-only values or expose unstored fields.
+// Analyzer equivalence is checked separately, including normalized synonyms.
+@derive(std.Json, bind.Pack)
+priv struct FieldLayout { name: str, kind: str, flags: u64 }
+
+priv fn option_bits(flag: Option<bool>) -> u64 {
+    if flag is .Some(value) { return if value { 2 } else { 1 } }
+    0
+}
+
+priv fn field_layout(schema: Option<Schema>) -> Vec<FieldLayout> {
+    let .Some(s) = schema else { return [] }
+    if !has_capabilities(s) { return [] }
+    let layout: Vec<FieldLayout> = Vec.with_capacity(s.fields.len())
+    for f in s.fields {
+        let flags = option_bits(f.stored) | (option_bits(f.fast) << 2)
+        if f.indexed { flags |= 16 }
+        if f.multiple { flags |= 32 }
+        if f.required { flags |= 64 }
+        if s.retain_source { flags |= 128 }
+        if f.kind is .Json { flags |= 256 }
+        layout.push(FieldLayout { name: f.name.clone(), kind: std.json.encode(f.kind), flags })
+    }
+    move layout
+}
+
+priv fn same_layout(a: Vec<FieldLayout>, b: Vec<FieldLayout>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].kind != b[i].kind || a[i].flags != b[i].flags { return false }
+    }
+    true
+}

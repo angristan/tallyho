@@ -1,0 +1,160 @@
+namespace tallyho
+
+test "builder groups repeated terms by row and resets positions for every field" {
+    let batch = Batch {
+        documents: [
+            Document { id: "z", text: [
+                Field { name: "title", value: "Zoo zoo" },
+                Field { name: "body", value: "zoo, Ant ZOO" },
+                Field { name: "_empty2", value: "..." },
+            ] },
+            Document { id: "middle" },
+            Document { id: "a", text: [Field { name: "body", value: "ant zoo" }] },
+        ],
+        deletes: ["old"]
+    }
+    let seg = build_segment(batch, 9)?
+    defer close_segment(move seg)
+    assert seg.meta.generation == 9
+    assert seg.meta.deletes == ["old"]
+    assert seg.live == [true, true, true]
+    assert seg.meta.rows[0].lengths.len() == 3
+    assert seg.meta.rows[0].lengths[0].name == "title"
+    assert seg.meta.rows[0].lengths[0].value == 2
+    assert seg.meta.rows[0].lengths[1].value == 3
+    assert seg.meta.rows[0].lengths[2].value == 0
+    assert seg.meta.terms.len() == 3
+    assert seg.meta.terms[0].field == "body" && seg.meta.terms[0].word == "ant"
+    assert seg.meta.terms[1].field == "body" && seg.meta.terms[1].word == "zoo"
+    assert seg.meta.terms[2].field == "title" && seg.meta.terms[2].word == "zoo"
+    assert seg.meta.terms[1].df == 2
+    let body = postings(seg, 1)?
+    assert body.len() == 2
+    assert body[0].row == 0 && body[0].positions == [0, 2]
+    assert body[1].row == 2 && body[1].positions == [1]
+    let title = postings(seg, 2)?
+    assert title.len() == 1
+    assert title[0].row == 0 && title[0].positions == [0, 1]
+
+    let at: u64 = 0
+    for term in seg.meta.terms {
+        assert term.offset == at && term.length > 0
+        at += term.length
+    }
+    for row in seg.meta.rows {
+        assert row.offset == at && row.length > 0
+        at += row.length
+    }
+    assert at + seg.meta.fst_length == seg.data.len()
+    let first = stored_document(seg, 0)?
+    assert std.json.encode(first) == std.json.encode(batch.documents[0])
+}
+
+test "builder stores independent binary and gzip records including repeated tags" {
+    let batch = Batch { documents: [
+        Document {
+            id: "short", stored: "a\n\"猫\"",
+            tags: [Field { name: "tag", value: "x" }, Field { name: "tag", value: "y" }],
+            numbers: [Number { name: "rank", value: -7 }]
+        },
+        Document { id: "long", stored: std.text.repeat("résumé\n", 512) },
+        Document { id: "last" },
+    ] }
+    let seg = build_segment(batch, 1)?
+    defer close_segment(move seg)
+    assert seg.meta.terms.is_empty()
+    assert seg.meta.rows[0].offset == 0
+    assert !seg.meta.rows[0].compressed
+    assert seg.meta.rows[1].compressed
+    assert seg.meta.rows[1].length < batch.documents[1].stored.len()
+    assert !seg.meta.rows[2].compressed
+    for i in 0..batch.documents.len() {
+        let doc = stored_document(seg, i)?
+        assert std.json.encode(doc) == std.json.encode(batch.documents[i])
+    }
+    let start = seg.meta.rows[1].offset
+    seg.data[start] = 0
+    assert builder_read_corrupt(seg, 1)
+    assert stored_document(seg, 2)?.id == "last"
+}
+
+priv fn builder_invalid_batch(batch: Batch) -> bool {
+    let seg = build_segment(batch, 1) catch { e => return e is .Invalid }
+    close_segment(move seg)
+    false
+}
+
+test "builder rejects empty and repeated IDs across the entire transaction" {
+    assert builder_invalid_batch(Batch { documents: [Document { id: "" }] })
+    assert builder_invalid_batch(Batch { deletes: [""] })
+    assert builder_invalid_batch(Batch { documents: [Document { id: "x" }, Document { id: "x" }] })
+    assert builder_invalid_batch(Batch { deletes: ["x", "x"] })
+    assert builder_invalid_batch(Batch { documents: [Document { id: "x" }], deletes: ["x"] })
+    let only_deletes = build_segment(Batch { deletes: ["absent"] }, 2)?
+    defer close_segment(move only_deletes)
+    assert only_deletes.meta.rows.is_empty() && only_deletes.data.is_empty()
+    assert only_deletes.meta.deletes == ["absent"]
+}
+
+test "builder rejects malformed field names and ambiguous or repeated single-valued fields" {
+    let doc = Document { id: "x", text: [Field { name: "", value: "" }] }
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.text[0].name = "a"
+    doc.tags = [Field { name: "a-b", value: "" }]
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.tags[0].name = "a"
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.tags[0].name = "b"
+    doc.numbers = [Number { name: "2bad", value: 1 }]
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.numbers[0].name = "b"
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.numbers[0].name = "a"
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.numbers[0].name = "c"
+    doc.numbers.push(Number { name: "c", value: 2 })
+    assert builder_invalid_batch(Batch { documents: [doc.clone()] })
+    doc.numbers = []
+    doc.text.push(Field { name: "a", value: "more" })
+    assert builder_invalid_batch(Batch { documents: [move doc] })
+}
+
+priv fn builder_read_corrupt(seg: Segment, row: u64) -> bool {
+    (try stored_document(seg, row)) is .Err(.Corrupt)
+}
+
+test "stored reads reject invalid spans, metadata mismatches and malformed records" {
+    let seg = build_segment(Batch { documents: [
+        Document { id: "one", text: [Field { name: "body", value: "word" }] }
+    ] }, 1)?
+    defer close_segment(move seg)
+    assert builder_read_corrupt(seg, 1)
+    let offset = seg.meta.rows[0].offset
+    let length = seg.meta.rows[0].length
+    seg.meta.rows[0].offset = std.u64.MAX
+    assert builder_read_corrupt(seg, 0)
+    seg.meta.rows[0].offset = offset
+    seg.meta.rows[0].length = std.u64.MAX
+    assert builder_read_corrupt(seg, 0)
+    seg.meta.rows[0].length = length + 1
+    assert builder_read_corrupt(seg, 0)
+    seg.meta.rows[0].length = length
+    seg.meta.rows[0].id = "two"
+    assert builder_read_corrupt(seg, 0)
+    seg.meta.rows[0].id = "one"
+    seg.meta.rows[0].lengths[0].value = -1
+    assert builder_read_corrupt(seg, 0)
+    seg.meta.rows[0].lengths[0].value = 1
+    seg.data[offset] = 0
+    assert builder_read_corrupt(seg, 0)
+}
+
+test "builder enforces the document limit on JSON before compression" {
+    let doc = Document { id: "large" }
+    let overhead = std.json.encode(doc).len()
+    doc.stored = std.text.repeat("x", 16_777_216 - overhead + 1)
+    let batch = Batch { documents: [move doc] }
+    let seg = build_segment(batch, 1) catch { e => { assert e is .Limit; return } }
+    close_segment(move seg)
+    assert false
+}

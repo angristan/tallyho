@@ -1,0 +1,157 @@
+namespace tallyho
+
+test "fixed bins floor around negative offsets and clip whole bins before charging groups" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .Date, multiple: true }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "n", value: .Date(-13) },
+            TypedField { name: "n", value: .Date(-4) },
+            TypedField { name: "n", value: .Date(7) },
+            TypedField { name: "n", value: .Date(17) },
+        ] },
+    ] })?
+    defer close(move index)
+    for kind in ["histogram", "date_histogram"] {
+        let request = Aggregation { levels: [Level { kind: kind.clone(), field: "n", interval: 10 }] }
+        assert !std.json.encode(request).contains("hard_bounds")
+        assert aggregate(index, Query {}, request)?.len() == 4
+        request.max_buckets = 3
+        request.levels[0].offset = .Some(-3)
+        request.levels[0].min_doc_count = .Some(0)
+        request.levels[0].hard_bounds = .Some(HistogramBounds { min: -10, max: 8 })
+        request.levels[0].extended_bounds = .Some(HistogramBounds { min: std.i64.MIN, max: std.i64.MAX })
+        let copy = std.json.decode<Aggregation>(std.json.encode(request))?
+        let rows = aggregate(index, Query {}, copy)?
+        assert rows.len() == 3 && rows[0].path == ["-13"] && rows[0].count == 1
+        assert rows[1].path == ["-3"] && rows[1].count == 0
+        assert rows[2].path == ["7"] && rows[2].count == 1
+        request.max_buckets = 2
+        assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+    }
+}
+
+test "reduction fills only after merging and can change final controls" {
+    let left = in_memory(Batch { documents: [analytics_doc("a", 0, ["x"])] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("b", 0, ["x"]), analytics_doc("c", 2, ["x"]),
+    ] })?
+    defer close(move right)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic" },
+        Level { kind: "histogram", field: "n", min_doc_count: .Some(2) },
+        Level { kind: "sum", field: "n" },
+    ] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?]
+    let merged = reduce_aggregations(shards, request)?
+    assert merged.len() == 3 && merged[1].count == 2 && merged[2].count == 2
+    request.levels[1].min_doc_count = .Some(0)
+    request.max_buckets = 6
+    let filled = reduce_aggregations(shards, request)?
+    assert filled.len() == 6 && filled[3].path == ["x", "1"] && filled[3].count == 0
+    assert filled[4].path == ["x", "2"] && filled[5].sum == 2.0
+    request.max_buckets = 5
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+    request.levels[1].hard_bounds = .Some(HistogramBounds { min: 0, max: 2 })
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[1].interval = 3
+    let other: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?]
+    request.levels[1].offset = .Some(1)
+    assert (try reduce_aggregations(other, request)) is .Err(.Invalid)
+}
+
+test "unsigned bounds preserve adjacent high keys and reject mismatched fields" {
+    let index = in_memory(Batch { documents: [metric_doc("a", std.u64.MAX, 0.0)?] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "histogram", field: "u", min_doc_count: .Some(0),
+        extended_bounds_u64: .Some(UnsignedHistogramBounds { min: std.u64.MAX - 1, max: std.u64.MAX }) }] }
+    let copy = std.json.decode<Aggregation>(std.json.encode(request))?
+    let rows = typed_aggregate(index, metric_schema(), Query {}, copy)?
+    assert rows.len() == 2 && rows[0].path == ["18446744073709551614"] && rows[0].count == 0
+    assert rows[1].path == ["18446744073709551615"] && rows[1].count == 1
+    assert reduce_aggregations([], request)?[1].path == rows[1].path
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    request.levels[0].interval = 10
+    request.levels[0].offset = .Some(-3)
+    request.levels[0].extended_bounds_u64 = .Some(UnsignedHistogramBounds { min: 0, max: 7 })
+    let shifted = reduce_aggregations([], request)?
+    assert shifted.len() == 2 && shifted[0].path == ["-3"] && shifted[1].path == ["7"]
+    request.levels[0].field = "x"
+    assert (try typed_aggregation(metric_schema(), request)) is .Err(.Invalid)
+    request.levels[0].field = "u"
+    request.levels[0].hard_bounds = .Some(HistogramBounds { min: 0, max: 1 })
+    assert (try typed_aggregation(metric_schema(), request)) is .Err(.Invalid)
+}
+
+test "extreme spans fail before iteration and empty siblings share the exact budget" {
+    let request = Aggregation { levels: [Level { kind: "histogram", field: "n", min_doc_count: .Some(0),
+        extended_bounds: .Some(HistogramBounds { min: std.i64.MIN, max: std.i64.MAX }) }] }
+    assert (try reduce_aggregations([], request)) is .Err(.Limit)
+    request.levels[0].offset = .Some(std.i64.MIN)
+    request.levels[0].interval = std.i64.MAX
+    let rows = reduce_aggregations([], request)?
+    assert rows.len() == 3 && rows[0].path == ["-9223372036854775808"]
+    assert rows[1].path == ["-1"] && rows[2].path == ["9223372036854775806"]
+    let index = empty()
+    defer close(move index)
+    let multi = MultiRequest { query: Query {}, max_buckets: 6, aggregations: [
+        NamedAggregation { name: "a", aggregation: request.clone() },
+        NamedAggregation { name: "b", aggregation: request.clone() },
+    ] }
+    assert multi_collect(index, multi)?.aggregations[1].buckets.len() == 3
+    multi.max_buckets = 5
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+}
+
+test "histogram options reject malformed controls before collection" {
+    for level in [
+        Level { kind: "histogram", field: "n", extended_bounds: .Some(HistogramBounds { min: 1, max: 2 }) },
+        Level { kind: "date_histogram", field: "n", calendar: "month", offset: .Some(1) },
+        Level { kind: "count", field: "n", offset: .Some(1) },
+        Level { kind: "histogram", field: "n", hard_bounds: .Some(HistogramBounds { min: 2, max: 1 }) },
+    ] {
+        assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Invalid)
+    }
+}
+
+test "gap filling charges only new keys and full nested paths" {
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic" },
+        Level { kind: "histogram", field: "n", min_doc_count: .Some(0) },
+    ], max_buckets: 4 }
+    let state = new_collector(request)
+    let parent = ensure_group(mut state, 0, "abc", 0)?
+    state.groups[parent].count = 2
+    let keys: Vec<i64> = [0, 2]
+    for n in keys {
+        let slot = ensure_group(mut state, parent, "$n", n)?
+        state.groups[slot].count = 1
+    }
+    state.work = 1
+    state.bytes = 1
+    state.output = 4
+    assert finish_groups(mut state, request)?.len() == 4
+    assert state.work == 0 && state.bytes == 0 && state.output == 0
+}
+
+test "filter roots charge extensions against both global and nested budgets" {
+    let index = empty()
+    defer close(move index)
+    let nested = Aggregation { max_buckets: 2, levels: [
+        Level { kind: "histogram", field: "n", min_doc_count: .Some(0),
+            extended_bounds: .Some(HistogramBounds { min: -1, max: 0 }) },
+    ] }
+    let request = FilterBuckets { filters: [NamedFilter { name: "all", query: Query {} }],
+        other: .Some("rest"), nested: .Some(nested.clone()), max_buckets: 6, max_work: 4 }
+    let roots = filter_buckets(index, Query {}, request)?
+    assert roots[0].buckets.len() == 2 && roots[1].buckets.len() == 2
+    request.max_work = 3
+    assert (try filter_buckets(index, Query {}, request)) is .Err(.Limit)
+    request.max_work = 4
+    request.max_buckets = 5
+    assert (try filter_buckets(index, Query {}, request)) is .Err(.Limit)
+    request.max_buckets = 6
+    nested.max_buckets = 1
+    request.nested = .Some(move nested)
+    assert (try filter_buckets(index, Query {}, request)) is .Err(.Limit)
+}

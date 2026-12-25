@@ -1,0 +1,114 @@
+namespace tallyho
+
+// Full matrix with no pruning, including the empty dictionary prefix.
+priv fn distance_oracle(query: str, word: str, prefix: bool, radius: u64, swaps: bool) -> bool {
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    for c: u32 in query.chars() { a.push(c) }
+    for c: u32 in word.chars() { b.push(c) }
+    let stride = b.len() + 1
+    let matrix: Vec<u64> = []
+    for j in 0..stride { matrix.push(j) }
+    for i in 1..=a.len() {
+        matrix.push(i)
+        for j in 1..stride {
+            let at = i * stride + j
+            let value = matrix[at - stride - 1]
+            if a[i - 1] != b[j - 1] { value += 1 }
+            value = std.num.min(value, matrix[at - 1] + 1)
+            value = std.num.min(value, matrix[at - stride] + 1)
+            if swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                value = std.num.min(value, matrix[at - 2 * stride - 2] + 1)
+            }
+            matrix.push(value)
+        }
+    }
+    for j in 0..stride {
+        if (prefix || j == b.len()) && matrix[a.len() * stride + j] <= radius { return true }
+    }
+    false
+}
+
+priv fn distance_fixture(words: Vec<str>, version: u32) -> Segment fails { Error } {
+    let terms: Vec<Term> = []
+    for field in ["a", "猫"] {
+        for word in words {
+            terms.push(Term { field: field.clone(), word: word.clone(), offset: 0, length: 1, df: 1 })
+        }
+    }
+    let data: Vec<u8> = if version == 1 { [] } else { encode_fst(terms)? }
+    let meta = Metadata { generation: 1, rows: [], terms: move terms, deletes: [], fst_length: data.len() }
+    Segment { version, map: std.ReadMap.empty(), start: 0, size: data.len(), columns: build_columns([]),
+              meta: move meta, data: move data, live: [] }
+}
+
+priv fn distance_random(mut seed: u64) -> str {
+    let alphabet = ["a", "b", "é", "猫", "𐐀"]
+    let text: str = ""
+    seed = seed * 48271 % 2147483647
+    for _ in 0..seed % 10 {
+        seed = seed * 48271 % 2147483647
+        text.push(alphabet[seed % alphabet.len()])
+    }
+    text
+}
+
+test "distance compares both segment formats and highlights with an independent Unicode matrix" {
+    let words: Vec<str> = ["", "a", "aa", "aaa", "ab", "abca", "ab𐐀猫", "ba", "café", "é", "猫b", "𐐀猫ba"]
+    let old = distance_fixture(words, 1)?
+    defer close_segment(move old)
+    let current = distance_fixture(words, FORMAT)?
+    defer close_segment(move current)
+    let seed: u64 = 4711
+    let fields = ["", "a", "猫", "missing"]
+    for k in 0..80 {
+        let q = distance_random(mut seed)
+        if k < words.len() { q = words[k].clone() }
+        let other = distance_random(mut seed)
+        let field = fields[k % fields.len()]
+        for radius in 0..=2 {
+            for prefix in [false, true] {
+                for swaps in [false, true] {
+                    assert distance_matches(q, other, prefix, radius, swaps) ==
+                        distance_oracle(q, other, prefix, radius, swaps)
+                    let expected: Vec<u64> = []
+                    for i in 0..current.meta.terms.len() {
+                        if (field.is_empty() || current.meta.terms[i].field == field) &&
+                            distance_oracle(q, current.meta.terms[i].word, prefix, radius, swaps) {
+                            expected.push(i)
+                        }
+                    }
+                    assert distance_expand(old, field, q, prefix, radius, swaps)? == expected
+                    assert distance_expand(current, field, q, prefix, radius, swaps)? == expected
+                }
+            }
+        }
+    }
+}
+
+test "distance handles disjoint swaps, OSA restrictions and empty prefixes" {
+    assert distance_matches("猫bcd", "b猫dc", false, 2, true)
+    assert !distance_matches("猫bcd", "b猫dc", false, 2, false)
+    assert !distance_matches("ca", "abc", false, 2, true)
+    assert distance_matches("abc", "acbdef", true, 1, false)
+    assert distance_matches("ab", "zzzz", true, 2, false)
+    assert !distance_matches("abc", "zzzz", true, 2, true)
+    assert distance_matches("a𐐀猫x", "a猫𐐀xyz", true, 1, true)
+    assert !distance_matches("a𐐀猫x", "a猫𐐀xyz", true, 1, false)
+    assert !distance_matches("a", "a", true, std.u64.MAX, true)
+    let empty = distance_fixture([], FORMAT)?
+    defer close_segment(move empty)
+    assert distance_expand(empty, "", "", true, 2, true)?.is_empty()
+    assert (try distance_expand(empty, "", "", false, 3, true)) is .Err(.Invalid)
+}
+
+test "distance keeps long unary paths and a terminal with children bounded" {
+    let q: str = ""
+    for _ in 0..16384 { q.push("猫") }
+    let seg = distance_fixture([q.clone(), "${q}ab", "${q}abc"], FORMAT)?
+    defer close_segment(move seg)
+    assert distance_expand(seg, "a", q, false, 2, false)? == [0, 1]
+    assert distance_expand(seg, "", "${q}ba", true, 2, true)? == [0, 1, 2, 3, 4, 5]
+    assert !distance_matches(q, "", true, 2, false)
+    assert !distance_matches("", q, false, 2, true)
+}

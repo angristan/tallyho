@@ -1,0 +1,92 @@
+namespace tallyho
+
+priv fn required_json_group(row: TypedJsonProjection, keys: Vec<str>) -> u64 fails { Error } {
+    let .Some(i) = json_group(row, keys)? else { fail .Invalid }
+    i
+}
+
+test "registered JSON preserves decoded keys, duplicate members and empty containers" {
+    let source = " {\"a.b\":\"Été\",\"a\":{\"b\":[]},\"\\u0061.b\":\"été\",\"\":{\"\\u0000\":{}},\"n\":[null,null]} "
+    let plan = analysis_plan(Analyzer {})?
+    let row = project_json("meta", [source.clone(), "{}"], plan)?
+    assert row.roots == 2 && row.groups.len() == 6
+    let i = required_json_group(row, ["a.b"])?
+    assert row.groups[i].strings.len() == 2
+    assert row.groups[i].strings[0].value == "Été"
+    assert row.groups[i].strings[1].value == "été"
+    let j = required_json_group(row, ["a", "b"])?
+    assert row.groups[j].strings.is_empty() && !row.groups[j].has_null
+    assert json_group_index(row, "__00").is_some()
+    assert json_group(row, ["a", "B"])? is .None
+    let k = required_json_group(row, ["n"])?
+    assert row.groups[k].has_null
+    for n in 1..row.groups.len() {
+        assert std.text.cmp(row.groups[n - 1].path, row.groups[n].path) is .Less
+    }
+    let encoded = std.json.encode(row)
+    assert std.json.encode(project_json("meta", [source.clone(), "{}"], plan)?) == encoded
+    assert std.json.encode(std.json.decode<TypedJsonProjection>(encoded)?) == encoded
+}
+
+test "registered JSON mixed arrays retain exact ordered keys in each domain" {
+    let source = "{\"x\":[-9223372036854775808,-0,12,18446744073709551615,[-0.0,1e2],true,false,\"12\",null,{\"y\":1}]}"
+    let row = project_json("meta", [source], analysis_plan(Analyzer {})?)?
+    let i = required_json_group(row, ["x"])?
+    let g = row.groups[i]
+    assert g.has_null && g.strings.len() == 1 && g.strings[0].value == "12"
+    assert g.signed.len() == 3 && g.signed[0] == std.i64.MIN && g.signed[1] == 0 && g.signed[2] == 12
+    assert g.unsigned.len() == 3 && g.unsigned[0] == std.i64.MIN && g.unsigned[2] == std.i64.MAX
+    assert g.unsigned[1] == json_scalar_key(.U64, .U64(12))?
+    assert g.floats.len() == 2 && g.floats[0] == 0 && g.floats[1] == json_scalar_key(.F64, .F64(100.0))?
+    assert g.booleans.len() == 2 && g.booleans[0] == 1 && g.booleans[1] == 0
+    assert (json_group(row, ["x", "y"])?).is_some()
+}
+
+test "registered JSON local positions restart for every string across roots" {
+    let plan = analysis_plan(Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) })?
+    let repeated = std.json.encode(Vec.filled<str>(17, "red"))
+    let row = project_json("meta", ["{\"x\":$repeated,\"a\":\"first\",\"x\":\"the\"}", "{\"x\":\"fox the den\"}"], plan)?
+    let i = required_json_group(row, ["x"])?
+    let strings = row.groups[i].strings
+    assert strings.len() == 19 && strings[16].tokens[0].position == 0
+    assert strings[17].ordinal == 18 && strings[17].tokens.is_empty() && strings[17].extent == 0
+    assert strings[18].ordinal == 19 && strings[18].extent == 3
+    assert strings[18].tokens[0].position == 0 && strings[18].tokens[0].text == "fox"
+    assert strings[18].tokens[1].position == 2
+    let grams = analysis_plan(Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram" }) })?
+    let stacked = project_json("meta", ["{\"x\":\"abc\"}"], grams)?
+    let words = stacked.groups[0].strings[0].tokens
+    assert words.len() == 3 && words[0].position == 0 && words[1].position == 0 && words[2].position == 1
+}
+
+test "registered JSON stored and indexed sources reject the same malformed inputs" {
+    let plan = analysis_plan(Analyzer {})?
+    for value in ["null", "[]", "{}{}", "{\"a\":01}", "{\"a\":1,}", "{\"a\":\"\\ud800\"}",
+                  "{\"\\udfff\":0}", "{\"x\":\"\\ud800\\u0000\"}", "{\"x\":\"\\ud800\\ud800\"}",
+                  "{\"a\":1e999}", "{\"a\":18446744073709551616}", "{\"a\":-9223372036854775809}"] {
+        assert (try validate_json_source(value)) is .Err(.Invalid)
+        assert (try project_json("meta", [value.clone()], plan)) is .Err(.Invalid)
+    }
+    validate_json_source("{\"\\ud83c\\udf31\":\"\\\\ud800\"}")?
+    let deep = "0"
+    for _ in 0..31 { deep = "[$deep]" }
+    validate_json_source("{\"x\":$deep}")?
+    assert (try validate_json_source("{\"x\":[$deep]}")) is .Err(.Limit)
+    let key = std.text.join(Vec.filled<str>(511, "a"), "")
+    validate_json_source("{\"$key\":{\"\":null}}")?
+    assert (try validate_json_source("{\"$key\":{\"a\":null}}")) is .Err(.Limit)
+    let many = std.json.encode(Vec.filled<u64>(4094, 0))
+    let budget = JsonBudget {}
+    validate_json_source_with_budget("{\"x\":$many}", mut budget)?
+    assert (try validate_json_source_with_budget("{}", mut budget)) is .Err(.Limit)
+}
+
+test "registered JSON charges duplicate markers and shares token budgets across declarations" {
+    let plan = analysis_plan(Analyzer {})?
+    let markers = JsonBudget { occurrences: 3 }
+    assert (try project_json_with_budget("a", ["{\"x\":null,\"x\":null}"], plan, mut markers)) is .Err(.Limit)
+    let budget = JsonBudget { tokens: 2 }
+    let row = project_json_with_budget("a", ["{\"x\":\"red fox\"}"], plan, mut budget)?
+    assert row.groups[0].strings[0].tokens.len() == 2
+    assert (try project_json_with_budget("b", ["{\"x\":\"fox\"}"], plan, mut budget)) is .Err(.Limit)
+}

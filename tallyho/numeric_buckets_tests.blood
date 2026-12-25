@@ -1,0 +1,300 @@
+namespace tallyho
+
+test "fractional buckets include lower edges and respect nodes and filters" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64 }] }
+    let docs: Vec<TypedDocument> = []
+    let xs: Vec<f64> = [0.625, -0.5, 0.125, -0.375, 0.5, 2.0]
+    for x in xs {
+        let id = "${docs.len()}"
+        docs.push(TypedDocument { id: move id, fields: [TypedField { name: "x", value: .F64(x) }] })
+    }
+    let query = Query { clauses: [typed_range(schema, "x", .Some(.F64(-0.5)), .Some(.F64(1.0)), true, true)?],
+        nodes: [Node { kind: "leaf" }], allowed_ids: .Some(["0", "1", "2", "4", "5"]), limit: 0 }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+    defer close(move index)
+    let request = NumericBuckets { field: "x", interval: .Some(0.5), offset: 0.125 }
+    let copy = std.json.decode<NumericBuckets>(std.json.encode(request))?
+    let bins = numeric_buckets(index, query, copy)?
+    let result = std.json.decode<Vec<NumericBucket>>(std.json.encode(bins))?
+    assert result.len() == 3
+    assert result[0].key is .F64(a) && a == -0.875
+    assert result[1].key is .F64(b) && b == 0.125 && result[1].count == 2
+    assert result[2].key is .F64(c) && c == 0.625
+    assert numeric_buckets(index, Query {}, NumericBuckets { field: "x" })?.len() == 6
+}
+
+test "raw terms are exact and fail on exhausted budgets" {
+    let index = in_memory(Batch { documents: [Document { id: "missing" },
+        Document { id: "a", numbers: [Number { name: "n", value: std.i64.MAX }] },
+        Document { id: "b", numbers: [Number { name: "n", value: std.i64.MIN }] }] })?
+    defer close(move index)
+    let r = NumericBuckets { field: "n", max_work: 5, max_buckets: 2 }
+    let terms = numeric_buckets(index, Query {}, r)?
+    assert terms.len() == 2 && terms[0].key is .I64(x) && x == std.i64.MIN
+    r.max_work = 4
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_work = 5
+    r.max_buckets = 1
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.interval = .Some(1.0)
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+}
+
+test "numeric terms preserve unsigned extremes, dates and booleans" {
+    let schema = Schema { fields: [SchemaField { name: "u", kind: .U64 },
+        SchemaField { name: "b", kind: .Bool }, SchemaField { name: "d", kind: .Date },
+        SchemaField { name: "k", kind: .Keyword }] }
+    let docs: Vec<TypedDocument> = []
+    for n in [std.u64.MAX, std.u64.MAX - 1, 0] {
+        let id = "$n"
+        docs.push(TypedDocument { id: move id, fields: [
+            TypedField { name: "u", value: .U64(n) }, TypedField { name: "b", value: .Bool(n > 0) },
+            TypedField { name: "d", value: .Date(-1) }] })
+    }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+    defer close(move index)
+    let u = numeric_buckets(index, Query {}, NumericBuckets { field: "u" })?
+    assert u.len() == 3 && u[1].key is .U64(n) && n == std.u64.MAX - 1
+    assert u[2].key is .U64(m) && m == std.u64.MAX
+    let b = numeric_buckets(index, Query {}, NumericBuckets { field: "b" })?
+    assert b.len() == 2 && b[0].key is .Bool(false) && b[1].count == 2
+    let d = numeric_buckets(index, Query {}, NumericBuckets { field: "d" })?
+    assert d.len() == 1 && d[0].key is .Date(-1) && d[0].count == 3
+    for name in ["k", "unknown"] {
+        assert (try numeric_buckets(index, Query {}, NumericBuckets { field: name.clone() })) is .Err(.Invalid)
+    }
+}
+
+test "one document contributes once per numeric bucket" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64, multiple: true }] }
+    let doc = TypedDocument { id: "a" }
+    let xs: Vec<f64> = [0.125, -0.125, 0.25, 0.125]
+    for x in xs {
+        doc.fields.push(TypedField { name: "x", value: .F64(x) })
+    }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let r = NumericBuckets { field: "x" }
+    let terms = numeric_buckets(index, Query {}, r)?
+    assert terms.len() == 3 && terms[1].count == 1
+    r.interval = .Some(0.5)
+    let bins = numeric_buckets(index, Query {}, r)?
+    assert bins.len() == 2 && bins[0].count == 1 && bins[1].count == 1
+    let values = NumericBuckets { field: "x", interval: .Some(0.5), count_values: true,
+                                  max_work: 5, max_buckets: 2 }
+    let counts = numeric_buckets(index, Query { limit: 0 }, values)?
+    assert counts.len() == 2 && counts[0].count == 1 && counts[1].count == 3
+    values.max_work = 4
+    assert (try numeric_buckets(index, Query {}, values)) is .Err(.Limit)
+    values.max_work = 5
+    values.max_buckets = 1
+    assert (try numeric_buckets(index, Query {}, values)) is .Err(.Limit)
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    let widths: Vec<f64> = [0.0, -0.5, inf]
+    for width in widths {
+        r.interval = .Some(width)
+        assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+    }
+    r.interval = .Some(std.f64.from_bits(1))
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.offset = inf
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+}
+
+test "numeric terms ignore deleted rows and unreadable stored records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-numeric")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [
+            Document { id: "gone", numbers: [Number { name: "n", value: 1 }] },
+            Document { id: "live", numbers: [Number { name: "n", value: 2 }] }] }
+        assert commit(root, batch)? == 1
+        assert commit(root, Batch { deletes: ["gone"] })? == 2
+        let offset = {
+            let clean = open_index(root)?
+            defer close(move clean)
+            let at = clean.locations.get("live")?
+            clean.segments[at.segment].start + clean.segments[at.segment].meta.rows[at.row].offset
+        }
+        let bytes = std.sys.Fs.read("$root/seg-1.th")?
+        bytes[offset] ^= 1
+        std.sys.Fs.write("$root/seg-1.th", bytes)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert (try get(index, "live")) is .Err(.Corrupt)
+        let terms = numeric_buckets(index, Query {}, NumericBuckets { field: "n" })?
+        assert terms.len() == 1 && terms[0].key is .I64(2) && terms[0].count == 1
+    }
+}
+
+test "fractional rounding preserves half-open binary edges" {
+    let edge: f64 = 3.0 * 0.1
+    assert bin_number(edge, 0.1, 0.0)? == 3
+    assert bin_number(std.f64.from_bits(edge.to_bits() - 1), 0.1, 0.0)? == 2
+    assert bin_number(-0.125, 0.5, 0.0)? == -1
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64, multiple: true }] }
+    let doc = TypedDocument { id: "a", fields: [
+        TypedField { name: "x", value: .F64(edge) },
+        TypedField { name: "x", value: .F64(std.f64.from_bits(edge.to_bits() - 1)) },
+        TypedField { name: "x", value: .F64(edge) }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let r = NumericBuckets { field: "x", interval: .Some(0.1), count_values: true }
+    let bins = numeric_buckets(index, Query {}, r)?
+    assert bins.len() == 2 && bins[0].count == 1 && bins[1].count == 2
+    assert bins[1].key is .F64(x) && x == edge
+    r.interval = .Some(std.f64.from_bits(1))
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+}
+
+test "counting values requires a float histogram even on empty snapshots" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64 },
+                                   SchemaField { name: "n", kind: .I64 }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let r = NumericBuckets { field: "x", count_values: true }
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+    r.interval = .Some(1.0)
+    assert numeric_buckets(index, Query {}, r)?.is_empty()
+    r.field = "n"
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+}
+
+test "empty scans validate numeric bucket limits" {
+    let index = in_memory(Batch {})?
+    defer close(move index)
+    let r = NumericBuckets { field: "n" }
+    assert numeric_buckets(index, Query {}, r)?.is_empty()
+    r.max_work = 0
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+    r.max_work = 16_777_217
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_work = 1
+    r.max_buckets = 100_001
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_buckets = 0
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+}
+
+test "exact terms filter counts without filling or rounding integers" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", numbers: [Number { name: "n", value: std.i64.MAX }] },
+        Document { id: "b", numbers: [Number { name: "n", value: std.i64.MAX - 1 }] },
+        Document { id: "c", numbers: [Number { name: "n", value: std.i64.MAX }] }] })?
+    defer close(move index)
+    let r = NumericBuckets { field: "n", min_doc_count: 2 }
+    let terms = numeric_buckets(index, Query {}, r)?
+    assert terms.len() == 1 && terms[0].key is .I64(n) && n == std.i64.MAX && terms[0].count == 2
+    r.max_buckets = 1
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_buckets = 2
+    r.min_doc_count = 0
+    assert numeric_buckets(index, Query {}, r)?.len() == 2
+    r.hard_bounds = .Some(NumericBounds { min: 0.0, max: 1.0 })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+    r.hard_bounds = .None
+    r.extended_bounds = .Some(NumericBounds { min: 0.0, max: 1.0 })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+}
+
+test "fractional bounds select whole bins and clip extensions after offset" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64, multiple: true }] }
+    let doc = TypedDocument { id: "a" }
+    let xs: Vec<f64> = [-1.0, -0.375, 0.75, -0.25, 1.625]
+    for x in xs { doc.fields.push(TypedField { name: "x", value: .F64(x) }) }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let r = NumericBuckets { field: "x", interval: .Some(0.5), offset: 0.125,
+        hard_bounds: .Some(NumericBounds { min: -0.3, max: 1.125 }), min_doc_count: 2 }
+    assert numeric_buckets(index, Query {}, r)?.is_empty()
+    r.count_values = true
+    let repeated = numeric_buckets(index, Query {}, r)?
+    assert repeated.len() == 1 && repeated[0].count == 2
+    r.min_doc_count = 0
+    let filled = numeric_buckets(index, Query {}, r)?
+    assert filled.len() == 3 && filled[0].key is .F64(a) && a == -0.375
+    assert filled[1].key is .F64(b) && b == 0.125 && filled[1].count == 0
+    assert filled[2].key is .F64(c) && c == 0.625 && filled[2].count == 1
+    r.extended_bounds = .Some(NumericBounds { min: 0.125, max: 4.0 })
+    let copy = std.json.decode<NumericBuckets>(std.json.encode(r))?
+    let bins = numeric_buckets(index, Query {}, copy)?
+    assert bins.len() == 4 && bins[0].count == 2
+    assert bins[3].key is .F64(d) && d == 1.125 && bins[3].count == 0
+    r.max_work = 7
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_work = 8
+    assert numeric_buckets(index, Query {}, r)?.len() == 4
+}
+
+test "empty histograms validate bounds and generate canonical zero" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64 }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let neg = std.f64.from_bits(0x8000000000000000)
+    let r = NumericBuckets { field: "x", interval: .Some(0.5), offset: neg,
+        extended_bounds: .Some(NumericBounds { min: 0.0, max: neg }) }
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+    r.min_doc_count = 0
+    let bins = numeric_buckets(index, Query {}, r)?
+    assert bins.len() == 1 && bins[0].count == 0 && bins[0].key is .F64(x) && x.to_bits() == 0
+    r.interval = .Some(neg)
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+    r.interval = .Some(0.5)
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    for bounds in [NumericBounds { min: -inf, max: 0.0 }, NumericBounds { min: 0.0, max: inf },
+                   NumericBounds { min: nan, max: 1.0 }, NumericBounds { min: 0.0, max: nan },
+                   NumericBounds { min: 0.25, max: 0.125 }] {
+        r.extended_bounds = .Some(bounds.clone())
+        assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+        r.extended_bounds = .None
+        r.hard_bounds = .Some(bounds.clone())
+        assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
+        r.hard_bounds = .None
+    }
+    r.hard_bounds = .Some(NumericBounds { min: -4503599627370496.0, max: 0.0 })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.hard_bounds = .None
+    r.extended_bounds = .Some(NumericBounds { min: 0.0, max: std.f64.from_bits(0x7fefffffffffffff) })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.offset = 9007199254740992.0
+    r.extended_bounds = .Some(NumericBounds { min: r.offset, max: r.offset })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+}
+
+test "sparse histogram checks span before filling and clips before planning work" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64, multiple: true }] }
+    let doc = TypedDocument { id: "a", fields: [
+        TypedField { name: "x", value: .F64(-4000000000000000.0) },
+        TypedField { name: "x", value: .F64(4000000000000000.0) }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let r = NumericBuckets { field: "x", interval: .Some(0.5), max_buckets: 2, max_work: 3 }
+    assert numeric_buckets(index, Query {}, r)?.len() == 2
+    r.min_doc_count = 0
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.hard_bounds = .Some(NumericBounds { min: -0.5, max: 0.0 })
+    assert numeric_buckets(index, Query {}, r)?.is_empty()
+    r.extended_bounds = .Some(NumericBounds { min: -4000000000000000.0, max: 4000000000000000.0 })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+    r.max_work = 5
+    let bins = numeric_buckets(index, Query {}, r)?
+    assert bins.len() == 2 && bins[0].count == 0 && bins[1].count == 0
+    r.max_buckets = 1
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+}
+
+test "filled bins reject collapsed interior edges even with distinct endpoints" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64 }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let r = std.json.decode<NumericBuckets>("{\"field\":\"x\",\"interval\":1.5}")?
+    assert r.min_doc_count == 1 && r.hard_bounds.is_none() && r.extended_bounds.is_none()
+    r.offset = 9007199254740992.0
+    assert bin_number(r.offset, 1.5, r.offset)? == 0
+    assert bin_number(r.offset + 12.0, 1.5, r.offset)? == 8
+    r.min_doc_count = 0
+    r.extended_bounds = .Some(NumericBounds { min: r.offset, max: r.offset + 12.0 })
+    assert (try numeric_buckets(index, Query {}, r)) is .Err(.Limit)
+}

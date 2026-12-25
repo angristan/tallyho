@@ -1,0 +1,153 @@
+namespace tallyho
+
+priv fn topic_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "topics", level: Level { kind: "terms", field: "topic", size: 1, min_doc_count: .Some(3) } },
+        AggSpec { name: "total", parent: .Some(0), level: Level { kind: "sum", field: "n" } },
+        AggSpec { name: "bins", parent: .Some(0), level: Level { kind: "histogram", field: "n", interval: 10, min_doc_count: .Some(0) } },
+        AggSpec { name: "average", parent: .Some(2), level: Level { kind: "avg", field: "n" } },
+        AggSpec { name: "unique", parent: .Some(0), level: Level { kind: "cardinality", field: "topic" } },
+        AggSpec { name: "overall", level: Level { kind: "stats", field: "n" } },
+    ] }
+}
+
+test "tree merges sibling states by key before limits, gap filling and minimum counts" {
+    let a = Batch { documents: [
+        analytics_doc("b", 2, ["x"]),
+        analytics_doc("a", 1, ["x", "winner", "winner"]),
+    ] }
+    let b = Batch { documents: [
+        analytics_doc("c", 21, ["winner", "z"]),
+        analytics_doc("d", 24, ["z", "winner"]),
+        analytics_doc("e", 4, ["z"]),
+        analytics_doc("excluded", 999, ["winner"]),
+    ] }
+    let left = in_memory(a)?
+    defer close(move left)
+    let right = in_memory(b)?
+    defer close(move right)
+    for doc in b.documents { a.documents.push(doc.clone()) }
+    let all = in_memory(a)?
+    defer close(move all)
+    let query = Query { limit: 0, ranges: [Range { name: "n", low: 0, high: 100 }] }
+    let tree = topic_tree()
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(left, query, tree)?, aggregate_tree_shard(right, query, tree)?]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(all, query, tree)?)
+    assert rows.len() == 9
+    assert rows[0].path == ["topics", "winner"] && rows[0].count == 3
+    assert rows[1].path == ["topics", "winner", "total", "n"] && rows[1].sum == 46.0
+    assert rows[2].path == ["topics", "winner", "bins", "0"] && rows[2].count == 1
+    assert rows[3].avg == 1.0 && rows[4].count == 0
+    assert rows[4].path == ["topics", "winner", "bins", "10"]
+    assert rows[5].count == 2 && rows[6].avg == 22.5
+    assert rows[6].path == ["topics", "winner", "bins", "20", "average", "n"]
+    assert rows[7].path == ["topics", "winner", "unique", "topic"] && rows[7].count == 3
+    assert rows[8].path == ["overall", "n"] && rows[8].sum == 52.0
+    tree.specs[1].name = "renamed"
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "tree shares bucket budget across roots and nested metrics before trimming" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 1, ["x", "y"])] })?
+    defer close(move index)
+    let tree = topic_tree()
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    tree.max_buckets = 10
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+    tree.max_buckets = 11
+    assert reduce_aggregation_trees(shards, tree)?.len() == 1
+}
+
+test "tree validates topology and rejects unsupported parents even without rows" {
+    let tree = topic_tree()
+    tree.specs[0].parent = .Some(0)
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].parent = .None
+    tree.specs[2].parent = .Some(1)
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Unsupported)
+    tree.specs[2].parent = .Some(0)
+    tree.specs[2].name = "total"
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}
+
+test "typed histogram visits nested terms once per bin and keeps repeated unsigned metrics" {
+    let schema = Schema { fields: [
+        SchemaField { name: "u", kind: .U64, multiple: true },
+        SchemaField { name: "tag", kind: .Keyword },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "u", value: .U64(11) }, TypedField { name: "u", value: .U64(12) },
+            TypedField { name: "tag", value: .Keyword("10") },
+        ] },
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "bins", level: Level { kind: "histogram", interval: 10, field: "u" } },
+        AggSpec { name: "tags", parent: .Some(0), level: Level { kind: "terms", field: "tag" } },
+        AggSpec { name: "stats", parent: .Some(1), level: Level { kind: "stats", field: "u" } },
+        AggSpec { name: "median", parent: .Some(1), level: Level { kind: "percentiles", field: "u", percentiles: [50.0] } },
+    ] }
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 4 && rows[0].count == 1 && rows[1].count == 1
+    assert rows[2].path == ["bins", "10", "tags", "10", "stats", "u"]
+    assert rows[2].count == 2 && rows[2].max_u64 == .Some(12)
+    assert rows[3].percentiles == [11.5]
+    tree.specs[2].level.field = "tag"
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+}
+
+test "empty shard reduction fills nested extended bounds within the shared budget" {
+    let level = Level { kind: "histogram", field: "n", min_doc_count: .Some(0),
+                        extended_bounds: .Some(HistogramBounds { min: 0, max: 1 }) }
+    let tree = AggregationTree { max_buckets: 6, specs: [
+        AggSpec { name: "outer", level: level.clone() },
+        AggSpec { name: "inner", parent: .Some(0), level: level.clone() },
+        AggSpec { name: "missing", parent: .Some(0), level: Level { kind: "avg", field: "n" } },
+    ] }
+    let rows = reduce_aggregation_trees([], tree)?
+    assert rows.len() == 6 && rows[5].count == 0
+    assert rows[5].path == ["outer", "1", "inner", "1"]
+    tree.max_buckets = 5
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+}
+
+test "tree bounds depth separately from sibling count" {
+    let tree = AggregationTree { specs: [] }
+    let level = Level { kind: "terms", field: "topic" }
+    for i in 0..64u64 {
+        tree.specs.push(AggSpec { name: "t$i", level: level.clone() })
+    }
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+    tree.specs.push(AggSpec { name: "excess", level: level.clone() })
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    tree.specs = [AggSpec { name: "root", level: level.clone() }]
+    for i in 0..7u64 {
+        tree.specs.push(AggSpec { name: "d$i", parent: .Some(i), level: level.clone() })
+    }
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+    tree.specs.push(AggSpec { name: "deep", parent: .Some(7), level: level.clone() })
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+}
+
+test "sibling percentiles share a sample budget and missing terms dispatch once" {
+    let columns = build_columns([Row { id: "x", lengths: [], tags: [], offset: 0, length: 0,
+        compressed: false, numbers: [Number { name: "n", value: 5 }, Number { name: "n", value: 7 }] }])
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "topics", level: Level { kind: "terms", field: "topic", missing: .Some("none") } },
+        AggSpec { name: "low", parent: .Some(0), level: Level { kind: "percentiles", field: "n", percentiles: [0.0] } },
+        AggSpec { name: "high", parent: .Some(0), level: Level { kind: "percentiles", field: "n", percentiles: [100.0] } },
+    ] }
+    let plan = tree_plan(tree, .None, [], false)?
+    let state = new_collector(plan.nodes[0].request)
+    state.samples = 999_997
+    assert (try collect_tree(mut state, plan, plan.roots, 0, columns, 0)) is .Err(.Limit)
+    state = new_collector(plan.nodes[0].request)
+    collect_tree(mut state, plan, plan.roots, 0, columns, 0)?
+    let rows = finish_tree(mut state, plan)?
+    assert rows.len() == 3 && rows[0].path == ["topics", "none"]
+    assert rows[1].percentiles == [5.0] && rows[2].percentiles == [7.0]
+}

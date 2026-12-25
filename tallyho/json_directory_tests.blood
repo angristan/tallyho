@@ -1,0 +1,119 @@
+namespace tallyho
+
+priv fn json_directory_bytes(fields: Vec<TypedJsonProjection>) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(fields, mut bytes.items)
+    bytes
+}
+
+priv fn json_directory_check(fields: Vec<TypedJsonProjection>) -> u64 fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "meta", kind: .Json, required: true },
+        SchemaField { name: "other", kind: .Json, multiple: true },
+        SchemaField { name: "stored", kind: .Json, indexed: false, stored: .Some(true), required: true },
+        SchemaField { name: "title", kind: .Text },
+    ] }
+    let bytes = json_directory_bytes(fields)
+    let rows = decode_json_groups(bytes.view_of())?
+    check_json_groups(rows, schema, schema_lookup(schema)?, Analyzer {})?
+}
+
+test "JSON directory Pack round trip and every truncated prefix" {
+    let source = "{\"\":{\"é\":[-1,0,18446744073709551615,1.5,true,null,\"red fox\"]},\"a\":\"\"}"
+    let row = project_json("meta", [source], analysis_plan(Analyzer {})?)?
+    let bytes = json_directory_bytes([row.clone()])
+    let data = bytes.view_of()
+    for i in 0..data.len {
+        assert (try decode_json_groups(data[0..i])) is .Err(.Corrupt)
+    }
+    let decoded = decode_json_groups(data)?
+    assert json_directory_bytes(decoded) == bytes
+    assert json_directory_check(decoded)? == 1
+    let extra = bytes.clone()
+    extra.push(0)
+    assert (try decode_json_groups(extra.view_of())) is .Err(.Corrupt)
+}
+
+test "JSON directory refuses invalid counts, noncanonical varints, UTF8 and flags" {
+    let malformed: Vec<Vec<u8>> = [
+        [128, 0], [129, 8], [1, 255, 7, 1, 0], [1, 1, 255, 1, 0],
+        [1, 1, 97, 1, 1, 1, 95, 2, 0, 0, 0, 0, 0],
+        [1, 1, 97, 1, 1, 1, 95, 0, 128, 32, 0, 0, 0, 0],
+        [1, 1, 97, 1, 1, 1, 95, 0, 0, 0, 0, 0, 1, 0, 0, 0, 128, 128, 16],
+    ]
+    for bytes in malformed {
+        assert (try decode_json_groups(bytes.view_of())) is .Err(.Corrupt)
+    }
+}
+
+test "JSON directory enforces schema order, permissions and shared root budget" {
+    let meta = TypedJsonProjection { name: "meta", roots: 1 }
+    let other = TypedJsonProjection { name: "other", roots: 4095 }
+    assert json_directory_check([meta.clone(), other.clone()])? == 4096
+    assert (try json_directory_check([])) is .Err(.Corrupt)
+    assert (try json_directory_check([other.clone(), meta.clone()])) is .Err(.Corrupt)
+    assert (try json_directory_check([meta.clone(), meta.clone()])) is .Err(.Corrupt)
+    for name in ["stored", "title", "unknown"] {
+        let field = TypedJsonProjection { name: name.clone(), roots: 1 }
+        assert (try json_directory_check([meta.clone(), field])) is .Err(.Corrupt)
+    }
+    other.groups.push(JsonGroup { path: "_" })
+    assert (try json_directory_check([meta.clone(), other.clone()])) is .Err(.Corrupt)
+    meta.roots = 2
+    assert (try json_directory_check([meta.clone()])) is .Err(.Corrupt)
+    meta.roots = 0
+    assert (try json_directory_check([meta.clone()])) is .Err(.Corrupt)
+}
+
+test "JSON directory rejects noncanonical paths and impossible scalar domains" {
+    for path in ["", "61", "_a", "_AA", "_ff", "_c080", "_61_62", "_________________________________"] {
+        let row = TypedJsonProjection { name: "meta", roots: 1, groups: [JsonGroup { path: path.clone() }] }
+        assert (try json_directory_check([row])) is .Err(.Corrupt)
+    }
+    let row = TypedJsonProjection { name: "meta", roots: 1, groups: [JsonGroup { path: "_61" }] }
+    for bad in [JsonGroup { path: "_61" }, JsonGroup { path: "_60" },
+                JsonGroup { path: "_62", booleans: [2] }, JsonGroup { path: "_62", floats: [std.i64.MIN] },
+                JsonGroup { path: "_62", signed: [0] }, JsonGroup { path: "_62", unsigned: [std.i64.MIN] },
+                JsonGroup { path: "_62", signed: [1], unsigned: [std.i64.MIN] }] {
+        let copy = row.clone()
+        copy.groups.push(bad.clone())
+        assert (try json_directory_check([copy])) is .Err(.Corrupt)
+    }
+}
+
+test "JSON directory validates field-wide ordinals and local token extents" {
+    let row = project_json("meta", ["{\"b\":\"x\",\"a\":[\"one two\",\"three\"]}"], analysis_plan(Analyzer {})?)?
+    assert json_directory_check([row.clone()])? == 1
+    for ordinal in [0u64, 1u64, 3u64] {
+        let copy = row.clone()
+        copy.groups[0].strings[1].ordinal = ordinal
+        assert (try json_directory_check([copy])) is .Err(.Corrupt)
+    }
+    let reversed = row.clone()
+    reversed.groups[0].strings[0].ordinal = 2
+    reversed.groups[0].strings[1].ordinal = 1
+    assert (try json_directory_check([reversed])) is .Err(.Corrupt)
+    let hole = row.clone()
+    hole.groups[0].strings[0].extent = 3
+    assert (try json_directory_check([hole])) is .Err(.Corrupt)
+    row.groups[0].strings[0].tokens[1].position = 0
+    assert (try json_directory_check([row])) is .Err(.Corrupt)
+}
+
+test "JSON directory accepts raw empty and stacked grams using the effective analyzers" {
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) }
+    let grams = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram" }) }
+    let schema = Schema { fields: [
+        SchemaField { name: "a", kind: .Json, analyzer: .Some(raw.clone()) },
+        SchemaField { name: "b", kind: .Json },
+    ] }
+    let fields: Vec<TypedJsonProjection> = [
+        project_json("a", ["{\"x\":\"\"}"], analysis_plan(raw)?)?,
+        project_json("b", ["{\"x\":\"abc\"}"], analysis_plan(grams)?)?,
+    ]
+    let names = schema_lookup(schema)?
+    assert check_json_groups(fields, schema, names, grams)? == 2
+    assert (try check_json_groups(fields, schema, names, Analyzer {})) is .Err(.Corrupt)
+    fields[1].groups[0].strings[0].tokens[0].position = 1
+    assert (try check_json_groups(fields, schema, names, grams)) is .Err(.Corrupt)
+}

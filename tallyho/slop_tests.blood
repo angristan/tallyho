@@ -1,0 +1,135 @@
+namespace tallyho
+
+priv fn check_slop(seg: Segment, words: Vec<str>, offsets: Vec<u64>, slop: u64,
+                   expected: Vec<u64>) fails { Error } {
+    let first = lookup_terms(seg, "title", words[0], "term")?
+    let hits = slop_counts(seg, first[0], words, offsets, slop)?
+    let at: u64 = 0
+    for row in 0..expected.len() {
+        if expected[row] > 0 {
+            assert at < hits.len()
+            assert hits[at].row == row
+            assert hits[at].count == expected[row]
+            assert hits[at].last == 0
+            at += 1
+        }
+    }
+    assert at == hits.len()
+}
+
+test "Tantivy slop allows reversals and measures gaps from the query offsets" {
+    let seg = build_segment(Batch { documents: [
+        search_doc("a", "a b"), search_doc("b", "b a"), search_doc("c", "a x b"),
+        search_doc("d", "b x a"), search_doc("e", "a a b"), search_doc("f", "a b a b"),
+    ] }, 1)?
+    defer close_segment(move seg)
+    let words: Vec<str> = ["a", "b"]
+    check_slop(seg, words, [], 1, [1, 0, 1, 0, 1, 2])?
+    check_slop(seg, words, [], 2, [1, 1, 1, 0, 1, 2])?
+    check_slop(seg, words, [], 3, [1, 1, 1, 1, 1, 2])?
+    check_slop(seg, words, [0, 3], 1, [0, 0, 1, 0, 1, 1])?
+    check_slop(seg, ["a", "absent"], [], 1, [])?
+}
+
+test "Tantivy slop orders by segment df with stable ties" {
+    for extra in ["x", "a", "b"] {
+        let seg = build_segment(Batch { documents: [
+            search_doc("doc", "a a b b"), search_doc("extra", extra),
+        ] }, 1)?
+        defer close_segment(move seg)
+        let expected: u64 = if extra == "a" { 2 } else { 1 }
+        check_slop(seg, ["a", "b"], [], 1, [expected, 0])?
+    }
+}
+
+test "Tantivy slop carries costs across intermediate matches and both tails" {
+    let seg = build_segment(Batch { documents: [
+        search_doc("acb", "a c b"), search_doc("bac", "b a c"),
+        search_doc("tail", "a a b c c"), search_doc("revisit", "b a c b c a"),
+        search_doc("reverse", "c b a"),
+    ] }, 1)?
+    defer close_segment(move seg)
+    let words: Vec<str> = ["a", "b", "c"]
+    check_slop(seg, words, [], 1, [0, 0, 1, 1, 0])?
+    check_slop(seg, words, [], 2, [1, 0, 2, 0, 0])?
+    check_slop(seg, words, [], 3, [1, 1, 2, 2, 0])?
+    check_slop(seg, words, [], 4, [1, 1, 2, 2, 1])?
+    let first = lookup_terms(seg, "title", "a", "term")?
+    assert (try slop_counts(seg, first[0], words, [], 256)) is .Err(.Limit)
+}
+
+test "Tantivy slop reuses positions across repeated words" {
+    let seg = build_segment(Batch { documents: [
+        search_doc("one", "a"), search_doc("four", "a a a a"),
+        search_doc("many", std.text.repeat("a ", 257)),
+    ] }, 1)?
+    defer close_segment(move seg)
+    check_slop(seg, ["a", "a"], [], 1024, [1, 4, 257])?
+    check_slop(seg, ["a", "a", "a"], [], 1, [0, 3, 256])?
+    check_slop(seg, ["a", "a", "a", "a"], [], 2, [0, 3, 256])?
+    check_slop(seg, ["a", "a", "a", "a"], [], 255, [1, 4, 257])?
+}
+
+test "Tantivy slop highlights only tokens on completed paths" {
+    let text = "a x x x x a c b x x x x c"
+    let seg = build_segment(Batch { documents: [search_doc("one", text)] }, 1)?
+    defer close_segment(move seg)
+    let items = analyze_tokens(text, Analyzer {})?
+    let clause = SearchClause {
+        field: "title", kind: "term", words: ["a", "b", "c"], occur: .Optional,
+        boost: 1.0, slop: 2, lexical: true, tantivy_slop: true
+    }
+    let marks = Vec.filled<bool>(items.len(), false)
+    marks[2] = true
+    slop_marks(seg, "title", items, clause, mut marks)?
+    for i in 0..items.len() { assert marks[i] == (i == 2 || (i >= 5 && i <= 7)) }
+    clause.slop = 1
+    marks = Vec.filled<bool>(items.len(), false)
+    slop_marks(seg, "title", items, clause, mut marks)?
+    assert !marks.contains(true)
+}
+
+test "Tantivy slop retains byte costs when a later merge revisits a lower coordinate" {
+    // The extra rows force merge order b, d, c, a.
+    let positions: Vec<u64> = [10, 53, 64, 84, 102, 134, 150, 212, 217, 242, 292, 304, 358, 421, 452, 466]
+    let tokens: Vec<str> = Vec.filled(467, "x")
+    let words: Vec<str> = ["a", "d", "c", "c", "d", "d", "c", "c", "b", "b", "c", "c", "c", "a", "d", "a"]
+    for i in 0..positions.len() { tokens[positions[i]] = words[i].clone() }
+    let seg = build_segment(Batch { documents: [
+        search_doc("wide", std.text.join(tokens, " ")), search_doc("dca", "d c a"),
+        search_doc("ca", "c a"), search_doc("a", "a"),
+    ] }, 1)?
+    defer close_segment(move seg)
+    check_slop(seg, ["a", "b", "c", "d"], [], 200, [1, 0, 0, 0])?
+    check_slop(seg, ["a", "b", "c", "d"], [], 255, [2, 0, 0, 0])?
+}
+
+test "Tantivy slop charges repeated words even when they share one posting" {
+    let lists: Vec<SlopList> = [SlopList { hits: [Posting { row: 0, positions: [0, 1, 2] }] }]
+    let order: Vec<SlopWord> = []
+    for i in 0..10u64 { order.push(SlopWord { slot: 0, shift: 9 - i, df: 1 }) }
+    let left: Vec<SlopPoint> = []
+    let next: Vec<SlopPoint> = []
+    let work: u64 = 20
+    let trace = SlopTrace {}
+    assert (try slop_row(lists, order, 10, mut left, mut next, mut work, mut trace)) is .Err(.Limit)
+    assert trace.links.is_empty()
+}
+
+test "Tantivy slop marks the selected left occurrence and respects segment df" {
+    let text = "a a b b"
+    let items = analyze_tokens(text, Analyzer {})?
+    let clause = SearchClause {
+        field: "title", kind: "term", words: ["a", "b"], occur: .Optional,
+        boost: 1.0, slop: 1, lexical: true, tantivy_slop: true
+    }
+    for extra in ["x", "a"] {
+        let seg = build_segment(Batch { documents: [
+            search_doc("one", text), search_doc("extra", extra),
+        ] }, 1)?
+        defer close_segment(move seg)
+        let marks = Vec.filled<bool>(items.len(), false)
+        slop_marks(seg, "title", items, clause, mut marks)?
+        assert marks == [extra == "a", true, true, extra == "a"]
+    }
+}

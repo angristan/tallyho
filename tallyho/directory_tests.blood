@@ -1,0 +1,181 @@
+namespace tallyho
+
+test "v3 binary directory preserves bounds, UTF-8, numeric extremes and every section" {
+    let source = Batch {
+        analyzer: Analyzer { language: "en", synonyms: [Field { name: "Jogging", value: "runs" }] },
+        documents: [
+            Document { id: "東京", text: [
+                Field { name: "title", value: "Jogging café, 雪." },
+                Field { name: "body", value: std.text.repeat("an apple ", 145) },
+            ], numbers: [Number { name: "min", value: std.i64.MIN }, Number { name: "max", value: std.i64.MAX }],
+            tags: [Field { name: "tag", value: "" }, Field { name: "tag", value: "💠" }], stored: "a\n\"b\"" },
+            Document { id: "other", stored: std.text.repeat("é", 130) },
+        ],
+        deletes: ["obsolete", "déjà vu"]
+    }
+    let seg = build_segment(source, std.u64.MAX)?
+    defer close_segment(move seg)
+    let header = seg.directory.view_of()
+    assert std.bytes.load_u64_le(header, 0) == std.u64.MAX
+    let meta = decode_metadata(header, seg.size)?
+    check_layout(meta, seg.size, RepeatedFields {})?
+    assert std.json.encode(meta) == std.json.encode(seg.meta)
+    assert encode_metadata(meta, header.len)? == seg.directory
+    assert (try encode_metadata(meta, header.len - 1)) is .Err(.Limit)
+    assert (try encode_metadata(meta, 0)) is .Err(.Limit)
+    for i in 0..source.documents.len() {
+        assert std.json.encode(stored_document(seg, i)?) == std.json.encode(source.documents[i])
+    }
+    for i in 0..header.len {
+        assert (try decode_metadata(header[0..i], seg.size)) is .Err(.Corrupt)
+    }
+    let extra = seg.directory.clone()
+    extra.push(0)
+    assert (try decode_metadata(extra, seg.size)) is .Err(.Corrupt)
+    assert (try decode_metadata(header, seg.size + 1)) is .Err(.Corrupt)
+    assert (try decode_metadata(header, seg.size - 1)) is .Err(.Corrupt)
+    assert (try decode_metadata(header, std.u64.MAX)) is .Err(.Corrupt)
+}
+
+test "directory decoder rejects impossible totals and noncanonical length encodings" {
+    let seg = build_segment(Batch { documents: [search_doc("1", "common 1")] }, 1)?
+    defer close_segment(move seg)
+    for at in [8u64, 12, 20, 24, 28] {
+        let bytes = seg.directory.clone()
+        bytes.put_u32_le(at, std.u32.MAX)
+        assert (try decode_metadata(bytes, seg.size)) is .Err(.Corrupt)
+    }
+    for at in [32u64, 34, 39, 40] {
+        for malformed in [0u64, 1, 2] {
+            let bytes = seg.directory.slice(0, at)
+            if malformed == 0 {
+                bytes.push(seg.directory[at] | 128)
+                bytes.push(0)
+            } else {
+                for _ in 0..9 { bytes.push(255) }
+                bytes.push(malformed.to_u8())
+            }
+            bytes.push_bytes(seg.directory.view_of()[at + 1..seg.directory.len()])
+            assert (try decode_metadata(bytes, seg.size)) is .Err(.Corrupt)
+        }
+    }
+    let invalid = seg.directory.clone()
+    invalid[33] = 255
+    assert (try decode_metadata(invalid, seg.size)) is .Err(.Corrupt)
+}
+
+test "empty tags and numbers use canonical counts and the bind work budget" {
+    let pair: [u8; 2] = [0, 0]
+    let r = bind.reader_with_budget(0, 4, 0)
+    let tags: Vec<Field> = bind.Pack.unpack(pair, mut r)?
+    let numbers: Vec<Number> = bind.Pack.unpack(pair, mut r)?
+    assert tags.is_empty() && numbers.is_empty()
+    assert r.at == 2 && r.depth == 0 && bind.remaining_budget(r) == 0
+
+    let seg = build_segment(Batch { documents: [Document { id: "x" }] }, 1)?
+    defer close_segment(move seg)
+    // Header, one-byte ID with prefix, flags, CRC and empty lengths.
+    for at in [40u64, 41] {
+        assert seg.directory[at] == 0
+        let bytes = seg.directory.slice(0, at)
+        bytes.push(128)
+        bytes.push_bytes(seg.directory.view_of()[at..seg.directory.len()])
+        assert (try decode_metadata(bytes, seg.size)) is .Err(.Corrupt)
+    }
+}
+
+test "v3 record decoding validates versions, field counts, UTF-8, offsets and trailing bytes" {
+    let doc = Document { id: "abc", text: [
+        Field { name: "title", value: "赤" }, Field { name: "body", value: "" },
+    ], stored: "payload" }
+    let seg = build_segment(Batch { documents: [doc.clone()] }, 1)?
+    defer close_segment(move seg)
+    let info = seg.meta.rows[0]
+    let bytes: Vec<u8> = []
+    encode_record(doc, mut bytes)
+    assert std.json.encode(decode_record(bytes, info)?) == std.json.encode(doc)
+    assert record_crc("abc", bytes) == info.crc
+    assert record_crc("abcd", bytes) != info.crc
+    for i in 0..bytes.len() {
+        assert (try decode_record(bytes.view_of()[0..i], info)) is .Err(.Corrupt)
+    }
+    for at in [0u64, 1, 2, 5, 6] {
+        let broken = bytes.clone()
+        broken[at] = 255
+        assert (try decode_record(broken, info)) is .Err(.Corrupt)
+    }
+    bytes.push(0)
+    assert (try decode_record(bytes, info)) is .Err(.Corrupt)
+}
+
+test "v3 empty and delete-only directories can be sealed at the exact byte limit" {
+    for batch in [Batch {}, Batch { deletes: ["x", "y"] }] {
+        let seg = build_segment(batch, 1)?
+        defer close_segment(move seg)
+        assert seg.size == 0
+        let header = seg.directory.view_of()
+        let plain = decode_metadata(header, 0)?
+        assert plain.deletes == batch.deletes
+        assert plain.rows.is_empty() && plain.terms.is_empty()
+        assert (try seal(SEG_MAGIC, header, "", header.len + 15)) is .Err(.Limit)
+        let bytes = seal(SEG_MAGIC, header, "", header.len + 16)?
+        assert check_frame(bytes.view_of(), SEG_MAGIC)? == header.len + 12
+    }
+}
+
+test "large counted sequences stay within the directory decoder budget" {
+    let doc = Document { id: "x" }
+    for _ in 0..20000 { doc.tags.push(Field { name: "t", value: "" }) }
+    let seg = build_segment(Batch { documents: [move doc] }, 1)?
+    defer close_segment(move seg)
+    let meta = decode_metadata(seg.directory, seg.size)?
+    assert meta.rows[0].tags.len() == 20000
+    assert meta.rows[0].tags[19999].value.is_empty()
+}
+
+test "v4 bounds follow decoded field counts and reject invalid extents" {
+    let source = Batch {
+        analyzer: Analyzer { tokenizer: .Some(Tokenizer {}) },
+        documents: [Document { id: "none" }, search_doc("one", "apple"),
+                    Document { id: "two", text: [Field { name: "title", value: "" },
+                                                 Field { name: "body", value: "apple pie" }] }]
+    }
+    let seg = build_segment(source, std.u64.MAX)?
+    defer close_segment(move seg)
+    let bytes = seg.directory.view_of()
+    let meta = decode_directory(bytes, seg.size, POSITION_FORMAT)?
+    assert meta.extents == seg.meta.extents
+    assert meta.extents[1].cap() == 1
+    assert encode_metadata(meta, bytes.len)? == seg.directory
+    for i in 1..=3 {
+        assert (try decode_directory(bytes[0..bytes.len - i], seg.size, POSITION_FORMAT)) is .Err(.Corrupt)
+    }
+    for bad in [0u64, 262145] {
+        let broken = seg.directory.slice(0, bytes.len - 1)
+        bind.Pack.pack(bad, mut broken.items)
+        assert (try decode_directory(broken, seg.size, POSITION_FORMAT)) is .Err(.Corrupt)
+    }
+}
+
+test "a maximum generation is readable and the next commit fails without publishing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-generation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ensure_root(root)?
+        let batch = Batch { documents: [search_doc("x", "apple")] }
+        {
+            let lock = lease(root, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move lock)
+            write_chunk(root, batch, std.u64.MAX, .None)?
+            save_manifest(root, Manifest { segments: [std.u64.MAX], payload: "last" })?
+        }
+        assert (try commit_with_payload(root, batch, "new")) is .Err(.Limit)
+        assert (try compact(root)) is .Err(.Limit)
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert stats(index).generation == std.u64.MAX && payload(index) == "last"
+        assert get(index, "x")?.text[0].value == "apple"
+    }
+}

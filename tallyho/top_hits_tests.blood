@@ -1,0 +1,85 @@
+namespace tallyho
+
+test "top hits count distinct memberships and rank before truncation" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["red", "blue", "red"]),
+        analytics_doc("b", 2, ["red", "amber"]),
+        analytics_doc("c", 3, ["red"]),
+        analytics_doc("d", 4, ["blue"]),
+        analytics_doc("e", 5, []),
+    ] })?
+    defer close(move index)
+    let query = Query { sort: "n", offset: std.u64.MAX, limit: 0 }
+    let groups = top_hits(index, query, "topic", 2, 2)?
+    assert groups.len() == 2 && groups[0].key == "red" && groups[0].count == 3
+    assert groups[0].hits.len() == 2 && groups[0].hits[0].id == "c" && groups[0].hits[1].id == "b"
+    assert groups[1].key == "blue" && groups[1].count == 2
+    assert groups[1].hits[0].id == "d" && groups[1].hits[1].id == "a"
+    query.allowed_ids = .Some(["a", "b", "e"])
+    let counts = top_hits(index, query, "topic", 0, 0)?
+    assert counts.len() == 3 && counts[0].count == 2 && counts[0].hits.is_empty()
+    assert std.json.encode(counts[1]) == "{\"key\":\"amber\",\"count\":1,\"hits\":[]}"
+    assert counts[2].key == "blue"
+}
+
+test "top hits reuse snapshot scoring across segments with pagination disabled" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    let amplitudes: Vec<f64> = [0.0, 2.0]
+    for amplitude in amplitudes {
+        query.decay.amplitude = amplitude
+        query.ascending = true
+        query.tags = [Field { name: "team", value: "shared" }]
+        query.offset = 0
+        query.limit = 2
+        let expected = search_exhaustive(index, query)?
+        query.tags = []
+        query.offset = std.u64.MAX
+        query.limit = 0
+        let groups = top_hits(index, query, "team", 0, std.u64.MAX)?
+        assert groups.len() == 4 && groups[0].key == "shared" && groups[0].count == 2
+        assert std.json.encode(groups[0].hits) == std.json.encode(expected.hits)
+        assert groups[0].hits[0].score > 0.0
+    }
+}
+
+test "facet top hits count a common ancestor once per document" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["/a/b/c", "/a/d", "/a/b/e"]),
+        analytics_doc("b", 2, ["/a/b", "/aa/b", "/a"]),
+    ] })?
+    defer close(move index)
+    let groups = facet_top_hits(index, Query {}, "topic", "/a", 0, 3)?
+    assert groups.len() == 2 && groups[0].key == "/a/b" && groups[0].count == 2
+    assert groups[0].hits.len() == 2 && groups[1].key == "/a/d"
+    assert (try facet_top_hits(index, Query {}, "topic", "a", 0, 1)) is .Err(.Invalid)
+    assert (try top_hits(index, Query {}, "", 0, 0)) is .Err(.Invalid)
+}
+
+test "top hits read columns even when stored document offsets are unusable" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 1, ["red"])] })?
+    defer close(move index)
+    index.segments[0].meta.rows[0].offset = std.u64.MAX
+    let groups = top_hits(index, Query {}, "topic", 1, 1)?
+    assert groups[0].hits[0].id == "a"
+    assert (try top_hits(index, Query { ascending: true }, "topic", 0, 0)) is .Err(.Invalid)
+}
+
+test "top hits charge only retained IDs and reject exhausted budgets" {
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let budget = HitBudget { remaining: 1, output: 2, bytes: 1, work: 2 }
+    let item = Ranked { tie: .None, sort: .None, hit: Hit { id: "zz", score: 1.0 } }
+    keep_hit(mut heap, item, 1, mut budget)?
+    item.hit.id = "a"
+    keep_hit(mut heap, item, 1, mut budget)?
+    assert budget.output == 1 && budget.remaining == 0
+    assert (try keep_hit(mut heap, item, 2, mut budget)) is .Err(.Limit)
+    item.hit.id = "aaa"
+    item.hit.score = 2.0
+    assert (try keep_hit(mut heap, item, 1, mut budget)) is .Err(.Limit)
+    assert (try charge_hit(mut budget, 2)) is .Err(.Limit)
+    charge_hit(mut budget, 1)?
+    charge_hit(mut budget, 0)?
+    assert (try charge_hit(mut budget, 0)) is .Err(.Limit)
+}

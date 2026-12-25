@@ -1,0 +1,271 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct TypedBatch {
+    pub schema: Schema
+    pub analyzer: Analyzer = Analyzer {}
+    pub documents: Vec<TypedDocument> = []
+    pub deletes: Vec<str> = []
+}
+
+pub fn index_schema(index: Index) -> Option<Schema> { index.schema.clone() }
+
+pub fn index_analyzer(index: Index) -> Analyzer { index.analyzer.clone() }
+
+priv fn same_schema(a: Option<Schema>, b: Option<Schema>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    if x.retain_source != y.retain_source || x.fields.len() != y.fields.len() { return false }
+    for i in 0..x.fields.len() {
+        let left = x.fields[i]
+        let right = y.fields[i]
+        if left.name != right.name || left.indexed != right.indexed || left.stored != right.stored || left.fast != right.fast ||
+           left.required != right.required || left.multiple != right.multiple ||
+           std.json.encode(left.kind) != std.json.encode(right.kind) { return false }
+        if left.analyzer is .Some(config) {
+            let .Some(other) = right.analyzer else { return false }
+            if !same_analysis(config, other) { return false }
+        } else if right.analyzer.is_some() { return false }
+    }
+    true
+}
+
+priv fn typed_projection(input: TypedBatch) -> Batch fails { Error } {
+    let names = schema_lookup(input.schema)?
+    let docs: Vec<Document> = Vec.with_capacity(input.documents.len())
+    for item in input.documents { docs.push(project_typed(input.schema, names, item)?) }
+    Batch { analyzer: input.analyzer.clone(), documents: move docs, deletes: input.deletes.clone() }
+}
+
+pub fn in_memory_typed(input: TypedBatch) -> Index fails { Error } {
+    memory_index(typed_projection(input)?, .Some(input.schema.clone()))?
+}
+
+pub fn commit_typed(root: str, input: TypedBatch) -> u64 needs { std.sys.Fs } fails { Error } {
+    append_typed(root, input, .None, CHUNK_BYTES)?
+}
+
+pub fn commit_typed_with_payload(root: str, input: TypedBatch, checkpoint: str)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    if checkpoint.len() > MAX_LIST / 2 { fail .Limit }
+    append_typed(root, input, .Some(checkpoint.clone()), CHUNK_BYTES)?
+}
+
+priv fn append_typed(root: str, input: TypedBatch, checkpoint: Option<str>, budget: u64)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    if builder_json_size(input.schema) > MAX_LIST { fail .Limit }
+    let batch = typed_projection(input)?
+    ensure_root(root)?
+    append_configured(root, batch, checkpoint, budget, .Some(input.schema.clone()))?
+}
+
+pub fn open_typed_writer(root: str, analyzer: Analyzer, schema: Schema)
+    -> Writer needs { std.sys.Fs } fails { Error } {
+    validate_schema(schema)?
+    if builder_json_size(schema) > MAX_LIST { fail .Limit }
+    configured_writer(root, analyzer, .Some(schema.clone()))?
+}
+
+pub fn upsert_typed(mut writer: Writer, input: TypedDocument) fails { Error } {
+    let .Some(schema) = writer.base.schema else { fail .Invalid }
+    let doc = project_typed(schema, schema_lookup(schema)?, input)?
+    buffer_document(mut writer, doc)?
+}
+
+priv fn typed_key_number(kind: FieldKind, key: i64) -> TypedValue fails { Error } {
+    match kind {
+        .I64 => .I64(key),
+        .U64 => .U64(key.to_u64() ^ 0x8000_0000_0000_0000),
+        .Date => .Date(key),
+        .Bool if key == 0 || key == 1 => .Bool(key == 1),
+        .F64 if key.unsigned_abs() < 0x7ff0_0000_0000_0000 => {
+            let magnitude = std.f64.from_bits(key.unsigned_abs())
+            .F64(if key < 0 { -magnitude } else { magnitude })
+        },
+        _ => fail .Corrupt,
+    }
+}
+
+priv fn check_hex(text: str) fails { Error } {
+    if text.len() % 2 != 0 { fail .Corrupt }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { fail .Corrupt }
+    }
+}
+
+priv fn check_typed_tag(kind: FieldKind, text: str) fails { Error } {
+    if text.len() > 65536 { fail .Corrupt }
+    match kind {
+        .Keyword => {},
+        .Facet if facet_path(text) => {},
+        .Bytes => check_hex(text)?,
+        .Ip if (text.len() == 9 && text.starts_with("4")) ||
+               (text.len() == 33 && text.starts_with("6")) => check_hex(text[1..text.len()])?,
+        _ => fail .Corrupt,
+    }
+}
+
+priv fn typed_key_tag(kind: FieldKind, text: str) -> TypedValue fails { Error } {
+    check_typed_tag(kind, text)?
+    match kind {
+        .Keyword => .Keyword(text.clone()),
+        .Facet => .Facet(text.clone()),
+        .Bytes => .Bytes(std.enc.hex_decode_vec(text) catch { _ => fail .Corrupt }),
+        .Ip => {
+            if text.starts_with("4") {
+                let v: [u8; 4] = [0; 4]
+                let _ = std.enc.hex_decode(text[1..9], mut v) catch { _ => fail .Corrupt }
+                return .Ip(std.sys.Ipv4Addr.from_octets(v).text())
+            }
+            let v: [u8; 16] = [0; 16]
+            let _ = std.enc.hex_decode(text[1..33], mut v) catch { _ => fail .Corrupt }
+            .Ip(std.sys.Ipv6Addr.from_octets(v).text())
+        },
+        _ => fail .Corrupt,
+    }
+}
+
+// Validate groups without opening any stored record. Stored-only fields
+// can be checked only after loading their retained source.
+priv fn row_field(schema: Schema, names: Map<str, u64>, name: str, mut seen: Set<u64>) -> u64 fails { Error } {
+    let i = names.get(name) catch { _ => fail .Corrupt }
+    let f = schema.fields[i]
+    if !projected(f) || (!seen.insert(i) && !f.multiple) { fail .Corrupt }
+    i
+}
+
+priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
+    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
+    let repeated = repeated_fields(index.schema)
+    let json = has_json_fields(schema)
+    let required: Vec<u64> = []
+    for i in 0..schema.fields.len() {
+        if projected(schema.fields[i]) && schema.fields[i].required && !(schema.fields[i].kind is .Json) {
+            required.push(i)
+        }
+    }
+    let seen = Set.new<u64>()
+    for seg in index.segments {
+        if (seg.version == JSON_FORMAT) != json || (json && seg.meta.json_rows.len() != seg.meta.rows.len()) {
+            fail .Corrupt
+        }
+        if seg.meta.multi_text != (repeated.text.len() != 0) { fail .Corrupt }
+        if seg.meta.multi_text && seg.meta.value_order.len() != seg.meta.rows.len() { fail .Corrupt }
+        for t in seg.meta.terms {
+            let i = names.get(t.field) catch { _ => fail .Corrupt }
+            if !schema.fields[i].indexed || !(schema.fields[i].kind is .Text) { fail .Corrupt }
+        }
+        for r in 0..seg.meta.rows.len() {
+            let row = seg.meta.rows[r]
+            let count = row.lengths.len()
+            if seg.meta.multi_text && !seg.meta.value_order[r].is_empty() {
+                let order = seg.meta.value_order[r]
+                count = order.len()
+                let next: u64 = 0
+                for ordinal in order {
+                    if ordinal > next || ordinal >= row.lengths.len() { fail .Corrupt }
+                    if ordinal == next { next += 1 }
+                    else if !repeated.text.contains(row.lengths[ordinal].name) { fail .Corrupt }
+                }
+                if next != row.lengths.len() || count <= next { fail .Corrupt }
+            }
+            if count > 65536 || row.tags.len() + row.numbers.len() > 65536 { fail .Corrupt }
+            seen.clear()
+            for field in row.lengths {
+                let i = row_field(schema, names, field.name, mut seen)?
+                if !(schema.fields[i].kind is .Text) || !schema.fields[i].indexed { fail .Corrupt }
+            }
+            if seen.len() != row.lengths.len() { fail .Corrupt }
+            for field in row.numbers {
+                let i = row_field(schema, names, field.name, mut seen)?
+                let _ = typed_key_number(schema.fields[i].kind, field.value)?
+            }
+            let shared = if repeated.fast_text.len() == 0 { 0u64 } else {
+                if seg.meta.multi_text { check_shared_text(row, seg.meta.value_order[r], repeated.fast_text)? }
+                else { check_shared_text(row, [], repeated.fast_text)? }
+            }
+            let roots = if json { check_json_groups(seg.meta.json_rows[r], schema, names, index.analyzer)? } else { 0u64 }
+            if count + row.tags.len() - shared + row.numbers.len() + roots > 65536 { fail .Corrupt }
+            for field in row.tags {
+                if repeated.fast_text.contains(field.name) { continue }
+                let i = row_field(schema, names, field.name, mut seen)?
+                if schema.fields[i].kind is .Text {
+                    if !fast_enabled(schema.fields[i]) || field.value.len() > BUILDER_DOCUMENT_LIMIT {
+                        fail .Corrupt
+                    }
+                } else { check_typed_tag(schema.fields[i].kind, field.value)? }
+            }
+            for i in required { if !seen.contains(i) { fail .Corrupt } }
+        }
+    }
+}
+
+priv fn retained_source(schema: Schema, doc: Document) -> TypedDocument fails { Error } {
+    let input = std.json.decode<TypedDocument>(doc.stored) catch { _ => fail .Corrupt }
+    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
+    let projection = project_typed(schema, names, input) catch { _ => fail .Corrupt }
+    if projection.id != doc.id || projection.stored != doc.stored || projection.text.len() != doc.text.len() ||
+       projection.numbers.len() != doc.numbers.len() || projection.tags.len() != doc.tags.len() { fail .Corrupt }
+    for i in 0..doc.text.len() {
+        if projection.text[i].name != doc.text[i].name || projection.text[i].value != doc.text[i].value { fail .Corrupt }
+    }
+    for i in 0..doc.tags.len() {
+        if projection.tags[i].name != doc.tags[i].name || projection.tags[i].value != doc.tags[i].value { fail .Corrupt }
+    }
+    for i in 0..doc.numbers.len() {
+        if projection.numbers[i].name != doc.numbers[i].name || projection.numbers[i].value != doc.numbers[i].value { fail .Corrupt }
+    }
+    move input
+}
+
+priv fn check_retained_source(schema: Option<Schema>, doc: Document) fails { Error } {
+    if schema is .Some(s) {
+        if s.retain_source { let _ = retained_source(s, doc)? }
+        else if has_capabilities(s) { let _ = stored_fields(s, schema_lookup(s)?, doc)? }
+    }
+}
+
+/// Reconstruct typed fields from the indexed keys or preserve the original retained source.
+pub fn get_typed(index: Index, id: str) -> TypedDocument fails { Error } {
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let doc = stored_document(index.segments[at.segment], at.row)?
+    check_json_record(index, at, doc)?
+    restore_typed(schema, doc)?
+}
+
+priv fn restore_typed(schema: Schema, doc: Document) -> TypedDocument fails { Error } {
+    if schema.retain_source { return retained_source(schema, doc)? }
+    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
+    let result = TypedDocument { id: doc.id.clone(), stored: doc.stored.clone() }
+    for f in doc.text {
+        let at = names.get(f.name) catch { _ => fail .Corrupt }
+        if !stored_enabled(schema, schema.fields[at]) { continue }
+        result.fields.push(TypedField { name: f.name.clone(), value: .Text(f.value.clone()) })
+    }
+    for f in doc.tags {
+        let at = names.get(f.name) catch { _ => fail .Corrupt }
+        if !stored_enabled(schema, schema.fields[at]) { continue }
+        if schema.fields[at].kind is .Text && schema.fields[at].indexed { continue }
+        let value: TypedValue = if schema.fields[at].kind is .Text { .Text(f.value.clone()) }
+            else { typed_key_tag(schema.fields[at].kind, f.value)? }
+        result.fields.push(TypedField { name: f.name.clone(), value: move value })
+    }
+    for f in doc.numbers {
+        let at = names.get(f.name) catch { _ => fail .Corrupt }
+        if !stored_enabled(schema, schema.fields[at]) { continue }
+        let value = typed_key_number(schema.fields[at].kind, f.value)?
+        result.fields.push(TypedField { name: f.name.clone(), value: move value })
+    }
+    if has_capabilities(schema) {
+        let extra = stored_fields(schema, names, doc)?
+        result.stored = move extra.stored
+        for item in move extra.fields {
+            let i = names.get(item.name) catch { _ => fail .Corrupt }
+            if stored_enabled(schema, schema.fields[i]) { result.fields.push(move item) }
+        }
+    }
+    move result
+}

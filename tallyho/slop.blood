@@ -1,0 +1,284 @@
+namespace tallyho
+
+// Positions are shifted to the last query offset. Equal coordinates line up
+// exactly even when the query includes explicit gaps.
+@derive(Copy)
+priv struct SlopWord { slot: u64, shift: u64, df: u64 }
+
+priv struct SlopList { hits: Vec<Posting>, at: u64 = 0, tokens: Vec<u64> = [] }
+
+@derive(Copy)
+priv struct SlopPoint { pos: u64, cost: u64, path: u64 }
+
+@derive(Copy)
+priv struct SlopLink { token: u64, previous: u64 }
+
+priv struct SlopTrace {
+    enabled: bool = false
+    links: Vec<SlopLink> = []
+    matched: Vec<bool> = []
+}
+
+// Zero denotes an empty path. Search skips path storage entirely.
+priv fn slop_link(mut trace: SlopTrace, previous: u64, tokens: Vec<u64>, at: u64) -> u64 fails { Error } {
+    if !trace.enabled { return 0 }
+    if trace.links.len() >= SLOP_POINTS { fail .Limit }
+    trace.links.push(SlopLink { token: tokens[at], previous })
+    trace.links.len()
+}
+
+priv fn slop_finish(mut trace: SlopTrace, previous: u64, tokens: Vec<u64>, at: u64, mut work: u64) fails { Error } {
+    if !trace.enabled { return }
+    trace.matched[tokens[at]] = true
+    let path = previous
+    while path > 0 {
+        slop_charge(mut work, 1)?
+        let link = trace.links[path - 1]
+        trace.matched[link.token] = true
+        path = link.previous
+    }
+}
+
+priv const SLOP_POINTS: u64 = 2_097_152
+
+priv fn slop_charge(mut work: u64, n: u64) fails { Error } {
+    if n > work { fail .Limit }
+    work -= n
+}
+
+priv fn slop_gap(a: u64, b: u64) -> u64 {
+    if a < b { b - a } else { a - b }
+}
+
+// Only adjacent equal coordinates coalesce. A later pass may revisit an
+// earlier coordinate, so a global minimum per position changes the result.
+priv fn slop_push(mut points: Vec<SlopPoint>, pos: u64, cost: u64, path: u64) fails { Error } {
+    // Lookahead can revisit a lower coordinate and exceed the requested
+    // slop. Tantivy stores the carried cost in one byte, even in this case.
+    let carried = cost % 256
+    let n = points.len()
+    if n > 0 && points[n - 1].pos == pos {
+        if points[n - 1].cost > carried { points[n - 1] = SlopPoint { pos, cost: carried, path } }
+        return
+    }
+    if n >= SLOP_POINTS { fail .Limit }
+    points.push(SlopPoint { pos, cost: carried, path })
+}
+
+// Extend one candidate pair. Look ahead on the lower side without consuming
+// the extra candidates. All of them inherit the original left point's cost.
+priv fn slop_extend(left: Vec<SlopPoint>, right: Vec<u64>, shift: u64,
+                    i: u64, j: u64, mut next: Vec<SlopPoint>, mut work: u64,
+                    tokens: Vec<u64>, mut trace: SlopTrace) fails { Error } {
+    let a = left[i]
+    let b = right[j] + shift
+    let high = std.num.max(a.pos, b)
+    let low = std.num.min(a.pos, b)
+    let scan_left = a.pos < b
+    let at = if scan_left { i } else { j }
+    let end = if scan_left { left.len() } else { right.len() }
+    let path: u64 = 0
+    while true {
+        slop_charge(mut work, 1)?
+        let previous = if scan_left { left[at].path } else { a.path }
+        path = slop_link(mut trace, previous, tokens, if scan_left { j } else { at })?
+        slop_push(mut next, low, a.cost + (high - low), path)?
+        at += 1
+        if at == end { break }
+        let p = if scan_left { left[at].pos } else { right[at] + shift }
+        if p > high { break }
+        low = p
+    }
+    slop_push(mut next, high, a.cost + (high - low), path)?
+}
+
+priv fn slop_merge(left: Vec<SlopPoint>, right: Vec<u64>, shift: u64, slop: u64,
+                   pair: bool, final_step: bool, mut next: Vec<SlopPoint>, mut work: u64,
+                   tokens: Vec<u64>, mut trace: SlopTrace)
+                   -> u64 fails { Error } {
+    next.clear()
+    if left.is_empty() || right.is_empty() { return 0 }
+    // Covers the cursor walk, including the tail and any consumed lookahead
+    // for a two-word query. Intermediate lookahead is charged separately.
+    slop_charge(mut work, left.len() + right.len())?
+    let count: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        let a = left[i]
+        let b = right[j] + shift
+        if a.cost + slop_gap(a.pos, b) > slop {
+            if a.pos < b { i += 1 } else { j += 1 }
+            continue
+        }
+        if pair {
+            while i + 1 < left.len() && left[i + 1].pos <= b { i += 1 }
+        }
+        if final_step {
+            slop_finish(mut trace, left[i].path, tokens, j, mut work)?
+        } else {
+            slop_extend(left, right, shift, i, j, mut next, mut work, tokens, mut trace)?
+        }
+        count += 1
+        i += 1
+        j += 1
+    }
+    if final_step { return count }
+
+    // The last point on the exhausted side can support additional candidates
+    // on the other side. They contribute only to subsequent merges.
+    while i < left.len() || j < right.len() {
+        let a = left[std.num.min(i, left.len() - 1)]
+        let b = right[std.num.min(j, right.len() - 1)] + shift
+        let cost = a.cost + slop_gap(a.pos, b)
+        if cost <= slop {
+            let pos = if i < left.len() { a.pos } else { b }
+            let path = slop_link(mut trace, a.path, tokens, std.num.min(j, right.len() - 1))?
+            slop_push(mut next, pos, cost, path)?
+        }
+        if i < left.len() { i += 1 } else { j += 1 }
+    }
+    count
+}
+
+priv fn slop_row(lists: Vec<SlopList>, order: Vec<SlopWord>, slop: u64,
+                 mut left: Vec<SlopPoint>, mut next: Vec<SlopPoint>, mut work: u64, mut trace: SlopTrace)
+                 -> u64 fails { Error } {
+    left.clear()
+    let first = lists[order[0].slot]
+    let positions = first.hits[first.at].positions
+    if positions.len() > SLOP_POINTS { fail .Limit }
+    slop_charge(mut work, positions.len())?
+    for i in 0..positions.len() {
+        let path = slop_link(mut trace, 0, first.tokens, i)?
+        left.push(SlopPoint { pos: positions[i] + order[0].shift, cost: 0, path })
+    }
+    for k in 1..order.len() {
+        let word = order[k]
+        let list = lists[word.slot]
+        let last = k + 1 == order.len()
+        let count = slop_merge(left, list.hits[list.at].positions, word.shift, slop,
+                               order.len() == 2, last, mut next, mut work, list.tokens, mut trace)?
+        if last { return count }
+        if next.is_empty() { return 0 }
+        let old = std.mem.replace(mut left, std.mem.take(mut next))
+        next = move old
+    }
+    0
+}
+
+priv fn slop_order(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>, slop: u64,
+                   mut terms: Vec<u64>) -> Vec<SlopWord> fails { Error } {
+    if words.len() < 2 { fail .Invalid }
+    if words.len() > 1024 || (words.len() > 2 && slop > 255) { fail .Limit }
+    // The planner checks explicit offsets strictly. Analysis can emit
+    // overlapping grams at one position, so allow equal offsets here.
+    if !sequence.is_empty() {
+        if sequence.len() != words.len() || sequence[0] != 0 { fail .Invalid }
+        for i in 1..sequence.len() {
+            if sequence[i] < sequence[i - 1] { fail .Invalid }
+            if sequence[i] >= BUILDER_DOCUMENT_LIMIT { fail .Limit }
+        }
+    }
+    let last = phrase_at(sequence, words.len() - 1)
+    let slots = Map.new<u64, u64>()
+    let order: Vec<SlopWord> = []
+    for k in 0..words.len() {
+        let term = first
+        if k > 0 {
+            let matches = lookup_terms(seg, seg.meta.terms[first].field, words[k], "term")?
+            if matches.is_empty() { return [] }
+            term = matches[0]
+        }
+        let info = seg.meta.terms[term]
+        let slot = terms.len()
+        if slots.lookup(term) is .Some(existing) {
+            slot = existing
+        } else {
+            terms.push(term)
+            slots.insert(term, slot)
+        }
+        // Segment df determines the asymmetric merge order. Preserve query
+        // order on ties, including repeated uses of the same list.
+        let word = SlopWord { slot, shift: last - phrase_at(sequence, k), df: info.df }
+        order.push(word)
+        let at = k
+        while at > 0 && order[at - 1].df > word.df {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = word
+    }
+    order
+}
+
+priv fn slop_counts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>, slop: u64)
+                    -> Vec<Frequency> fails { Error } {
+    let terms: Vec<u64> = []
+    let order = slop_order(seg, first, words, sequence, slop, mut terms)?
+    let lists: Vec<SlopList> = []
+    let budget = POSTING_UNITS
+    for term in terms {
+        let info = seg.meta.terms[term]
+        // Each delta occupies at least one byte; allow one extra position
+        // per row for the last position stored with the frequency.
+        slop_charge(mut budget, info.length)?
+        if info.df > budget / (POSTING_COST + 1) { fail .Limit }
+        budget -= info.df * (POSTING_COST + 1)
+        lists.push(SlopList { hits: postings(seg, term)? })
+    }
+    if order.is_empty() { return [] }
+    let trace = SlopTrace {}
+    let out: Vec<Frequency> = []
+    let left: Vec<SlopPoint> = []
+    let next: Vec<SlopPoint> = []
+    let work = POSTING_UNITS * 2
+    let pivot = order[0].slot
+    for index in 0..lists[pivot].hits.len() {
+        let row = lists[pivot].hits[index].row
+        let shared = for list in mut lists {
+            while list.at < list.hits.len() && list.hits[list.at].row < row { list.at += 1 }
+            if list.at == list.hits.len() { return out }
+            if list.hits[list.at].row != row {
+                break false
+            }
+        } else { true }
+        if shared {
+            let count = slop_row(lists, order, slop, mut left, mut next, mut work, mut trace)?
+            if count > 0 { out.push(Frequency { row, count, last: 0 }) }
+        }
+    }
+    out
+}
+
+priv fn slop_marks(seg: Segment, field: str, items: Vec<Token>, clause: SearchClause,
+                   mut marks: Vec<bool>) fails { Error } {
+    if clause.slop == 0 || clause.words.len() < 2 { return }
+    if marks.len() != items.len() { fail .Invalid }
+    if items.len() > SLOP_POINTS { fail .Limit }
+    let first = lookup_terms(seg, field, clause.words[0], "term")?
+    if first.is_empty() { return }
+    let terms: Vec<u64> = []
+    let order = slop_order(seg, first[0], clause.words, clause.positions, clause.slop, mut terms)?
+    if order.is_empty() { return }
+    let slots = Map.new<str, u64>()
+    let lists: Vec<SlopList> = []
+    for term in terms {
+        slots.insert(seg.meta.terms[term].word.clone(), lists.len())
+        lists.push(SlopList { hits: [Posting { row: 0, positions: [] }] })
+    }
+    for i in 0..items.len() {
+        if slots.lookup(items[i].text) is .Some(slot) {
+            lists[slot].hits[0].positions.push(items[i].position)
+            lists[slot].tokens.push(i)
+        }
+    }
+    let trace = SlopTrace { enabled: true, matched: Vec.filled(items.len(), false) }
+    let left: Vec<SlopPoint> = []
+    let next: Vec<SlopPoint> = []
+    let work = POSTING_UNITS * 2
+    let _ = slop_row(lists, order, clause.slop, mut left, mut next, mut work, mut trace)?
+    for i in 0..items.len() {
+        if trace.matched[i] { marks[i] = true }
+    }
+}

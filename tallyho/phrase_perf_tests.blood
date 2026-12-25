@@ -1,0 +1,45 @@
+namespace tallyho
+
+test "exact phrases alternate single and repeated positions across blocks" {
+    let docs: Vec<Document> = []
+    for i in 0..259u64 {
+        let n: u64 = if i == 127 || i == 256 { 200 } else { 1 }
+        docs.push(search_doc("$i", std.text.repeat("red blue green gold ", n)))
+    }
+    let seg = build_segment(Batch { documents: move docs }, 1)?
+    defer close_segment(move seg)
+    let words: Vec<str> = ["red", "blue", "green", "gold", "red", "blue", "green", "gold"]
+    compare_phrase(seg, words, 0)?
+    let first = lookup_terms(seg, "title", "red", "term")?[0]
+    let hits = phrase_counts(seg, first, words, 0)?
+    assert hits.len() == 2 && hits[0].count == 199 && hits[1].count == 199
+    let gaps = phrase_counts_at(seg, first, ["red", "green", "gold"], [0, 2, 3], 0)?
+    assert gaps.len() == 259
+    for hit in gaps {
+        assert hit.count == (if hit.row == 127 || hit.row == 256 { 200 } else { 1 })
+    }
+    assert phrase_counts_at(seg, first, ["red", "green"], [0, 3], 0)?.is_empty()
+}
+
+test "exact phrases allow overlapping ngrams on single and repeated positions" {
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }) }
+    let seg = build_segment(Batch { analyzer, documents: [search_doc("a", "ab"), search_doc("b", "abab")] }, 1)?
+    defer close_segment(move seg)
+    let first = lookup_terms(seg, "title", "a", "term")?[0]
+    let hits = phrase_counts_at(seg, first, ["a", "ab", "b"], [0, 0, 1], 0)?
+    assert hits.len() == 2 && hits[0].count == 1 && hits[1].count == 2
+}
+
+test "byte deltas reject continuation bits, duplicate positions and past-end positions" {
+    let seg = build_segment(Batch { documents: [search_doc("a", "red blue red blue red")] }, 1)?
+    defer close_segment(move seg)
+    let first = lookup_terms(seg, "title", "red", "term")?[0]
+    let t = seg.meta.terms[first]
+    let at = t.offset + t.length - 1
+    assert seg.data[at] == 2
+    for bad in [128u8, 0, 4, 127] {
+        seg.data[at] = bad
+        assert (try phrase_counts(seg, first, ["red", "blue"], 0)) is .Err(.Corrupt)
+        assert (try phrase_counts(seg, first, ["red", "missing"], 0)) is .Err(.Corrupt)
+    }
+}

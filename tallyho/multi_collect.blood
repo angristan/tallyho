@@ -1,0 +1,123 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct NamedAggregation {
+    pub name: str
+    pub aggregation: Aggregation
+}
+
+@derive(std.Json)
+pub struct MultiRequest {
+    pub query: Query
+    pub aggregations: Vec<NamedAggregation> = []
+    pub max_buckets: u64 = AGG_BUCKET_LIMIT
+}
+
+@derive(std.Json)
+pub struct NamedBuckets {
+    pub name: str
+    pub buckets: Vec<Bucket>
+}
+
+@derive(std.Json)
+pub struct MultiResult {
+    pub page: Page
+    pub aggregations: Vec<NamedBuckets>
+}
+
+priv struct MultiBudget {
+    buckets: u64
+    work: u64 = AGG_WORK
+    bytes: u64 = AGG_BYTES
+    output: u64 = 16_777_216
+    samples: u64 = 0
+    distinct: u64 = 0
+}
+
+priv fn multi_levels(index: Index, request: MultiRequest) -> Vec<Aggregation> fails { Error } {
+    if request.max_buckets == 0 { fail .Invalid }
+    if request.max_buckets > AGG_BUCKET_LIMIT || request.aggregations.len() > 64 { fail .Limit }
+    let names: Set<str> = Set.new()
+    let resolved: Vec<Aggregation> = []
+    let remaining: u64 = 16_777_216
+    for item in request.aggregations {
+        if item.name.len() > 1024 || item.aggregation.levels.len() > AGG_DEPTH_LIMIT { fail .Limit }
+        if !valid_name(item.name) || !names.insert(item.name.clone()) { fail .Invalid }
+        for level in item.aggregation.levels {
+            if level.ranges.len() > 1024 { fail .Limit }
+            for r in level.ranges {
+                if r.key.len() > remaining { fail .Limit }
+                remaining -= r.key.len()
+            }
+        }
+        if index.schema is .Some(schema) {
+            resolved.push(typed_aggregation(schema, item.aggregation)?)
+        } else {
+            validate_aggregation(item.aggregation)?
+            resolved.push(item.aggregation.clone())
+        }
+    }
+    move resolved
+}
+
+// Lend the remaining budget to one tree. Work decreases across all trees,
+// so collect_groups still gets a unique visit number for every parent.
+priv fn lend_budget(mut state: Collector, request: Aggregation, budget: MultiBudget) -> u64 {
+    let before = state.groups.len()
+    state.limit = std.num.min(request.max_buckets, before - 1 + budget.buckets)
+    state.work = budget.work
+    state.bytes = budget.bytes
+    state.output = budget.output
+    state.samples = budget.samples
+    state.distinct = budget.distinct
+    before
+}
+
+priv fn return_budget(state: Collector, before: u64, mut budget: MultiBudget) {
+    budget.buckets -= state.groups.len() - before
+    budget.work = state.work
+    budget.bytes = state.bytes
+    budget.output = state.output
+    budget.samples = state.samples
+    budget.distinct = state.distinct
+}
+
+priv fn collect_sibling(mut state: Collector, request: Aggregation, mut budget: MultiBudget,
+                        columns: Columns, row: u64) fails { Error } {
+    let before = lend_budget(mut state, request, budget)
+    collect_groups(mut state, request.levels, 0, 0, columns, row)?
+    return_budget(state, before, mut budget)
+}
+
+/// Rank and count live matches and collect named aggregations before pagination.
+pub fn multi_collect(index: Index, request: MultiRequest) -> MultiResult fails { Error } {
+    let aggregations = multi_levels(index, request)?
+    let plan = plan_index(index, request.query, index.count)?
+    let fields = collect_stats(index, plan)?
+    let states: Vec<Collector> = []
+    for agg in aggregations { states.push(new_collector(agg)) }
+    let budget = MultiBudget { buckets: request.max_buckets }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows = match_rows(seg, request.query, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            total += 1
+            if plan.k > 0 { offer_row(mut heap, plan.k, seg, i, request.query, rows[i].score)? }
+            for j in 0..states.len() {
+                collect_sibling(mut states[j], aggregations[j], mut budget, seg.columns, i)?
+            }
+        }
+    }
+    let page = Page { generation: index.generation, total, hits: page_hits(move heap, request.query.offset) }
+    let output: Vec<NamedBuckets> = []
+    for j in 0..states.len() {
+        let before = lend_budget(mut states[j], aggregations[j], budget)
+        let buckets = finish_groups(mut states[j], aggregations[j])?
+        return_budget(states[j], before, mut budget)
+        output.push(NamedBuckets { name: request.aggregations[j].name.clone(), buckets: move buckets })
+    }
+    MultiResult { page: move page, aggregations: move output }
+}

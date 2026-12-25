@@ -1,0 +1,89 @@
+namespace tallyho
+
+priv fn pin_stats(root: str) -> Stats needs { std.sys.Fs } fails { Error } {
+    let index = open_index(root)?
+    defer close(move index)
+    stats(index)
+}
+
+test "refresh and compaction preserve old snapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        assert (try pin_stats(root)) is .Err(.Missing)
+        assert (try compact(root)) is .Err(.Missing)
+        let old = Document { id: "x", stored: "first" }
+        let new = Document { id: "x", stored: "second" }
+        assert commit(root, Batch { documents: [old] })? == 1
+        let first = open_index(root)?
+        defer close(move first)
+        assert commit(root, Batch { documents: [new] })? == 2
+        let second = open_index(root)?
+        defer close(move second)
+        assert commit(root, Batch { deletes: ["x"] })? == 3
+        assert compact(root)? == 4
+        let empty = open_index(root)?
+        defer close(move empty)
+        assert stats(empty).documents == 0
+        assert (try get(empty, "x")) is .Err(.Missing)
+        assert get(first, "x")?.stored == "first"
+        assert get(second, "x")?.stored == "second"
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+    }
+}
+
+test "framing detects truncated, mistyped and damaged metadata" {
+    let raw = seal(SEG_MAGIC, "{}", "hello", 128)?
+    assert check_frame(raw.view_of(), SEG_MAGIC)? == 14
+    for i in 0..raw.len() {
+        assert (try check_frame(raw.view_of()[0..i], SEG_MAGIC)).is_err()
+    }
+    assert (try check_frame(raw.view_of(), LIST_MAGIC)) is .Err(.Corrupt)
+    raw[12] = 0
+    assert (try check_frame(raw.view_of(), SEG_MAGIC)) is .Err(.Corrupt)
+}
+
+test "an absent index leaves an existing directory untouched" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ensure_root(root)?
+        assert (try pin_stats(root)) is .Err(.Missing)
+        assert !std.sys.Fs.exists("$root/LOCK")?
+    }
+}
+
+test "recovered empty manifests preserve analysis through compaction and equivalent appends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ensure_root(root)?
+        let a = Analyzer { language: "en", synonyms: [
+            Field { name: "Jogging", value: "runs" }, Field { name: "fast", value: "quick" }
+        ] }
+        {
+            let lock = lease(root, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move lock)
+            save_manifest(root, Manifest { segments: [], analyzer: a.clone() })?
+        }
+        let empty_reader = open_index(root)?
+        defer close(move empty_reader)
+        assert empty_reader.analyzer.language == "en"
+        assert compact(root)? == 1
+        let b = Analyzer { language: "en", synonyms: [
+            Field { name: "fast", value: "quick" }, Field { name: "jog", value: "run" },
+            Field { name: "jog", value: "run" }, Field { name: "cat", value: "cat" }
+        ] }
+        assert commit(root, Batch { analyzer: b, documents: [search_doc("1", "jogging fast")] })? == 2
+        assert commit(root, Batch { analyzer: a, documents: [search_doc("2", "run quick")] })? == 3
+        assert (try commit(root, Batch { analyzer: Analyzer { language: "en" } })) is .Err(.Invalid)
+        assert compact(root)? == 4
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert search(index, parse("+jog +quick")?)?.total == 2
+    }
+}

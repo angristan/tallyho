@@ -1,0 +1,209 @@
+namespace tallyho
+
+priv const CHUNK_BYTES: u64 = 16_777_216
+
+// Concurrent builders can safely use the same tentative generations.
+priv fn staging_dir(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let occupied = Set.new<str>()
+    for slot in 0..std.u64.MAX {
+        // Skip a backlog in one scan. Only mkdir can claim a free name.
+        if slot == 8 {
+            let entries = std.sys.Fs.list(root) catch { e => fail .Io }
+            for entry in entries {
+                if entry.name.starts_with(".txn-") { let _ = occupied.insert_str_view(entry.name) }
+            }
+        }
+        let name = ".txn-$slot"
+        if occupied.contains(name) { continue }
+        let path = "$root/$name"
+        std.sys.Fs.create_dir_mode(path, 448) catch {
+            e => {
+                if e.kind is .Exists { continue }
+                fail .Io
+            }
+        }
+        return path
+    }
+    fail .Limit
+}
+
+priv fn discard_stage(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove_tree(path)).ok()
+}
+
+priv fn write_chunk(path: str, batch: Batch, id: u64, schema: Option<Schema>) needs { std.sys.Fs } fails { Error } {
+    let seg = build_configured_segment(batch, 0, schema)?
+    defer close_segment(move seg)
+    write_segment(path, id, mut seg)?
+}
+
+// Treat documents followed by deletes as one sequence for bisection.
+priv fn batch_part(batch: Batch, start: u64, end: u64) -> Batch {
+    let a = std.num.min(start, batch.documents.len())
+    let b = std.num.min(end, batch.documents.len())
+    Batch { analyzer: batch.analyzer.clone(), documents: batch.documents.slice(a, b),
+            deletes: batch.deletes.slice(start - a, end - b) }
+}
+
+priv fn stage_chunk(path: str, batch: Batch, last: u64, schema: Option<Schema>) -> u64 needs { std.sys.Fs } fails { Error } {
+    if last == std.u64.MAX { fail .Limit }
+    write_chunk(path, batch, last + 1, schema) catch {
+        e => {
+            let count = batch.documents.len() + batch.deletes.len()
+            if !(e is .Limit) || count < 2 { fail e }
+            let mid = count / 2
+            let next = stage_chunk(path, batch_part(batch, 0, mid), last, schema)?
+            return stage_chunk(path, batch_part(batch, mid, count), next, schema)?
+        }
+    }
+    last + 1
+}
+
+priv struct Chunks {
+    path: str
+    create: bool = false
+    last: u64
+    batch: Batch
+    schema: Option<Schema> = .None
+    budget: u64
+    used: u64 = 0
+}
+
+priv fn flush_chunk(mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+    out.last = stage_chunk(out.path, out.batch, out.last, out.schema)?
+    out.batch.documents.clear()
+    out.batch.deletes.clear()
+    out.used = 0
+}
+
+// A single record may exceed the target. The builder enforces hard limits.
+priv fn reserve_chunk(mut out: Chunks, size: u64) needs { std.sys.Fs } fails { Error } {
+    if out.used > 0 && (out.used >= out.budget || size > out.budget - out.used) {
+        flush_chunk(mut out)?
+    }
+    out.used += size
+}
+
+priv fn extend_manifest(mut list: Manifest, replace: u64, last: u64, checkpoint: Option<str>) {
+    let id = last_id(list)
+    list.segments.truncate(list.segments.len() - replace)
+    if checkpoint is .Some(value) { list.payload = value.clone() }
+    while id < last {
+        id += 1
+        list.segments.push(id)
+    }
+}
+
+// Reject impossible checkpoints before staging. Check the actual number of
+// segments again after a split, and revalidate the winning manifest on install.
+priv fn preflight_manifest(base: Manifest, replace: u64, last: u64, checkpoint: Option<str>) fails { Error } {
+    let list = base.clone()
+    extend_manifest(mut list, replace, last, checkpoint)
+    let _ = encode_manifest(list)?
+}
+
+priv fn install_chunks(root: str, out: Chunks, base: u64, replace: u64, checkpoint: Option<str>)
+    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(list) = install_manifest(root, out, base, replace, checkpoint)? else { return .None }
+    .Some(last_id(list))
+}
+
+// The manifest lists the oldest segment first. Retire files only after
+// durable publication, since an uncertain outcome may need either set.
+priv fn install_manifest(root: str, out: Chunks, base: u64, replace: u64, checkpoint: Option<str>)
+    -> Option<Manifest> needs { std.sys.Fs } fails { Error } {
+    let lock = lease(root, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (list, fresh) = write_base(root, out.batch.analyzer, out.schema, out.create && base == 0 && replace == 0)?
+    if last_id(list) != base { return .None }
+    if replace > list.segments.len() || out.last <= base { fail .Corrupt }
+    if !same_analysis(list.analyzer, out.batch.analyzer) || !same_schema(list.schema, out.schema) { fail .Invalid }
+    let first = list.segments.len() - replace
+    let retired = list.segments.slice(first, list.segments.len())
+    extend_manifest(mut list, replace, out.last, checkpoint)
+    let raw = prepare_manifest(root, list, fresh)?
+    for i in first..list.segments.len() {
+        let next = list.segments[i]
+        std.sys.Fs.rename("${out.path}/seg-$next.th", "$root/seg-$next.th") catch { e => fail .Io }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) catch { e => fail .Io }
+    publish("$root/CURRENT", raw.view_of(), true)?
+    for old in retired {
+        let _ = (try std.sys.Fs.remove("$root/seg-$old.th")).ok()
+    }
+    .Some(move list)
+}
+
+// Only a segment construction limit can be resolved by splitting the batch.
+priv fn append_one(root: str, batch: Batch, checkpoint: Option<str>, schema: Option<Schema>)
+    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let seg = build_configured_segment(batch, 0, schema) catch {
+        e => {
+            if e is .Limit && batch.documents.len() + batch.deletes.len() >= 2 { return .None }
+            fail e
+        }
+    }
+    defer close_segment(move seg)
+    let lock = lease(root, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (list, fresh) = write_base(root, batch.analyzer, schema, true)?
+    if !same_analysis(list.analyzer, batch.analyzer) || !same_schema(list.schema, schema) { fail .Invalid }
+    if checkpoint is .Some(value) { list.payload = value.clone() }
+    let last = last_id(list)
+    if last == std.u64.MAX { fail .Limit }
+    let id = last + 1
+    list.segments.push(id)
+    let raw = prepare_manifest(root, list, fresh)?
+    write_segment(root, id, mut seg)?
+    publish("$root/CURRENT", raw.view_of(), true)?
+    .Some(id)
+}
+
+priv fn staging_base(root: str, analyzer: Analyzer, schema: Option<Schema>, expected: Option<u64>)
+    -> Option<Manifest> needs { std.sys.Fs } fails { Error } {
+    let lock = lease(root, if expected.is_some() { .Shared } else { .Exclusive })?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (list, _) = write_base(root, analyzer, schema, true)?
+    if expected is .Some(id) && last_id(list) != id { return .None }
+    if !same_analysis(list.analyzer, analyzer) || !same_schema(list.schema, schema) { fail .Invalid }
+    .Some(move list)
+}
+
+priv fn append_budget(root: str, batch: Batch, checkpoint: Option<str>, budget: u64)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    append_configured(root, batch, checkpoint, budget, .None)?
+}
+
+priv fn append_configured(root: str, batch: Batch, checkpoint: Option<str>, budget: u64, schema: Option<Schema>)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    if batch.documents.len() + batch.deletes.len() < 2 || builder_json_size(batch) <= budget {
+        if append_one(root, batch, checkpoint, schema)? is .Some(id) { return id }
+    }
+    validate_analyzer(batch.analyzer)?
+    // One ID namespace across all chunks, including tombstones.
+    let sizes = builder_validate(batch, schema)?
+    loop {
+        let .Some(list) = staging_base(root, batch.analyzer, schema, .None)? else { fail .Corrupt }
+        let generation = last_id(list)
+        if generation == std.u64.MAX { fail .Limit }
+        preflight_manifest(list, 0, generation + 1, checkpoint)?
+        let path = staging_dir(root)?
+        defer discard_stage(path)
+        let out = Chunks { path: path.clone(), create: true, last: generation, budget, schema: schema.clone(),
+                           batch: Batch { analyzer: batch.analyzer.clone() } }
+        for i in 0..sizes.len() {
+            reserve_chunk(mut out, sizes[i])?
+            out.batch.documents.push(batch.documents[i].clone())
+        }
+        for id in batch.deletes {
+            reserve_chunk(mut out, builder_json_size(id))?
+            out.batch.deletes.push(id.clone())
+        }
+        flush_chunk(mut out)?
+        if install_chunks(root, out, generation, 0, checkpoint)? is .Some(id) { return id }
+    }
+}
+
+priv fn append_segments(root: str, batch: Batch, checkpoint: Option<str>) -> u64 needs { std.sys.Fs } fails { Error } {
+    append_budget(root, batch, checkpoint, CHUNK_BYTES)?
+}

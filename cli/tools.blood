@@ -1,0 +1,264 @@
+namespace th
+
+@derive(std.Json)
+priv struct TokenRequest { text: str, tokenizer: tallyho.Tokenizer = tallyho.Tokenizer {} }
+
+@derive(std.Json)
+priv struct AnalysisRequest { text: str, analyzer: tallyho.Analyzer = tallyho.Analyzer {} }
+
+@derive(std.Json)
+priv struct CompoundRequest {
+    text: str
+    tokens: Option<Vec<tallyho.Token>> = .None
+    dictionary: Vec<str>
+    preserve_original: bool = false
+}
+
+@derive(std.Json)
+priv struct ShingleRequest { tokens: Vec<tallyho.Token>, width: u64, preserve_original: bool = false }
+
+@derive(std.Json)
+priv struct ParseRequest { text: str, options: Option<tallyho.ParseOptions> = .None }
+
+@derive(std.Json)
+priv struct TypedParse { schema: tallyho.Schema, text: str, options: tallyho.ParseOptions = tallyho.ParseOptions {} }
+
+priv fn inspect_text(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Error } {
+    if op == "parse-typed" || op == "parse-typed-lenient" {
+        let item = request<TypedParse>()?
+        if op == "parse-typed-lenient" {
+            return std.json.encode(tallyho.parse_typed_lenient(item.schema, item.text, item.options)?)
+        }
+        return std.json.encode(tallyho.parse_typed(item.schema, item.text, item.options)?)
+    }
+    if op == "tokenize" {
+        let item = request<TokenRequest>()?
+        return std.json.encode(tallyho.tokenize(item.text, item.tokenizer)?)
+    }
+    if op == "analyze-tokens" {
+        let item = request<AnalysisRequest>()?
+        return std.json.encode(tallyho.analyze_tokens(item.text, item.analyzer)?)
+    }
+    if op == "split-compounds" {
+        let item = request<CompoundRequest>()?
+        let tokens = item.tokens ?? tallyho.tokenize(item.text, tallyho.Tokenizer {})?
+        return std.json.encode(tallyho.split_compounds(item.text, tokens, item.dictionary, item.preserve_original)?)
+    }
+    if op == "shingles" {
+        let item = request<ShingleRequest>()?
+        return std.json.encode(tallyho.shingles(item.tokens, item.width, item.preserve_original)?)
+    }
+    let item = request<ParseRequest>()?
+    if op == "parse-lenient" {
+        return std.json.encode(tallyho.parse_lenient(item.text, item.options ?? tallyho.ParseOptions {})?)
+    }
+    if item.options is .Some(options) {
+        return std.json.encode(tallyho.parse_with_options(item.text, options)?)
+    }
+    std.json.encode(tallyho.parse(item.text)?)
+}
+
+@derive(std.Json)
+priv struct FieldRequest { field: str }
+
+@derive(std.Json)
+priv struct SimilarTextRequest { text: Vec<tallyho.Field>, options: tallyho.Similarity = tallyho.Similarity {} }
+
+@derive(std.Json)
+priv struct TermRequest { field: str, term: str }
+
+@derive(Copy, std.Json)
+priv struct Count { total: u64 }
+
+@derive(std.Json)
+priv struct Collapse { query: tallyho.Query = tallyho.Query {}, field: str, kind: str }
+
+@derive(std.Json)
+priv struct FilterRequest { query: tallyho.Query = tallyho.Query {}, buckets: tallyho.FilterBuckets }
+
+@derive(std.Json)
+priv struct MissingRequest {
+    query: tallyho.Query = tallyho.Query {}
+    field: str
+    nested: Option<tallyho.Aggregation> = .None
+}
+
+@derive(std.Json)
+priv struct MultiTermsRequest { query: tallyho.Query = tallyho.Query {}, buckets: tallyho.MultiTerms }
+
+@derive(std.Json)
+priv struct FacetGroups { query: tallyho.Query = tallyho.Query {}, facets: tallyho.FacetRequest }
+
+@derive(std.Json)
+priv struct FacetFilter { field: str, path: str }
+
+@derive(std.Json)
+priv struct SortedRequest { query: tallyho.Query = tallyho.Query {}, keys: Vec<tallyho.SortKey> }
+
+@derive(std.Json)
+priv struct TopRequest {
+    query: tallyho.Query = tallyho.Query {}
+    field: str
+    size: u64 = 10
+    per_group: u64 = 3
+    prefix: Option<str> = .None
+}
+
+priv fn grouped(index: tallyho.Index, item: TopRequest) -> str fails { tallyho.Error } {
+    if item.prefix is .Some(prefix) {
+        return std.json.encode(tallyho.facet_top_hits(index, item.query, item.field, prefix, item.size, item.per_group)?)
+    }
+    std.json.encode(tallyho.top_hits(index, item.query, item.field, item.size, item.per_group)?)
+}
+
+@derive(std.Json)
+priv struct FastRequest { field: str, kind: str = "typed", id: Option<str> = .None }
+
+priv fn fast(index: tallyho.Index, op: str, item: FastRequest) -> str fails { tallyho.Error } {
+    let field: tallyho.FastField = match item.kind {
+        "typed" => .Typed(item.field.clone()),
+        "number" => .Number(item.field.clone()),
+        "keyword" => .Keyword(item.field.clone()),
+        _ => fail tallyho.Error.Invalid,
+    }
+    if op == "fast-stats" {
+        if item.id.is_some() { fail tallyho.Error.Invalid }
+        return std.json.encode(tallyho.fast_stats(index, field)?)
+    }
+    let .Some(id) = item.id else { fail tallyho.Error.Invalid }
+    std.json.encode(tallyho.fast_values(index, id, field)?)
+}
+
+@derive(std.Json)
+priv struct Groups { generation: u64, total: u64, groups: u64, hits: Vec<tallyho.Hit> }
+
+priv fn collapsed(index: tallyho.Index, group: Collapse) -> str fails { tallyho.Error } {
+    let by: tallyho.CollapseBy = match group.kind {
+        "keyword" => .Keyword(group.field.clone()),
+        "number" => .Number(group.field.clone()),
+        _ => fail tallyho.Error.Invalid,
+    }
+    let page = tallyho.collapse(index, group.query, by)?
+    std.json.encode(Groups {
+        generation: page.generation, total: page.total, groups: page.groups, hits: move page.hits
+    })
+}
+
+priv fn stream_postings(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let item = request<TermRequest>()?
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let failed = false
+    let _ = tallyho.visit_postings(index, item.field, item.term) { posting =>
+        failed = (try line(std.json.encode(posting))).is_err()
+        !failed
+    }?
+    if failed { fail tallyho.Error.Io }
+}
+
+priv fn stream_pages(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let query = request<tallyho.Query>()?
+    let cursor = tallyho.pages(tallyho.open_index(root)?, query)
+    defer tallyho.close(tallyho.into_index(move cursor))
+    let seen: u64 = 0
+    loop {
+        let page = tallyho.search_after(mut cursor)?
+        line(std.json.encode(page))?
+        seen += page.hits.len()
+        if seen >= page.total || page.hits.is_empty() { break }
+    }
+}
+
+@derive(std.Json)
+priv struct ConvertDocument { schema: tallyho.Schema, document: tallyho.TypedDocument }
+
+@derive(std.Json)
+priv struct ConvertClause { schema: tallyho.Schema, field: str, value: tallyho.TypedValue }
+
+@derive(std.Json)
+priv struct ConvertRange {
+    schema: tallyho.Schema
+    field: str
+    lower: Option<tallyho.TypedValue> = .None
+    upper: Option<tallyho.TypedValue> = .None
+    include_lower: bool = true
+    include_upper: bool = true
+}
+
+priv fn convert(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Error } {
+    match op {
+        "typed-document" => {
+            let item = request<ConvertDocument>()?
+            std.json.encode(tallyho.typed_document(item.schema, item.document)?)
+        },
+        "typed-range" => {
+            let item = request<ConvertRange>()?
+            std.json.encode(tallyho.typed_range(item.schema, item.field, item.lower, item.upper,
+                                                item.include_lower, item.include_upper)?)
+        },
+        _ => {
+            let item = request<ConvertClause>()?
+            if op == "typed-filter" {
+                return std.json.encode(tallyho.typed_filter(item.schema, item.field, item.value)?)
+            }
+            std.json.encode(tallyho.typed_clause(item.schema, item.field, item.value)?)
+        },
+    }
+}
+
+priv fn help() -> str {
+    """
+    Usage: th COMMAND [INDEX [ARG]]
+      stats, headers, verify, compact, maintain, schema, analyzer, payload INDEX
+      get INDEX ID | get-typed INDEX ID | query INDEX TEXT | query-typed INDEX TEXT
+    Read one JSON request from stdin:
+      commit INDEX                       Batch
+      commit-typed INDEX                 TypedBatch
+      commit-with-payload INDEX          {batch: Batch, payload: string}
+      commit-typed-with-payload INDEX    {batch: TypedBatch, payload: string}
+      search, top, count INDEX           Query
+      search-sorted INDEX                {query?, keys: [SortKey]}
+      top-hits INDEX                     {field, query?, size?, per_group?, prefix?}
+      fast-values INDEX                  {id, field, kind?: typed|number|keyword}
+      fast-stats INDEX                   {field, kind?: typed|number|keyword}
+      explain INDEX ID                   Query
+      similar INDEX ID                   Similarity
+      similar-text INDEX                 {text: [Field], options?: Similarity}
+      aggregate, typed-aggregate INDEX   {query?, aggregation}
+      aggregate-tree INDEX               {query?, tree: {specs: [{name, parent?, level}], max_buckets?}}
+      numeric-buckets INDEX              {query?, buckets: {field, interval?, offset?, count_values?, min_doc_count?,
+                                           hard_bounds?, extended_bounds?, max_buckets?, max_work?}}
+      filter-buckets INDEX               {query?, buckets: {filters: [{name, query}], other?, nested?, max_buckets?, max_work?}}
+      missing-bucket INDEX               {query?, field, nested?}
+      multi-terms INDEX                  {query?, buckets: {fields, size?, max_buckets?, max_work?}}
+      multi-collect INDEX                {query, aggregations?: [{name, aggregation}], max_buckets?}
+      collect-facets INDEX               {query?, facets: {field, roots, size?, max_buckets?, max_work?}}
+      facet-filter INDEX                 {field, path} -> Query
+      snippet INDEX                      {query, id, field, width?}
+      best-passage INDEX                 {query, id, field, width?, open?, close?}
+      collapse INDEX                     {field, kind: keyword|number, query?}
+      field-stats INDEX                  {field}
+      term-stats INDEX                   {field, term}
+      terms INDEX                        {field, prefix?, after?, limit?}
+      term-vector INDEX                  {id, fields?}
+      document-similarity INDEX          {left, right, fields?}
+    Stream JSON Lines from one snapshot:
+      postings INDEX                     {field, term} (analyzed term; alias visit-postings)
+      search-after INDEX                 Query (offset 0, limit per page)
+    Convert JSON without opening an index:
+      tokenize                           {text, tokenizer?}
+      analyze-tokens                     {text, analyzer?}
+      split-compounds                    {text, dictionary, tokens?, preserve_original?}
+      shingles                           {tokens, width, preserve_original?}
+      parse, parse-lenient               {text, options?}
+      parse-typed, parse-typed-lenient   {schema, text, options?}
+      typed-document                     {schema, document}
+      typed-clause, typed-filter         {schema, field, value}
+      typed-range                        {schema, field, lower?, upper?, include_lower?, include_upper?}
+    Examples:
+      echo '{"text":"Raincoat sale","dictionary":["rain","coat"]}' | th split-compounds
+      echo '{"buckets":{"fields":["team","region"]}}' | th multi-terms ./index
+      echo '{"field":"title","prefix":"da"}' | th terms ./index
+      echo '{"limit":100}' | th search-after ./index
+    """
+}

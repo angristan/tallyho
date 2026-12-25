@@ -1,0 +1,163 @@
+namespace tallyho
+
+priv fn compare_blocks(items: Vec<Posting>, rows: u64) -> Vec<u8> fails { Error } {
+    let data = encode_blocks(items)?
+    let decoded = decode_blocks(data.view_of(), rows)?
+    let counts = block_counts(data.view_of(), rows)?
+    let bounds = block_bounds(data.view_of(), rows)?
+    let legacy = encode_postings(items)?
+    let reference: Vec<Frequency> = []
+    let _ = read_posting_list(legacy.view_of(), rows, .Counts, mut reference)?
+    assert decoded.len() == items.len() && counts.len() == items.len()
+    assert bounds.len() == (items.len() + 127) / 128
+    let peak: u64 = 0
+    for i in 0..items.len() {
+        assert decoded[i].row == items[i].row && decoded[i].positions == items[i].positions
+        assert counts[i].row == reference[i].row && counts[i].count == reference[i].count
+        assert counts[i].last == reference[i].last
+        if i % 128 == 0 {
+            assert bounds[i / 128].first == items[i].row
+            peak = 0
+        }
+        peak = std.num.max(peak, items[i].positions.len())
+        if i % 128 == 127 || i + 1 == items.len() {
+            assert bounds[i / 128].last == items[i].row && bounds[i / 128].max_tf == peak
+        }
+    }
+    assert encode_blocks(decoded)? == data
+    data
+}
+
+test "v2 block endpoints, full-width integers and all gap widths" {
+    assert compare_blocks([], 0)? == [0u8, 0, 0, 0]
+    let _ = compare_blocks([Posting { row: std.u64.MAX - 1, positions: [std.u64.MAX] }], std.u64.MAX)?
+    for width in 1..65u64 {
+        let row = (1u64 << (width - 1)) + 1
+        let data = compare_blocks([
+            Posting { row: 0, positions: [0, std.u64.MAX] },
+            Posting { row, positions: [127, 128, 300] },
+        ], row + 1)?
+        assert data[44].to_u64() == width
+    }
+}
+
+test "v2 vector unpacking matches scalar on complete groups and tails" {
+    for width in 0..10u64 {
+        let items: Vec<Posting> = []
+        let row: u64 = 0
+        let mask = (1u64 << width) - 1
+        for i in 0..128u64 {
+            items.push(Posting { row, positions: [i] })
+            row += 1 + ((i * 73 + mask) & mask)
+        }
+        let bytes = compare_blocks(items, row)?
+        assert bytes[44].to_u64() == width
+        for n in 15..128u64 {
+            let packed = bytes.view_of()[45..(45 + (n * width + 7) / 8)]
+            let a: [u64; 128] = [0; 128]
+            let b: [u64; 128] = [0; 128]
+            scalar_gaps(packed, width, 0, n, mut a)
+            unpack_gaps(packed, width, n, mut b)
+            for i in 0..n { assert a[i] == b[i] }
+        }
+    }
+}
+
+test "v2 seek crosses sparse groups and reads only intersecting payloads" {
+    let items: Vec<Posting> = []
+    for i in 0..4101u64 {
+        let p: Vec<u64> = [i]
+        if i % 19 == 0 { p.push(i + 1) }
+        items.push(Posting { row: 3 * i, positions: move p })
+    }
+    let bytes = compare_blocks(items, 12303)?
+    let starts: Vec<u64> = [0, 1, 383, 384, 6143, 6144, 6145, 12288, 12300, 12301, 12303]
+    for start in starts {
+        let sizes: Vec<u64> = [0, 1, 2, 391, 6500]
+        for size in sizes {
+            let hits = skip_blocks(bytes.view_of(), 12303, start, start + size)?
+            let k: u64 = 0
+            for item in items {
+                if item.row >= start && item.row < start + size {
+                    assert hits[k].row == item.row && hits[k].count == item.positions.len()
+                    assert hits[k].last == item.positions[item.positions.len() - 1]
+                    k += 1
+                }
+            }
+            assert hits.len() == k
+        }
+    }
+    let t = open_blocks(bytes.view_of(), 12303)?
+    bytes[t.payload] = 255
+    assert (try block_counts(bytes.view_of(), 12303)) is .Err(.Corrupt)
+    let tail = skip_blocks(bytes.view_of(), 12303, 12288, std.u64.MAX)?
+    assert tail.len() == 5 && tail[0].row == 12288
+    bytes[4] = 0
+    assert (try block_bounds(bytes.view_of(), 12303)) is .Err(.Corrupt)
+}
+
+test "v2 counts and bounds do not decode positions" {
+    let data = compare_blocks([Posting { row: 0, positions: [1, 3, 5] }], 1)?
+    let at = data.len() - 1
+    data[at] = 0
+    let counts = block_counts(data.view_of(), 1)?
+    let hits = skip_blocks(data.view_of(), 1, 0, 1)?
+    let bounds = block_bounds(data.view_of(), 1)?
+    assert counts[0].last == 5 && hits[0].count == 3 && bounds[0].max_tf == 3
+    assert (try decode_blocks(data.view_of(), 1)) is .Err(.Corrupt)
+    data[at] = 4
+    assert (try decode_blocks(data.view_of(), 1)) is .Err(.Corrupt)
+}
+
+test "v2 rejects bad framing, padding, frequencies and unbounded counts" {
+    let data = compare_blocks([
+        Posting { row: 0, positions: [0, 2] },
+        Posting { row: 2, positions: [1] },
+    ], 3)?
+    for cut in 0..data.len() {
+        assert (try decode_blocks(data.view_of()[0..cut], 3)) is .Err(.Corrupt)
+    }
+    assert (try block_bounds(data.view_of(), 2)) is .Err(.Corrupt)
+    let fields: Vec<u64> = [0, 4, 12, 20, 28, 32, 36, 40]
+    for at in fields {
+        let bad = data.clone()
+        bad.put_u32_le(at, std.u32.MAX)
+        assert (try block_bounds(bad.view_of(), 3)) is .Err(.Corrupt)
+    }
+    let indices: Vec<u64> = [44, 45, 46, 47, 48, 49, 50]
+    for i in indices {
+        let bad = data.clone()
+        bad[i] = 255
+        assert (try decode_blocks(bad.view_of(), 3)) is .Err(.Corrupt)
+    }
+    data[44] = 2
+    assert (try block_counts(data.view_of(), 3)) is .Err(.Corrupt)
+    data[44] = 1
+    data.push(0)
+    assert (try decode_blocks(data.view_of(), 3)) is .Err(.Corrupt)
+}
+
+test "v2 singleton wire format and canonical varints" {
+    let data = compare_blocks([Posting { row: 7, positions: [128, 256] }], 8)?
+    assert data == [
+        1u8, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 48, 0, 0, 0, 50, 0, 0, 0, 2, 0, 0, 0,
+        0, 2, 128, 2, 128, 1,
+    ]
+    data[49] = 0
+    assert (try decode_blocks(data.view_of(), 8)) is .Err(.Corrupt)
+    data[47] = 0
+    assert (try block_counts(data.view_of(), 8)) is .Err(.Corrupt)
+}
+
+test "v2 writer rejects invalid rows and positions" {
+    assert (try encode_blocks([Posting { row: std.u64.MAX, positions: [0] }])) is .Err(.Invalid)
+    assert (try encode_blocks([Posting { row: 1, positions: [] }])) is .Err(.Invalid)
+    assert (try encode_blocks([Posting { row: 1, positions: [1, 1] }])) is .Err(.Invalid)
+    assert (try encode_blocks([
+        Posting { row: 1, positions: [0] }, Posting { row: 1, positions: [0] },
+    ])) is .Err(.Invalid)
+}

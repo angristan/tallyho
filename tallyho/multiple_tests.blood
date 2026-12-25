@@ -1,0 +1,194 @@
+namespace tallyho
+
+priv fn repeated_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "name", kind: .Text },
+        SchemaField { name: "v", kind: .I64, multiple: true },
+        SchemaField { name: "ts", kind: .Date, multiple: true },
+        SchemaField { name: "u", kind: .U64, multiple: true },
+        SchemaField { name: "d", kind: .F64, multiple: true },
+        SchemaField { name: "ok", kind: .Bool, multiple: true },
+        SchemaField { name: "ip", kind: .Ip, multiple: true },
+        SchemaField { name: "digest", kind: .Bytes, multiple: true },
+    ] }
+}
+
+priv fn repeated_doc(id: str, values: Vec<i64>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone(), fields: [TypedField { name: "name", value: .Text("red fox") }] }
+    for value in values { doc.fields.push(TypedField { name: "v", value: .I64(value) }) }
+    doc
+}
+
+priv fn repeated_source() -> TypedDocument {
+    let doc = repeated_doc("x", [7, -5, 7, 42])
+    let costs: Vec<u64> = [0, std.u64.MAX]
+    for n in costs {
+        doc.fields.push(TypedField { name: "u", value: .U64(n) })
+        doc.fields.push(TypedField { name: "ok", value: .Bool(n == 0) })
+        doc.fields.push(TypedField { name: "ts", value: .Date(if n == 0 { -20 } else { 100 }) })
+    }
+    doc.fields.push(TypedField { name: "ip", value: .Ip("192.0.2.1") })
+    doc.fields.push(TypedField { name: "ip", value: .Ip("2001:db8::1") })
+    doc.fields.push(TypedField { name: "digest", value: .Bytes([0, 255]) })
+    doc.fields.push(TypedField { name: "digest", value: .Bytes([7]) })
+    doc.fields.push(TypedField { name: "d", value: .F64(-2.5) })
+    doc.fields.push(TypedField { name: "d", value: .F64(0.125) })
+    doc
+}
+
+test "a repeated range must match both endpoints on the same value" {
+    let schema = repeated_schema()
+    let inputs = TypedBatch { schema: schema.clone(), documents: [
+        repeated_source(), repeated_doc("b", [2, 2]), repeated_doc("c", []),
+    ] }
+    let index = in_memory_typed(inputs)?
+    defer close(move index)
+    verify(index)?
+    for expr in ["v:{7 TO 41]", "v:[-4 TO 1]", "u:>18446744073709551615", "v:<-9223372036854775808",
+                 "d:{-2.5 TO 0.125}", "v:>9223372036854775807"] {
+        assert count(index, parse_typed(schema, expr, ParseOptions {})?)? == 0
+    }
+    for expr in ["v:42", "v:IN [7 42 7]", "v:<0 AND v:>8", "d:0.125", "ok:false AND ok:true",
+                 "u:18446744073709551615", "u:0", "ts:100", "ip:2001:db8::1", "digest:07"] {
+        let q = parse_typed(schema, expr, ParseOptions {})?
+        let page = search(index, q)?
+        assert page.total == 1 && page.hits[0].id == "x"
+        assert std.json.encode(page) == std.json.encode(search_exhaustive(index, q)?)
+        assert std.json.encode(page.hits) == std.json.encode(top_k(index, q)?)
+        assert explain(index, q, "x")?.score == page.hits[0].score
+    }
+    assert count(index, parse_typed(schema, "v:*", ParseOptions {})?)? == 2
+    assert count(index, Query { clauses: [typed_filter(schema, "v", .I64(42))?] })? == 1
+    assert count(index, Query { ranges: [Range { name: "v", low: 8, high: 41 }] })? == 0
+    assert count(index, Query { ranges: [
+        Range { name: "v", low: -5, high: -5 }, Range { name: "v", low: 42, high: 42 },
+    ] })? == 1
+    let boosted = parse_typed(schema, "v:IN [7 42 7]^3", ParseOptions {})?
+    assert explain(index, boosted, "x")?.score == 3.0
+    assert (try collapse(index, Query {}, .Number("v"))) is .Err(.Invalid)
+    let selected = Query { allowed_ids: .Some(["b", "c"]) }
+    let grouped = collapse(index, selected, .Number("v"))?
+    assert grouped.total == 2 && grouped.groups == 1 && grouped.hits[0].id == "b"
+}
+
+test "numeric extrema drive pages, composite sorts, tie breaks and recency" {
+    let index = in_memory_typed(TypedBatch { schema: repeated_schema(), documents: [
+        repeated_source(), repeated_doc("b", [9, 8]), repeated_doc("a", [10, -10]), repeated_doc("z", []),
+    ] })?
+    defer close(move index)
+    let q = Query { sort: "v" }
+    for ascending in [false, true] {
+        q.ascending = ascending
+        let expected = if ascending { ["a", "x", "b", "z"] } else { ["x", "a", "b", "z"] }
+        assert sorted_ids(index, Query {}, [SortKey { field: "v", ascending }])? == expected
+        let page = search(index, q)?
+        for i in 0..4 { assert page.hits[i].id == expected[i] }
+        assert std.json.encode(page.hits) == std.json.encode(top_k(index, q)?)
+    }
+    let ties = search(index, Query { tie_break: "v" })?
+    assert ties.hits[0].id == "x" && ties.hits[1].id == "a"
+    assert sorted_ids(index, Query {}, [SortKey { field: "v", ascending: true, missing_first: true }])? ==
+        ["z", "a", "x", "b"]
+    let recency = Query { clauses: [Clause { kind: "all" }],
+        decay: Decay { field: "ts", now: 110, half_life: 10.0, amplitude: 2.0 } }
+    let hits = search(index, recency)?.hits
+    assert hits[0].id == "x" && hits[0].score == 2.0 && hits[1].score == 1.0
+    assert explain(index, recency, "x")?.decay_factor == 2.0
+}
+
+test "typed repeats survive split publication, preparation, replacement, query deletion and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-repeat")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = repeated_schema()
+        let input = TypedBatch { schema: schema.clone(), documents: [repeated_source(), repeated_doc("y", [8, 9])] }
+        let plain = typed_projection(input)?
+        assert builder_invalid_batch(plain)
+        assert (try commit(root, plain)) is .Err(.Invalid)
+        let untyped = open_writer(root, Analyzer {})?
+        assert (try upsert(mut untyped, plain.documents[0])) is .Err(.Invalid)
+        assert append_typed(root, input, .Some("first"), 1)? == 2
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        verify(pinned)?
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        assert std.bytes.load_u32_le(raw.view_of(), 4) == MULTIPLE_MANIFEST
+        assert fast_number(pinned, "x", "v")? == .Some(7)
+        assert fast_values(pinned, "x", .Typed("v"))?.len() == 4
+        let x = get_typed(pinned, "x")?
+        assert std.json.encode(typed_document(schema, x)?) == std.json.encode(plain.documents[0])
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        upsert_typed(mut writer, repeated_doc("y", [12, 12]))?
+        upsert_typed(mut writer, repeated_doc("w", [1, 2, 3]))?
+        let prepared = prepare_writer_budget(writer, .Some("next"), 1)?
+        assert publish_prepared(move prepared)? is .Some(4)
+        writer = open_typed_writer(root, Analyzer {}, schema)?
+        let q = parse_typed(schema, "v:3", ParseOptions {})?
+        assert delete_query(mut writer, q)? is .Some(1)
+        assert commit_writer(mut writer)? is .Some(5)
+        assert compact(root)? == 6
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(fresh)?
+        assert stats(fresh).documents == 2 && stats(fresh).segments == 1 && payload(fresh) == "next"
+        assert fast_number(pinned, "y", "v")? == .Some(8) && payload(pinned) == "first"
+        assert fast_number(fresh, "y", "v")? == .Some(12)
+        let info = fast_stats(fresh, .Typed("v"))?
+        assert info.count == 6 && info.cardinality == 4 && info.max_per_document == 4
+        assert std.json.encode(get_typed(fresh, "x")?) == std.json.encode(x)
+        assert (try get(fresh, "w")) is .Err(.Missing)
+        assert reload_if_changed(root, mut pinned)?
+        assert fast_number(pinned, "y", "v")? is .Some(12)
+    }
+}
+
+test "a forged version or single-valued declaration rejects repeated rows before search" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-repeat")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = repeated_schema()
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [repeated_doc("a", [9, 9])] })? == 1
+        let bytes: Vec<u8> = []
+        let list = manifest(root)?
+        let wrong = seal_version(LIST_MAGIC, SCHEMA_MANIFEST, std.json.encode(list), bytes.view_of(), MAX_LIST)?
+        std.sys.Fs.write("$root/CURRENT", wrong)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        schema.fields[1].multiple = false
+        list.schema = .Some(schema.clone())
+        save_manifest(root, list)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        list.schema = .None
+        save_manifest(root, list)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+    }
+}
+
+test "retained floating values round trip at finite extremes, signed zero and subnormal magnitudes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-finite")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = repeated_schema()
+        schema.retain_source = true
+        let doc = repeated_source()
+        let maximum = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+        let tiny = std.f64.from_bits(1)
+        let values: Vec<f64> = [0.0, -0.0, 1.0 / 3.0, tiny, -tiny, maximum, -maximum]
+        for x in values { doc.fields.push(TypedField { name: "d", value: .F64(x) }) }
+        let config = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+        assert commit_typed(root, TypedBatch { analyzer: config, schema: schema.clone(), documents: [doc.clone()] })? == 1
+        assert compact(root)? == 2
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.segments[0].version == POSITION_FORMAT
+        verify(reader)?
+        let restored = get_typed(reader, "x")?
+        assert std.json.encode(restored) == std.json.encode(doc)
+        for i in 0..values.len() {
+            let at = restored.fields.len() - values.len() + i
+            assert restored.fields[at].value is .F64(x) && x.to_bits() == values[i].to_bits()
+        }
+    }
+}

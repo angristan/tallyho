@@ -1,0 +1,244 @@
+namespace tallyho
+
+// Walk the postorder tree backwards. A second NOT restores positive polarity.
+priv fn positive_clauses(query: Query) -> Vec<bool> fails { Error } {
+    let count = query.nodes.len()
+    let keep: Vec<bool> = Vec.filled(query.clauses.len(), count == 0)
+    if count == 0 { return keep }
+    let yes: Vec<bool> = Vec.filled(count, false)
+    let no: Vec<bool> = Vec.filled(count, false)
+    yes[count - 1] = true
+    let i = count
+    while i > 0 {
+        i -= 1
+        let node = query.nodes[i]
+        if node.kind == "leaf" {
+            if node.clause >= keep.len() { fail .Invalid }
+            if yes[i] { keep[node.clause] = true }
+        } else {
+            let flip = node.kind == "not"
+            let positive = if flip { no[i] } else { yes[i] }
+            let negative = if flip { yes[i] } else { no[i] }
+            for child in node.children {
+                if child >= i { fail .Invalid }
+                if positive { yes[child] = true }
+                if negative { no[child] = true }
+            }
+        }
+    }
+    keep
+}
+
+priv fn mark_phrase(items: Vec<Token>, clause: SearchClause, mut marks: Vec<bool>) {
+    // The earliest reachable position for a given step never decreases as
+    // starts advance. Tokens at one position may include overlapping grams.
+    let offsets = Vec.filled<u64>(clause.words.len(), 0)
+    let path: Vec<u64> = Vec.with_capacity(clause.words.len())
+    for start in 0..items.len() {
+        if items[start].text != clause.words[0] { continue }
+        path.clear()
+        path.push(start)
+        let first = items[start].position
+        let previous = first
+        for k in 1..clause.words.len() {
+            let distance = phrase_at(clause.positions, k)
+            let target = previous + distance - phrase_at(clause.positions, k - 1)
+            let prefix = clause.kind == "phrase_prefix" && k + 1 == clause.words.len()
+            let i = offsets[k]
+            while i < items.len() {
+                if items[i].position >= target {
+                    let matched = if prefix { items[i].text.starts_with(clause.words[k]) }
+                                  else { items[i].text == clause.words[k] }
+                    if matched { break }
+                }
+                i += 1
+            }
+            if i == items.len() { return }
+            offsets[k] = i
+            previous = items[i].position
+            if previous - first > distance + clause.slop { break }
+            path.push(i)
+        }
+        if path.len() == clause.words.len() {
+            for at in path { marks[at] = true }
+            if clause.kind == "phrase_prefix" {
+                let last = path.len() - 1
+                let extra = path[last] + 1
+                while extra < items.len() && items[extra].position == previous {
+                    if items[extra].text.starts_with(clause.words[last]) { marks[extra] = true }
+                    extra += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn charge_highlights(items: Vec<Token>, plan: SearchPlan, field: str, mut work: u64) fails { Error } {
+    let units = items.len()
+    let fanout: u64 = 1
+    let run: u64 = 0
+    for i in 0..items.len() {
+        units += items[i].text.len()
+        if i == 0 || items[i].position != items[i - 1].position { run = 0 }
+        run += 1
+        fanout = std.num.max(fanout, run)
+    }
+    for c in plan.clauses {
+        if c.occur is .Prohibited || (!c.field.is_empty() && c.field != field) { continue }
+        let passes = if c.kind == "term_set" { 1 } else { std.num.max(1, c.words.len()) }
+        if c.kind == "regex" || c.kind == "regex_phrase" {
+            for pattern in c.words { passes += pattern.len() / 8 }
+        }
+        // A prefix or regex phrase can revisit every gram at a matched position.
+        if c.kind == "regex_phrase" || c.kind == "phrase_prefix" { passes *= fanout }
+        if units > work / passes { fail .Limit }
+        work -= units * passes
+    }
+}
+
+priv const HIGHLIGHT_WORK: u64 = 16_777_216
+
+priv fn snippet_marks(seg: Segment, items: Vec<Token>, plan: SearchPlan, field: str, keep: Vec<bool>)
+    -> Vec<bool> fails { Error } {
+    let marks = Vec.filled<bool>(items.len(), false)
+    for j in 0..plan.clauses.len() {
+        let c = plan.clauses[j]
+        if !keep[j] || c.occur is .Prohibited || (!c.field.is_empty() && c.field != field) { continue }
+        if c.tantivy_slop && c.slop > 0 && c.words.len() > 1 {
+            slop_marks(seg, field, items, c, mut marks)?
+        } else if (c.kind == "term" && c.words.len() > 1) || c.kind == "phrase_prefix" {
+            mark_phrase(items, c, mut marks)
+        } else if c.kind == "regex_phrase" {
+            regex_phrase_marks(items, c, mut marks)?
+        } else if c.kind == "regex" {
+            let matcher = regex.Matcher.compile(c.words[0], regex.CompileOptions { budget: .Runtime }) catch {
+                regex.Refused { .. } => fail .Invalid,
+            }
+            for i in 0..items.len() {
+                if matcher.matches(items[i].text) { marks[i] = true }
+            }
+        } else if fuzzy_kind(c.kind) {
+            let q = distance_scalars(c.words[0])
+            for i in 0..items.len() {
+                if distance_word(q, items[i].text, c.kind == "fuzzy_prefix", c.distance, c.transpose) {
+                    marks[i] = true
+                }
+            }
+        } else if c.kind == "term" || c.kind == "prefix" || c.kind == "term_set" || c.kind == "text_range" {
+            for i in 0..items.len() {
+                let hit = match c.kind {
+                    "term" => items[i].text == c.words[0],
+                    "prefix" => items[i].text.starts_with(c.words[0]),
+                    "text_range" => matches_tag(c, items[i].text),
+                    _ => (try c.words.binary_search(items[i].text)).is_ok(),
+                }
+                if hit { marks[i] = true }
+            }
+        }
+    }
+    marks
+}
+
+priv fn push_escaped(mut html: str, text: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let entity = match text.byte(i) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            39 => "&#39;",
+            _ => continue,
+        }
+        html.push(text[start..i])
+        html.push(entity)
+        start = i + 1
+    }
+    html.push(text[start..text.len()])
+}
+
+priv fn render_snippet(text: str, items: Vec<Token>, marks: Vec<bool>, width: u64) -> Snippet {
+    let spans: Vec<Span> = []
+    let left: u64 = 0
+    let right = text.floor_char_boundary(std.num.min(width, text.len()))
+    for i in 0..items.len() {
+        if !marks[i] || items[i].start == items[i].end { continue }
+        let start = items[i].start
+        if spans.is_empty() {
+            // A later match may fit even if the first scalar here does not.
+            if std.text.scalar_len(text.byte(start)) > width { continue }
+            let size = items[i].end - start
+            let before = if width > size { (width - size) / 2 } else { 0 }
+            left = std.num.min(start - std.num.min(start, before),
+                text.len() - std.num.min(text.len(), width))
+            while !text.is_char_boundary(left) { left += 1 }
+            right = text.floor_char_boundary(std.num.min(left + width, text.len()))
+        }
+        if start >= right { break }
+        let end = std.num.min(items[i].end, right) - left
+        let n = spans.len()
+        if n > 0 && start - left <= spans[n - 1].end {
+            let merged = std.num.max(spans[n - 1].end, end)
+            spans[n - 1].end = merged
+        } else {
+            spans.push(Span { start: start - left, end })
+        }
+    }
+    let excerpt = text[left..right].clone()
+    let html = snippet_html(excerpt, spans, "<mark>", "</mark>")
+    Snippet { text: move excerpt, html: move html, spans: move spans }
+}
+
+priv fn snippet_html(excerpt: str, spans: Vec<Span>, open: str, close: str) -> str {
+    let html: str = ""
+    let cursor: u64 = 0
+    for span in spans {
+        push_escaped(mut html, excerpt[cursor..span.start])
+        html.push(open)
+        push_escaped(mut html, excerpt[span.start..span.end])
+        html.push(close)
+        cursor = span.end
+    }
+    push_escaped(mut html, excerpt[cursor..excerpt.len()])
+    html
+}
+
+pub fn snippet(index: Index, id: str, field: str, query: Query, width: u64) -> Snippet fails { Error } {
+    if !valid_name(field) || width == 0 { fail .Invalid }
+    if width > 65536 { fail .Limit }
+    let plan = highlight_plan(index, query, field)?
+    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let doc = stored_document(index.segments[at.segment], at.row)?
+    snippet_values(index.segments[at.segment], doc, field, query, plan, field_analyzer(index, field)?, width)?
+}
+
+priv fn snippet_values(seg: Segment, doc: Document, field: str, query: Query, plan: SearchPlan,
+                       analyzer: Analyzer, width: u64) -> Snippet fails { Error } {
+    let count: u64 = 0
+    for item in doc.text {
+        if item.name == field { count += 1 }
+    }
+    if count == 0 { fail .Missing }
+    let keep = positive_clauses(query)?
+    let work = HIGHLIGHT_WORK
+    let analysis = analysis_plan(analyzer)?
+    let stream = analysis_stream(analysis)
+    let first: Option<Snippet> = .None
+    let value_index: u64 = 0
+    for item in doc.text {
+        if item.name != field { continue }
+        let words = analyze_value(item.value, analysis, mut stream)?
+        // Single-value previews predate the passage work limit.
+        if count > 1 { charge_highlights(words, plan, field, mut work)? }
+        let marks = snippet_marks(seg, words, plan, field, keep)?
+        let preview = render_snippet(item.value, words, marks, width)
+        if !preview.spans.is_empty() || count == 1 || (item.value.is_empty() && marks.contains(true)) {
+            preview.value_index = value_index
+            return move preview
+        }
+        if value_index == 0 { first = .Some(move preview) }
+        value_index += 1
+    }
+    let .Some(fallback) = first else { fail .Missing }
+    fallback
+}

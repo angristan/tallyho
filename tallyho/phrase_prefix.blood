@@ -1,0 +1,54 @@
+namespace tallyho
+
+// Limit the final dictionary interval before allocating or decoding the suffixes.
+priv fn prefix_interval(seg: Segment, field: str, prefix: str) -> (u64, u64) fails { Error } {
+    let dict = seg.meta.terms.view_of()
+    let start = dict.partition_point { t =>
+        std.text.cmp(t.field, field) is .Less ||
+            (t.field == field && std.text.cmp(t.word, prefix) is .Less)
+    }
+    let end = start
+    while end < dict.len() && dict[end].field == field && dict[end].word.starts_with(prefix) {
+        if end - start == 1024 { fail .Limit }
+        end += 1
+    }
+    (start, end)
+}
+
+priv fn matches_suffix(starts: PhraseStarts, i: u64, next: Vec<u64>, distance: u64, step: u64, slop: u64) -> bool {
+    let heads = starts.hits[i].positions
+    let j: u64 = 0
+    for k in 0..heads.len() {
+        let target = if slop == 0 { heads[k] + distance } else { starts.ends[i][k] + step }
+        while j < next.len() && next[j] < target { j += 1 }
+        if j == next.len() { return false }
+        if next[j] <= heads[k] + distance + slop { return true }
+    }
+    false
+}
+
+priv fn phrase_prefix_rows(seg: Segment, first: u64, c: SearchClause) -> Vec<Frequency> fails { Error } {
+    let n = c.words.len() - 1
+    let (begin, end) = prefix_interval(seg, seg.meta.terms[first].field, c.words[n])?
+    if begin == end { return [] }
+    let starts = phrase_starts(seg, first, c.words, c.positions, c.slop, n)?
+    if starts.hits.is_empty() { return [] }
+    let distance = phrase_at(c.positions, n)
+    let step = distance - phrase_at(c.positions, n - 1)
+    let found = Vec.filled<bool>(starts.hits.len(), false)
+    let out: Vec<Frequency> = []
+    for term in begin..end {
+        for suffix in postings(seg, term)? {
+            let at = starts.hits.view_of().partition_point { hit => hit.row < suffix.row }
+            if at == starts.hits.len() { break }
+            if found[at] || starts.hits[at].row != suffix.row { continue }
+            if matches_suffix(starts, at, suffix.positions, distance, step, c.slop) {
+                found[at] = true
+                // Tantivy scores all occurrences of the completed phrase,
+                // including starts followed by a different suffix.
+                out.push(Frequency { row: suffix.row, count: starts.hits[at].positions.len(), last: 0 })
+            }
+        }
+    }
+    out
+}

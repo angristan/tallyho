@@ -1,0 +1,168 @@
+namespace tallyho
+
+test "composite pages equal exhaustive numeric score tie ranking across generations" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    let keys: Vec<SortKey> = [SortKey { field: "key", ascending: true }, SortKey { field: "", kind: "score" },
+                SortKey { field: "tick" }]
+    query.ascending = true
+    for offset in 0..8 {
+        for limit in 0..8 {
+            query.offset = offset
+            query.limit = limit
+            let expected = search_exhaustive(index, query)?
+            let plain = query.clone()
+            plain.sort = ""
+            plain.tie_break = ""
+            plain.ascending = false
+            let actual = search_sorted(index, plain, keys)?
+            assert std.json.encode(actual) == std.json.encode(expected)
+        }
+    }
+}
+
+priv fn sorted_ids(index: Index, query: Query, keys: Vec<SortKey>) -> Vec<str> fails { Error } {
+    let result = search_sorted(index, query, keys)?
+    let ids: Vec<str> = []
+    for hit in result.hits { ids.push(hit.id.clone()) }
+    ids
+}
+
+test "keyword extrema compare values including empty strings and missing fields" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "mid", tags: [Field { name: "t", value: "middle" }] },
+        Document { id: "both", tags: [Field { name: "t", value: "n" }, Field { name: "t", value: "a" },
+                                      Field { name: "t", value: "z" }] },
+        Document { id: "absent" },
+        Document { id: "empty", tags: [Field { name: "t", value: "" }] },
+    ] })?
+    defer close(move index)
+    let keys: Vec<SortKey> = [SortKey { field: "t", kind: "keyword" }]
+    assert sorted_ids(index, Query {}, keys)? == ["both", "mid", "empty", "absent"]
+    keys[0].ascending = true
+    keys[0].missing_first = true
+    assert sorted_ids(index, Query {}, keys)? == ["absent", "empty", "both", "mid"]
+}
+
+test "sorted keys validate before scanning and decode JSON defaults" {
+    let index = empty()
+    defer close(move index)
+    let keys = std.json.decode<Vec<SortKey>>(r#"[{"field":"n"}]"#)?
+    assert keys[0].kind == "number" && !keys[0].ascending && !keys[0].missing_first
+    assert keys[0].mode == ""
+    for key in [SortKey { field: "n", mode: "FIRST" }, SortKey { field: "n", mode: "avg" },
+                SortKey { field: "t", kind: "keyword", mode: "min" },
+                SortKey { field: "", kind: "score", mode: "first" },
+                SortKey { field: "", kind: "id", mode: "max" }] {
+        assert (try search_sorted(index, Query { limit: 0 }, [key.clone()])) is .Err(.Invalid)
+    }
+    for query in [Query { sort: "n" }, Query { ascending: true }, Query { tie_break: "n" }] {
+        assert (try search_sorted(index, query, keys)) is .Err(.Invalid)
+    }
+    assert (try search_sorted(index, Query {}, [])) is .Err(.Invalid)
+    for key in [SortKey { field: "" }, SortKey { field: "!", kind: "keyword" },
+                SortKey { field: "t", kind: "tag" }, SortKey { field: "n", kind: "score" },
+                SortKey { field: "n", kind: "id" }, SortKey { field: "", kind: "id", missing_first: true }] {
+        assert (try search_sorted(index, Query {}, [key.clone()])) is .Err(.Invalid)
+    }
+    while keys.len() < 8 { keys.push(SortKey { field: "n" }) }
+    assert search_sorted(index, Query {}, keys)?.total == 0
+    keys.push(SortKey { field: "n" })
+    assert (try search_sorted(index, Query {}, keys)) is .Err(.Limit)
+}
+
+test "numeric modes select live fast values independently of direction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-sort")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_typed(root, TypedBatch { schema: repeated_schema(), documents: [
+            repeated_doc("x", [-9]), repeated_doc("a", [1]), repeated_doc("b", [3]),
+            repeated_doc("missing", [])] })? == 1
+        assert commit_typed(root, TypedBatch { schema: repeated_schema(), documents: [
+            repeated_doc("x", [2, 0, 4, 2])] })? == 2
+        let index = open_index(root)?
+        defer close(move index)
+        let keys: Vec<SortKey> = [SortKey { field: "v", mode: "first" }]
+        assert sorted_ids(index, Query {}, keys)? == ["b", "x", "a", "missing"]
+        keys[0].ascending = true
+        keys[0].missing_first = true
+        assert sorted_ids(index, Query {}, keys)? == ["missing", "a", "x", "b"]
+        keys[0].mode = "max"
+        assert sorted_ids(index, Query {}, keys)? == ["missing", "a", "b", "x"]
+        keys[0].mode = ""
+        assert sorted_ids(index, Query {}, keys)? == ["missing", "x", "a", "b"]
+        keys[0].ascending = false
+        assert sorted_ids(index, Query {}, keys)? == ["missing", "x", "b", "a"]
+        keys[0].mode = "min"
+        assert sorted_ids(index, Query {}, keys)? == ["missing", "b", "a", "x"]
+    }
+}
+
+test "filtering sees only live replacements and compares keywords across segments" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = Query { allowed_ids: .Some(["new", "gone", "b", "a", "d"]),
+                        ranges: [Range { name: "key", low: -2, high: 42 }] }
+    let keys: Vec<SortKey> = [SortKey { field: "team", kind: "keyword" }, SortKey { field: "", kind: "id" }]
+    assert sorted_ids(index, query, keys)? == ["new", "b", "a", "d"]
+    query.tags = [Field { name: "team", value: "shared" }]
+    query.limit = std.u64.MAX
+    query.offset = 1
+    let page = search_sorted(index, query, keys)?
+    assert page.generation == 2 && page.total == 2 && page.hits.len() == 1 && page.hits[0].id == "a"
+    query.offset = std.u64.MAX
+    assert search_sorted(index, query, keys)?.hits.is_empty()
+}
+
+test "signed extrema and negative timestamps preserve scores without implicit score ordering" {
+    let index = in_memory(Batch { documents: [
+        collected_doc("b", "x", std.i64.MIN, -1), collected_doc("a", "x", std.i64.MIN, -3),
+        collected_doc("c", "x", std.i64.MAX, -2), Document { id: "missing" },
+    ] })?
+    defer close(move index)
+    let query = Query { clauses: [Clause { kind: "all" }],
+                        decay: Decay { field: "tick", now: -1, amplitude: 2.0 } }
+    let keys: Vec<SortKey> = [SortKey { field: "key" }]
+    assert sorted_ids(index, query, keys)? == ["c", "a", "b", "missing"]
+    keys[0].ascending = true
+    keys[0].missing_first = true
+    assert sorted_ids(index, query, keys)? == ["missing", "a", "b", "c"]
+    keys.push(SortKey { field: "", kind: "score" })
+    assert sorted_ids(index, query, keys)? == ["missing", "b", "a", "c"]
+    let by_score = search_sorted(index, query, [SortKey { field: "", kind: "score" }])?
+    assert std.json.encode(by_score) == std.json.encode(search_exhaustive(index, query)?)
+    assert by_score.hits[0].score > by_score.hits[1].score
+    assert sorted_ids(index, query, [SortKey { field: "", kind: "score", ascending: true }])? ==
+        ["missing", "a", "c", "b"]
+}
+
+test "bounded heap matches a full reference order after repeated replacements" {
+    let docs: Vec<Document> = []
+    let expected: Vec<str> = []
+    for i in 0..97 {
+        let n = (i * 37) % 97
+        docs.push(collected_doc("row$n", "x", (n / 7).to_i64(), -(n % 7).to_i64()))
+        expected.push("row$i")
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let keys: Vec<SortKey> = [SortKey { field: "key", ascending: true }, SortKey { field: "tick" }]
+    for k in 1..98 {
+        let offset = k / 3
+        let query = Query { offset, limit: k - offset }
+        assert sorted_ids(index, query, keys)? == expected.slice(offset, k)
+    }
+}
+
+test "nonfinite scores fail even when sorting by ID" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    query.sort = ""
+    query.tie_break = ""
+    query.nodes[0].boost = 1.0e308
+    query.clauses[0].boost = 1.0e308
+    assert (try search_sorted(index, query, [SortKey { field: "", kind: "id" }])) is .Err(.Invalid)
+}

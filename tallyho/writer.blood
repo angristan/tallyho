@@ -1,0 +1,197 @@
+namespace tallyho
+
+pub const WRITER_BYTES: u64 = 67_108_864
+pub const WRITER_IDS: u64 = 100_000
+
+priv struct Change {
+    size: u64
+    document: Option<Document> = .None
+}
+
+/// A bounded in-memory batch based on one committed generation.
+pub struct Writer {
+    priv root: str
+    priv base: Manifest
+    priv reset: bool = false
+    priv used: u64 = 0
+    priv changes: Map<str, Change>
+}
+
+pub fn open_writer(root: str, analyzer: Analyzer) -> Writer needs { std.sys.Fs } fails { Error } {
+    configured_writer(root, analyzer, .None)?
+}
+
+priv fn configured_writer(root: str, analyzer: Analyzer, schema: Option<Schema>) -> Writer needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    if builder_json_size(analyzer) > MAX_LIST { fail .Limit }
+    validate_analyzer(analyzer)?
+    ensure_root(root)?
+    let .Some(list) = staging_base(root, analyzer, schema, .None)? else { fail .Corrupt }
+    if list.segments.is_empty() { preflight_manifest(list, 0, 1, .None)? }
+    Writer { root: root.clone(), base: move list, changes: Map.new() }
+}
+
+/// Discard all pending changes, retaining the original generation.
+pub fn rollback(mut writer: Writer) {
+    writer.changes = Map.new()
+    writer.used = 0
+    writer.reset = false
+}
+
+priv fn writer_size(writer: Writer, id: str, size: u64) -> u64 fails { Error } {
+    let used = writer.used
+    if writer.changes.get_view(id) is .Some(old) {
+        used -= old.size
+    } else if writer.changes.len() >= WRITER_IDS { fail .Limit }
+    if size > WRITER_BYTES - used { fail .Limit }
+    used + size
+}
+
+pub fn upsert(mut writer: Writer, doc: Document) fails { Error } {
+    if writer.base.schema.is_some() { fail .Invalid }
+    if doc.id.is_empty() || !builder_valid_fields(doc, RepeatedFields {}) { fail .Invalid }
+    buffer_document(mut writer, doc)?
+}
+
+priv fn buffer_document(mut writer: Writer, doc: Document) fails { Error } {
+    let size = builder_json_size(doc)
+    if size > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    writer.used = writer_size(writer, doc.id, size)?
+    writer.changes.insert(doc.id.clone(), Change { size, document: .Some(doc.clone()) })
+}
+
+pub fn delete_id(mut writer: Writer, id: str) fails { Error } {
+    if id.is_empty() { fail .Invalid }
+    let size = builder_json_size(id)
+    writer.used = writer_size(writer, id, size)?
+    writer.changes.insert(id.clone(), Change { size })
+}
+
+/// Replace the entire base snapshot at commit. Later upserts survive.
+pub fn delete_all(mut writer: Writer) {
+    rollback(mut writer)
+    writer.reset = true
+}
+
+/// Requires a clean buffer. None means the writer is already stale.
+pub fn delete_query(mut writer: Writer, query: Query) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if writer.reset || writer.changes.len() != 0 { fail .Invalid }
+    let base = last_id(writer.base)
+    if base == 0 {
+        if staging_base(writer.root, writer.base.analyzer, writer.base.schema, .Some(0))?.is_none() { return .None }
+        let _ = plan_configured(query, 0, writer.base.analyzer, writer.base.schema)?
+        return .Some(0)
+    }
+    let index = open_index(writer.root)?
+    defer close(move index)
+    if index.generation != base { return .None }
+    // A corrupt posting or cap failure must leave the buffer clean.
+    let pending = Map.new<str, Change>()
+    let used: u64 = 0
+    let limited = false
+    let total = visit_ids(index, query) { id =>
+        let size = builder_json_size(id)
+        if pending.len() >= WRITER_IDS || size > WRITER_BYTES - used {
+            limited = true
+            return false
+        }
+        pending.insert(id.clone(), Change { size })
+        used += size
+        true
+    }?
+    if limited { fail .Limit }
+    writer.changes = move pending
+    writer.used = used
+    .Some(total)
+}
+
+/// Owns a private staging directory until publication or abort.
+pub linear struct Prepared {
+    priv root: str
+    priv base: u64
+    priv replace: u64
+    priv out: Chunks
+    priv checkpoint: Option<str>
+}
+
+pub fn prepare(writer: Writer, checkpoint: Option<str>) -> Prepared needs { std.sys.Fs } fails { Error } {
+    prepare_writer_budget(writer, checkpoint, CHUNK_BYTES)?
+}
+
+priv fn prepare_writer_budget(writer: Writer, checkpoint: Option<str>, budget: u64)
+    -> Prepared needs { std.sys.Fs } fails { Error } {
+    if checkpoint is .Some(value) {
+        if value.len() > MAX_LIST / 2 { fail .Limit }
+    }
+    let base = last_id(writer.base)
+    if base == std.u64.MAX { fail .Limit }
+    let replace = if writer.reset { writer.base.segments.len() } else { 0 }
+    preflight_manifest(writer.base, replace, base + 1, checkpoint)?
+    let path = staging_dir(writer.root)?
+    errdefer discard_stage(path)
+    let out = Chunks { path: path.clone(), create: true, last: base, budget, schema: writer.base.schema.clone(),
+                       batch: Batch { analyzer: writer.base.analyzer.clone() } }
+    for i in 0..writer.changes.len() {
+        let change = writer.changes.values_view()[i]
+        reserve_chunk(mut out, change.size)?
+        if change.document is .Some(doc) {
+            out.batch.documents.push(doc.clone())
+        } else {
+            out.batch.deletes.push(writer.changes.keys_view()[i].clone())
+        }
+    }
+    flush_chunk(mut out)?
+    if out.last != base + 1 { preflight_manifest(writer.base, replace, out.last, checkpoint)? }
+    Prepared { root: writer.root.clone(), base, out: move out, replace, checkpoint: checkpoint.clone() }
+}
+
+pub fn abort_prepared(move tx: Prepared) needs { std.sys.Fs } {
+    let Prepared { out, .. } = move tx
+    discard_stage(out.path)
+}
+
+/// Consume the staged copy. A competing publication returns None.
+pub fn publish_prepared(move tx: Prepared) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    defer abort_prepared(move tx)
+    install_chunks(tx.root, tx.out, tx.base, tx.replace, tx.checkpoint)?
+}
+
+priv fn writer_publish(mut writer: Writer, checkpoint: Option<str>) -> Option<u64>
+    needs { std.sys.Fs } fails { Error } {
+    let tx = prepare(writer, checkpoint)?
+    defer abort_prepared(move tx)
+    let .Some(list) = install_manifest(tx.root, tx.out, tx.base, tx.replace, tx.checkpoint)? else { return .None }
+    rollback(mut writer)
+    writer.base = move list
+    .Some(last_id(writer.base))
+}
+
+pub fn commit_writer(mut writer: Writer) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    writer_publish(mut writer, .None)?
+}
+
+pub fn commit_checkpoint(mut writer: Writer, checkpoint: str) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if checkpoint.len() > MAX_LIST / 2 { fail .Limit }
+    writer_publish(mut writer, .Some(checkpoint.clone()))?
+}
+
+/// Pass the same root used to open this reader. Failure keeps the old maps.
+pub fn reload_if_changed(root: str, mut index: Index) -> bool needs { std.sys.Fs } fails { Error } {
+    {
+        let lock = lease(root, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if last_id(manifest(root)?) == index.generation { return false }
+    }
+    let fresh = open_index(root)?
+    let old = std.mem.replace(mut index, move fresh)
+    close(move old)
+    true
+}
+
+/// Rewrite the newest n segments once. None means the snapshot changed.
+pub fn merge_latest(root: str, n: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if n == 0 { fail .Invalid }
+    let index = open_index(root)?
+    defer close(move index)
+    merge_snapshot(root, index, n)?
+}

@@ -1,0 +1,205 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct NumericBlock {
+    present: u64
+    base: i64
+    offset: u64
+    width: u8
+    multiple: bool
+}
+
+priv struct NumericColumn {
+    pages: Vec<u64> = []
+    blocks: Vec<NumericBlock> = []
+    data: Vec<u8> = []
+}
+
+priv struct TagColumn {
+    // The map slot is the ordinal; its value is the last row that used it.
+    dictionary: Map<str, u64>
+    rows: Vec<u64> = []
+    starts: Vec<u64> = []
+    ordinals: Vec<u32> = []
+}
+
+priv struct Columns {
+    numbers: Map<str, NumericColumn>
+    tags: Map<str, TagColumn>
+}
+
+// Entries arrive grouped by row in input order. Store only
+// nonempty pages. Unsigned subtraction represents even MAX - MIN exactly.
+priv fn pack_numbers(entries: Vec<(u64, i64)>) -> NumericColumn {
+    let col = NumericColumn {}
+    let start: u64 = 0
+    while start < entries.len() {
+        let page = entries[start].0 / 64
+        let low = entries[start].1
+        let high = low
+        let present: u64 = 0
+        let end = start
+        while end < entries.len() && entries[end].0 / 64 == page {
+            let bit: u64 = 1 << (entries[end].0 % 64)
+            present |= bit
+            low = std.num.min(low, entries[end].1)
+            high = std.num.max(high, entries[end].1)
+            end += 1
+        }
+        let span = high.to_u64().wrapping_sub(low.to_u64())
+        let width: u64 = (64 - span.leading_zeros() + 7) / 8
+        col.pages.push(page)
+        let multiple = end - start > present.popcount()
+        col.blocks.push(NumericBlock { present, base: low, offset: col.data.len(), width: width.to_u8(), multiple })
+        if multiple {
+            // Store exclusive ends in value units so constant pages retain
+            // counts. Segment metadata limits each count to a u32.
+            for i in start..end {
+                if i + 1 < end && entries[i].0 == entries[i + 1].0 { continue }
+                let limit = i + 1 - start
+                for j in 0..4 {
+                    col.data.push(((limit >> (8 * j)) & 255).to_u8())
+                }
+            }
+        }
+        for i in start..end {
+            let delta = entries[i].1.to_u64().wrapping_sub(low.to_u64())
+            for j in 0..width {
+                col.data.push(((delta >> (8 * j)) & 255).to_u8())
+            }
+        }
+        start = end
+    }
+    move col
+}
+
+priv fn append_tag(mut col: TagColumn, row: u64, value: str) {
+    let ordinal = col.dictionary.ensure_str(value, std.u64.MAX)
+    if col.dictionary.values_view()[ordinal] == row { return }
+    let last = col.dictionary.values_view_mut()
+    last[ordinal] = row
+    if col.rows.is_empty() || col.rows[col.rows.len() - 1] != row {
+        col.rows.push(row)
+        col.starts.push(col.ordinals.len())
+    }
+    // Segment metadata fits in a u32 byte length.
+    col.ordinals.push(ordinal.to_u32())
+}
+
+priv fn build_columns(rows: Vec<Row>) -> Columns {
+    let pending: Map<str, Vec<(u64, i64)>> = Map.new()
+    let tags: Map<str, TagColumn> = Map.new()
+    for row in 0..rows.len() {
+        for n in rows[row].numbers {
+            let slot = pending.ensure_str(n.name, [])
+            let values = pending.values_view_mut()
+            values[slot].push((row, n.value))
+        }
+        for tag in rows[row].tags {
+            let slot = tags.ensure_str(tag.name, TagColumn { dictionary: Map.new() })
+            let fields = tags.values_view_mut()
+            append_tag(mut fields[slot], row, tag.value)
+        }
+    }
+    let numbers: Map<str, NumericColumn> = Map.new()
+    for pair in move pending.into_entries() {
+        let (name, entries) = move pair
+        numbers.insert(move name, pack_numbers(entries))
+    }
+    Columns { numbers: move numbers, tags: move tags }
+}
+
+// Dense columns usually hit the first branch.
+priv fn column_slot(keys: Vec<u64>, key: u64) -> Option<u64> {
+    if key < keys.len() && keys[key] == key { return .Some(key) }
+    let .Some(slot) = (try keys.binary_search(key)).ok() else { return .None }
+    .Some(slot)
+}
+
+@derive(Copy)
+priv struct NumericSpan {
+    base: i64 = 0
+    offset: u64 = 0
+    width: u64 = 0
+    len: u64 = 0
+}
+
+priv fn packed_number_uint(col: NumericColumn, offset: u64, width: u64) -> u64 {
+    let delta: u64 = 0
+    for j in 0..width {
+        delta |= col.data[offset + j].to_u64() << (8 * j)
+    }
+    delta
+}
+
+priv fn numeric_span(col: NumericColumn, row: u64) -> NumericSpan {
+    let .Some(slot) = column_slot(col.pages, row / 64) else { return NumericSpan {} }
+    let block = col.blocks[slot]
+    let bit = row % 64
+    if ((block.present >> bit) & 1) == 0 { return NumericSpan {} }
+    let rank = (block.present & std.u64.mask_below(bit)).popcount()
+    let width = block.width.to_u64()
+    if !block.multiple {
+        return NumericSpan { base: block.base, offset: block.offset + rank * width, width, len: 1 }
+    }
+    let pos = block.offset + rank * 4
+    let start: u64 = if rank == 0 { 0 } else { packed_number_uint(col, pos - 4, 4) }
+    let end = packed_number_uint(col, pos, 4)
+    let offset = block.offset + 4 * block.present.popcount() + start * width
+    NumericSpan { base: block.base, offset, width, len: end - start }
+}
+
+priv fn numeric_at(col: NumericColumn, span: NumericSpan, i: u64) -> i64 {
+    let delta = packed_number_uint(col, span.offset + i * span.width, span.width)
+    span.base.to_u64().wrapping_add(delta).to_i64()
+}
+
+priv fn column_number(columns: Columns, row: u64, name: str) -> Option<i64> {
+    let .Some(col) = columns.numbers.get_view(name) else { return .None }
+    let span = numeric_span(col, row)
+    if span.len == 0 { return .None }
+    .Some(numeric_at(col, span, 0))
+}
+
+priv fn column_sort_number(columns: Columns, row: u64, name: str, ascending: bool) -> Option<i64> {
+    let .Some(col) = columns.numbers.get_view(name) else { return .None }
+    let span = numeric_span(col, row)
+    if span.len == 0 { return .None }
+    let best = numeric_at(col, span, 0)
+    for i in 1..span.len {
+        let n = numeric_at(col, span, i)
+        best = if ascending { std.num.min(best, n) } else { std.num.max(best, n) }
+    }
+    .Some(best)
+}
+
+priv fn column_in_range(columns: Columns, row: u64, name: str, low: i64, high: i64) -> bool {
+    let .Some(col) = columns.numbers.get_view(name) else { return false }
+    let span = numeric_span(col, row)
+    for i in 0..span.len {
+        let n = numeric_at(col, span, i)
+        if low <= n && n <= high { return true }
+    }
+    false
+}
+
+priv fn tag_ordinals(col: TagColumn, row: u64) -> [u32] {
+    let .Some(i) = column_slot(col.rows, row) else { return col.ordinals.view_of()[0..0] }
+    let end = if i + 1 < col.starts.len() { col.starts[i + 1] } else { col.ordinals.len() }
+    col.ordinals.view_of()[col.starts[i]..end]
+}
+
+priv fn column_accepts(columns: Columns, row: u64, query: Query) -> bool {
+    for r in query.ranges {
+        if !column_in_range(columns, row, r.name, r.low, r.high) { return false }
+    }
+    for tag in query.tags {
+        let .Some(col) = columns.tags.get_view(tag.name) else { return false }
+        let .Some(ordinal) = col.dictionary.index_of_str_opt(tag.value) else { return false }
+        let found = for code in tag_ordinals(col, row) {
+            if code.to_u64() == ordinal { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}

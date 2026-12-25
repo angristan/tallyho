@@ -1,0 +1,104 @@
+namespace tallyho
+
+test "best passage scores actual expanded terms with live field frequencies" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "cat .......... car"), search_doc("b", "cat"), search_doc("c", "cat"),
+    ] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", width: 3,
+        query: Query { clauses: [Clause { kind: "prefix", text: "ca" }] } }
+    let p = best_passage(index, request)?
+    assert p.start == 15 && p.end == 18 && p.text == "car" && p.score > 0.9
+    assert p.html == "<mark>car</mark>" && p.spans.len() == 1
+    assert p.spans[0].start == 0 && p.spans[0].end == 3
+}
+
+test "best passage honors phrases, gaps, negative clauses and scalar boundaries" {
+    let index = in_memory(Batch { documents: [search_doc("a", "red bad bad 🐈red & fox")] })?
+    defer close(move index)
+    for clause in [
+        Clause { kind: "phrase", text: "red fox" },
+        Clause { kind: "regex_phrase", field: "title", terms: ["r.d", "fo."] },
+    ] {
+        let q = Query { clauses: [clause.clone(), Clause { text: "bad", occur: "not" },
+            Clause { text: "bad", field: "body" }] }
+        let p = best_passage(index, PassageRequest { id: "a", field: "title", query: move q,
+            width: 10, open: "<b>", close: "</b>" })?
+        assert p.text == "red & fox" && p.html == "<b>red</b> &amp; <b>fox</b>"
+        assert p.start == 16 && p.end == 25 && p.spans.len() == 2
+    }
+}
+
+test "passage JSON defaults, custom markup and escaping inside a token" {
+    let index = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) },
+        documents: [search_doc("a", "<É&\"'>")] })?
+    defer close(move index)
+    let request = std.json.decode<PassageRequest>(r#"{"id":"a","field":"title","query":{"clauses":[{"kind":"regex","text":".+"}]}}"#)?
+    let p = best_passage(index, request)?
+    assert p.html == "<mark>&lt;É&amp;&quot;&#39;&gt;</mark>"
+    assert std.json.decode<Passage>(std.json.encode(p))?.text == "<É&\"'>"
+    request.open = ""
+    request.close = ""
+    assert best_passage(index, request)?.html == "&lt;É&amp;&quot;&#39;&gt;"
+}
+
+test "best passage counts each token once and breaks ties by earliest start" {
+    let index = in_memory(Batch { documents: [search_doc("a", "café ..... café café ..... café café")] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", width: 11,
+        query: Query { clauses: [Clause { kind: "fuzzy", text: "cafe" }] } }
+    let p = best_passage(index, request)?
+    assert p.start == 12 && p.text == "café café" && p.spans.len() == 2
+    request.query.clauses.push(Clause { kind: "regex", text: "caf.+" })
+    assert best_passage(index, request)?.score == p.score
+}
+
+test "passage merges overlapping grams and rejects oversized output settings" {
+    let index = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram" }) },
+        documents: [search_doc("a", "abcde")] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", width: 4,
+        query: Query { clauses: [Clause { kind: "regex", text: ".+" }] } }
+    let p = best_passage(index, request)?
+    assert p.spans.len() == 1 && p.html == "<mark>abcd</mark>"
+    request.width = 1
+    let tiny = best_passage(index, request)?
+    assert tiny.text == "a" && tiny.spans.is_empty() && tiny.score == 0.0
+    request.width = 0
+    assert (try best_passage(index, request)) is .Err(.Invalid)
+    request.width = 65537
+    assert (try best_passage(index, request)) is .Err(.Limit)
+    request.width = 10
+    for i in 0..65 { request.open.push("x") }
+    assert (try best_passage(index, request)) is .Err(.Limit)
+}
+
+test "passage ignores deleted rows when scoring" {
+    let old = build_segment(Batch { documents: [
+        search_doc("a", "cat ... car"), search_doc("b", "cat"), search_doc("gone", "car"),
+    ] }, 1)?
+    old.live[2] = false
+    let base = empty()
+    base.segments.push_linear(move old)
+    let index = finish_index(move base)?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", width: 3,
+        query: Query { clauses: [Clause { kind: "regex", text: "ca." }] } }
+    let p = best_passage(index, request)?
+    assert p.text == "car" && p.score == 0.693147
+    request.field = "unknown"
+    assert (try best_passage(index, request)) is .Err(.Missing)
+}
+
+test "passage excludes negative leaves and respects stopword positions" {
+    let index = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) },
+        documents: [search_doc("a", "red the fox blue red fox")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase", text: "red fox" }, Clause { text: "blue" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+            Node { kind: "not", children: [1] }, Node { kind: "or", children: [0, 2] }] }
+    let request = PassageRequest { id: "a", field: "title", query: move q }
+    assert best_passage(index, request)?.html == "red the fox blue <mark>red</mark> <mark>fox</mark>"
+    request.query.clauses[0].slop = 1
+    assert best_passage(index, request)?.html == "<mark>red</mark> the <mark>fox</mark> blue <mark>red</mark> <mark>fox</mark>"
+}

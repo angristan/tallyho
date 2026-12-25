@@ -1,0 +1,92 @@
+namespace tallyho
+
+test "live field and term counts include empty fields and distinguish repeated tokens" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "Fox owl FOX"), search_doc("b", ""), Document { id: "c" }
+    ] })?
+    defer close(move index)
+    let field = field_stats(index, "title")?
+    assert field.documents == 2 && field.tokens == 3
+    assert field_stats(index, "unknown")?.documents == 0
+    assert term_stats(index, "title", "Fox")?.documents == 0
+    let stats = term_stats(index, "title", "fox")?
+    assert stats.documents == 1 && stats.occurrences == 2
+    let found: Vec<LivePosting> = []
+    let n = visit_postings(index, "title", "fox") { p => found.push(p.clone()); true }?
+    assert n == 1 && found[0].frequency == 2 && found[0].id == "a"
+    let hit = found[0]
+    assert hit.positions.len() == 2 && hit.positions[0] == 0 && hit.positions[1] == 2
+}
+
+priv fn inspection_segments() -> Index fails { Error } {
+    let base = empty()
+    errdefer close(move base)
+    base.segments.push_linear(build_segment(Batch { documents: [
+        search_doc("a", "car cat cat"), search_doc("b", "cab cat"), search_doc("gone", "can")
+    ] }, 1)?)
+    base.segments[0].live[1] = false
+    base.segments[0].live[2] = false
+    base.segments.push_linear(build_segment(Batch { documents: [
+        search_doc("b", "cat cart dog")
+    ], deletes: ["gone"] }, 2)?)
+    move base
+}
+
+test "dictionary merges live terms and seeks past a prefix page" {
+    let index = finish_index(inspection_segments()?)?
+    defer close(move index)
+    let page = terms(index, TermQuery { field: "title", prefix: "ca", limit: 2 })?
+    assert page.len() == 2 && page[0].term == "car" && page[1].term == "cart"
+    let tail = terms(index, TermQuery { field: "title", prefix: "ca", after: .Some(page[1].term.clone()) })?
+    assert tail.len() == 1 && tail[0].term == "cat"
+    assert tail[0].documents == 2 && tail[0].occurrences == 3
+    assert field_stats(index, "title")?.tokens == 6
+    assert term_stats(index, "title", "can")?.documents == 0
+    let ids: Vec<str> = []
+    let n = visit_postings(index, "title", "cat") { p => ids.push(p.id.clone()); true }?
+    assert n == 2 && ids == ["a", "b"]
+}
+
+test "inspection spans legacy and current lists and stops before damaged later lists" {
+    let index = collector_index()?
+    defer close(move index)
+    let page = terms(index, TermQuery { field: "body" })?
+    assert page.len() == 2 && page[0].term == "fox" && page[0].documents == 6
+    let n = visit_postings(index, "body", "fox") { p => assert p.positions == [1]; true }?
+    assert n == 6
+    index.segments[1].meta.terms[0].length = 1
+    let first = visit_postings(index, "body", "fox") { p => assert p.id == "b"; false }?
+    assert first == 1
+    assert (try term_stats(index, "body", "fox")) is .Err(.Corrupt)
+    assert (try terms(index, TermQuery { field: "body" })) is .Err(.Corrupt)
+}
+
+test "inspection validates requests even on empty snapshots" {
+    let index = empty()
+    defer close(move index)
+    assert (try field_stats(index, "bad-name")) is .Err(.Invalid)
+    assert (try term_stats(index, "title", "")) is .Err(.Invalid)
+    assert (try terms(index, TermQuery { field: "title", limit: std.u64.MAX })) is .Err(.Limit)
+    assert (try terms(index, TermQuery { field: "title", prefix: "a", after: .Some("b") })) is .Err(.Invalid)
+    assert terms(index, TermQuery { field: "title", limit: 0 })?.is_empty()
+}
+
+test "inspection streams across block boundaries and rejects over-budget lists" {
+    let docs: Vec<Document> = []
+    for i in 0..260 { docs.push(search_doc("id$i", "foo bar foo")) }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let stats = term_stats(index, "title", "foo")?
+    assert stats.documents == 260 && stats.occurrences == 520
+    let seen: u64 = 0
+    let n = visit_postings(index, "title", "foo") { p =>
+        assert p.id == "id$seen"
+        assert p.positions == [0, 2]
+        seen += 1
+        seen < 129
+    }?
+    assert n == 129 && seen == 129
+    let budget = InspectionBudget { bytes: 1 }
+    let counts = TermStatistics { term: "bar" }
+    assert (try inspect_counts(index.segments[0], 0, mut budget, mut counts)) is .Err(.Limit)
+}

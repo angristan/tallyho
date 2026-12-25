@@ -1,0 +1,267 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct AggSpec {
+    pub name: str
+    pub parent: Option<u64> = .None
+    pub level: Level
+}
+
+@derive(std.Json)
+pub struct AggregationTree {
+    pub specs: Vec<AggSpec>
+    pub max_buckets: u64 = 10000
+}
+
+priv struct TreeNode {
+    name: str
+    parent: Option<u64>
+    depth: u64
+    request: Aggregation
+    children: Vec<u64> = []
+}
+
+priv struct TreePlan {
+    roots: Vec<u64> = []
+    nodes: Vec<TreeNode> = []
+}
+
+pub struct ShardAggregationTree {
+    priv plan: TreePlan
+    priv state: Collector
+    priv from_schema: bool
+}
+
+// Bound variable-length fields before copying a Level into a one-level request.
+priv fn tree_request(level: Level, limit: u64, mut range_bytes: u64) -> Aggregation fails { Error } {
+    if level.field.len() > 1024 || level.prefix.len() > 1024 || level.kind.len() > 32 ||
+       level.order.len() > 32 || level.numeric_type.len() > 32 || level.calendar.len() > 32 ||
+       level.ranges.len() > 1024 || level.percentiles.len() > 1000 { fail .Limit }
+    if level.missing is .Some(key) && key.len() > 65536 { fail .Limit }
+    for r in level.ranges {
+        if r.key.len() > 1024 || r.key.len() > range_bytes { fail .Limit }
+        range_bytes -= r.key.len()
+    }
+    Aggregation { levels: [level.clone()], max_buckets: limit }
+}
+
+priv fn tree_plan(tree: AggregationTree, schema: Option<Schema>, shards: Vec<ShardAggregationTree>, reducing: bool) -> TreePlan fails { Error } {
+    if tree.specs.is_empty() || tree.max_buckets == 0 { fail .Invalid }
+    if tree.specs.len() > 64 || tree.max_buckets > AGG_BUCKET_LIMIT || shards.len() > AGG_BUCKET_LIMIT { fail .Limit }
+    let plan = TreePlan {}
+    let names: Set<str> = Set.new()
+    let typed: Option<u64> = .None
+    for i in 0..shards.len() {
+        if shards[i].plan.nodes.len() != tree.specs.len() { fail .Invalid }
+        if shards[i].from_schema { typed = .Some(i) }
+    }
+    let range_bytes: u64 = 16_777_216
+    let fields_by_name = Map.new<str, u64>()
+    if schema is .Some(fields) { fields_by_name = schema_lookup(fields)? }
+    for spec in tree.specs {
+        let i = plan.nodes.len()
+        if spec.name.len() > 128 { fail .Limit }
+        if !valid_name(spec.name) || !names.insert(spec.name.clone()) { fail .Invalid }
+        let depth: u64 = 1
+        if spec.parent is .Some(p) {
+            if p >= i { fail .Invalid }
+            let kind = plan.nodes[p].request.levels[0].kind
+            if kind != "terms" && kind != "histogram" &&
+               !(kind == "date_histogram" && plan.nodes[p].request.levels[0].calendar.is_empty()) {
+                fail .Unsupported
+            }
+            depth += plan.nodes[p].depth
+            if depth > AGG_DEPTH_LIMIT { fail .Limit }
+            plan.nodes[p].children.push(i)
+        } else {
+            plan.roots.push(i)
+        }
+        let request = tree_request(spec.level, tree.max_buckets, mut range_bytes)?
+        if schema is .Some(fields) {
+            request.levels[0].numeric_type = typed_level_kind(fields, fields_by_name, spec.level)?
+        } else {
+            if spec.level.numeric_type.is_empty() {
+                if typed is .Some(s) {
+                    request.levels[0].numeric_type = shards[s].plan.nodes[i].request.levels[0].numeric_type.clone()
+                } else if reducing && shards.is_empty() {
+                    request.levels[0].numeric_type = empty_reduction_type(spec.level)
+                }
+            }
+        }
+        validate_aggregation(request)?
+        plan.nodes.push(TreeNode { name: spec.name.clone(), parent: spec.parent, depth, request: move request })
+    }
+    move plan
+}
+
+// Each internal map is paired with at least one real bucket. Reserve its
+// extra slot only after checking room for that bucket and both paths.
+priv fn insert_tree_map(mut state: Collector, parent: u64, name: str, key_bytes: u64) -> u64 fails { Error } {
+    let path = state.groups[parent].path_bytes + name.len()
+    if state.groups.len() > state.limit || 2 * path + key_bytes > state.output { fail .Limit }
+    let root = insert_group(mut state, parent, name, 0)?
+    state.limit += 1
+    root
+}
+
+// Plain aggregation levels have no name; tree names are always nonempty.
+priv fn bucket_group(mut state: Collector, parent: u64, name: str, key: str, order: i64) -> u64 fails { Error } {
+    if name.is_empty() { return ensure_group(mut state, parent, key, order)? }
+    if state.groups[parent].children.lookup(name) is .Some(root) {
+        return ensure_group(mut state, root, key, order)?
+    }
+    let root = insert_tree_map(mut state, parent, name, key.len())?
+    insert_group(mut state, root, key, order)?
+}
+
+priv fn visit_tree_key(mut state: Collector, plan: TreePlan, node: TreeNode, parent: u64,
+                       columns: Columns, row: u64, visit: u64, key: str, order: i64) fails { Error } {
+    charge_group(mut state, key.len())?
+    let slot = bucket_group(mut state, parent, node.name, key, order)?
+    if enter_bucket(mut state.groups[slot], visit) {
+        collect_tree(mut state, plan, node.children, slot, columns, row)?
+    }
+}
+
+priv fn collect_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, parent: u64,
+                     columns: Columns, row: u64) fails { Error } {
+    for i in siblings {
+        let .Some(node) = plan.nodes.get_view(i) else { fail .Invalid }
+        if node.children.is_empty() {
+            collect_level(mut state, node.request.levels, 0, parent, node.name, columns, row)?
+            continue
+        }
+        let .Some(level) = node.request.levels.get_view(0) else { fail .Invalid }
+        let visit = state.work
+        charge_group(mut state, level.field.len())?
+        if level.kind == "terms" {
+            if columns.tags.get_view(level.field) is .Some(col) {
+                let codes = tag_ordinals(col, row)
+                for code in codes {
+                    visit_tree_key(mut state, plan, node, parent, columns, row, visit,
+                                   col.dictionary.keys_view()[code.to_u64()], 0)?
+                }
+                if codes.len() != 0 { continue }
+            }
+            if missing_term_slot(mut state, parent, node.name, level)? is .Some(slot) {
+                if enter_bucket(mut state.groups[slot], visit) {
+                    collect_tree(mut state, plan, node.children, slot, columns, row)?
+                }
+            }
+        } else {
+            let .Some(col) = columns.numbers.get_view(level.field) else { continue }
+            let span = numeric_span(col, row)
+            for j in 0..span.len {
+                let order = fixed_order(numeric_at(col, span, j), level)
+                if hard_bins(level) is .Some(bounds) && (order < bounds.first || order > bounds.last) {
+                    charge_group(mut state, 0)?
+                    continue
+                }
+                visit_tree_key(mut state, plan, node, parent, columns, row, visit, fixed_label(order, level), order)?
+            }
+        }
+    }
+}
+
+pub fn aggregate_tree_shard(index: Index, query: Query, tree: AggregationTree) -> ShardAggregationTree fails { Error } {
+    let plan = tree_plan(tree, index.schema, [], false)?
+    let state = new_collector(plan.nodes[0].request)
+    let search = plan_index(index, query, 0)?
+    let fields = Map.new<str, FieldStats>()
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows = match_rows(seg, query, search, fields, mut json_work)?
+        for row in 0..rows.len() {
+            if !rows[row].blocked { collect_tree(mut state, plan, plan.roots, 0, seg.columns, row)? }
+        }
+    }
+    ShardAggregationTree { plan: move plan, state: move state, from_schema: index.schema.is_some() }
+}
+
+priv fn merge_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, parent: u64,
+                   source: Vec<Group>, origin: u64) fails { Error } {
+    if source[origin].children.is_empty() { return }
+    for i in siblings {
+        let .Some(node) = plan.nodes.get_view(i) else { fail .Invalid }
+        charge_group(mut state, node.name.len())?
+        let .Some(from) = source[origin].children.lookup(node.name) else { continue }
+        let .Some(group) = source.get_view(from) else { fail .Invalid }
+        if group.children.is_empty() { continue }
+        let root = if state.groups[parent].children.lookup(node.name) is .Some(slot) { slot } else {
+            insert_tree_map(mut state, parent, node.name, group.children.keys_view()[0].len())?
+        }
+        for j in 0..group.children.len() {
+            let child = group.children.values_view()[j]
+            let slot = merge_child(mut state, root, group.children.keys_view()[j], source[child], node.request.levels[0])?
+            if !node.children.is_empty() {
+                merge_tree(mut state, plan, node.children, slot, source, child)?
+            }
+        }
+    }
+}
+
+priv fn emit_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, parent: u64,
+                  path: Vec<str>, mut output: Vec<Bucket>) fails { Error } {
+    for i in siblings {
+        let .Some(node) = plan.nodes.get_view(i) else { fail .Invalid }
+        let .Some(level) = node.request.levels.get_view(0) else { fail .Invalid }
+        // Only extended bounds can generate results below an unvisited parent.
+        let root = if state.groups[parent].children.lookup(node.name) is .Some(slot) { slot } else {
+            if level.extended_bounds.is_none() && level.extended_bounds_u64.is_none() { continue }
+            let .Some(bins) = histogram_bins(state, .None, level) else { continue }
+            insert_tree_map(mut state, parent, node.name, fixed_label(bins.first, level).len())?
+        }
+        if node.children.is_empty() {
+            let start = output.len()
+            emit_groups(mut state, node.request.levels, root, [], mut output)?
+            for j in start..output.len() {
+                let next = path.clone()
+                next.push(node.name.clone())
+                next.push(output[j].path[0].clone())
+                output[j].path = move next
+            }
+            continue
+        }
+        if level.kind != "terms" && level.min_doc_count == .Some(0) {
+            fill_histogram(mut state, root, level)?
+        }
+        let order = ordered_children(state.groups, node.request.levels, 0, root)
+        for rank in 0..order.len() {
+            if level.size != 0 && rank >= level.size { break }
+            let j = order[rank]
+            let slot = state.groups[root].children.values_view()[j]
+            let next = path.clone()
+            next.push(node.name.clone())
+            next.push(state.groups[root].children.keys_view()[j].clone())
+            output.push(Bucket { path: next.clone(), count: state.groups[slot].count })
+            emit_tree(mut state, plan, node.children, slot, next, mut output)?
+        }
+    }
+}
+
+priv fn finish_tree(mut state: Collector, plan: TreePlan) -> Vec<Bucket> fails { Error } {
+    let rows: Vec<Bucket> = []
+    emit_tree(mut state, plan, plan.roots, 0, [], mut rows)?
+    move rows
+}
+
+pub fn aggregate_tree(index: Index, query: Query, tree: AggregationTree) -> Vec<Bucket> fails { Error } {
+    let shard = aggregate_tree_shard(index, query, tree)?
+    finish_tree(mut shard.state, shard.plan)?
+}
+
+pub fn reduce_aggregation_trees(shards: Vec<ShardAggregationTree>, tree: AggregationTree) -> Vec<Bucket> fails { Error } {
+    let plan = tree_plan(tree, .None, shards, true)?
+    let state = new_collector(plan.nodes[0].request)
+    for shard in shards {
+        for i in 0..plan.nodes.len() {
+            let .Some(a) = plan.nodes.get_view(i) else { fail .Invalid }
+            let .Some(b) = shard.plan.nodes.get_view(i) else { fail .Invalid }
+            charge_group(mut state, a.name.len())?
+            if a.name != b.name || a.parent != b.parent || !same_levels(mut state, a.request, b.request)? { fail .Invalid }
+        }
+        charge_aggregation(mut state, AGG_WORK - shard.state.work, AGG_BYTES - shard.state.bytes)?
+        merge_tree(mut state, plan, plan.roots, 0, shard.state.groups, 0)?
+    }
+    finish_tree(mut state, plan)?
+}

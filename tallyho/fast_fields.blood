@@ -1,0 +1,199 @@
+namespace tallyho
+
+pub enum FastField { Number(str), Keyword(str), Typed(str) }
+
+@derive(std.Json)
+pub struct FastStats {
+    pub documents: u64 = 0
+    pub missing: u64 = 0
+    pub count: u64 = 0
+    pub cardinality: u64 = 0
+    pub max_per_document: u64 = 0
+    pub min: Option<TypedValue> = .None
+    pub max: Option<TypedValue> = .None
+}
+
+priv struct FastPlan { name: str, kind: FieldKind, numeric: bool, repeated_tags: bool = false }
+
+priv fn fast_plan(index: Index, field: FastField) -> FastPlan fails { Error } {
+    let name = match field {
+        .Number(s) => s.clone(),
+        .Keyword(s) => s.clone(),
+        .Typed(s) => s.clone(),
+    }
+    inspect_field(name)?
+    let repeated_tags = false
+    let kind: FieldKind = match field {
+        .Number(_) => {
+            check_access(index.schema, name, .FastNumber)?
+            .I64
+        },
+        .Keyword(_) => {
+            check_access(index.schema, name, .FastTag)?
+            .Keyword
+        },
+        .Typed(_) => {
+            let .Some(schema) = index.schema else { fail .Invalid }
+            for f in schema.fields {
+                if f.name == name && fast_enabled(f) {
+                    repeated_tags = f.multiple && (f.kind is .Text || f.kind is .Ip || f.kind is .Bytes)
+                    break f.kind
+                }
+            } else { fail .Invalid }
+        },
+    }
+    FastPlan { name: move name, kind, numeric: numeric_kind(kind), repeated_tags }
+}
+
+priv fn fast_location(index: Index, id: str) -> Address fails { Error } {
+    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    at
+}
+
+/// Read the first raw sortable key without allocating a result vector.
+pub fn fast_number(index: Index, id: str, name: str) -> Option<i64> fails { Error } {
+    inspect_field(name)?
+    check_access(index.schema, name, .FastNumber)?
+    let at = fast_location(index, id)?
+    column_number(index.segments[at.segment].columns, at.row, name)
+}
+
+priv fn fast_tag(kind: FieldKind, key: str) -> TypedValue fails { Error } {
+    if kind is .Text { return .Text(key.clone()) }
+    if kind is .Keyword { return .Keyword(key.clone()) }
+    typed_key_tag(kind, key)?
+}
+
+priv fn read_fast(columns: Columns, row: u64, plan: FastPlan, mut values: Vec<TypedValue>) fails { Error } {
+    values.clear()
+    if plan.numeric {
+        let .Some(col) = columns.numbers.get_view(plan.name) else { return }
+        let span = numeric_span(col, row)
+        for i in 0..span.len {
+            values.push(typed_key_number(plan.kind, numeric_at(col, span, i))?)
+        }
+    } else if columns.tags.get_view(plan.name) is .Some(col) {
+        for code in tag_ordinals(col, row) {
+            values.push(fast_tag(plan.kind, col.dictionary.keys_view()[code.to_u64()])?)
+        }
+    }
+}
+
+priv fn read_fast_row(seg: Segment, row: u64, plan: FastPlan, mut values: Vec<TypedValue>) fails { Error } {
+    if !plan.repeated_tags {
+        read_fast(seg.columns, row, plan, mut values)?
+        return
+    }
+    // Tag ordinals retain only the first occurrence of each key in a row.
+    values.clear()
+    for tag in seg.meta.rows[row].tags {
+        if tag.name == plan.name { values.push(fast_tag(plan.kind, tag.value)?) }
+    }
+}
+
+/// A missing field gives an empty vector. A missing ID fails with Missing.
+pub fn fast_values(index: Index, id: str, field: FastField) -> Vec<TypedValue> fails { Error } {
+    let plan = fast_plan(index, field)?
+    let at = fast_location(index, id)?
+    let values: Vec<TypedValue> = []
+    read_fast_row(index.segments[at.segment], at.row, plan, mut values)?
+    move values
+}
+
+/// Visit live matches in snapshot order, including rows without the field.
+/// Return false to stop. The count includes the callback that stopped the scan.
+pub fn visit_fast(index: Index, query: Query, field: FastField,
+                  visit: (str, Vec<TypedValue>) -> bool) -> u64 fails { Error } {
+    let plan = fast_plan(index, field)?
+    let search_plan = plan_index(index, query, 0)?
+    let fields = Map.new<str, FieldStats>()
+    let values: Vec<TypedValue> = []
+    let total: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let rows: Vec<RowMatch> = []
+        if !query.clauses.is_empty() || !query.nodes.is_empty() {
+            rows = match_rows(seg, query, search_plan, fields, mut json_work)?
+        }
+        for i in 0..seg.live.len() {
+            if rows.is_empty() {
+                if !allowed(seg, i, query, search_plan) { continue }
+            } else if rows[i].blocked { continue }
+            read_fast_row(seg, i, plan, mut values)?
+            total += 1
+            if !visit(seg.meta.rows[i].id, values) { return total }
+        }
+    }
+    total
+}
+
+/// Compare sortable keys and decode only the extrema.
+pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
+    let plan = fast_plan(index, field)?
+    let result = FastStats { documents: index.count, missing: index.count }
+    let numbers = Set.new<i64>()
+    let tags = Map.new<str, u64>()
+    let bytes = BUILDER_DOCUMENT_LIMIT
+    let low = std.i64.MAX
+    let high = std.i64.MIN
+    let first: u64 = 0
+    let last: u64 = 0
+    for seg in index.segments {
+        if plan.numeric {
+            let .Some(col) = seg.columns.numbers.get_view(plan.name) else { continue }
+            for page in 0..col.pages.len() {
+                let bits = col.blocks[page].present
+                while bits != 0 {
+                    let i = col.pages[page] * 64 + bits.trailing_zeros()
+                    bits &= bits - 1
+                    if !seg.live[i] { continue }
+                    let span = numeric_span(col, i)
+                    if span.len == 0 { fail .Corrupt }
+                    result.max_per_document = std.num.max(result.max_per_document, span.len)
+                    result.count += span.len
+                    result.missing -= 1
+                    for j in 0..span.len {
+                        let n = numeric_at(col, span, j)
+                        let _ = numbers.insert(n)
+                        if numbers.len() > AGG_BUCKET_LIMIT { fail .Limit }
+                        low = std.num.min(low, n)
+                        high = std.num.max(high, n)
+                    }
+                }
+            }
+        } else if seg.columns.tags.get_view(plan.name) is .Some(col) {
+            for i in col.rows {
+                if !seg.live[i] { continue }
+                let codes = tag_ordinals(col, i)
+                let count = codes.len()
+                if plan.repeated_tags {
+                    count = 0
+                    for tag in seg.meta.rows[i].tags {
+                        if tag.name == plan.name { count += 1 }
+                    }
+                }
+                result.max_per_document = std.num.max(result.max_per_document, count)
+                result.count += count
+                result.missing -= 1
+                for code in codes {
+                    let key = col.dictionary.keys_view()[code.to_u64()]
+                    if tags.contains(key) { continue }
+                    if tags.len() >= AGG_BUCKET_LIMIT || key.len() > bytes { fail .Limit }
+                    bytes -= key.len()
+                    let slot = tags.ensure_str(key, 0)
+                    if key < tags.keys_view()[first] { first = slot }
+                    if key > tags.keys_view()[last] { last = slot }
+                }
+            }
+        }
+    }
+    result.cardinality = numbers.len() + tags.len()
+    if numbers.len() > 0 {
+        result.min = .Some(typed_key_number(plan.kind, low)?)
+        result.max = .Some(typed_key_number(plan.kind, high)?)
+    } else if tags.len() > 0 {
+        result.min = .Some(fast_tag(plan.kind, tags.keys_view()[first])?)
+        result.max = .Some(fast_tag(plan.kind, tags.keys_view()[last])?)
+    }
+    move result
+}

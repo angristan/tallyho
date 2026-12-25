@@ -1,0 +1,190 @@
+namespace tallyho
+
+priv fn typed_parse_kind(schema: Schema, names: Map<str, u64>, field: str) -> FieldKind fails { Error } {
+    let i = names.get(field) catch { _ => fail .Invalid }
+    if !schema.fields[i].indexed { fail .Invalid }
+    schema.fields[i].kind
+}
+
+priv fn typed_literal(kind: FieldKind, value: str) -> TypedValue fails { Error } {
+    match kind {
+        .Text => .Text(value.clone()),
+        .Keyword => .Keyword(value.clone()),
+        .Facet => .Facet(value.clone()),
+        .I64 => .I64(std.num.parse_i64(value) catch { _ => fail .Invalid }),
+        .U64 => .U64(std.num.parse_u64(value) catch { _ => fail .Invalid }),
+        .F64 => {
+            if value.len() > 320 { fail .Limit }
+            .F64(std.num.parse_f64(value) catch { _ => fail .Invalid })
+        },
+        .Bool => {
+            if value != "true" && value != "false" { fail .Invalid }
+            .Bool(value == "true")
+        },
+        .Date => {
+            if value.contains("T") || value.contains("t") { return date_value(value)? }
+            .Date(std.num.parse_i64(value) catch { _ => fail .Invalid })
+        },
+        .Ip => .Ip(value.clone()),
+        .Bytes => .Bytes(std.enc.hex_decode_vec(value) catch { _ => fail .Invalid }),
+        .Json => fail .Invalid,
+    }
+}
+
+priv fn typed_read_value(text: str, mut at: u64, kind: FieldKind) -> TypedValue fails { Error } {
+    if query_take(text, mut at, '"') {
+        return typed_literal(kind, query_quoted(text, mut at)?)?
+    }
+    let start = at
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let b = text.byte(at)
+        if std.text.is_whitespace(c.c) || b == ')' || b == ']' || b == '}' || b == '^' { break }
+        if b == '<' || b == '>' || b == '=' || b == '!' { fail .Invalid }
+        if b == '"' || b == '\\' || b == '(' || b == '[' || b == '{' || b == '*' || b == '~' {
+            fail .Invalid
+        }
+        at += c.len
+    }
+    if at == start { fail .Invalid }
+    typed_literal(kind, text[start..at].clone())?
+}
+
+priv fn typed_bound_value(text: str, mut at: u64, kind: FieldKind) -> Option<TypedValue> fails { Error } {
+    if query_take(text, mut at, '*') { return .None }
+    .Some(typed_read_value(text, mut at, kind)?)
+}
+
+priv fn typed_operand(f: SchemaField, text: str, mut at: u64) -> Clause fails { Error } {
+    if f.kind is .Json { return typed_json_operand(f, text, mut at)? }
+    let field = f.name
+    let kind = f.kind
+    if query_take(text, mut at, '*') { return Clause { kind: "exists", field: field.clone() } }
+    let greater = query_take(text, mut at, '>')
+    if greater || query_take(text, mut at, '<') {
+        let inclusive = query_take(text, mut at, '=')
+        let value = typed_read_value(text, mut at, kind)?
+        if greater { return schema_range(f, .Some(value), .None, inclusive, true)? }
+        return schema_range(f, .None, .Some(value), true, inclusive)?
+    }
+    let include_lower = query_take(text, mut at, '[')
+    if !include_lower && !query_take(text, mut at, '{') {
+        return schema_clause(f, typed_read_value(text, mut at, kind)?)?
+    }
+    let _ = query_space(text, mut at)
+    let low = typed_bound_value(text, mut at, kind)?
+    if !query_space(text, mut at) || !query_keyword(text, mut at, "TO") { fail .Invalid }
+    let high = typed_bound_value(text, mut at, kind)?
+    let _ = query_space(text, mut at)
+    let include_upper = query_take(text, mut at, ']')
+    if !include_upper && !query_take(text, mut at, '}') { fail .Invalid }
+    schema_range(f, low, high, include_lower, include_upper)?
+}
+
+// A scoped address can begin with a legal field name (fe80::1). Give a
+// complete IP literal priority; an explicit field still works for other atoms.
+priv fn scoped_literal(text: str, at: u64, kind: FieldKind) -> bool {
+    if at == text.len() { return false }
+    if text.byte(at) == '>' || text.byte(at) == '<' { return true }
+    if kind is .Date { return text.byte(at) >= '0' && text.byte(at) <= '9' }
+    if !(kind is .Ip) { return false }
+    let end = at
+    while end < text.len() {
+        let c = std.text.decode_char(text, end)
+        let b = text.byte(end)
+        if std.text.is_whitespace(c.c) || b == ')' || b == '^' { break }
+        if b == '(' || b == '"' || b == '[' || b == '{' { return false }
+        end += c.len
+    }
+    (try std.sys.IpAddr.parse(text[at..end])).is_ok()
+}
+
+priv fn typed_configuration(schema: Schema, text: str, options: ParseOptions) -> Map<str, u64> fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    let names = schema_lookup(schema)?
+    check_parse_options(options)?
+    for name in options.default_fields {
+        if !(typed_parse_kind(schema, names, name)? is .Text) { fail .Invalid }
+    }
+    for entry in options.fuzzy_fields {
+        if !(typed_parse_kind(schema, names, entry.field)? is .Text) { fail .Invalid }
+    }
+    for entry in options.field_boosts { let _ = typed_parse_kind(schema, names, entry.field)? }
+    move names
+}
+
+/// Parse typed and textual operands in the original input. Strict parsing
+/// and recovery share the same grammar, field configuration and limits.
+pub fn parse_typed(schema: Schema, text: str, options: ParseOptions) -> Query fails { Error } {
+    typed_input(schema, text, options, false)?.query
+}
+
+priv fn typed_input(schema: Schema, text: str, options: ParseOptions, lenient: bool) -> LenientQuery fails { Error } {
+    let names = typed_configuration(schema, text, options)?
+    let typed = TypedContext { enabled: true, schema: schema.clone(), names: move names }
+    parse_input(text, QueryParser { options: options.clone(), lenient, typed: move typed })?
+}
+
+priv fn typed_text_clause(text: str, mut at: u64, field: str, p: QueryParser) -> Clause fails { Error } {
+    let begin = at
+    if at < text.len() {
+        let b = text.byte(at)
+        if b == '<' || b == '>' || b == '[' || b == '{' {
+            let i = p.typed.names.get(field) catch { _ => fail .Invalid }
+            return typed_operand(p.typed.schema.fields[i], text, mut at)?
+        }
+        if b == '=' || b == '!' { fail .Invalid }
+    }
+    let clause = query_clause(text, mut at, field, p.options.punctuation, .Analyzed)?
+    // A missing colon must not turn a comparison into a text phrase.
+    if text.byte(begin) != '"' && text.byte(begin) != '/' && clause.kind != "term_set" {
+        let raw = text[begin..at]
+        if raw.contains("<") || raw.contains(">") || raw.contains("=") { fail .Invalid }
+    }
+    move clause
+}
+
+priv struct TypedContext {
+    enabled: bool = false
+    schema: Schema = Schema { fields: [] }
+    names: Map<str, u64> = Map.new()
+}
+
+// Collect locally so an invalid member discards the entire set. Apply the
+// field boost once to its constant score, leaving the member scores alone.
+priv fn typed_configured_operand(text: str, mut at: u64, mut p: QueryParser, field: str,
+                                  required: bool, excluded: bool) -> u64 fails { Error } {
+    let i = p.typed.names.get(field) catch { _ => fail .Invalid }
+    let look = at
+    if p.typed.schema.fields[i].kind is .Json || !query_keyword(text, mut look, "IN") || !query_take(text, mut look, '[') {
+        let clause = typed_operand(p.typed.schema.fields[i], text, mut at)?
+        clause.boost = query_boost(text, mut at)?
+        if required { clause.occur = "must" }
+        if excluded { clause.occur = "not" }
+        return configured_leaf(mut p, move clause)?
+    }
+    at = look
+    let _ = query_space(text, mut at)
+    let clauses: Vec<Clause> = []
+    loop {
+        if clauses.len() + p.query.clauses.len() >= 256 { fail .Limit }
+        let start = at
+        let value = typed_read_value(text, mut at, p.typed.schema.fields[i].kind)?
+        if text.byte(start) != '"' && text[start..at].contains(",") { fail .Invalid }
+        clauses.push(schema_clause(p.typed.schema.fields[i], value)?)
+        let spaced = query_space(text, mut at)
+        if query_take(text, mut at, ']') { break }
+        if !spaced { fail .Invalid }
+    }
+    let score = configured_boost(p.options, field, query_boost(text, mut at)?)?
+    p.nested = true
+    let ids: Vec<u64> = []
+    for clause in move clauses { ids.push(query_leaf(mut p, move clause)?) }
+    let union = query_join(mut p, "or", move ids, 1)?
+    query_node(mut p, Node { kind: "constant", children: [union], boost: score })?
+}
+
+/// Recover invalid operands at their original UTF-8 byte offsets.
+pub fn parse_typed_lenient(schema: Schema, text: str, options: ParseOptions) -> LenientQuery fails { Error } {
+    typed_input(schema, text, options, true)?
+}

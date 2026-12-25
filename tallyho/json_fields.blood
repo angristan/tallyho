@@ -1,0 +1,170 @@
+namespace tallyho
+
+priv const JSON_DEPTH: u64 = 32
+priv const JSON_SLOTS: u64 = 16
+priv const JSON_PATH_BYTES: u64 = 1024
+
+// The separator is outside the hex alphabet. Empty keys still add one "_".
+priv fn json_child(path: str, key: str) -> str fails { Error } {
+    if key.len() > JSON_PATH_BYTES || path.len() + 1 + key.len() * 2 > JSON_PATH_BYTES { fail .Limit }
+    "${path}_${std.enc.hex_str(key)}"
+}
+
+priv fn json_path(keys: Vec<str>) -> str fails { Error } {
+    if keys.is_empty() { fail .Invalid }
+    if keys.len() > JSON_DEPTH { fail .Limit }
+    let path = ""
+    for key in keys { path = json_child(path, key)? }
+    move path
+}
+
+priv struct JsonProjection {
+    doc: Document
+    slots: Map<str, u64> = Map.new()
+    remaining: u64 = 4096
+}
+
+// Convert typed ordering to lexicographic tag order by flipping the sign
+// bit and writing the most significant byte first.
+priv fn json_numeric(value: TypedValue) -> (str, str) fails { Error } {
+    let (prefix, kind) = match value {
+        .I64(_) => ("json_i", FieldKind.I64),
+        .U64(_) => ("json_u", FieldKind.U64),
+        .F64(_) => ("json_f", FieldKind.F64),
+        .Bool(_) => ("json_b", FieldKind.Bool),
+        _ => fail .Invalid,
+    }
+    let .Numeric(n) = schema_key(SchemaField { name: "", kind }, value)? else { fail .Invalid }
+    let key = std.bytes.Bytes.new()
+    key.push_u64_be(n.to_u64() ^ 0x8000_0000_0000_0000)
+    (prefix, std.enc.hex_str(key.view_of()))
+}
+
+priv fn json_add_numeric(mut doc: Document, path: str, value: TypedValue) fails { Error } {
+    let (prefix, key) = json_numeric(value)?
+    doc.tags.push(Field { name: "$prefix$path", value: move key })
+}
+
+priv fn json_number(mut doc: Document, path: str, c: std.json.Cursor) fails { Error, std.json.Bad } {
+    let raw = c.raw()?
+    if raw.len > 256 { fail .Limit }
+    for ch in raw {
+        if ch == '.' || ch == 'e' || ch == 'E' {
+            json_add_numeric(mut doc, path, .F64(c.as_f64()?))?
+            return
+        }
+    }
+    // JSON has no signedness. Index an integer in each domain it fits.
+    if raw[0] == '-' {
+        let n = c.as_i64()?
+        json_add_numeric(mut doc, path, .I64(n))?
+        if n == 0 { json_add_numeric(mut doc, path, .U64(0))? }
+    } else {
+        let n = c.as_u64()?
+        json_add_numeric(mut doc, path, .U64(n))?
+        if n <= std.i64.MAX.to_u64() { json_add_numeric(mut doc, path, .I64(n.to_i64()))? }
+    }
+}
+
+priv fn json_visit(mut out: JsonProjection, path: str, cursor: std.json.Cursor, depth: u64)
+    fails { Error, std.json.Bad } {
+    if depth > JSON_DEPTH || out.remaining == 0 { fail .Limit }
+    out.remaining -= 1
+    let c = cursor
+    match c.kind()? {
+        .Object => {
+            loop {
+                let .Some(member) = c.next_field()? else { break }
+                let child = json_child(path, member.key_str()?)?
+                out.doc.tags.push(Field { name: "json_p", value: child.clone() })
+                json_visit(mut out, child, member.value, depth + 1)?
+            }
+        },
+        .Array => {
+            loop {
+                let .Some(item) = c.next_elem()? else { break }
+                json_visit(mut out, path, item, depth + 1)?
+            }
+        },
+        .Str => {
+            let slot = out.slots.lookup(path) ?? 0
+            if slot >= JSON_SLOTS { fail .Limit }
+            let value = c.as_str()?
+            if value.len() > 65536 { fail .Limit }
+            out.slots.insert(path.clone(), slot + 1)
+            out.doc.tags.push(Field { name: "json_s$path", value: value.clone() })
+            out.doc.text.push(Field { name: "json_t$slot$path", value: move value })
+        },
+        .Number => json_number(mut out.doc, path, c)?,
+        .Bool => json_add_numeric(mut out.doc, path, .Bool(c.as_bool()?))?,
+        .Null => (),
+    }
+}
+
+/// Project one object and retain its original JSON in stored.
+pub fn json_document(id: str, source: str) -> Document fails { Error } {
+    if id.is_empty() { fail .Invalid }
+    if source.len() > 1_048_576 || id.len() > 65536 { fail .Limit }
+    let root = std.json.Cursor.new(source)
+    let out = JsonProjection { doc: Document { id: id.clone(), stored: source.clone() } }
+    try {
+        if !(root.kind()? is .Object) { fail Error.Invalid }
+        let check = root
+        check.skip_value()?
+        if !check.at_end() { fail Error.Invalid }
+        json_visit(mut out, "", root, 0)?
+    } catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
+    if builder_json_size(out.doc) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    let JsonProjection { doc, .. } = move out
+    move doc
+}
+
+/// Matches any member at this path, including null and empty containers.
+pub fn json_exists(keys: Vec<str>) -> Clause fails { Error } {
+    Clause { kind: "tag", field: "json_p", text: json_path(keys)? }
+}
+
+pub fn json_exact(keys: Vec<str>, value: str) -> Clause fails { Error } {
+    if value.len() > 65536 { fail .Limit }
+    Clause { kind: "tag", field: "json_s${json_path(keys)?}", text: value.clone() }
+}
+
+/// OR these phrase clauses. Separate fields keep positions local to a string.
+pub fn json_text(keys: Vec<str>, text: str) -> Vec<Clause> fails { Error } {
+    if text.is_empty() { fail .Invalid }
+    if text.len() > 65536 { fail .Limit }
+    let path = json_path(keys)?
+    let clauses: Vec<Clause> = []
+    for slot in 0..JSON_SLOTS {
+        clauses.push(Clause { kind: "phrase", field: "json_t$slot$path", text: text.clone() })
+    }
+    move clauses
+}
+
+/// Numeric or boolean equality. Use json_exact for strings.
+pub fn json_equal(keys: Vec<str>, value: TypedValue) -> Clause fails { Error } {
+    let (prefix, key) = json_numeric(value)?
+    Clause { kind: "tag", field: "$prefix${json_path(keys)?}", text: move key }
+}
+
+/// Supply at least one bound. Both bounds must use the same type.
+pub fn json_range(keys: Vec<str>, lower: Option<TypedValue>, upper: Option<TypedValue>,
+                  include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let path = json_path(keys)?
+    let c = Clause { kind: "tag_range", include_lower, include_upper }
+    if lower is .Some(value) {
+        let (prefix, key) = json_numeric(value)?
+        c.field = "$prefix$path"
+        c.lower = .Some(move key)
+    }
+    if upper is .Some(value) {
+        let (prefix, key) = json_numeric(value)?
+        let field = "$prefix$path"
+        if !c.field.is_empty() && c.field != field { fail .Invalid }
+        c.field = move field
+        c.upper = .Some(move key)
+    }
+    if c.field.is_empty() { fail .Invalid }
+    check_bounds(c)?
+    move c
+}

@@ -1,0 +1,83 @@
+namespace tallyho
+
+priv fn similarity_exclusions(options: Similarity) -> Set<str> fails { Error } {
+    if options.max_terms > 256 || options.fields.len() > 64 || options.exclude_terms.len() > 4096 { fail .Limit }
+    if options.max_terms == 0 || options.min_tf == 0 || options.min_df == 0 ||
+       options.min_df > options.max_df || options.min_word_len > options.max_word_len ||
+       !options.boost.is_finite() || options.boost < 0.0 { fail .Invalid }
+    for field in options.fields {
+        if field.len() > 256 { fail .Limit }
+        if !valid_name(field) { fail .Invalid }
+    }
+    let excluded = Set.new<str>()
+    let remaining: u64 = 262144
+    for term in options.exclude_terms {
+        if term.is_empty() { fail .Invalid }
+        if term.len() > 65536 || term.len() > remaining { fail .Limit }
+        remaining -= term.len()
+        let _ = excluded.insert_str_view(term)
+    }
+    move excluded
+}
+
+priv fn similar_length(word: str, options: Similarity) -> bool {
+    if word.is_empty() { return options.min_word_len == 0 }
+    if options.min_word_len <= 1 && options.max_word_len >= word.len() { return true }
+    let length: u64 = 0
+    for _: u32 in word.chars() { length += 1 }
+    length >= options.min_word_len && length <= options.max_word_len
+}
+
+priv fn seed_analysis(index: Index, field: str) -> AnalysisPlan fails { Error } {
+    analysis_plan(field_analyzer(index, field)?)?
+}
+
+// Keep one token stream per field, including across interleaved values.
+priv fn external_vector(index: Index, text: Vec<Field>, fields: Vec<str>) -> TermVector fails { Error } {
+    let groups = Map.new<str, Vec<u64>>()
+    let remaining: u64 = 262144
+    if text.len() > 262144 { fail .Limit }
+    for i in 0..text.len() {
+        let field = text[i]
+        if field.name.len() > 256 { fail .Limit }
+        if !valid_name(field.name) { fail .Invalid }
+        if !fields.is_empty() && !fields.contains(field.name) { continue }
+        check_access(index.schema, field.name, .TextIndex)?
+        let size = field.name.len() + field.value.len()
+        if size > remaining { fail .Limit }
+        remaining -= size
+        groups.push_entry(field.name.clone(), i)
+        if groups.len() > 64 { fail .Limit }
+    }
+    // Live document IDs cannot be empty, so this vector excludes no candidate.
+    let vector = TermVector { generation: index.generation, id: "" }
+    for pair in move groups.into_entries() {
+        let (name, indices) = move pair
+        let plan = seed_analysis(index, name)?
+        let cursor = TextCursor { stream: analysis_stream(plan) }
+        let counts = Map.new<str, u64>()
+        for i in indices {
+            let items = next_text(mut cursor, text[i].value, plan)?
+            for item in items {
+                let slot = counts.ensure_str(item.text, 0)
+                if counts.len() + vector.terms.len() > 4096 { fail .Limit }
+                let frequencies = counts.values_view_mut()
+                frequencies[slot] += 1
+            }
+        }
+        vector.tokens += cursor.tokens
+        for entry in move counts.into_entries() {
+            let (word, frequency) = move entry
+            vector.terms.push(VectorTerm { field: name.clone(), term: move word, frequency, positions: [] })
+        }
+    }
+    move vector
+}
+
+/// Build a similarity query from unindexed text values, using live corpus statistics.
+pub fn more_like_this_text(index: Index, text: Vec<Field>, options: Similarity) -> Query fails { Error } {
+    let excluded = similarity_exclusions(options)?
+    for field in options.fields { check_access(index.schema, field, .TextIndex)? }
+    let vector = external_vector(index, text, options.fields)?
+    similarity_query(index, vector, options, excluded)?
+}

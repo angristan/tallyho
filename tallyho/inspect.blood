@@ -1,0 +1,202 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct FieldStatistics {
+    pub field: str
+    pub documents: u64
+    pub tokens: u64
+}
+
+@derive(std.Json)
+pub struct TermStatistics {
+    pub term: str
+    pub documents: u64 = 0
+    pub occurrences: u64 = 0
+}
+
+@derive(std.Json)
+pub struct TermQuery {
+    pub field: str
+    pub prefix: str = ""
+    pub after: Option<str> = .None
+    pub limit: u64 = 100
+}
+
+@derive(std.Json)
+pub struct LivePosting {
+    pub id: str
+    pub frequency: u64
+    pub positions: Vec<u32>
+}
+
+priv fn inspect_field(field: str) fails { Error } {
+    if field.len() > 65536 { fail .Limit }
+    if !valid_name(field) { fail .Invalid }
+}
+
+/// Live documents containing this text field, including empty values.
+pub fn field_stats(index: Index, field: str) -> FieldStatistics fails { Error } {
+    inspect_field(field)?
+    check_access(index.schema, field, .TextIndex)?
+    let result = FieldStatistics { field: field.clone(), documents: 0, tokens: 0 }
+    if index.fields.get_view(field) is .Some(info) {
+        result.documents = info.documents
+        result.tokens = info.length
+    }
+    result
+}
+
+// Charge complete encoded lists even if every posting has been deleted.
+@derive(Copy)
+priv struct InspectionBudget {
+    bytes: u64 = POSTING_BYTES
+    strings: u64 = BUILDER_DOCUMENT_LIMIT
+    entries: u64 = 1_000_000
+}
+
+priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
+                     save: bool, visit: (str, u64, Vec<u32>) -> bool) -> bool fails { Error } {
+    let t = seg.meta.terms[term]
+    if t.length > budget.bytes || budget.entries == 0 { fail .Limit }
+    budget.bytes -= t.length
+    budget.entries -= 1
+    let positions: Vec<u32> = []
+    if seg.version == 1 {
+        if save {
+            for item in postings(seg, term)? {
+                if !seg.live[item.row] { continue }
+                positions.clear()
+                for pos in item.positions { positions.push(pos.to_u32()) }
+                if !visit(seg.meta.rows[item.row].id, positions.len(), positions) { return false }
+            }
+        } else {
+            for item in frequencies(seg, term)? {
+                if seg.live[item.row] && !visit(seg.meta.rows[item.row].id, item.count, positions) { return false }
+            }
+        }
+        return true
+    }
+    let table = open_blocks(term_bytes(seg, term)?, seg.meta.rows.len())?
+    if table.df != t.df { fail .Corrupt }
+    let c = PhraseCursor { term, table, values: [Frequency { row: 0, count: 0, last: 0 }; 128] }
+    phrase_block(seg, mut c)?
+    while c.row < c.table.rows {
+        let row = c.row
+        let count = c.values[c.at].count
+        positions.clear()
+        phrase_advance(seg, mut c, save && seg.live[row], mut positions)?
+        if seg.live[row] && !visit(seg.meta.rows[row].id, count, positions) { return false }
+    }
+    true
+}
+
+priv fn inspect_counts(seg: Segment, term: u64, mut budget: InspectionBudget,
+                       mut result: TermStatistics) fails { Error } {
+    let _ = inspect_list(seg, term, mut budget, false) { _id, count, _positions =>
+        result.documents += 1
+        result.occurrences += count
+        true
+    }?
+}
+
+priv fn inspect_exact(index: Index, field: str, term: str) fails { Error } {
+    inspect_field(field)?
+    check_access(index.schema, field, .TextIndex)?
+    if term.is_empty() && !raw_empty(field_analyzer(index, field)?) { fail .Invalid }
+    if term.len() > BUILDER_DOCUMENT_LIMIT || index.segments.len() > 65536 { fail .Limit }
+}
+
+/// Pass an already analyzed term. An absent term has zero counts.
+pub fn term_stats(index: Index, field: str, term: str) -> TermStatistics fails { Error } {
+    inspect_exact(index, field, term)?
+    let result = TermStatistics { term: term.clone() }
+    let budget = InspectionBudget {}
+    for seg in index.segments {
+        for i in expand(seg.meta.terms, field, term, "term") {
+            inspect_counts(seg, i, mut budget, mut result)?
+        }
+    }
+    result
+}
+
+/// Visit live postings in snapshot order. The count includes the stopping row.
+pub fn visit_postings(index: Index, field: str, term: str, visit: LivePosting -> bool) -> u64 fails { Error } {
+    inspect_exact(index, field, term)?
+    let budget = InspectionBudget {}
+    let total: u64 = 0
+    let remaining = POSTING_BYTES
+    let exceeded = false
+    for seg in index.segments {
+        for i in expand(seg.meta.terms, field, term, "term") {
+            let more = inspect_list(seg, i, mut budget, true) { id, count, positions =>
+                if id.len() > remaining {
+                    exceeded = true
+                    return false
+                }
+                remaining -= id.len()
+                total += 1
+                visit(LivePosting { id: id.clone(), frequency: count, positions: positions.clone() })
+            }?
+            if exceeded { fail .Limit }
+            if !more { return total }
+        }
+    }
+    total
+}
+
+priv struct TermHead {
+    word: str
+    segment: u64
+    ordinal: u64
+}
+
+impl Ord for TermHead {
+    fn cmp(a: Self, b: Self) -> Ordering { std.text.cmp(b.word, a.word) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn queue_term(mut heap: std.BinaryHeap<TermHead>, index: Index, query: TermQuery,
+                   segment: u64, ordinal: u64, mut budget: InspectionBudget) fails { Error } {
+    let dict = index.segments[segment].meta.terms.view_of()
+    if ordinal == dict.len() || dict[ordinal].field != query.field ||
+       !dict[ordinal].word.starts_with(query.prefix) { return }
+    if dict[ordinal].word.len() > budget.strings { fail .Limit }
+    budget.strings -= dict[ordinal].word.len()
+    heap.push(TermHead { word: dict[ordinal].word.clone(), segment, ordinal })
+}
+
+/// Merge sorted dictionaries, consuming every copy before emitting a live term.
+pub fn terms(index: Index, query: TermQuery) -> Vec<TermStatistics> fails { Error } {
+    inspect_field(query.field)?
+    check_access(index.schema, query.field, .TextIndex)?
+    if query.limit > 10000 || query.prefix.len() > BUILDER_DOCUMENT_LIMIT ||
+       index.segments.len() > 65536 { fail .Limit }
+    if query.after is .Some(after) {
+        if after.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+        if !after.starts_with(query.prefix) { fail .Invalid }
+    }
+    let out: Vec<TermStatistics> = []
+    if query.limit == 0 { return out }
+    let budget = InspectionBudget {}
+    let heap: std.BinaryHeap<TermHead> = std.BinaryHeap.new()
+    for s in 0..index.segments.len() {
+        let dict = index.segments[s].meta.terms.view_of()
+        let start = dict.partition_point { t =>
+            std.text.cmp(t.field, query.field) is .Less ||
+            (t.field == query.field && (std.text.cmp(t.word, query.prefix) is .Less ||
+                (query.after is .Some(after) && !(std.text.cmp(t.word, after) is .Greater))))
+        }
+        queue_term(mut heap, index, query, s, start, mut budget)?
+    }
+    while out.len() < query.limit {
+        let .Some(head) = heap.peek_view() else { break }
+        let result = TermStatistics { term: head.word.clone() }
+        while heap.peek_view() is .Some(next) && next.word == result.term {
+            let .Some(item) = heap.pop() else { fail .Corrupt }
+            inspect_counts(index.segments[item.segment], item.ordinal, mut budget, mut result)?
+            queue_term(mut heap, index, query, item.segment, item.ordinal + 1, mut budget)?
+        }
+        if result.documents > 0 { out.push(move result) }
+    }
+    out
+}

@@ -1,0 +1,132 @@
+namespace tallyho
+
+priv fn pair_doc(id: str, a: str, b: str) -> Document {
+    Document { id: id.clone(), tags: [
+        Field { name: "a", value: a.clone() },
+        Field { name: "b", value: b.clone() },
+    ] }
+}
+
+test "multi terms keeps tuple boundaries and applies filters across pages" {
+    let doc = pair_doc("one", "a|b", "c")
+    doc.tags.push(Field { name: "b", value: "c" })
+    doc.tags.push(Field { name: "a", value: "a" })
+    doc.tags.push(Field { name: "b", value: "b|c" })
+    let index = in_memory(Batch { documents: [
+        move doc, pair_doc("two", "a|b", "c"), pair_doc("excluded", "a", "other"),
+        Document { id: "missing", tags: [Field { name: "b", value: "c" }] },
+    ] })?
+    defer close(move index)
+    let query = Query { tags: [Field { name: "b", value: "c" }], offset: std.u64.MAX, limit: 0 }
+    let request = MultiTerms { fields: ["a", "b"], size: 0, max_buckets: 4, max_work: 5 }
+    let rows = multi_terms(index, query, request)?
+    assert rows.len() == 4 && rows[0].count == 2
+    let expected0: Vec<TypedValue> = [.Keyword("a|b"), .Keyword("c")]
+    assert std.json.encode(rows[0].key) == std.json.encode(expected0)
+    let expected1: Vec<TypedValue> = [.Keyword("a"), .Keyword("b|c")]
+    assert std.json.encode(rows[1].key) == std.json.encode(expected1)
+    let expected2: Vec<TypedValue> = [.Keyword("a"), .Keyword("c")]
+    assert std.json.encode(rows[2].key) == std.json.encode(expected2)
+    let expected3: Vec<TypedValue> = [.Keyword("a|b"), .Keyword("b|c")]
+    assert std.json.encode(rows[3].key) == std.json.encode(expected3)
+    request.size = 1
+    assert multi_terms(index, query, request)?.len() == 1
+    request.max_work = 4
+    assert (try multi_terms(index, query, request)) is .Err(.Limit)
+    request.max_work = 5
+    request.max_buckets = 3
+    assert (try multi_terms(index, query, request)) is .Err(.Limit)
+}
+
+test "multi terms orders encoded numeric keys and deduplicates before expansion" {
+    let schema = Schema { fields: [
+        SchemaField { name: "label", kind: .Keyword },
+        SchemaField { name: "u", kind: .U64, multiple: true },
+        SchemaField { name: "x", kind: .F64, multiple: true },
+        SchemaField { name: "active", kind: .Bool },
+        SchemaField { name: "when", kind: .Date },
+        SchemaField { name: "n", kind: .I64 },
+    ] }
+    let doc = TypedDocument { id: "one", fields: [
+        TypedField { name: "label", value: .Keyword("blue") },
+        TypedField { name: "u", value: .U64(std.u64.MAX) },
+        TypedField { name: "u", value: .U64(9) },
+        TypedField { name: "u", value: .U64(std.u64.MAX) },
+        TypedField { name: "x", value: .F64(-2.0) },
+        TypedField { name: "x", value: .F64(-10.5) },
+        TypedField { name: "x", value: .F64(-2.0) },
+        TypedField { name: "active", value: .Bool(true) },
+        TypedField { name: "when", value: .Date(-1) },
+        TypedField { name: "n", value: .I64(std.i64.MIN) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let request = MultiTerms { fields: ["label", "u", "x", "active", "when", "n"], max_work: 4 }
+    let rows = multi_terms(index, Query {}, request)?
+    assert rows.len() == 4
+    for i in 0..rows.len() {
+        let u: u64 = if i < 2 { 9 } else { std.u64.MAX }
+        let x = if i % 2 == 0 { -10.5 } else { -2.0 }
+        let expected: Vec<TypedValue> = [.Keyword("blue"), .U64(u), .F64(x), .Bool(true), .Date(-1), .I64(std.i64.MIN)]
+        assert rows[i].count == 1 && std.json.encode(rows[i].key) == std.json.encode(expected)
+    }
+    request.max_work = 3
+    assert (try multi_terms(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "multi terms validates fields and limits before matching" {
+    let index = in_memory_typed(TypedBatch { schema: Schema { retain_source: true, fields: [
+        SchemaField { name: "a", kind: .Keyword },
+        SchemaField { name: "b", kind: .Text },
+        SchemaField { name: "c", kind: .I64, indexed: false },
+    ] } })?
+    defer close(move index)
+    let request = MultiTerms { fields: ["a"] }
+    assert (try multi_terms(index, Query {}, request)) is .Err(.Invalid)
+    let invalid: Vec<str> = ["a", "b", "c", "unknown", ""]
+    for name in invalid {
+        request.fields = ["a", name.clone()]
+        assert (try multi_terms(index, Query {}, request)) is .Err(.Invalid)
+    }
+    request.fields = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    assert (try multi_terms(index, Query {}, request)) is .Err(.Limit)
+    request.fields = ["a", "b"]
+    request.max_work = std.u64.MAX
+    assert (try multi_terms(index, Query {}, request)) is .Err(.Limit)
+    request.max_work = 1
+    request.max_buckets = 100_001
+    assert (try multi_terms(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "multi terms merges segment dictionaries and skips superseded rows" {
+    let old = build_segment(Batch { documents: [
+        pair_doc("a", "obsolete", "x"), pair_doc("b", "shared", "y"),
+    ] }, 1)?
+    old.live[0] = false
+    let fresh = build_segment(Batch { documents: [pair_doc("a", "shared", "y")] }, 2) catch { e => {
+        close_segment(move old)
+        fail e
+    } }
+    let snapshot = empty()
+    snapshot.generation = 2
+    snapshot.segments.push_linear(move old)
+    snapshot.segments.push_linear(move fresh)
+    let index = finish_index(move snapshot)?
+    defer close(move index)
+    let rows = multi_terms(index, Query {}, MultiTerms { fields: ["a", "b"], max_buckets: 1 })?
+    assert rows.len() == 1 && rows[0].count == 2
+}
+
+test "multi terms checks missing fields before the product and bounds repeated output keys" {
+    let doc = Document { id: "one", tags: [Field { name: "a", value: std.text.repeat("x", 65536) }] }
+    for i in 0..256u64 { doc.tags.push(Field { name: "b", value: "b$i" }) }
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let request = MultiTerms { fields: ["a", "b", "missing"], max_work: 1 }
+    assert multi_terms(index, Query {}, request)?.is_empty()
+    request.fields = ["a", "b"]
+    request.max_work = 256
+    assert multi_terms(index, Query {}, request)?.len() == 10
+    request.size = 0
+    assert (try multi_terms(index, Query {}, request)) is .Err(.Limit)
+}

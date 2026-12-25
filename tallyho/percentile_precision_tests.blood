@@ -1,0 +1,43 @@
+namespace tallyho
+
+test "integer percentiles retain small differences across zero" {
+    let a: i64 = -2305843009213694207
+    let b: i64 = 6917529027641082626
+    assert exact_percentiles([b, a], [25.0], "i64")? == [1.25]
+    assert exact_percentiles([-b, -a], [75.0], "")? == [-1.25]
+    assert exact_percentiles([-1152921504606847231, 8070450532247929602], [12.5], "")? == [-126.875]
+    assert exact_percentiles([-3458764513820541183, 5764607523034235650], [37.5], "")? == [129.375]
+    assert exact_percentiles([std.i64.MIN, std.i64.MAX], [50.0], "")? == [-0.5]
+    // The binary64 weight for 10% is slightly greater than 1/10.
+    assert exact_percentiles([-922337203685477644, 8301034833169298281], [10.0], "")? == [-0.2999999999999994]
+    assert integer_percentile(-1, std.i64.MAX, false, 1.0 / 9223372036854775808.0) == 0.0
+    assert integer_percentile(0, 1, false, std.f64.from_bits(1)).to_bits() == 1
+}
+
+test "unsigned percentiles round after interpolation" {
+    // The keys encode 2^63 + 1024 and 2^63 + 1025. Rounding them
+    // separately would put the midpoint on a tie instead of above it.
+    assert exact_percentiles([1024, 1025], [50.0], "u64")? == [9223372036854777856.0]
+    assert exact_percentiles([std.i64.MIN, std.i64.MAX], [50.0], "u64")? == [9223372036854775808.0]
+}
+
+test "float percentiles preserve the residual of a weighted product" {
+    let a: f64 = 2305843009213694464.0
+    let b: f64 = 6917529027641082880.0
+    assert exact_percentiles([-a.to_bits().to_i64(), b.to_bits().to_i64()], [25.0], "f64")? == [-128.0]
+    assert exact_percentiles([-1, 1], [50.0], "f64")? == [0.0]
+}
+
+test "date percentiles interpolate signed timestamps after shard reduction" {
+    let schema = Schema { fields: [SchemaField { name: "d", kind: .Date, multiple: true }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "d", value: .Date(-2305843009213694207) },
+            TypedField { name: "d", value: .Date(6917529027641082626) },
+        ] },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "percentiles", field: "d", percentiles: [25.0] }] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+    assert reduce_aggregations(shards, request)?[0].percentiles == [1.25]
+}

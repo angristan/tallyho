@@ -1,0 +1,170 @@
+namespace tallyho
+
+priv fn metric_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "u", kind: .U64 },
+        SchemaField { name: "x", kind: .F64 },
+        SchemaField { name: "tag", kind: .Keyword },
+    ] }
+}
+
+priv fn metric_doc(id: str, u: u64, x: f64) -> Document fails { Error } {
+    typed_document(metric_schema(), TypedDocument { id: id.clone(), fields: [
+        TypedField { name: "u", value: .U64(u) },
+        TypedField { name: "x", value: .F64(x) },
+        TypedField { name: "tag", value: .Keyword("a") },
+    ] })?
+}
+
+test "typed metrics preserve unsigned extrema and small differences near MAX" {
+    let index = in_memory(Batch { documents: [
+        metric_doc("a", std.u64.MAX - 1, -2.5)?,
+        metric_doc("b", std.u64.MAX, 1.5)?,
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "tag" },
+        Level { kind: "extended_stats", field: "u" },
+    ] }
+    let rows = typed_aggregate(index, metric_schema(), Query {}, request)?
+    assert rows.len() == 2 && rows[1].min.is_none() && rows[1].max.is_none()
+    assert (rows[1].min_u64 ?? 0) == std.u64.MAX - 1 && (rows[1].max_u64 ?? 0) == std.u64.MAX
+    assert rows[1].sum == 2.0 * std.u64.MAX.to_f64() && rows[1].avg == std.u64.MAX.to_f64()
+    assert (rows[1].variance ?? 0.0) == 0.25 && (rows[1].variance_sampling ?? 0.0) == 0.5
+    request.levels[1].field = "x"
+    let floats = typed_aggregate(index, metric_schema(), Query {}, request)?
+    let copy = std.json.decode<Bucket>(std.json.encode(floats[1]))?
+    assert (copy.min_f64 ?? 0.0) == -2.5 && (copy.max_f64 ?? 0.0) == 1.5
+    assert copy.sum == -1.0 && copy.avg == -0.5 && (copy.variance ?? 0.0) == 4.0
+    assert (copy.std_deviation ?? 0.0) == 2.0 && (copy.variance_sampling ?? 0.0) == 8.0
+}
+
+test "typed reduction merges decoded statistics, exact sets and percentile samples" {
+    let left = in_memory(Batch { documents: [metric_doc("a", 0, -3.0)?, metric_doc("b", 2, -0.0)?] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [metric_doc("c", 2, 0.0)?, metric_doc("d", 8, 3.0)?] })?
+    defer close(move right)
+    for field in ["u", "x"] {
+        for kind in ["extended_stats", "percentiles", "numeric_cardinality"] {
+            let level = Level { kind: kind.clone(), field: field.clone() }
+            if kind == "percentiles" { level.percentiles = [25.0, 100.0, 50.0] }
+            let request = typed_aggregation(metric_schema(), Aggregation { levels: [move level] })?
+            let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?]
+            let rows = reduce_aggregations(shards, request)?
+            assert rows.len() == 1
+            if kind == "numeric_cardinality" {
+                assert rows[0].count == 3
+            } else if kind == "percentiles" {
+                if field == "u" {
+                    assert rows[0].percentiles == [1.5, 8.0, 2.0]
+                } else {
+                    assert rows[0].percentiles == [-0.75, 3.0, 0.0]
+                }
+            } else if field == "u" {
+                assert rows[0].sum == 12.0 && rows[0].avg == 3.0 && (rows[0].variance ?? 0.0) == 9.0
+            } else {
+                assert rows[0].sum == 0.0 && rows[0].avg == 0.0 && (rows[0].variance ?? 0.0) == 4.5
+            }
+            request.levels[0].numeric_type = "i64"
+            assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "typed ranges and unsigned histogram use original units" {
+    let index = in_memory(Batch { documents: [
+        metric_doc("a", std.u64.MAX, -0.5)?, metric_doc("b", 0, 0.5)?,
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "histogram", field: "u", numeric_type: "u64", interval: 10 },
+    ] }
+    let rows = aggregate(index, Query {}, request)?
+    assert rows.len() == 2 && rows[0].path[0] == "0" && rows[1].path[0] == "18446744073709551610"
+    request.levels = [
+        Level { kind: "range", field: "u", ranges: [BucketRange { key: "last", from_u64: .Some(std.u64.MAX) }] },
+        Level { kind: "range", field: "x", ranges: [BucketRange { key: "neg", from_f64: .Some(-0.5), to_f64: .Some(0.5) }] },
+    ]
+    let resolved = typed_aggregation(metric_schema(), request)?
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, resolved)?]
+    assert reduce_aggregations(shards, resolved)?.len() == 2
+    resolved.levels[1].ranges[0].to_f64 = .Some(1.0)
+    assert (try reduce_aggregations(shards, resolved)) is .Err(.Invalid)
+    for level in [
+        Level { kind: "sum", field: "missing" },
+        Level { kind: "sum", field: "tag" },
+        Level { kind: "sum", field: "x", numeric_type: "u64" },
+        Level { kind: "histogram", field: "x" },
+        Level { kind: "date_histogram", field: "u" },
+        Level { kind: "terms", field: "u" },
+        Level { kind: "range", field: "x", ranges: [BucketRange { key: "bad", from_value: .Some(0) }] },
+    ] {
+        assert (try typed_aggregate(index, metric_schema(), Query {}, Aggregation { levels: [level.clone()] })) is .Err(.Invalid)
+    }
+}
+
+test "float aggregation rejects invalid keys and nonfinite output" {
+    let largest = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    let index = in_memory(Batch { documents: [metric_doc("a", 0, largest)?, metric_doc("b", 0, largest)?] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "sum", field: "x", numeric_type: "f64" }] }
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+    request.levels[0].kind = "avg"
+    assert aggregate(index, Query {}, request)?[0].avg == largest
+    let extremes = in_memory(Batch { documents: [metric_doc("a", 0, largest)?, metric_doc("b", 0, -largest)?] })?
+    defer close(move extremes)
+    request.levels[0].kind = "extended_stats"
+    assert (try aggregate(extremes, Query {}, request)) is .Err(.Limit)
+    request.levels[0].kind = "percentiles"
+    request.levels[0].percentiles = [50.0]
+    assert aggregate(extremes, Query {}, request)?[0].percentiles[0] == 0.0
+    let bad = in_memory(Batch { documents: [Document { id: "bad", numbers: [Number { name: "x", value: std.i64.MIN }] }] })?
+    defer close(move bad)
+    assert (try aggregate(bad, Query {}, request)) is .Err(.Invalid)
+}
+
+test "plain signed aggregation accepts legacy JSON and keeps signed extrema" {
+    let request = std.json.decode<Aggregation>(r#"{"levels":[{"kind":"stats","field":"n"}]}"#)?
+    let index = in_memory(Batch { documents: [analytics_doc("a", -12, [])] })?
+    defer close(move index)
+    let rows = aggregate(index, Query {}, request)?
+    assert rows[0].min == .Some(-12) && rows[0].max == .Some(-12)
+    assert !std.json.encode(rows).contains("min_u64")
+    assert !std.json.encode(request).contains("numeric_type")
+}
+
+test "float moments scale before squaring and preserve small standard deviations" {
+    let values: Vec<f64> = [9.0e153, 1.0e-200]
+    for x in values {
+        let left = in_memory(Batch { documents: [metric_doc("a", 0, -x)?] })?
+        defer close(move left)
+        let right = in_memory(Batch { documents: [metric_doc("b", 0, x)?] })?
+        defer close(move right)
+        let request = Aggregation { levels: [Level { kind: "extended_stats", field: "x", numeric_type: "f64" }] }
+        let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?]
+        let rows = reduce_aggregations(shards, request)?
+        assert (rows[0].std_deviation ?? 0.0) == x
+        assert (rows[0].variance ?? -1.0) == x * x
+    }
+}
+
+test "schema-bearing indexes resolve aggregation types through collection and reduction" {
+    let index = in_memory_typed(TypedBatch { schema: metric_schema(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "x", value: .F64(0.25) }] },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "stats", field: "x" }] }
+    assert aggregate(index, Query {}, request)?[0].sum == 0.25
+    assert typed_aggregate(index, metric_schema(), Query {}, request)?[0].sum == 0.25
+    let other = metric_schema()
+    other.retain_source = true
+    assert (try typed_aggregate(index, other, Query {}, request)) is .Err(.Invalid)
+    other = metric_schema()
+    other.fields[0].kind = .I64
+    assert (try typed_aggregate(index, other, Query {}, request)) is .Err(.Invalid)
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+    assert reduce_aggregations(shards, request)?[0].avg == 0.25
+    request.levels[0].numeric_type = "i64"
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+}

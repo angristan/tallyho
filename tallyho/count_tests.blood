@@ -1,0 +1,103 @@
+namespace tallyho
+
+priv fn check_count_ids(index: Index, query: Query, expected: Vec<str>) fails { Error } {
+    let full = query.clone()
+    full.limit = index.count
+    full.offset = 0
+    let page = search_exhaustive(index, full)?
+    assert page.total == expected.len() && page.hits.len() == expected.len()
+    for hit in page.hits { assert expected.contains(hit.id) }
+    assert count(index, query)? == page.total
+    let ids: Vec<str> = []
+    let n = visit_ids(index, query) { id => ids.push(id.clone()); true }?
+    assert n == page.total && ids == expected
+}
+
+test "blank and exact membership across legacy and current segments" {
+    let index = collector_index()?
+    defer close(move index)
+    for clauses in [Vec.new<Clause>(), [Clause { text: "red", boost: 0.0 }],
+                    [Clause { field: "body", kind: "raw_term", text: "fox", occur: "must" }]] {
+        let q = Query { clauses: clauses.clone(), offset: std.u64.MAX, limit: 0 }
+        check_count_ids(index, q, ["b", "d", "new", "a", "c", "missing"])?
+        q.allowed_ids = .Some(["gone", "b", "a", "a", "new", "missing", "c"])
+        check_count_ids(index, q, ["b", "new", "a", "c", "missing"])?
+        q.ranges = [Range { name: "key", low: -1, high: 12 }]
+        check_count_ids(index, q, ["b", "a", "c"])?
+        q.tags = [Field { name: "team", value: "shared" }]
+        check_count_ids(index, q, ["b", "a"])?
+        q.allowed_ids = .Some([])
+        check_count_ids(index, q, [])?
+    }
+    index.segments[1].meta.terms[0].length = std.u64.MAX
+    let exact = Query { clauses: [Clause { text: index.segments[1].meta.terms[0].word.clone() }] }
+    assert visit_ids(index, exact) { id => id != "b" }? == 1
+    assert (try count(index, exact)) is .Err(.Corrupt)
+    assert count(index, Query {})? == 6
+}
+
+test "typed columns and configured analysis use indexed values without stored records" {
+    let index = in_memory_typed(TypedBatch { schema: catalog_schema(),
+        analyzer: Analyzer { language: "en", synonyms: [Field { name: "scarlet", value: "red" }] },
+        documents: [catalog_input("z"), catalog_input("a")] })?
+    defer close(move index)
+    index.segments[0].meta.rows[0].length = std.u64.MAX
+    let q = Query { tags: [Field { name: "label", value: "blue" }],
+        ranges: [Range { name: "debt", low: std.i64.MIN, high: -1 }] }
+    check_count_ids(index, q, ["z", "a"])?
+    q.clauses = [Clause { field: "name", text: "SCARLET", boost: 0.0 }]
+    check_count_ids(index, q, ["z", "a"])?
+    q.clauses[0].kind = "raw_term"
+    check_count_ids(index, q, [])?
+    q.clauses = [typed_filter(catalog_schema(), "amount", .U64(std.u64.MAX))?]
+    check_count_ids(index, q, ["z", "a"])?
+}
+
+test "exact membership crosses blocks and validates filtered rows" {
+    let batch = Batch {}
+    let ids: Vec<str> = []
+    for i in 0..270 {
+        batch.documents.push(Document { id: "n$i", text: [Field { name: "body", value: "red red" }] })
+        ids.push("n$i")
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "red" }] }
+    check_count_ids(index, q, ids)?
+    index.segments[0].meta.rows[269].lengths[0].value = 0
+    assert visit_ids(index, q) { id => id != "n128" }? == 129
+    q.allowed_ids = .Some([])
+    assert (try count(index, q)) is .Err(.Corrupt)
+    assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+    index.segments[0].meta.rows[269].lengths[0].value = 2
+    index.segments[0].meta.terms[0].df = 269
+    assert (try count(index, q)) is .Err(.Corrupt)
+}
+
+test "multi-field overlap, exclusions and nested nodes keep row semantics" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "z", text: [Field { name: "b", value: "red" }] },
+        Document { id: "a", text: [Field { name: "a", value: "red" }, Field { name: "b", value: "red" }] },
+        Document { id: "f" },
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "red" }] }
+    check_count_ids(index, q, ["z", "a"])?
+    q.clauses[0].field = "a"
+    q.clauses[0].occur = "not"
+    check_count_ids(index, q, ["z", "f"])?
+    q.clauses[0].occur = "should"
+    q.nodes = [Node { kind: "leaf" }, Node { kind: "not", children: [0] }]
+    check_count_ids(index, q, ["z", "f"])?
+}
+
+test "membership validates blank and exact requests on empty snapshots" {
+    let index = empty()
+    defer close(move index)
+    check_count_ids(index, Query {}, [])?
+    for q in [Query { ascending: true }, Query { clauses: [Clause { text: "two words" }] },
+              Query { nodes: [Node { kind: "leaf" }] }] {
+        assert (try count(index, q)) is .Err(.Invalid)
+        assert (try visit_ids(index, q) { _id => false }) is .Err(.Invalid)
+    }
+}

@@ -1,0 +1,220 @@
+namespace tallyho
+
+// A node consumes only earlier nodes. Each non-root node must belong to
+// exactly one parent, so rejecting duplicates also bounds total fan-out.
+priv fn check_nodes(query: Query) fails { Error } {
+    let n = query.nodes.len()
+    if n == 0 { return }
+    if n > 1024 { fail .Limit }
+    let used = Vec.filled<bool>(n, false)
+    let clauses = Vec.filled<bool>(query.clauses.len(), false)
+    for i in 0..n {
+        let node = query.nodes[i]
+        if !node.boost.is_finite() || node.boost < 0.0 { fail .Invalid }
+        if !node.tie_breaker.is_finite() || node.tie_breaker < 0.0 || node.tie_breaker > 1.0 ||
+           (node.kind != "dismax" && node.tie_breaker != 0.0) { fail .Invalid }
+        if node.kind == "leaf" {
+            if !node.children.is_empty() || node.clause >= clauses.len() || node.minimum != 1 { fail .Invalid }
+            if query.clauses[node.clause].occur != "should" { fail .Invalid }
+            clauses[node.clause] = true
+            continue
+        }
+        if node.children.is_empty() { fail .Invalid }
+        if node.kind == "or" {
+            if node.minimum > node.children.len() { fail .Invalid }
+        } else {
+            if node.minimum != 1 { fail .Invalid }
+            if node.kind == "not" || node.kind == "constant" {
+                if node.children.len() != 1 { fail .Invalid }
+            } else if node.kind != "and" && node.kind != "dismax" { fail .Invalid }
+        }
+        for child in node.children {
+            if child >= i || used[child] { fail .Invalid }
+            used[child] = true
+        }
+    }
+    for i in 0..n - 1 { if !used[i] { fail .Invalid } }
+    for present in clauses { if !present { fail .Invalid } }
+}
+
+// A constant, exclusion or zero-boost ancestor only needs its descendants'
+// membership. A repeated leaf can still contribute via a different branch.
+priv fn scoring_nodes(query: Query, rank: bool) -> Vec<bool> {
+    let active = Vec.filled<bool>(query.nodes.len(), false)
+    if !rank || active.is_empty() { return active }
+    let i = active.len()
+    active[i - 1] = true
+    while i > 0 {
+        i -= 1
+        let n = query.nodes[i]
+        if n.boost == 0.0 || n.kind == "not" { active[i] = false }
+        if !active[i] || n.kind == "constant" { continue }
+        for child in n.children { active[child] = true }
+    }
+    active
+}
+
+@derive(Copy)
+priv struct LeafHit { row: u64, score: f64 }
+
+@derive(Copy)
+priv struct Evaluation { matched: bool = false, score: f64 = 0.0 }
+
+priv fn evaluate_tree(query: Query, scored: Vec<bool>, row: u64, hits: Vec<Vec<LeafHit>>,
+                      mut offsets: Vec<u64>, mut values: Vec<Evaluation>) -> Evaluation {
+    for i in 0..query.nodes.len() {
+        let node = query.nodes[i]
+        let value = Evaluation {}
+        if node.kind == "leaf" {
+            let k = node.clause
+            let at = offsets[k]
+            // Every hit row is visited. Leave the current hit in place
+            // for repeated leaves and advance only on a later row.
+            if at < hits[k].len() && hits[k][at].row < row {
+                at += 1
+                offsets[k] = at
+            }
+            if at < hits[k].len() && hits[k][at].row == row {
+                value.matched = true
+                value.score = hits[k][at].score
+            }
+        } else if node.kind == "not" {
+            value.matched = !values[node.children[0]].matched
+        } else if node.kind == "constant" {
+            value.matched = values[node.children[0]].matched
+            value.score = 1.0
+        } else if node.kind == "dismax" {
+            let best: f64 = 0.0
+            let other: f64 = 0.0
+            for child in node.children {
+                if !values[child].matched { continue }
+                value.matched = true
+                let score = values[child].score
+                if node.tie_breaker > 0.0 { other += std.num.min(best, score) * node.tie_breaker }
+                best = std.num.max(best, score)
+            }
+            value.score = best + other
+        } else {
+            let n: u64 = 0
+            for child in node.children {
+                if values[child].matched {
+                    n += 1
+                    value.score += values[child].score
+                }
+            }
+            value.matched = if node.kind == "and" { n == node.children.len() } else { n >= node.minimum }
+        }
+        value.score = if scored[i] && value.matched { value.score * node.boost } else { 0.0 }
+        // A later AND or minimum can reject this entire branch. Only the
+        // collector knows which final scores it needs to rank.
+        values[i] = value
+    }
+    values[values.len() - 1]
+}
+
+// In a single group of independent leaves each row needs just a match
+// count and an accumulated score. Only combine leaves in clause order and
+// with at most one scoring field: otherwise the grouping changes rounding.
+priv fn direct_minimum(query: Query, plan: SearchPlan, rows: u64) -> Option<u64> {
+    let n = plan.clauses.len()
+    if n == 0 || query.nodes.len() != n + 1 || rows > 16_777_216 / n { return .None }
+    let root = query.nodes[n]
+    if (root.kind != "and" && root.kind != "or") || root.children.len() != n { return .None }
+    for i in 0..n {
+        let leaf = query.nodes[root.children[i]]
+        if leaf.kind != "leaf" || leaf.clause != i || leaf.boost != 1.0 { return .None }
+        let clause = plan.clauses[i]
+        if clause.boost != 0.0 && clause.field.is_empty() &&
+           clause.kind != "all" && clause.kind != "none" && clause.kind != "id" &&
+           clause.kind != "term_set" { return .None }
+    }
+    if root.kind == "and" { .Some(n) } else { .Some(root.minimum) }
+}
+
+// An exact term in one field already visits each row once, in order.
+// Keep the row marker for reuse of the all-miss result below.
+priv fn nested_hits(seg: Segment, clause: SearchClause, ordinal: u64,
+                    fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>,
+                    remaining: u64, mut json_work: u64) -> Vec<LeafHit> fails { Error } {
+    let list: Vec<LeafHit> = []
+    if clause.kind == "none" { return list }
+    if clause.kind == "term" && clause.words.len() == 1 {
+        let terms = clause_terms(seg, clause)?
+        if terms.is_empty() { return list }
+        if terms.len() == 1 {
+            let t = seg.meta.terms[terms[0]]
+            let weight = if clause.boost > 0.0 { field_weight(fields, t.field, clause.words)? } else { Weight {} }
+            // Highly selective filters can discard the entire physical list.
+            list = Vec.with_capacity(std.num.min(4096, std.num.min(remaining, t.df)))
+            let exceeded = false
+            let _ = scan_frequencies(seg, terms[0], .None) { item =>
+                let r = item.row
+                if rows[r].blocked { return true }
+                let score = if clause.boost > 0.0 {
+                    bm25_length(weight, item.length, item.count)? * clause.boost
+                } else { 0.0 }
+                rows[r].last_clause = ordinal
+                if list.len() == remaining { exceeded = true }
+                else { list.push(LeafHit { row: r, score }) }
+                true
+            }?
+            if exceeded { fail .Limit }
+            return move list
+        }
+    }
+    // Unordered expansions and multi-field scores use the ordinary clause
+    // accumulator, followed by one sequential gather.
+    apply_clause(seg, clause, ordinal, fields, mut rows, mut json_work)?
+    for r in 0..rows.len() {
+        if rows[r].optional == 0 { continue }
+        if list.len() == remaining { fail .Limit }
+        list.push(LeafHit { row: r, score: rows[r].score })
+        rows[r].optional = 0
+        rows[r].score = 0.0
+    }
+    move list
+}
+
+priv fn evaluate_nested(seg: Segment, query: Query, plan: SearchPlan,
+                        fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>, mut json_work: u64) fails { Error } {
+    if direct_minimum(query, plan, rows.len()) is .Some(minimum) {
+        for i in 0..plan.clauses.len() {
+            apply_clause(seg, plan.clauses[i], i + 1, fields, mut rows, mut json_work)?
+        }
+        let boost = query.nodes[query.nodes.len() - 1].boost
+        for row in mut rows {
+            if row.blocked || row.optional < minimum {
+                row.blocked = true
+                row.score = 0.0
+            } else {
+                row.score *= boost
+            }
+        }
+        return
+    }
+    let hits: Vec<Vec<LeafHit>> = Vec.with_capacity(plan.clauses.len())
+    let remaining: u64 = 16_777_216
+    for i in 0..plan.clauses.len() {
+        let list = nested_hits(seg, plan.clauses[i], i + 1, fields, mut rows, remaining, mut json_work)?
+        remaining -= list.len()
+        hits.push(move list)
+    }
+    let offsets = Vec.filled<u64>(hits.len(), 0)
+    let values = Vec.filled<Evaluation>(query.nodes.len(), Evaluation {})
+    // NOT and zero-minimum OR can match even when every leaf misses.
+    let empty: Option<Evaluation> = .None
+    for r in 0..rows.len() {
+        if rows[r].blocked { continue }
+        if rows[r].last_clause == 0 {
+            if empty is .Some(cached) {
+                rows[r].blocked = !cached.matched
+                rows[r].score = cached.score
+                continue
+            }
+        }
+        let result = evaluate_tree(query, plan.score_nodes, r, hits, mut offsets, mut values)
+        if rows[r].last_clause == 0 { empty = .Some(result) }
+        rows[r].blocked = !result.matched
+        rows[r].score = result.score
+    }
+}

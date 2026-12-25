@@ -1,0 +1,127 @@
+namespace tallyho
+
+priv fn json_query_schema() -> Schema {
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }),
+        synonyms: [Field { name: "ruby", value: "red" }] }
+    Schema { retain_source: true, fields: [
+        SchemaField { name: "meta", kind: .Json, multiple: true, analyzer: .Some(move analyzer) },
+        SchemaField { name: "raw", kind: .Json,
+            analyzer: .Some(Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) }) },
+        SchemaField { name: "saved", kind: .Json, indexed: false, stored: .Some(true) },
+        SchemaField { name: "json_p", kind: .Keyword },
+    ] }
+}
+
+priv fn json_query_doc(id: str, source: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [TypedField { name: "meta", value: .Json(source.clone()) }] }
+}
+
+priv fn json_query_count(index: Index, clause: Clause) -> u64 fails { Error } {
+    count(index, Query { clauses: [clause.clone()] })?
+}
+
+test "typed JSON paths distinguish absent roots, containers, nulls and decoded strings" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", "{\"a.b\":[null,\" Red \",\"\"],\"a\":{\"b\":[]},\"\":{}}"),
+        json_query_doc("b", "{}"), TypedDocument { id: "c" },
+    ] })?
+    defer close(move index)
+    assert json_query_count(index, typed_json_exists(schema, "meta", [])?)? == 2
+    let paths: Vec<Vec<str>> = [["a.b"], ["a", "b"], [""]]
+    for keys in paths {
+        assert json_query_count(index, typed_json_exists(schema, "meta", keys)?)? == 1
+    }
+    assert json_query_count(index, typed_json_exists(schema, "meta", ["A.b"])?)? == 0
+    assert json_query_count(index, typed_json_null(schema, "meta", ["a.b"])?)? == 1
+    assert json_query_count(index, typed_json_null(schema, "meta", ["a", "b"])?)? == 0
+    assert json_query_count(index, typed_json_exact(schema, "meta", ["a.b"], "")?)? == 1
+    assert json_query_count(index, typed_json_exact(schema, "meta", ["a.b"], " Red ")?)? == 1
+    assert json_query_count(index, typed_json_exact(schema, "meta", ["a.b"], "red")?)? == 0
+}
+
+test "typed JSON ranges require one value and preserve each scalar domain" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", "{\"x\":[4,12,12,\"5\",6.0,true,18446744073709551615]}"),
+    ] })?
+    defer close(move index)
+    let between = typed_json_range(schema, "meta", ["x"], .Some(.I64(5)), .Some(.I64(10)), true, true)?
+    assert json_query_count(index, between)? == 0
+    let low = typed_json_range(schema, "meta", ["x"], .Some(.I64(4)), .None, false, true)?
+    let high = typed_json_range(schema, "meta", ["x"], .None, .Some(.I64(12)), true, false)?
+    low.occur = "must"
+    high.occur = "must"
+    assert count(index, Query { clauses: [low, high] })? == 1
+    let matches: Vec<TypedValue> = [.I64(12), .U64(12), .U64(std.u64.MAX), .Bool(true), .F64(6.0)]
+    for v in matches {
+        assert json_query_count(index, typed_json_equal(schema, "meta", ["x"], v)?)? == 1
+    }
+    let missing: Vec<TypedValue> = [.I64(5), .I64(6), .F64(12.0), .Bool(false), .I64(1)]
+    for v in missing {
+        assert json_query_count(index, typed_json_equal(schema, "meta", ["x"], v)?)? == 0
+    }
+    let c = typed_json_equal(schema, "meta", ["x"], .I64(12))?
+    c.boost = 2.5
+    let q = Query { clauses: [std.json.decode<Clause>(std.json.encode(c))?] }
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].score == 2.5
+    assert explain(index, q, "a")?.score == 2.5
+}
+
+test "typed JSON phrases preserve holes and never span strings, keys or roots" {
+    let schema = json_query_schema()
+    let split = json_query_doc("a", "{\"x\":[\"red\",\"fox\"],\"x\":\"red\"}")
+    split.fields.push(TypedField { name: "meta", value: .Json("{\"x\":\"fox\"}") })
+    split.fields.push(TypedField { name: "raw", value: .Json("{\"x\":[\"\",\"red fox\"]}") })
+    let values = Vec.filled<str>(16, "the")
+    values.push("red red fox")
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        move split, json_query_doc("b", "{\"x\":\"Red swift FOX\"}"),
+        json_query_doc("c", "{\"x\":${std.json.encode(values)}}"),
+    ] })?
+    defer close(move index)
+    let c = typed_json_text(schema, "meta", ["x"], "ruby fox")?
+    check_count_ids(index, Query { clauses: [c.clone()] }, ["c"])?
+    c.slop = 1024
+    check_count_ids(index, Query { clauses: [c] }, ["b", "c"])?
+    let gap = typed_json_text(schema, "meta", ["x"], "red the fox")?
+    check_count_ids(index, Query { clauses: [gap] }, ["b", "c"])?
+    assert json_query_count(index, typed_json_text(schema, "meta", ["x"], "red red fox")?)? == 1
+    assert json_query_count(index, typed_json_text(schema, "raw", ["x"], "")?)? == 1
+    assert json_query_count(index, typed_json_text(schema, "raw", ["x"], "red")?)? == 0
+}
+
+test "typed JSON validates helpers and direct clauses before scanning" {
+    let schema = json_query_schema()
+    for name in ["saved", "json_p", "missing"] {
+        assert (try typed_json_exists(schema, name, [])) is .Err(.Invalid)
+    }
+    assert (try typed_json_null(schema, "meta", [])) is .Err(.Invalid)
+    assert (try typed_json_exists(schema, "meta", Vec.filled<str>(33, ""))) is .Err(.Limit)
+    assert (try typed_json_equal(schema, "meta", ["x"], .Date(0))) is .Err(.Invalid)
+    assert (try typed_json_range(schema, "meta", ["x"], .None, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_json_range(schema, "meta", ["x"], .Some(.I64(2)), .Some(.I64(1)), true, true)) is .Err(.Invalid)
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [] })?
+    defer close(move index)
+    let c = typed_json_exists(schema, "meta", [])?
+    c.slop = 1
+    assert (try json_query_count(index, c)) is .Err(.Invalid)
+    c.slop = 0
+    c.json = .Some(.Range { keys: ["x"], lower: .Some(.I64(1)), upper: .Some(.U64(2)),
+                            include_lower: true, include_upper: true })
+    assert (try json_query_count(index, c)) is .Err(.Invalid)
+    c.json = .Some(.Text { keys: ["unseen"], text: "the" })
+    assert (try json_query_count(index, c)) is .Err(.Invalid)
+}
+
+test "JSON phrase work is shared across strings and stacked grams keep their positions" {
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }) }
+    let row = project_json("meta", ["{\"x\":[\"ac\",\"ab\"]}"], analysis_plan(analyzer)?)?
+    let clause = typed_json_text(json_query_schema(), "meta", ["x"], "ab")?
+    let plan = plan_json(clause, analyzer)?
+    let fields: Vec<TypedJsonProjection> = [move row]
+    assert matches_json(fields, "meta", plan)?
+    let work: u64 = 5
+    assert (try matches_json_with_budget(fields, "meta", plan, mut work)) is .Err(.Limit)
+}

@@ -1,0 +1,130 @@
+namespace tallyho
+
+priv fn regex_phrase_matcher(pattern: str) -> regex.Matcher fails { Error } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail .Invalid,
+    }
+}
+
+// Charge each slot before opening posting lists, including repeated patterns.
+priv fn regex_phrase_terms(seg: Segment, clause: SearchClause) -> Vec<Vec<u64>> fails { Error } {
+    let begin = seg.meta.terms.view_of().partition_point { t => std.text.cmp(t.field, clause.field) is .Less }
+    let remaining: u64 = 1024
+    let work: u64 = 16_777_216
+    let bytes = POSTING_BYTES
+    let units = POSTING_UNITS
+    let slots: Vec<Vec<u64>> = []
+    for pattern in clause.words {
+        let matcher = regex_phrase_matcher(pattern)?
+        let terms: Vec<u64> = []
+        for i in begin..seg.meta.terms.len() {
+            let term = seg.meta.terms[i]
+            if term.field != clause.field { break }
+            if work == 0 || term.word.len() > bytes { fail .Limit }
+            work -= 1
+            bytes -= term.word.len()
+            if !matcher.matches(term.word) { continue }
+            if remaining == 0 { fail .Limit }
+            remaining -= 1
+            // Each position except the last occupies at least one byte.
+            let cost = term.df * (POSTING_COST + 1) + term.length
+            if cost > units { fail .Limit }
+            units -= cost
+            terms.push(i)
+        }
+        if terms.is_empty() { return [] }
+        slots.push(move terms)
+    }
+    slots
+}
+
+priv fn regex_phrase_union(seg: Segment, terms: Vec<u64>) -> Vec<Posting> fails { Error } {
+    if terms.len() == 1 { return postings(seg, terms[0])? }
+    let rows = Map.new<u64, u64>()
+    let hits: Vec<Posting> = []
+    for term in terms {
+        let list = postings(seg, term)?
+        for hit in move list {
+            if rows.lookup(hit.row) is .Some(i) {
+                for pos in hit.positions { hits[i].positions.push(pos) }
+            } else {
+                rows.insert(hit.row, hits.len())
+                hits.push(move hit)
+            }
+        }
+    }
+    hits.sort_by { a, b => std.Ord.cmp(a.row, b.row) }
+    for hit in mut hits {
+        hit.positions.sort()
+        hit.positions.dedup()
+    }
+    hits
+}
+
+priv fn regex_phrase_rows(seg: Segment, clause: SearchClause) -> Vec<Frequency> fails { Error } {
+    if clause.words.is_empty() { fail .Invalid }
+    let slots = regex_phrase_terms(seg, clause)?
+    if slots.is_empty() { return [] }
+    let hits = regex_phrase_union(seg, slots[0])?
+    let ends: Vec<Vec<u64>> = []
+    if clause.slop > 0 {
+        for hit in hits { ends.push(hit.positions.clone()) }
+    }
+    for k in 1..slots.len() {
+        let distance = phrase_at(clause.positions, k)
+        let step = distance - phrase_at(clause.positions, k - 1)
+        let next = regex_phrase_union(seg, slots[k])?
+        let j: u64 = 0
+        for i in 0..hits.len() {
+            if hits[i].positions.is_empty() { continue }
+            while j < next.len() && next[j].row < hits[i].row { j += 1 }
+            if j == next.len() || next[j].row != hits[i].row {
+                hits[i].positions.clear()
+            } else if clause.slop == 0 {
+                intersect_positions(mut hits[i].positions, next[j].positions, distance)
+            } else {
+                intersect_gapped(mut hits[i].positions, mut ends[i], next[j].positions, distance, step, clause.slop)
+            }
+        }
+    }
+    let out: Vec<Frequency> = []
+    for hit in hits {
+        if !hit.positions.is_empty() {
+            out.push(Frequency { row: hit.row, count: hit.positions.len(), last: 0 })
+        }
+    }
+    out
+}
+
+priv fn regex_phrase_marks(items: Vec<Token>, clause: SearchClause, mut marks: Vec<bool>) fails { Error } {
+    let matchers: Vec<regex.Matcher> = []
+    for pattern in clause.words { matchers.push(regex_phrase_matcher(pattern)?) }
+    if matchers.is_empty() { fail .Invalid }
+    // Each slot advances independently to its earliest reachable token.
+    let path = Vec.filled<u64>(matchers.len(), 0)
+    for start in 0..items.len() {
+        if !matchers[0].matches(items[start].text) { continue }
+        path[0] = start
+        let first = items[start].position
+        let complete = for k in 1..matchers.len() {
+            let distance = phrase_at(clause.positions, k)
+            let target = items[path[k - 1]].position + distance - phrase_at(clause.positions, k - 1)
+            let i = path[k]
+            while i < items.len() && (items[i].position < target || !matchers[k].matches(items[i].text)) { i += 1 }
+            if i == items.len() { return }
+            path[k] = i
+            if items[i].position - first > distance + clause.slop { break false }
+        } else { true }
+        if !complete { continue }
+        for k in 0..path.len() {
+            let at = path[k]
+            marks[at] = true
+            // Overlapping grams may share a position but cover different bytes.
+            let i = at + 1
+            while i < items.len() && items[i].position == items[at].position {
+                if matchers[k].matches(items[i].text) { marks[i] = true }
+                i += 1
+            }
+        }
+    }
+}

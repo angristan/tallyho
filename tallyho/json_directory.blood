@@ -1,0 +1,231 @@
+namespace tallyho
+
+// Mirror the positional Pack layout. Even the shortest element must fit
+// in the remaining input before reserving from a wire count.
+priv fn json_row_count(bytes: [u8], mut r: bind.Reader, limit: u64, minimum: u64) -> u64 fails { Error } {
+    let count = posting_uint(bytes, mut r, limit)?
+    if count > (bytes.len - r.at) / minimum { fail .Corrupt }
+    count
+}
+
+priv fn json_row_text(bytes: [u8], mut r: bind.Reader, limit: u64) -> str fails { Error } {
+    let size = json_row_count(bytes, mut r, limit, 1)?
+    let start = r.at
+    r.at += size
+    std.bytes.to_str(bytes[start..r.at]) catch { _ => fail .Corrupt }
+}
+
+priv fn json_row_charge(mut left: u64, count: u64) fails { Error } {
+    if count > left { fail .Corrupt }
+    left -= count
+}
+
+priv fn json_row_numbers(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget) -> Vec<i64> fails { Error } {
+    let n = json_row_count(bytes, mut r, budget.values, 1)?
+    json_row_charge(mut budget.occurrences, n)?
+    let keys: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let key: i64 = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+        keys.push(key)
+    }
+    keys
+}
+
+// Nonnegative signed integers also occur in the unsigned stream, in the
+// same order. Flipping the sign bit makes those unsigned keys negative.
+priv fn json_integer_count(signed: Vec<i64>, unsigned: Vec<i64>) -> u64 fails { Error } {
+    let count = signed.len()
+    let i: u64 = 0
+    for key in unsigned {
+        if key >= 0 {
+            count += 1
+            continue
+        }
+        while i < signed.len() && signed[i] < 0 { i += 1 }
+        if i == signed.len() || signed[i] != key - std.i64.MIN { fail .Corrupt }
+        i += 1
+    }
+    while i < signed.len() {
+        if signed[i] >= 0 { fail .Corrupt }
+        i += 1
+    }
+    count
+}
+
+priv fn json_row_string(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget) -> JsonString fails { Error } {
+    let value = json_row_text(bytes, mut r, std.num.min(budget.source, 65536))?
+    budget.source -= value.len()
+    let ordinal = posting_uint(bytes, mut r, 4095)?
+    let extent = posting_uint(bytes, mut r, std.num.max(1u64, value.len()))?
+    let n = json_row_count(bytes, mut r, budget.tokens, 2)?
+    budget.tokens -= n
+    let tokens: Vec<JsonToken> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let text = json_row_text(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+        let position = posting_uint(bytes, mut r, extent)?
+        tokens.push(JsonToken { text: move text, position })
+    }
+    JsonString { value: move value, ordinal, extent, tokens: move tokens }
+}
+
+priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget) -> JsonGroup fails { Error } {
+    let path = json_row_text(bytes, mut r, JSON_PATH_BYTES)?
+    let has_null: bool = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+    let before = budget.values
+    if has_null {
+        json_row_charge(mut budget.values, 1)?
+        json_row_charge(mut budget.occurrences, 1)?
+    }
+    let signed = json_row_numbers(bytes, mut r, mut budget)?
+    let unsigned = json_row_numbers(bytes, mut r, mut budget)?
+    json_row_charge(mut budget.values, json_integer_count(signed, unsigned)?)?
+    let floats = json_row_numbers(bytes, mut r, mut budget)?
+    budget.values -= floats.len()
+    let booleans = json_row_numbers(bytes, mut r, mut budget)?
+    budget.values -= booleans.len()
+    let n = json_row_count(bytes, mut r, budget.values, 4)?
+    budget.values -= n
+    json_row_charge(mut budget.occurrences, 2 * n)?
+    // An empty group still accounts for at least one container.
+    if before == budget.values { json_row_charge(mut budget.values, 1)? }
+    let strings: Vec<JsonString> = Vec.with_capacity(n)
+    for _ in 0..n {
+        strings.push(json_row_string(bytes, mut r, mut budget)?)
+    }
+    JsonGroup { path: move path, has_null, signed: move signed, unsigned: move unsigned,
+                floats: move floats, booleans: move booleans, strings: move strings }
+}
+
+priv fn decode_json_groups(bytes: [u8]) -> Vec<TypedJsonProjection> fails { Error } {
+    if bytes.len > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    let r = bind.reader_with_budget(0, BUILDER_DOCUMENT_LIMIT, 0)
+    let budget = JsonBudget {}
+    let n = json_row_count(bytes, mut r, 1024, 3)?
+    let fields: Vec<TypedJsonProjection> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let name = json_row_text(bytes, mut r, 1024)?
+        let roots = posting_uint(bytes, mut r, budget.values)?
+        if roots == 0 { fail .Corrupt }
+        budget.values -= roots
+        let count = json_row_count(bytes, mut r, budget.values, 7)?
+        json_row_charge(mut budget.occurrences, count)?
+        let groups: Vec<JsonGroup> = Vec.with_capacity(count)
+        for _ in 0..count {
+            groups.push(json_row_group(bytes, mut r, mut budget)?)
+        }
+        fields.push(TypedJsonProjection { name: move name, roots, groups: move groups })
+    }
+    if r.at != bytes.len { fail .Corrupt }
+    fields
+}
+
+// Every parent is itself a checked group, so only decode the final key.
+priv fn json_row_parent(row: TypedJsonProjection, path: str) -> Option<u64> fails { Error } {
+    if !path.starts_with("_") || path.len() > JSON_PATH_BYTES { fail .Corrupt }
+    let depth: u64 = 0
+    let last: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '_' {
+            depth += 1
+            last = i
+        }
+    }
+    if depth > JSON_DEPTH { fail .Corrupt }
+    let hex = path[last + 1..path.len()]
+    check_hex(hex)?
+    let key = std.enc.hex_decode_vec(hex) catch { _ => fail .Corrupt }
+    std.bytes.validate_utf8(key.view_of()) catch { _ => fail .Corrupt }
+    if last == 0 { return .None }
+    let prefix = path[0..last].clone()
+    let .Some(parent) = json_group_index(row, prefix) else { fail .Corrupt }
+    .Some(parent)
+}
+
+priv fn check_json_tokens(item: JsonString, width: u64, raw: bool, single: bool) fails { Error } {
+    let empty = item.value.is_empty() && raw
+    let limit = if empty { 1u64 } else { item.value.len() }
+    if item.extent > limit || (item.extent == 0) != item.tokens.is_empty() { fail .Corrupt }
+    if single && item.extent > 1 { fail .Corrupt }
+    let start: u64 = 0
+    for i in 0..item.tokens.len() {
+        let .Some(token) = item.tokens.get_view(i) else { fail .Corrupt }
+        if token.position >= item.extent || token.text.is_empty() != empty { fail .Corrupt }
+        if width == 0 && token.position != i { fail .Corrupt }
+        if i > 0 && token.position < item.tokens[i - 1].position { fail .Corrupt }
+        if token.position != item.tokens[start].position { start = i }
+        if i - start >= std.num.max(width, 1u64) { fail .Corrupt }
+        for j in start..i {
+            if item.tokens[j].text == token.text { fail .Corrupt }
+        }
+        if i + 1 == item.tokens.len() && token.position + 1 != item.extent { fail .Corrupt }
+    }
+}
+
+priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, mut budget: JsonBudget) fails { Error } {
+    json_row_charge(mut budget.values, row.roots)?
+    if row.groups.len() > budget.values { fail .Corrupt }
+    let parents = Vec.filled(row.groups.len(), false)
+    let count: u64 = 0
+    for i in 0..row.groups.len() {
+        let .Some(g) = row.groups.get_view(i) else { fail .Corrupt }
+        if i > 0 && !(std.text.cmp(row.groups[i - 1].path, g.path) is .Less) { fail .Corrupt }
+        if json_row_parent(row, g.path)? is .Some(parent) {
+            if parent >= i { fail .Corrupt }
+            parents[parent] = true
+        }
+        count += g.strings.len()
+        if count > budget.values { fail .Corrupt }
+    }
+    let seen = Vec.filled(count, false)
+    let width = position_width(analyzer)
+    let raw = raw_empty(analyzer)
+    let single = analyzer.tokenizer is .Some(config) &&
+                 (config.kind == "raw" || config.kind == "raw_nonempty" || config.prefix_only)
+    for i in 0..row.groups.len() {
+        let .Some(g) = row.groups.get_view(i) else { fail .Corrupt }
+        let values = json_integer_count(g.signed, g.unsigned)? + g.floats.len() + g.booleans.len() + g.strings.len()
+        if g.has_null { values += 1 }
+        // Arrays and duplicate markers are lost. Count at least one object
+        // for each parent in addition to its scalar occurrences.
+        if parents[i] || values == 0 { values += 1 }
+        json_row_charge(mut budget.values, values)?
+        for key in g.floats { let _ = typed_key_number(.F64, key)? }
+        for key in g.booleans { let _ = typed_key_number(.Bool, key)? }
+        let next: u64 = 0
+        for item in g.strings {
+            if item.ordinal < next || item.ordinal >= count || seen[item.ordinal] { fail .Corrupt }
+            seen[item.ordinal] = true
+            next = item.ordinal + 1
+            json_row_charge(mut budget.tokens, item.tokens.len())?
+            check_json_tokens(item, width, raw, single)?
+        }
+    }
+}
+
+priv fn check_json_groups(fields: Vec<TypedJsonProjection>, schema: Schema, names: Map<str, u64>,
+                          defaults: Analyzer) -> u64 fails { Error } {
+    if fields.len() > 1024 { fail .Corrupt }
+    let budget = JsonBudget {}
+    let total: u64 = 0
+    let next: u64 = 0
+    let required: u64 = 0
+    for f in schema.fields {
+        if f.kind is .Json && f.indexed && f.required { required += 1 }
+    }
+    for row in fields {
+        let i = names.get(row.name) catch { _ => fail .Corrupt }
+        let .Some(f) = schema.fields.get_view(i) else { fail .Corrupt }
+        if i < next || f.name != row.name || !(f.kind is .Json) || !f.indexed ||
+           row.roots == 0 || (!f.multiple && row.roots != 1) { fail .Corrupt }
+        next = i + 1
+        if f.required { required -= 1 }
+        if f.analyzer is .Some(config) {
+            check_json_projection(row, config, mut budget)?
+        } else {
+            check_json_projection(row, defaults, mut budget)?
+        }
+        total += row.roots
+    }
+    if required != 0 { fail .Corrupt }
+    total
+}

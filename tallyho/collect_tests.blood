@@ -1,0 +1,175 @@
+namespace tallyho
+
+priv fn collected_doc(id: str, tag: str, key: i64, tick: i64) -> Document {
+    Document { id: id.clone(), text: [Field { name: "body", value: "red fox" }],
+        tags: [Field { name: "team", value: tag.clone() }],
+        numbers: [Number { name: "key", value: key }, Number { name: "tick", value: tick }] }
+}
+
+// Encode both the older segment’s stored records and its postings as v1.
+priv fn collector_segments() -> Index fails { Error } {
+    let old = build_segment(Batch { documents: [
+        collected_doc("gone", "deleted", 12, 9),
+        collected_doc("b", "shared", -1, 0),
+        collected_doc("new", "obsolete", 42, 0),
+        collected_doc("d", "other", -2, 1),
+    ] }, 1)?
+    let base = empty()
+    errdefer close(move base)
+    base.segments.push_linear(move old)
+    base.segments[0].live[0] = false
+    base.segments[0].live[2] = false
+    let data: Vec<u8> = []
+    for i in 0..base.segments[0].meta.terms.len() {
+        let bytes = encode_postings(postings(base.segments[0], i)?)?
+        base.segments[0].meta.terms[i].offset = data.len()
+        base.segments[0].meta.terms[i].length = bytes.len()
+        data.push_bytes(bytes)
+    }
+    for i in 0..base.segments[0].meta.rows.len() {
+        let doc = stored_document(base.segments[0], i)?
+        let raw = std.json.encode(doc)
+        base.segments[0].meta.rows[i].offset = data.len()
+        base.segments[0].meta.rows[i].length = raw.len()
+        base.segments[0].meta.rows[i].compressed = false
+        data.push_bytes(raw)
+    }
+    base.segments[0].meta.fst_length = 0
+    base.segments[0].meta.fst_crc = 0
+    base.segments[0].version = 1
+    base.segments[0].size = data.len()
+    base.segments[0].data = move data
+    let fresh = build_segment(Batch { documents: [
+        collected_doc("new", "third", -2, 3),
+        collected_doc("a", "shared", -1, 2),
+        collected_doc("c", "fourth", -1, 2),
+        Document { id: "missing", text: [Field { name: "body", value: "red fox" }] },
+    ], deletes: ["gone"] }, 2)?
+    base.generation = 2
+    base.segments.push_linear(move fresh)
+    move base
+}
+
+priv fn collector_index() -> Index fails { Error } {
+    finish_index(collector_segments()?)?
+}
+
+priv fn collector_query() -> Query {
+    Query { clauses: [Clause { kind: "phrase", text: "red fox" }],
+        nodes: [Node { kind: "leaf", boost: 1.5 }],
+        decay: Decay { field: "tick", now: 3, amplitude: 2.0 },
+        sort: "key", tie_break: "tick" }
+}
+
+test "cursor pages equal search across v1 and v3, ties, missing keys and deletes" {
+    for size in 1..8 {
+        let index = collector_index()?
+        let query = collector_query()
+        if size == 1 { query.decay.amplitude = 0.0 }
+        query.limit = size
+        let cursor = pages(move index, query)
+        query.limit = 10
+        defer close(into_index(move cursor))
+        let expected = search(cursor_index(cursor), query)?
+        assert expected.total == 6 && expected.hits[5].id == "missing"
+        let at: u64 = 0
+        while at < expected.total {
+            let page = search_after(mut cursor)?
+            assert page.generation == 2 && page.total == expected.total
+            assert page.hits.len() == std.num.min(size, expected.total - at)
+            for hit in page.hits {
+                assert hit.id == expected.hits[at].id && hit.score == expected.hits[at].score
+                assert get(cursor_index(cursor), hit.id)?.id == hit.id
+                at += 1
+            }
+        }
+        let end = search_after(mut cursor)?
+        assert end.total == 6 && end.hits.is_empty()
+        assert search_after(mut cursor)?.hits.is_empty()
+    }
+}
+
+test "collapse ranks global winners before slicing and counts unkeyed matches" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    let page = collapse(index, query, .Keyword("team"))?
+    assert page.generation == 2 && page.total == 6 && page.groups == 4
+    assert page.hits.len() == 4 && page.hits[0].id == "a" && page.hits[1].id == "c"
+    assert page.hits[2].id == "new" && page.hits[3].id == "d"
+    assert page.hits[0].score == search(index, query)?.hits[0].score
+    query.offset = 1
+    query.limit = 1
+    let numbers = collapse(index, query, .Number("key"))?
+    assert numbers.groups == 2 && numbers.hits.len() == 1 && numbers.hits[0].id == "new"
+    query.limit = 0
+    let counts = collapse(index, query, .Keyword("team"))?
+    assert counts.total == 6 && counts.groups == 4 && counts.hits.is_empty()
+}
+
+test "membership ignores pagination, applies filters and stops before later segments" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    query.limit = 0
+    query.offset = std.u64.MAX
+    query.allowed_ids = .Some(["a", "b", "c", "new", "gone"])
+    query.ranges = [Range { name: "key", low: -1, high: 12 }]
+    query.tags = [Field { name: "team", value: "shared" }]
+    assert count(index, query)? == 2
+    let ids: Vec<str> = []
+    let n = visit_ids(index, query) { id => ids.push(id.clone()); true }?
+    assert n == 2 && ids.len() == 2 && ids[0] == "b" && ids[1] == "a"
+    index.segments[1].meta.terms[0].length = std.u64.MAX
+    let first = visit_ids(index, query) { id => id != "b" }?
+    assert first == 1
+    assert (try count(index, query)) is .Err(.Corrupt)
+}
+
+test "collectors reject invalid requests and ambiguous groups" {
+    let index = in_memory(Batch { documents: [
+        Document { id: "a", tags: [Field { name: "f", value: "x" }, Field { name: "f", value: "y" }] },
+        Document { id: "b", tags: [Field { name: "f", value: "x" }, Field { name: "f", value: "x" }] },
+    ] })?
+    let cursor = pages(move index, Query { offset: 1 })
+    defer close(into_index(move cursor))
+    assert (try search_after(mut cursor)) is .Err(.Invalid)
+    assert (try count(cursor_index(cursor), Query { sort: "bad!" })) is .Err(.Invalid)
+    assert (try collapse(cursor_index(cursor), Query {}, .Number(""))) is .Err(.Invalid)
+    assert (try collapse(cursor_index(cursor), Query {}, .Keyword("f"))) is .Err(.Invalid)
+    let filtered = Query { allowed_ids: .Some(["b"]) }
+    assert collapse(cursor_index(cursor), filtered, .Keyword("f"))?.groups == 1
+}
+
+test "zero limit preserves cursor totals" {
+    let index = collector_index()?
+    let query = Query { limit: 0 }
+    let cursor = pages(move index, query)
+    defer close(into_index(move cursor))
+    query.limit = 1
+    let page = search_after(mut cursor)?
+    assert page.total == 6 && page.hits.is_empty()
+}
+
+test "group key budget charges each distinct value once" {
+    let slots: Map<str, u64> = Map.new()
+    let bytes: u64 = 3
+    assert collapse_slot(mut slots, mut bytes, "abc")? == 0
+    assert collapse_slot(mut slots, mut bytes, "abc")? == 0
+    assert bytes == 0 && slots.len() == 1
+    assert (try collapse_slot(mut slots, mut bytes, "d")) is .Err(.Limit)
+    assert slots.len() == 1
+}
+
+test "ranking errors leave the reader available for membership and retry" {
+    let index = collector_index()?
+    let query = collector_query()
+    query.nodes[0].boost = 1.0e308
+    query.clauses[0].boost = 1.0e308
+    let cursor = pages(move index, query)
+    defer close(into_index(move cursor))
+    assert count(cursor_index(cursor), query)? == 6
+    assert (try search_after(mut cursor)) is .Err(.Invalid)
+    assert (try search_after(mut cursor)) is .Err(.Invalid)
+    assert (try collapse(cursor_index(cursor), query, .Keyword("team"))) is .Err(.Invalid)
+}

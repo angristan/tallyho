@@ -1,0 +1,101 @@
+namespace tallyho
+
+priv fn sparse_tree_shard(tree: AggregationTree, columns: Columns, start: u64, end: u64) -> ShardAggregationTree fails { Error } {
+    let plan = tree_plan(tree, .None, [], false)?
+    let state = new_collector(plan.nodes[0].request)
+    for row in start..end { collect_tree(mut state, plan, plan.roots, 0, columns, row)? }
+    ShardAggregationTree { plan: move plan, state: move state, from_schema: false }
+}
+
+test "1588 topics with 63 absent sums need only one name map across uneven shards" {
+    let tree = AggregationTree { max_buckets: 1588, specs: [
+        AggSpec { name: "topics", level: Level { kind: "terms", field: "topic" } },
+    ] }
+    for i in 0..63u64 {
+        tree.specs.push(AggSpec { name: "sum$i", parent: .Some(0), level: Level { kind: "sum", field: "absent" } })
+    }
+    let docs: Vec<Row> = []
+    for i in 0..1588u64 {
+        docs.push(Row { id: "$i", lengths: [], offset: 0, length: 0, compressed: false,
+            numbers: [], tags: [Field { name: "topic", value: "topic$i" }] })
+    }
+    let columns = build_columns(docs)
+    let shards: Vec<ShardAggregationTree> = [
+        sparse_tree_shard(tree, columns, 0, 31)?,
+        sparse_tree_shard(tree, columns, 31, 1588)?,
+    ]
+    // The root and topics map are the only slots beyond the real buckets.
+    assert shards[0].state.groups.len() == 33 && shards[1].state.groups.len() == 1559
+    let all = sparse_tree_shard(tree, columns, 0, 1588)?
+    let rows = finish_tree(mut all.state, all.plan)?
+    assert rows.len() == 1588
+    assert std.json.encode(rows) == std.json.encode(reduce_aggregation_trees(shards, tree)?)
+}
+
+test "range and facet misses and hard-clipped extensions leave no name maps" {
+    let columns = build_columns([Row { id: "a", lengths: [], offset: 0, length: 0, compressed: false,
+        tags: [Field { name: "topic", value: "/other/x" }], numbers: [Number { name: "n", value: 1 }] }])
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "ranges", level: Level { kind: "range", field: "n",
+            ranges: [BucketRange { key: "high", from_value: .Some(10) }] } },
+        AggSpec { name: "paths", level: Level { kind: "facet", field: "topic", prefix: "/wanted" } },
+        AggSpec { name: "bins", level: Level { kind: "histogram", field: "n", min_doc_count: .Some(0),
+            hard_bounds: .Some(HistogramBounds { min: 10, max: 20 }),
+            extended_bounds: .Some(HistogramBounds { min: 0, max: 5 }) } },
+    ] }
+    let shard = sparse_tree_shard(tree, columns, 0, 1)?
+    assert shard.state.groups.len() == 1
+    assert finish_tree(mut shard.state, shard.plan)?.is_empty()
+    assert shard.state.groups.len() == 1
+}
+
+test "empty shard checks charge range keys, ranks and names before skipping the merge" {
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "ranges", level: Level { kind: "range", field: "n",
+            ranges: [BucketRange { key: "everything" }] } },
+        AggSpec { name: "ranks", level: Level { kind: "percentiles", field: "n", percentiles: [10.0, 90.0] } },
+    ] }
+    let index = empty()
+    defer close(move index)
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    shards[0].state.work = 6
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+    shards[0].state.work = 7
+    shards[0].state.bytes = 54
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+    shards[0].state.bytes = 55
+    assert reduce_aggregation_trees(shards, tree)?.is_empty()
+}
+
+test "range key bytes share a 16 MiB ceiling across tree specs" {
+    let ranges: Vec<BucketRange> = []
+    for i in 0..1024u64 {
+        let suffix = "$i"
+        let key = std.text.repeat("x", 1024 - suffix.len())
+        key.push(suffix)
+        ranges.push(BucketRange { key: move key })
+    }
+    let tree = AggregationTree { specs: [] }
+    for i in 0..16u64 {
+        tree.specs.push(AggSpec { name: "r$i", level: Level { kind: "range", field: "n", ranges: ranges.clone() } })
+    }
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+    tree.specs.push(AggSpec { name: "extra", level: Level { kind: "range", field: "n",
+        ranges: [BucketRange { key: "x" }] } })
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+}
+
+test "reduction charges sample copies and distinct key unions" {
+    let request = Aggregation { levels: [Level { kind: "percentiles", field: "n", percentiles: [50.0] }] }
+    let source = Group { children: Map.new(), count: 2, samples: [3, 5] }
+    let state = new_collector(request)
+    state.work = 2
+    assert (try merge_child(mut state, 0, "n", source, request.levels[0])) is .Err(.Limit)
+    assert state.groups.len() == 1
+    state = new_collector(request)
+    state.bytes = 6
+    let distinct = Group { children: Map.new(), count: 1 }
+    distinct.children.insert("abc", 0)
+    let level = Level { kind: "cardinality", field: "tags" }
+    assert (try merge_child(mut state, 0, "tags", distinct, level)) is .Err(.Limit)
+}

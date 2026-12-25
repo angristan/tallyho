@@ -1,0 +1,196 @@
+namespace tallyho
+
+priv fn fast_doc(id: str, n: i64) -> Document {
+    Document { id: id.clone(), text: [Field { name: "body", value: "red" }],
+        numbers: [Number { name: "n", value: n }],
+        tags: [Field { name: "t", value: "z" }, Field { name: "t", value: "" },
+               Field { name: "t", value: "z" }, Field { name: "t", value: "a" }] }
+}
+
+test "fast fields preserve signed extremes, first occurrences and empty keywords" {
+    let index = in_memory(Batch { documents: [fast_doc("b", std.i64.MIN),
+        Document { id: "absent" }, fast_doc("a", std.i64.MAX)] })?
+    defer close(move index)
+    assert fast_number(index, "b", "n")? == .Some(std.i64.MIN)
+    assert fast_number(index, "a", "n")? == .Some(std.i64.MAX)
+    assert fast_number(index, "absent", "n")?.is_none()
+    assert fast_values(index, "absent", .Keyword("t"))?.is_empty()
+    assert (try fast_values(index, "unknown", .Keyword("t"))) is .Err(.Missing)
+    assert (try fast_values(index, "a", .Typed("n"))) is .Err(.Invalid)
+    assert (try fast_number(index, "a", "1")) is .Err(.Invalid)
+    let tags = fast_values(index, "b", .Keyword("t"))?
+    assert tags.len() == 3 && tags[0] is .Keyword("z") && tags[1] is .Keyword("") && tags[2] is .Keyword("a")
+    let t = fast_stats(index, .Keyword("t"))?
+    assert t.documents == 3 && t.missing == 1 && t.count == 6 && t.cardinality == 3
+    assert t.max_per_document == 3 && t.min is .Some(.Keyword("")) && t.max is .Some(.Keyword("z"))
+    let n = fast_stats(index, .Number("n"))?
+    assert n.count == 2 && n.cardinality == 2 && n.missing == 1 && n.max_per_document == 1
+    assert n.min is .Some(.I64(lo)) && lo == std.i64.MIN
+    assert n.max is .Some(.I64(hi)) && hi == std.i64.MAX
+    let none = fast_stats(index, .Number("unknown"))?
+    assert none.missing == 3 && none.count == 0 && none.min.is_none() && none.max.is_none()
+    let ids: Vec<str> = []
+    let query = Query { allowed_ids: .Some(["a", "absent", "b"]), sort: "n", offset: 2, limit: 0 }
+    let total = visit_fast(index, query, .Number("n")) { id, values =>
+        ids.push(id.clone())
+        assert values.is_empty() == (id == "absent")
+        true
+    }?
+    assert total == 3 && std.text.join(ids, ",") == "b,absent,a"
+    let filtered = Query { clauses: [Clause { field: "body", text: "red" }],
+        ranges: [Range { name: "n", low: 0, high: std.i64.MAX }], tags: [Field { name: "t", value: "" }] }
+    let hits = visit_fast(index, filtered, .Keyword("t")) { id, values =>
+        assert id == "a" && values.len() == 3
+        true
+    }?
+    assert hits == 1
+    let stopped = visit_fast(index, Query {}, .Keyword("t")) { _id, _values => false }?
+    assert stopped == 1
+}
+
+test "typed fast fields use sortable keys and decode indexed values only" {
+    let schema = Schema { retain_source: true, fields: [
+        SchemaField { name: "amount", kind: .U64 },
+        SchemaField { name: "rating", kind: .F64 },
+        SchemaField { name: "data", kind: .Bytes },
+        SchemaField { name: "path", kind: .Facet, multiple: true },
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "hidden", kind: .Keyword, indexed: false },
+    ] }
+    let doc = TypedDocument { id: "x", fields: [
+        TypedField { name: "amount", value: .U64(std.u64.MAX) },
+        TypedField { name: "rating", value: .F64(-2.25) },
+        TypedField { name: "data", value: .Bytes([0, 255]) },
+        TypedField { name: "path", value: .Facet("/b") },
+        TypedField { name: "path", value: .Facet("/a") },
+        TypedField { name: "hidden", value: .Keyword("private") },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc,
+        TypedDocument { id: "y", fields: [TypedField { name: "amount", value: .U64(0) }] }] })?
+    defer close(move index)
+    assert fast_number(index, "x", "amount")? == .Some(std.i64.MAX)
+    let amounts = fast_stats(index, .Typed("amount"))?
+    assert amounts.min is .Some(.U64(0)) && amounts.max is .Some(.U64(n)) && n == std.u64.MAX
+    let rating = fast_values(index, "x", .Typed("rating"))?
+    assert rating[0] is .F64(f) && f == -2.25
+    let data = fast_values(index, "x", .Typed("data"))?
+    assert data[0] is .Bytes(b) && b.len() == 2 && b[1] == 255
+    let count = visit_fast(index, Query {}, .Typed("path")) { id, values =>
+        if id == "x" {
+            assert values.len() == 2 && values[0] is .Facet("/b") && values[1] is .Facet("/a")
+        } else { assert values.is_empty() }
+        true
+    }?
+    assert count == 2
+    for name in ["hidden", "body", "unknown"] {
+        assert (try fast_values(index, "x", .Typed(name.clone()))) is .Err(.Invalid)
+    }
+}
+
+test "fast reads follow live IDs after reload and isolate damaged stored records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-fast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch { documents: [fast_doc("gone", -1), fast_doc("changed", 99), fast_doc("old", 2)] })? == 1
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert commit(root, Batch { deletes: ["gone"], documents: [fast_doc("changed", 2)] })? == 2
+        assert fast_number(reader, "changed", "n")? == .Some(99)
+        assert reload_if_changed(root, mut reader)?
+        assert (try fast_number(reader, "gone", "n")) is .Err(.Missing)
+        assert fast_number(reader, "changed", "n")? == .Some(2)
+        let n = fast_stats(reader, .Number("n"))?
+        assert n.count == 2 && n.cardinality == 1 && n.min is .Some(.I64(2)) && n.max is .Some(.I64(2))
+        let t = fast_stats(reader, .Keyword("t"))?
+        assert t.count == 6 && t.cardinality == 3
+        let ids: Vec<str> = []
+        let total = visit_fast(reader, Query {}, .Number("n")) { id, _values => ids.push(id.clone()); true }?
+        assert total == 2 && std.text.join(ids, ",") == "changed,old"
+
+        // Damage a separate fixture before mapping it. Never write into a pinned file.
+        let other = std.r#test.TempDir.join(temp, "damaged")?
+        assert commit(other, Batch { documents: [fast_doc("x", 7)] })? == 1
+        let offset = {
+            let clean = open_index(other)?
+            defer close(move clean)
+            clean.segments[0].start + clean.segments[0].meta.rows[0].offset
+        }
+        let bytes = std.sys.Fs.read("$other/seg-1.th")?
+        bytes[offset] ^= 1
+        std.sys.Fs.write("$other/seg-1.th", bytes)?
+        let damaged = open_index(other)?
+        defer close(move damaged)
+        assert (try get(damaged, "x")) is .Err(.Corrupt)
+        assert fast_number(damaged, "x", "n")? == .Some(7)
+        assert fast_stats(damaged, .Keyword("t"))?.count == 3
+        let seen = visit_fast(damaged, Query {}, .Keyword("t")) { id, values =>
+            assert id == "x" && values.len() == 3
+            true
+        }?
+        assert seen == 1
+    }
+}
+
+test "fast statistics skip empty pages and count the high bit of a page" {
+    let batch = Batch {}
+    for i in 0..130 {
+        if i == 63 || i == 129 {
+            batch.documents.push(fast_doc("$i", i.to_i64()))
+        } else { batch.documents.push(Document { id: "$i" }) }
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let n = fast_stats(index, .Number("n"))?
+    assert n.missing == 128 && n.count == 2 && n.min is .Some(.I64(63)) && n.max is .Some(.I64(129))
+    assert fast_values(index, "129", .Keyword("t"))?.len() == 3
+}
+
+test "typed IP and byte reads keep occurrences while tag filters and terms see distinct keys" {
+    let schema = Schema { fields: [
+        SchemaField { name: "ip", kind: .Ip, multiple: true },
+        SchemaField { name: "data", kind: .Bytes, multiple: true },
+        SchemaField { name: "path", kind: .Facet, multiple: true },
+        SchemaField { name: "label", kind: .Keyword, multiple: true },
+    ] }
+    let doc = TypedDocument { id: "x", fields: [
+        TypedField { name: "ip", value: .Ip("2001:db8::1") },
+        TypedField { name: "data", value: .Bytes([255]) },
+        TypedField { name: "path", value: .Facet("/a") },
+        TypedField { name: "label", value: .Keyword("a") },
+        TypedField { name: "ip", value: .Ip("192.0.2.1") },
+        TypedField { name: "data", value: .Bytes([0]) },
+        TypedField { name: "ip", value: .Ip("2001:db8:0::1") },
+        TypedField { name: "data", value: .Bytes([255]) },
+        TypedField { name: "path", value: .Facet("/a") },
+        TypedField { name: "label", value: .Keyword("a") },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        move doc, TypedDocument { id: "missing", fields: [] },
+    ] })?
+    defer close(move index)
+    let ips = fast_values(index, "x", .Typed("ip"))?
+    assert ips.len() == 3 && ips[0] is .Ip("2001:db8::1") && ips[1] is .Ip("192.0.2.1") && ips[2] is .Ip("2001:db8::1")
+    let query = Query { clauses: [typed_filter(schema, "ip", .Ip("2001:db8::1"))?] }
+    let visited = visit_fast(index, query, .Typed("data")) { id, values =>
+        assert id == "x" && values.len() == 3
+        assert values[0] is .Bytes(a) && a[0] == 255
+        assert values[1] is .Bytes(b) && b[0] == 0
+        assert values[2] is .Bytes(c) && c[0] == 255
+        true
+    }?
+    assert visited == 1
+    for name in ["ip", "data"] {
+        let stats = fast_stats(index, .Typed(name.clone()))?
+        assert stats.count == 3 && stats.max_per_document == 3 && stats.cardinality == 2 && stats.missing == 1
+        assert fast_values(index, "x", .Keyword(name.clone()))?.len() == 2
+        assert fast_stats(index, .Keyword(name.clone()))?.count == 2
+        let request = Aggregation { levels: [Level { kind: "terms", field: name.clone() }] }
+        let rows = typed_aggregate(index, schema, Query {}, request)?
+        assert rows.len() == 2 && rows[0].count == 1 && rows[1].count == 1
+    }
+    for name in ["path", "label"] {
+        assert fast_values(index, "x", .Typed(name.clone()))?.len() == 1
+        assert fast_stats(index, .Typed(name.clone()))?.count == 1
+    }
+}

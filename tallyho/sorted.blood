@@ -1,0 +1,147 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct SortKey {
+    pub field: str
+    pub kind: str = "number"
+    pub ascending: bool = false
+    pub missing_first: bool = false
+    pub mode: str = ""
+}
+
+priv fn check_sort_keys(schema: Option<Schema>, query: Query, keys: Vec<SortKey>) fails { Error } {
+    if keys.is_empty() || !query.sort.is_empty() || query.ascending || !query.tie_break.is_empty() {
+        fail .Invalid
+    }
+    if keys.len() > 8 { fail .Limit }
+    for key in keys {
+        if !key.mode.is_empty() && (key.kind != "number" ||
+            (key.mode != "first" && key.mode != "min" && key.mode != "max")) { fail .Invalid }
+        if key.kind == "number" || key.kind == "keyword" {
+            if !valid_name(key.field) { fail .Invalid }
+            check_access(schema, key.field, if key.kind == "number" { .FastNumber } else { .FastTag })?
+        } else if key.kind == "score" || key.kind == "id" {
+            if !key.field.is_empty() || key.missing_first { fail .Invalid }
+        } else { fail .Invalid }
+    }
+}
+
+@derive(Copy)
+priv struct SortRow { segment: u64, row: u64, score: f64 }
+
+priv fn sort_keyword(columns: Columns, row: u64, key: SortKey) -> Option<view str> {
+    let .Some(col) = columns.tags.get_view(key.field) else { return .None }
+    let codes = tag_ordinals(col, row)
+    if codes.len() == 0 { return .None }
+    let values = col.dictionary.keys_view()
+    let best = codes[0].to_u64()
+    for code in codes {
+        let i = code.to_u64()
+        let order = values[i].cmp(values[best])
+        if (key.ascending && order is .Less) || (!key.ascending && order is .Greater) { best = i }
+    }
+    .Some(values[best])
+}
+
+priv fn missing_order(left: bool, right: bool, first: bool) -> Ordering {
+    if left == right { return .Equal }
+    if left == first { .Less } else { .Greater }
+}
+
+priv fn sort_number(columns: Columns, row: u64, key: SortKey) -> Option<i64> {
+    if key.mode == "first" { return column_number(columns, row, key.field) }
+    let minimum = key.mode == "min" || (key.mode.is_empty() && key.ascending)
+    column_sort_number(columns, row, key.field, minimum)
+}
+
+priv fn sort_order(index: Index, a: SortRow, b: SortRow, key: SortKey) -> Ordering {
+    let left = index.segments[a.segment]
+    let right = index.segments[b.segment]
+    if key.kind == "number" {
+        let x = sort_number(left.columns, a.row, key)
+        let y = sort_number(right.columns, b.row, key)
+        if x is .Some(m) && y is .Some(n) { return if key.ascending { m.cmp(n) } else { n.cmp(m) } }
+        return missing_order(x.is_none(), y.is_none(), key.missing_first)
+    }
+    if key.kind == "keyword" {
+        let x = sort_keyword(left.columns, a.row, key)
+        let y = sort_keyword(right.columns, b.row, key)
+        if x is .Some(m) && y is .Some(n) { return if key.ascending { m.cmp(n) } else { n.cmp(m) } }
+        return missing_order(x.is_none(), y.is_none(), key.missing_first)
+    }
+    if key.kind == "score" {
+        if a.score == b.score { return .Equal }
+        return if (a.score < b.score) == key.ascending { .Less } else { .Greater }
+    }
+    if key.ascending { left.meta.rows[a.row].id.cmp(right.meta.rows[b.row].id) }
+    else { right.meta.rows[b.row].id.cmp(left.meta.rows[a.row].id) }
+}
+
+priv fn compare_sorted(index: Index, keys: Vec<SortKey>, a: SortRow, b: SortRow) -> Ordering {
+    for key in keys {
+        let order = sort_order(index, a, b, key)
+        if !(order is .Equal) { return order }
+    }
+    index.segments[a.segment].meta.rows[a.row].id.cmp(index.segments[b.segment].meta.rows[b.row].id)
+}
+
+// The worst retained row sits at the root. Keep addresses so comparisons
+// can borrow long keywords across segment dictionaries.
+priv fn sift_sorted(index: Index, keys: Vec<SortKey>, mut heap: Vec<SortRow>, root: u64) {
+    let at = root
+    let item = heap[at]
+    while at < heap.len() / 2 {
+        let child = 2 * at + 1
+        if child + 1 < heap.len() && compare_sorted(index, keys, heap[child], heap[child + 1]) is .Less {
+            child += 1
+        }
+        if !(compare_sorted(index, keys, item, heap[child]) is .Less) { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    heap[at] = item
+}
+
+/// Compare one to eight keys in order, then stable ID ascending.
+/// Include a score key wherever the decayed score should break ties.
+pub fn search_sorted(index: Index, query: Query, keys: Vec<SortKey>) -> Page fails { Error } {
+    check_sort_keys(index.schema, query, keys)?
+    let plan = plan_index(index, query, index.count)?
+    let fields = collect_stats(index, plan)?
+    let heap: Vec<SortRow> = []
+    let total: u64 = 0
+    let json_work = JSON_QUERY_WORK
+    for s in 0..index.segments.len() {
+        let seg = index.segments[s]
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        for i in 0..rows.len() {
+            if rows[i].blocked { continue }
+            total += 1
+            if plan.k == 0 { continue }
+            let score = checked_score(seg, i, query, rows[i].score)?
+            let item = SortRow { segment: s, row: i, score }
+            if heap.len() < plan.k {
+                heap.push(item)
+                if heap.len() == plan.k {
+                    let parent = plan.k / 2
+                    while parent > 0 {
+                        parent -= 1
+                        sift_sorted(index, keys, mut heap, parent)
+                    }
+                }
+            } else if compare_sorted(index, keys, item, heap[0]) is .Less {
+                heap[0] = item
+                sift_sorted(index, keys, mut heap, 0)
+            }
+        }
+    }
+    let hits: Vec<Hit> = []
+    if query.offset < heap.len() {
+        heap.sort_unstable_by { a, b => compare_sorted(index, keys, a, b) }
+        for i in query.offset..heap.len() {
+            let item = heap[i]
+            hits.push(Hit { id: index.segments[item.segment].meta.rows[item.row].id.clone(), score: item.score })
+        }
+    }
+    Page { generation: index.generation, total, hits: move hits }
+}

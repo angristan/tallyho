@@ -1,0 +1,85 @@
+# Persistent search benchmark
+
+Run the [driver](../tests/tantivy.py) on Linux with release builds of `th`
+and `bench-th`, Python 3.14 and the pinned official Tantivy Python binding.
+Use a writable temporary directory with space for the batch and both indexes.
+
+```sh
+binding=/nix/store/ayc04c2173k4bw7148g582j5d69czg41-python3.14-tantivy-0.26.2/lib/python3.14/site-packages
+python3 -ISB tests/tantivy.py ./th ./bench-th --binding "$binding" \
+  --short 10000 --long 2000 --limit 20 --repeats 101 > report.json
+```
+
+For a smoke test, use `--short 300 --long 300 --repeats 3`. For a larger
+short-record run, use `--short 100000`. Keep each batch below the CLI's
+256 MiB input limit. `-ISB` isolates Python from the script directory, user
+packages and `PYTHONPATH`. Only the Tantivy workers add the trusted binding
+directory to `sys.path`, so `tests/tantivy.py` cannot shadow the package.
+
+## What the driver checks
+
+Each writer reads the same JSON batch in the same order. Documents have a
+stable ID and one stored, searchable `body`. Short bodies start with 12–36
+words and long bodies with 512–1,536. The generator samples 16,384 tokens
+with weights proportional to rank raised to −1.12, then adds markers for
+rare terms, phrases and typos. Lowercase ASCII letters and digits separated
+by spaces give both default analyzers the same token boundaries. This
+workload does not exercise Unicode normalization, stemming or synonyms.
+
+The driver scans each generated body for expected IDs. It tests rare and
+dense terms, optional-term unions, adjacent phrases, a miss and the fuzzy
+prefix `migart` (one transposition from `migrat`). Only `migration` and
+`migratory` match that prefix in this vocabulary.
+
+The first two runs use 256 documents per profile and request every hit from
+both collectors. Each result must contain precisely the expected IDs. These
+runs take one sample per case for verification; exclude them from latency
+comparisons. The next two runs check exact totals, page lengths, unique
+matching IDs and descending finite scores. Tallyho's two collectors must
+agree on the ranked page. Across engines the report shows exact-page ID
+overlap, strict pair reversals among shared IDs (ties excluded) and maximum
+absolute score difference. Ties at the cutoff can change membership. Field
+length encoding and scoring can also change rank.
+
+## Reading the JSON
+
+- `runs[].engines` records logical file bytes, segment counts, one fresh
+  process open time, separate writer and reader wall times, user and
+  system CPU seconds and Linux
+  `wait4` peak RSS in KiB. A fresh, small launcher starts each process
+  so the generator's corpus and expected IDs do not inflate its peak.
+  RSS includes runtime overhead and has a floor set by the launcher at
+  spawn. Timing starts in that launcher. Writer wall time includes startup,
+  JSON decoding, document construction, a single commit and shutdown.
+  Tantivy uses one writer thread, a 128,000,000-byte heap budget, positions
+  on `body`, a raw stored ID and waits for merges. Tallyho uses `th commit`.
+- `open_ns` covers `open_index` or `Index.open` plus `searcher()`.
+  Each reader opens immediately after its writer exits. The OS page cache
+  may be warm. The driver never flushes it.
+- `runs[].queries` gives nearest-rank p50, p95 and p99 in nanoseconds.
+  Each reader reuses one snapshot. For each query it runs exact first,
+  then top-k without a count. Each mode gets one warm-up before the timed
+  repetitions. The driver decodes structured requests and constructs
+  Tantivy query objects outside the timer.
+- This compares Tallyho's Blood API with `Searcher.search` through Python.
+  The latter includes binding overhead and returns document addresses;
+  fetching stored IDs and accessing Python hit lists happen outside the
+  timer. Tallyho returns stable IDs directly and plans inside the call.
+  These timings cannot establish native Rust performance.
+
+## Standalone Tallyho reader
+
+Pass an existing Tallyho index directory and one JSON request on stdin:
+
+```sh
+./bench-th --json "$index" <<'JSON'
+{"repeats":101,"queries":[{"limit":20,"clauses":[{"field":"body","text":"w0"}]}]}
+JSON
+```
+
+The response includes `open_ns`, `documents`, `segments` and parallel
+`exact` and `top_k` arrays in input order. Each entry contains the warm-up
+hits with IDs and scores and the three latency percentiles. Only `exact`
+reports a numeric total. Requests are limited to 1 MiB and 1–100,000
+repetitions. The original [in-memory benchmark](performance.md) still uses
+`./bench-th 10000` or `./bench-th 100000`.

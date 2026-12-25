@@ -1,0 +1,131 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct NamedFilter {
+    pub name: str
+    pub query: Query
+}
+
+@derive(std.Json)
+pub struct FilterBuckets {
+    pub filters: Vec<NamedFilter>
+    pub other: Option<str> = .None
+    pub nested: Option<Aggregation> = .None
+    pub max_buckets: u64 = 10_000
+    pub max_work: u64 = 16_777_216
+}
+
+@derive(std.Json)
+pub struct FilterBucket {
+    pub name: str
+    pub count: u64 = 0
+    pub buckets: Vec<Bucket> = []
+}
+
+priv fn filter_root(mut output: Vec<FilterBucket>, name: str) fails { Error } {
+    if name.len() > 1024 { fail .Limit }
+    if !valid_name(name) { fail .Invalid }
+    for bucket in output {
+        if bucket.name == name { fail .Invalid }
+    }
+    output.push(FilterBucket { name: name.clone() })
+}
+
+priv fn collect_filter(mut state: Collector, root: u64, mut remaining: u64,
+                       levels: Vec<Level>, columns: Columns, row: u64) fails { Error } {
+    state.groups[root].count += 1
+    if levels.is_empty() { return }
+    // ensure_group checks the highest allowed slot before allocating a group.
+    let before = state.groups.len()
+    let global = state.limit
+    state.limit = std.num.min(global, before - 1 + remaining)
+    collect_groups(mut state, levels, 0, root, columns, row)?
+    remaining -= state.groups.len() - before
+    state.limit = global
+}
+
+priv struct FilterPlan {
+    base: SearchPlan
+    plans: Vec<SearchPlan>
+    output: Vec<FilterBucket>
+    nested: Aggregation
+}
+
+priv fn plan_filters(index: Index, base: Query, request: FilterBuckets) -> FilterPlan fails { Error } {
+    let n = request.filters.len()
+    if n == 0 || request.max_work == 0 || request.max_buckets == 0 { fail .Invalid }
+    if n > 64 || request.max_work > AGG_WORK || request.max_buckets > AGG_BUCKET_LIMIT { fail .Limit }
+    let base_plan = plan_index(index, base, 0)?
+    let plans: Vec<SearchPlan> = []
+    let output: Vec<FilterBucket> = []
+    for filter in request.filters {
+        filter_root(mut output, filter.name)?
+        plans.push(plan_index(index, filter.query, 0)?)
+    }
+    if request.other is .Some(name) { filter_root(mut output, name)? }
+    if output.len() > request.max_buckets { fail .Limit }
+    let nested = Aggregation { levels: [] }
+    if request.nested is .Some(agg) {
+        if index.schema is .Some(schema) {
+            nested = typed_aggregation(schema, agg)?
+        } else {
+            validate_aggregation(agg)?
+            nested = agg.clone()
+        }
+    }
+
+    FilterPlan { base: move base_plan, plans: move plans, output: move output, nested: move nested }
+}
+
+/// Count live matches in request order, with the optional complement last.
+pub fn filter_buckets(index: Index, base: Query, request: FilterBuckets) -> Vec<FilterBucket> fails { Error } {
+    let plan = plan_filters(index, base, request)?
+    run_filters(index, base, request, move plan, request.max_buckets - 1)?
+}
+
+priv fn charge_filter_rows(mut work: u64, size: u64, filters: u64) fails { Error } {
+    if size > work / (filters + 1) { fail .Limit }
+    work -= size * (filters + 1)
+}
+
+priv fn run_filters(index: Index, base: Query, request: FilterBuckets, move plan: FilterPlan,
+                    last_slot: u64) -> Vec<FilterBucket> fails { Error } {
+    let FilterPlan { base: base_plan, plans, output, nested } = move plan
+    let n = plans.len()
+    // One root per output, including slot zero. Share all collector budgets.
+    let state = Collector { groups: [], limit: last_slot, work: request.max_work }
+    let remaining = Vec.filled<u64>(output.len(), nested.max_buckets)
+    for _i in 0..output.len() { state.groups.push(Group { children: Map.new() }) }
+    let fields = Map.new<str, FieldStats>()
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        let size = seg.meta.rows.len()
+        charge_filter_rows(mut state.work, size, n)?
+        let rows = match_rows(seg, base, base_plan, fields, mut json_work)?
+        let unmatched = Vec.filled<bool>(size, true)
+        for i in 0..n {
+            let hits = match_rows(seg, request.filters[i].query, plans[i], fields, mut json_work)?
+            for row in 0..size {
+                if rows[row].blocked || hits[row].blocked { continue }
+                unmatched[row] = false
+                collect_filter(mut state, i, mut remaining[i], nested.levels, seg.columns, row)?
+            }
+        }
+        if request.other.is_some() {
+            for row in 0..size {
+                if !rows[row].blocked && unmatched[row] {
+                    collect_filter(mut state, n, mut remaining[n], nested.levels, seg.columns, row)?
+                }
+            }
+        }
+    }
+    for i in 0..output.len() {
+        output[i].count = state.groups[i].count
+        if !nested.levels.is_empty() {
+            // Generated bins share the global budget and this root's remaining slots.
+            state.limit = std.num.min(last_slot, state.groups.len() - 1 + remaining[i])
+            emit_groups(mut state, nested.levels, i, [], mut output[i].buckets)?
+        }
+    }
+    move output
+}

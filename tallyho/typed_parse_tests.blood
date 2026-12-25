@@ -1,0 +1,205 @@
+namespace tallyho
+
+priv fn parse_fixture() -> Schema {
+    Schema { retain_source: true, fields: [
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "hidden", kind: .Keyword, indexed: false },
+        SchemaField { name: "tag", kind: .Keyword, multiple: true },
+        SchemaField { name: "path", kind: .Facet },
+        SchemaField { name: "i", kind: .I64 },
+        SchemaField { name: "u", kind: .U64 },
+        SchemaField { name: "x", kind: .F64 },
+        SchemaField { name: "ok", kind: .Bool },
+        SchemaField { name: "when", kind: .Date },
+        SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "data", kind: .Bytes },
+    ] }
+}
+
+test "typed exact literals use document keys and retain flat occurrence and boosts" {
+    let s = parse_fixture()
+    let q = parse_typed(s, "+i:-9223372036854775808 -u:18446744073709551615 x:-1.25e2^2 ok:true when:1970-01-01T01:00:00+01:00 ip:2001:db8::1 data:00FF path:/été/bleu tag:\"Été \\\"x\\\"\"",
+        ParseOptions { field_boosts: [FieldBoost { field: "x", boost: 3.0 }] })?
+    assert q.nodes.is_empty() && q.ranges.is_empty() && q.clauses.len() == 9
+    assert q.clauses[0].occur == "must" && q.clauses[0].low is .Some(std.i64.MIN)
+    assert q.clauses[1].occur == "not" && q.clauses[1].high is .Some(std.i64.MAX)
+    assert q.clauses[2].boost == 6.0 && q.clauses[2].low == typed_clause(s, "x", .F64(-125.0))?.low
+    assert q.clauses[3].low is .Some(1) && q.clauses[4].low is .Some(0)
+    assert q.clauses[5].text == typed_clause(s, "ip", .Ip("2001:db8:0::1"))?.text
+    assert q.clauses[6].text == "00ff" && q.clauses[7].text == "/été/bleu"
+    assert q.clauses[8].text == "Été \"x\""
+}
+
+test "typed ranges keep mixed and open endpoints as boolean leaves" {
+    let s = parse_fixture()
+    let q = parse_typed(s, "(u:[0 TO 18446744073709551615] OR x:{-0.5 TO \"2.5\"])^3 AND NOT ok:[false TO true} when:{* TO 1970-01-01T00:00:01Z] ip:[\"::1\" TO 2001:db8::1} data:[FF TO *] path:{/a TO /z] tag:[\"*\" TO \"é z\"] i:[-2 TO 3]", ParseOptions {})?
+    assert q.clauses.len() == 9 && q.ranges.is_empty() && q.nodes[2].boost == 3.0
+    assert q.clauses[0].low is .Some(std.i64.MIN) && q.clauses[0].high is .Some(std.i64.MAX)
+    assert std.json.encode(q.clauses[1]) == std.json.encode(typed_range(s, "x", .Some(.F64(-0.5)), .Some(.F64(2.5)), false, true)?)
+    assert !q.clauses[2].include_upper && q.clauses[2].high is .Some(1)
+    assert q.clauses[3].low.is_none() && q.clauses[3].high is .Some(1000)
+    assert q.clauses[4].lower is .Some("600000000000000000000000000000001")
+    assert q.clauses[5].lower is .Some("ff") && q.clauses[5].upper.is_none()
+    assert q.clauses[6].lower is .Some("/a") && !q.clauses[6].include_lower
+    assert q.clauses[7].lower is .Some("*") && q.clauses[7].upper is .Some("é z")
+    assert q.clauses[8].high is .Some(3)
+}
+
+test "typed parsing preserves configured text and keeps placeholders distinct from user input" {
+    let s = parse_fixture()
+    let options = ParseOptions { default_fields: ["title", "body"], conjunction_by_default: true,
+        fuzzy_fields: [FuzzyField { field: "body" }], tantivy_slop: true }
+    let text = "café title:(\"tag:* i:42\"~2 OR /a i:99/) body:IN [\"tag:blue\" red] title:* *"
+    assert std.json.encode(parse_typed(s, text, options)?) == std.json.encode(parse_with_options(text, options)?)
+    let q = parse_typed(s, "café　title:* tag:(* OR \"*\" OR \"a b\" OR title:foo) i:42 -i:*", options)?
+    assert q.clauses.len() == 9 && q.clauses[1].kind == "fuzzy"
+    assert q.clauses[2].kind == "exists" && q.clauses[3].kind == "exists"
+    assert q.clauses[4].kind == "tag" && q.clauses[4].text == "*"
+    assert q.clauses[5].text == "a b" && q.clauses[6].text == "foo"
+    assert q.clauses[7].low is .Some(42) && q.clauses[8].kind == "exists"
+}
+
+test "typed parsing rejects bad schemas options literals and operators" {
+    let s = parse_fixture()
+    for text in ["missing:*", "hidden:foo", "missing:(title:ok)", "i:1.2", "i:9223372036854775808",
+        "u:-1", "u:18446744073709551616", "x:NaN", "x:1e400", "ok:True", "ok:1", "when:2025-01-01",
+        "ip:300.0.0.1", "ip:é", "data:F", "data:ZZ", "path:foo", "tag:a*", "tag:\"a\"~", "tag:\"a\"b",
+        "tag:\"é", "tag:\"", "tag:", "i:[]", "i:[* TO 1", "i:[2 TO 1]", "u:[1 TO -1]", "tag:[z TO a]",
+        "title:[1 2]", "title:[\"a\" TO ]", "ok:true OR", "i:1^2x", "tag:IN []"] {
+        assert (try parse_typed(s, text, ParseOptions {})) is .Err(.Invalid)
+    }
+    assert (try parse_typed(s, "1", ParseOptions { default_fields: ["i"] })) is .Err(.Invalid)
+    assert (try parse_typed(s, "", ParseOptions { fuzzy_fields: [FuzzyField { field: "tag" }] })) is .Err(.Invalid)
+    assert (try parse_typed(s, "", ParseOptions { field_boosts: [FieldBoost { field: "hidden", boost: 1.0 }] })) is .Err(.Invalid)
+    let bad = Schema { fields: [s.fields[0].clone(), s.fields[0].clone()] }
+    assert (try parse_typed(bad, "*", ParseOptions {})) is .Err(.Invalid)
+}
+
+test "typed limits apply before shrinking literals and after text expansion" {
+    let s = parse_fixture()
+    let text = "tag:"
+    for _ in 0..65533 { text.push("x") }
+    assert (try parse_typed(s, text, ParseOptions {})) is .Err(.Limit)
+    let many = ""
+    for _ in 0..255 { many.push("i:1 ") }
+    assert (try parse_typed(s, "${many}foo", ParseOptions { default_fields: ["title", "body"] })) is .Err(.Limit)
+    assert (try parse_typed(s, "${many}i:1 i:2", ParseOptions {})) is .Err(.Limit)
+    let nested = ""
+    for _ in 0..33 { nested.push("(") }
+    assert (try parse_typed(s, "${nested}i:1", ParseOptions {})) is .Err(.Limit)
+}
+
+test "typed scoped IP and date operands preserve colons and nested field overrides" {
+    let q = parse_typed(parse_fixture(), "ip:(fe80::1 OR ::1 OR 2001:db8::1 OR title:foo) when:(1970-01-01T00:00:00Z OR \"-1\")", ParseOptions {})?
+    assert q.clauses.len() == 6 && q.clauses[0].text.starts_with("6fe80")
+    assert q.clauses[1].text.ends_with("01") && q.clauses[2].text.starts_with("62001")
+    assert q.clauses[3].kind == "term" && q.clauses[4].low is .Some(0)
+    assert q.clauses[5].low is .Some(-1)
+}
+
+test "typed searches combine required ranges exclusions and scored text" {
+    let s = parse_fixture()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "title", value: .Text("blue kite") },
+            TypedField { name: "u", value: .U64(std.u64.MAX) },
+            TypedField { name: "ip", value: .Ip("::1") },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "title", value: .Text("blue kite") },
+            TypedField { name: "u", value: .U64(0) },
+        ] },
+    ] })?
+    defer close(move index)
+    for text in ["+u:{0 TO *] title:blue", "title:kite AND (ip:0:0:0:0:0:0:0:1 OR u:5)", "title:blue -u:0", "ip:*"] {
+        let page = search(index, parse_typed(s, text, ParseOptions {})?)?
+        assert page.total == 1 && page.hits[0].id == "a"
+    }
+}
+
+test "typed comparisons map to one-sided ranges with encoded endpoints" {
+    let s = parse_fixture()
+    for pair in [
+        ["i:<-2", "i:[* TO -2}"], ["u:<=18446744073709551615", "u:[* TO 18446744073709551615]"],
+        ["x:>-1.2e-2", "x:{-1.2e-2 TO *]"], ["ok:>=false", "ok:[false TO *]"],
+        ["when:>=1970-01-01T01:00:00+01:00", "when:[0 TO *]"],
+        ["ip:<=2001:db8::1", "ip:[* TO 2001:db8::1]"], ["data:>00FF", "data:{00ff TO *]"],
+        ["path:</a", "path:[* TO /a}"], ["tag:>=\"É té\"", "tag:[\"É té\" TO *]"],
+        ["ip:(>::1 AND <fe80::1)", "ip:({::1 TO *] AND [* TO fe80::1})"],
+        ["+i:>=2^3 -i:<0", "+i:[2 TO *]^3 -i:[* TO 0}"],
+    ] {
+        assert std.json.encode(parse_typed(s, pair[0], ParseOptions {})?) ==
+            std.json.encode(parse_typed(s, pair[1], ParseOptions {})?)
+    }
+    let q = parse_typed(s, "tag:\"<\" tag:\">=\" tag:\"!=\" tag:[\"<\" TO \">\"]", ParseOptions {})?
+    assert q.clauses[0].text == "<" && q.clauses[1].text == ">=" && q.clauses[2].text == "!="
+    assert q.clauses[3].kind == "tag_range"
+}
+
+test "typed sets score once across duplicates and multiple matches with boosts and boolean occurrences" {
+    let s = parse_fixture()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "tag", value: .Keyword("a") },
+            TypedField { name: "tag", value: .Keyword("b") },
+            TypedField { name: "i", value: .I64(-1) },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "tag", value: .Keyword("b") },
+            TypedField { name: "i", value: .I64(0) },
+        ] },
+        TypedDocument { id: "c", fields: [TypedField { name: "i", value: .I64(1) }] },
+    ] })?
+    defer close(move index)
+    let options = ParseOptions { field_boosts: [FieldBoost { field: "tag", boost: 2.0 }] }
+    let page = search(index, parse_typed(s, "(tag:IN [a b b]^3)^4", options)?)?
+    assert page.total == 2 && page.hits[0].score == 24.0 && page.hits[1].score == 24.0
+    let single = search(index, parse_typed(s, "i:IN [-1]^3", options)?)?
+    assert single.total == 1 && single.hits[0].score == 3.0
+    for text in ["+tag:IN [a] i:>=0", "tag:* -i:IN [0 1]", "i:IN [-1 0] AND i:<0",
+        "tag:(IN [a] OR absent)", "i:<=0 AND NOT tag:IN [b2] AND i:<0"] {
+        let result = search(index, parse_typed(s, text, options)?)?
+        assert result.total == 1 && result.hits[0].id == "a"
+    }
+}
+
+test "typed set expansion preserves ordinals and text defaults across mixed operands" {
+    let s = parse_fixture()
+    let q = parse_typed(s, "tag:* \"tag:*\" tag:IN [\"*\" \"a b\" \"<\" \"x,y\" été] tag:IN i:IN [-2　3] u:IN [18446744073709551615] x:IN [-1.25] ok:IN [true false] ip:IN [::1 192.0.2.1] when:IN [1970-01-01T00:00:00Z] data:IN [00FF] path:IN [/a] title:IN [foo bar] tag:>=a",
+        ParseOptions { default_fields: ["title", "body"] })?
+    assert q.clauses.len() == 22 && q.clauses[0].kind == "exists"
+    assert q.clauses[1].kind == "phrase" && q.clauses[2].field == "body"
+    assert q.clauses[3].kind == "tag" && q.clauses[3].text == "*"
+    assert q.clauses[4].text == "a b" && q.clauses[5].text == "<" && q.clauses[6].text == "x,y"
+    assert q.clauses[7].text == "été" && q.clauses[8].text == "IN"
+    assert q.clauses[9].low is .Some(-2) && q.clauses[11].high is .Some(std.i64.MAX)
+    assert q.clauses[12].low == typed_clause(s, "x", .F64(-1.25))?.low
+    assert q.clauses[13].low is .Some(1) && q.clauses[14].low is .Some(0)
+    assert q.clauses[15].text.starts_with("6") && q.clauses[16].text.starts_with("4")
+    assert q.clauses[17].low is .Some(0) && q.clauses[18].text == "00ff"
+    assert q.clauses[19].text == "/a" && q.clauses[20].kind == "term_set"
+    assert q.clauses[21].kind == "tag_range"
+    check_nodes(q)?
+}
+
+test "typed operators and sets reject malformed expressions and enforce expanded limits" {
+    let s = parse_fixture()
+    for text in ["i:>", "i:<= 1", "tag:<>x", "tag:!=x", "tag:==a", "tag:=a", "tag:>>a", "tag:=>a",
+        "tag:<=*", "tag:>=<z", "tag:>\"a\"x", "tag:[<a TO b]", "title:>>kite", "i>=2", "tag!=blue", ">=2", "u:<-1",
+        "i:IN [1 2", "i:IN [1 x]", "tag:IN [a,b]", "tag:IN [a, b]", "tag:IN [*]", "tag:IN [>a]",
+        "tag:IN [\"a\"b]", "i:IN [1 2]x", "tag:IN [a] OR", "tag:IN [a] )"] {
+        assert (try parse_typed(s, text, ParseOptions {})) is .Err(.Invalid)
+    }
+    let set = "i:IN ["
+    for _ in 0..256 { set.push("1 ") }
+    let full = parse_typed(s, "${set}]", ParseOptions {})?
+    assert full.clauses.len() == 256
+    check_nodes(full)?
+    assert (try parse_typed(s, "${set}1]", ParseOptions {})) is .Err(.Limit)
+    assert (try parse_typed(s, "${set}] foo", ParseOptions {})) is .Err(.Limit)
+    assert (try parse_typed(s, "${set}] tag:a", ParseOptions {})) is .Err(.Limit)
+    let nodes = ""
+    for _ in 0..210 { nodes.push("NOT NOT NOT i:IN [1] ") }
+    assert (try parse_typed(s, nodes, ParseOptions {})) is .Err(.Limit)
+}

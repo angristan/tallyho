@@ -1,0 +1,65 @@
+namespace tallyho
+
+priv fn builder_compare_lists(batch: Batch, segment: Segment) fails { Error } {
+    let lists: Map<(str, str), Vec<Posting>> = Map.new()
+    for i in 0..batch.documents.len() {
+        let bounds: Vec<u64> = []
+        let doc = batch.documents[i]
+        for j in 0..doc.text.len() {
+            let length = builder_field(doc.text[j], batch.analyzer, i, mut bounds, mut lists)?
+            assert segment.meta.rows[i].lengths[j].value == length.value
+        }
+        if batch.analyzer.tokenizer.is_some() { assert segment.meta.extents[i] == bounds }
+    }
+    let bytes: Vec<u8> = []
+    let terms = builder_dictionary(move lists, mut bytes)?
+    assert std.json.encode(terms) == std.json.encode(segment.meta.terms)
+    assert segment.meta.rows[0].offset == bytes.len()
+    assert segment.data.slice(0, bytes.len()) == bytes
+}
+
+test "packed hits match row grouping across list formats, sparse fields and repeated terms" {
+    let batch = Batch {}
+    for i in 0..129 {
+        let doc = Document { id: "$i", text: [
+            Field { name: "title", value: "Running skip RUN runs café word$i" },
+            Field { name: "empty", value: "..." }
+        ] }
+        if i != 63 { doc.text.push(Field { name: "body", value: "run café" }) }
+        if i == 64 { doc.text[0].value.push(std.text.repeat(" run", 2048)) }
+        batch.documents.push(move doc)
+    }
+    batch.analyzer = Analyzer { language: "en", synonyms: [Field { name: "café", value: "run" }] }
+    let legacy = build_segment(batch, 1)?
+    defer close_segment(move legacy)
+    builder_compare_lists(batch, legacy)?
+    batch.analyzer.tokenizer = .Some(Tokenizer { stopwords: ["skip"], ascii_folding: true })
+    let custom = build_segment(batch, 1)?
+    defer close_segment(move custom)
+    builder_compare_lists(batch, custom)?
+}
+
+test "packed hits preserve overlapping grams and filtered gaps" {
+    let batch = Batch {
+        analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", stopwords: ["ab", "abc"] }) },
+        documents: [
+            Document { id: "1", text: [Field { name: "a", value: "abcabcabc" }] },
+            Document { id: "2", text: [Field { name: "a", value: "ab" }] }
+        ]
+    }
+    let segment = build_segment(batch, 1)?
+    defer close_segment(move segment)
+    builder_compare_lists(batch, segment)?
+    assert segment.meta.extents == [[8], [0]]
+    assert segment.meta.rows[0].lengths[0].value == 9
+}
+
+test "builder propagates tokenizer input limits before encoding" {
+    let batch = Batch {
+        analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "regex", pattern: "x" }) },
+        documents: [Document { id: "1", text: [Field { name: "a", value: std.text.repeat("x", 8193) }] }]
+    }
+    let segment = build_segment(batch, 1) catch { e => { assert e is .Limit; return } }
+    close_segment(move segment)
+    assert false
+}

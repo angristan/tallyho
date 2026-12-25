@@ -1,0 +1,91 @@
+namespace tallyho
+
+test "simple analysis preserves v1 words and language rules preserve positions" {
+    let source = "ÉCOLE, 42_日本語; Straße"
+    assert analyze(source, Analyzer {})? == tokens(source)
+    let en = Analyzer { language: "en", synonyms: [Field { name: "Jogging", value: "runs" }] }
+    assert analyze("Jogged running runs foxes studies", en)? == ["run", "run", "run", "fox", "study"]
+    let fr = Analyzer { language: "fr" }
+    assert analyze("Chevaux cheval chats chantent chanter chantées", fr)? ==
+        ["cheval", "cheval", "chat", "chant", "chant", "chant"]
+}
+
+test "analyzer rejects ambiguous or oversized configurations" {
+    assert (try analyze("", Analyzer { language: "other" })) is .Err(.Invalid)
+    let multi = Analyzer { synonyms: [Field { name: "ny", value: "new york" }] }
+    assert (try analyze("", multi)) is .Err(.Invalid)
+    let chain = Analyzer { synonyms: [
+        Field { name: "a", value: "b" }, Field { name: "B", value: "c" },
+    ] }
+    assert (try analyze("", chain)) is .Err(.Invalid)
+    let config = Analyzer {}
+    for i in 0..257 {
+        config.synonyms.push(Field { name: "w$i", value: "word" })
+    }
+    assert (try analyze("", config)) is .Err(.Limit)
+}
+
+test "snippet spans use original bytes and escape markup on both sides" {
+    let index = in_memory(Batch {
+        analyzer: Analyzer { language: "en", synonyms: [Field { name: "jog", value: "run" }] },
+        documents: [Document { id: "x", text: [
+            Field { name: "body", value: "é <Jogging> & \"' runs" },
+        ] }],
+    })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "run" }] }
+    let s = snippet(index, "x", "body", q, 80)?
+    assert s.html == "é &lt;<mark>Jogging</mark>&gt; &amp; &quot;&#39; <mark>runs</mark>"
+    assert s.spans.len() == 2 && s.spans[0].start == 4 && s.spans[0].end == 11
+    assert (try snippet(index, "x", "missing", q, 20)) is .Err(.Missing)
+    assert (try snippet(index, "x", "body", q, 65537)) is .Err(.Limit)
+}
+
+test "snippet marks only ordered phrase members within total slop" {
+    let index = in_memory(Batch { documents: [Document { id: "x", text: [
+        Field { name: "body", value: "red a fox b jumps red fox jumps" },
+    ] }] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase", text: "red fox jumps", slop: 1 }] }
+    let s = snippet(index, "x", "body", q, 80)?
+    assert s.html == "red a fox b jumps <mark>red</mark> <mark>fox</mark> <mark>jumps</mark>"
+    let loose = Query { clauses: [Clause { kind: "phrase", text: "red fox jumps", slop: 2 }] }
+    assert snippet(index, "x", "body", loose, 80)?.spans.len() == 6
+}
+
+test "snippet expansions use whole normalized terms and respect UTF-8 width" {
+    let index = in_memory(Batch { documents: [Document { id: "x", text: [
+        Field { name: "body", value: "abcafé 🐈 Café 😀" },
+    ] }] })?
+    defer close(move index)
+    for clause in [
+        Clause { kind: "prefix", text: "caf" },
+        Clause { kind: "fuzzy", text: "cafe" },
+        Clause { kind: "fuzzy_prefix", text: "cax" },
+        Clause { kind: "regex", text: "caf.+" },
+    ] {
+        let q = Query { clauses: [clause.clone()] }
+        let s = snippet(index, "x", "body", q, 5)?
+        assert s.text == "Café" && s.html == "<mark>Café</mark>"
+        assert s.spans.len() == 1 && s.spans[0].start == 0 && s.spans[0].end == 5
+        assert snippet(index, "x", "body", q, 4)?.text == "Caf"
+    }
+}
+
+test "snippet ignores other fields and negative leaves" {
+    let index = in_memory(Batch { documents: [Document { id: "x", text: [
+        Field { name: "body", value: "red blue green" },
+    ] }] })?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { text: "red" }, Clause { text: "blue" }, Clause { field: "title", text: "green" }],
+        nodes: [
+            Node { kind: "leaf", clause: 0 },
+            Node { kind: "leaf", clause: 1 },
+            Node { kind: "not", children: [1] },
+            Node { kind: "leaf", clause: 2 },
+            Node { kind: "or", children: [0, 2, 3] },
+        ],
+    }
+    assert snippet(index, "x", "body", q, 30)?.html == "<mark>red</mark> blue green"
+}

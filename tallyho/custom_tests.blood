@@ -1,0 +1,100 @@
+namespace tallyho
+
+test "ranked visit aggregates updated fast fields and decayed scores in snapshot order" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    query.nodes.push(Node { kind: "constant", children: [0], boost: 2.0 })
+    query.offset = std.u64.MAX
+    query.limit = 0
+    let ids: Vec<str> = []
+    let sum: i64 = 0
+    let scores: f64 = 0.0
+    let n = visit_ranked(index, query) { id, base =>
+        ids.push(id.clone())
+        sum += fast_number(index, id, "tick")? ?? 0
+        scores += base
+        true
+    }?
+    assert n == 6 && ids == ["b", "d", "new", "a", "c", "missing"]
+    assert sum == 8 && scores == 21.5
+    let stopped = visit_ranked(index, query) { id, _base => id != "d" }?
+    assert stopped == 2
+}
+
+test "custom scoring filters and ranks negative values before paging" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = Query { clauses: [Clause { kind: "all" }], limit: 2, offset: 1 }
+    let page = search_custom(index, query) { id, base =>
+        if fast_number(index, id, "tick")? is .Some(n) { .Some(n.to_f64() - 5.0 - base) } else { .None }
+    }?
+    assert page.generation == 2 && page.total == 5 && page.hits.len() == 2
+    assert page.hits[0].id == "a" && page.hits[1].id == "c"
+    assert page.hits[0].score == -4.0 && page.hits[1].score == -4.0
+}
+
+
+test "custom identity preserves nested BM25 and applies decay once even on empty pages" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    query.nodes.push(Node { kind: "leaf" })
+    query.nodes.push(Node { kind: "dismax", children: [0, 1], tie_breaker: 0.25 })
+    let expected = search_exhaustive(index, query)?
+    let page = search_custom(index, query) { _id, base => .Some(base) }?
+    assert std.json.encode(page) == std.json.encode(expected)
+    let threshold = expected.hits[0].score
+    assert threshold > 0.0
+    let offsets: Vec<u64> = [0, std.u64.MAX]
+    for offset in offsets {
+        query.offset = offset
+        query.limit = if offset == 0 { 0 } else { std.u64.MAX }
+        let limit = query.limit
+        let filtered = search_custom(index, query) { _id, base =>
+            if base >= threshold { .Some(base) } else { .None }
+        }?
+        assert filtered.total == 3 && filtered.hits.is_empty()
+        assert query.offset == offset && query.limit == limit
+    }
+}
+
+test "custom ties respect ascending primary key then descending tie key and stable ID" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = Query { sort: "key", ascending: true, tie_break: "tick", offset: 1, limit: std.u64.MAX }
+    let page = search_custom(index, query) { _id, _base => .Some(-1.0) }?
+    assert page.total == 6 && page.hits.len() == 5
+    let ids = ["d", "a", "c", "b", "missing"]
+    for i in 0..ids.len() { assert page.hits[i].id == ids[i] }
+    query.offset = 0
+    query.limit = 1
+    let best = search_custom(index, query) { id, _base => if id == "d" { .Some(1.0) } else { .Some(0.0) } }?
+    assert best.total == 6 && best.hits.len() == 1 && best.hits[0].id == "d"
+}
+
+test "custom search rejects nonfinite scores even without a heap" {
+    let index = collector_index()?
+    defer close(move index)
+    for value in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        for limit in 0..2 {
+            let result = try search_custom(index, Query { limit }) { _id, _base => .Some(value) }
+            assert result is .Err(.Invalid)
+        }
+    }
+}
+
+test "ranked callbacks propagate fast field errors and skip stored data" {
+    let index = collector_index()?
+    defer close(move index)
+    index.segments[0].meta.rows[1].length = 0
+    let query = Query { allowed_ids: .Some(["b"]) }
+    let page = search_custom(index, query) { id, _base =>
+        .Some((fast_number(index, id, "key")? ?? 0).to_f64())
+    }?
+    assert page.total == 1 && page.hits[0].score == -1.0
+    let result = try visit_ranked(index, query) { id, _base =>
+        fast_number(index, id, "")?.is_some()
+    }
+    assert result is .Err(.Invalid)
+}

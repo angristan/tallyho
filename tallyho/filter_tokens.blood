@@ -1,0 +1,124 @@
+namespace tallyho
+
+priv fn check_linear_tokens(items: Vec<Token>) fails { Error } {
+    let budget = TokenStream {}
+    for i in 0..items.len() {
+        let t = items[i]
+        if t.text.is_empty() || t.start >= t.end || t.position_length != 1 { fail .Invalid }
+        if i > 0 && (items[i - 1].position >= t.position || items[i - 1].end > t.start) { fail .Invalid }
+        if budget.candidates == 0 || t.text.len() > budget.output_bytes { fail .Limit }
+        budget.candidates -= 1
+        budget.output_bytes -= t.text.len()
+    }
+}
+
+priv fn filter_emit(mut stream: TokenStream, move t: Token) fails { Error } {
+    if stream.candidates == 0 || t.text.len() > stream.output_bytes { fail .Limit }
+    stream.candidates -= 1
+    stream.output_bytes -= t.text.len()
+    stream.output.push(move t)
+}
+
+pub fn shingles(items: Vec<Token>, width: u64, preserve_original: bool) -> Vec<Token> fails { Error } {
+    if width < 2 || width > 4 { fail .Invalid }
+    check_linear_tokens(items)?
+    let stream = TokenStream {}
+    for i in 0..items.len() {
+        let first = items[i]
+        if preserve_original { filter_emit(mut stream, first.clone())? }
+        if items.len() - i < width { continue }
+        let last = items[i + width - 1]
+        // Strictly increasing positions make this enough to detect any gap.
+        if last.position - first.position != width - 1 { continue }
+        let word = first.text.clone()
+        for j in i + 1..i + width {
+            word.push(" ")
+            word.push(items[j].text)
+        }
+        filter_emit(mut stream, Token {
+            text: move word, start: first.start, end: last.end,
+            position: first.position, position_length: width,
+        })?
+    }
+    stream.output
+}
+
+// next[i] ends the longest word at i whose suffix also has a complete split.
+priv fn compound_path(word: str, words: Set<str>, longest: u64, mut work: u64) -> Vec<u64> fails { Error } {
+    let next: Vec<u64> = []
+    for i in 0..=word.len() { next.push(0) }
+    let start = word.len()
+    while start > 0 {
+        start -= 1
+        if !word.is_char_boundary(start) { continue }
+        let end = std.num.min(start + longest, word.len())
+        while end > start {
+            if work < end - start { fail .Limit }
+            work -= end - start
+            if (end == word.len() && start != 0 || next[end] != 0) && words.contains(word[start..end]) {
+                next[start] = end
+                break
+            }
+            end -= 1
+        }
+    }
+    next
+}
+
+pub fn split_compounds(source: str, items: Vec<Token>, dictionary: Vec<str>, preserve_original: bool) -> Vec<Token> fails { Error } {
+    if source.len() > BUILDER_DOCUMENT_LIMIT || dictionary.len() > 1024 { fail .Limit }
+    if dictionary.is_empty() { fail .Invalid }
+    let config = Tokenizer {}
+    let words = Set.new<str>()
+    let longest: u64 = 0
+    for entry in dictionary {
+        if entry.is_empty() { fail .Invalid }
+        if entry.len() > 256 { fail .Limit }
+        let key = normalize_token(entry, 0, entry.len(), config)
+        longest = std.num.max(longest, key.len())
+        let _ = words.insert(move key)
+    }
+    check_linear_tokens(items)?
+    let stream = TokenStream {}
+    let shift: u64 = 0
+    let work = BUILDER_DOCUMENT_LIMIT
+    for t in items {
+        if t.end > source.len() || !source.is_char_boundary(t.start) || !source.is_char_boundary(t.end) { fail .Invalid }
+        if t.position > std.u64.MAX - shift { fail .Limit }
+        let position = t.position + shift
+        let word = normalize_token(source, t.start, t.end, config)
+        if word != t.text && source[t.start..t.end] != t.text { fail .Invalid }
+        let next: Vec<u64> = [0]
+        if word.len() <= 256 { next = compound_path(word, words, longest, mut work)? }
+        let at: u64 = 0
+        let count: u64 = 0
+        while next[at] != 0 {
+            count += 1
+            at = next[at]
+        }
+        if count == 0 || preserve_original {
+            let original = t.clone()
+            original.position = position
+            if count > 0 { original.position_length = count }
+            filter_emit(mut stream, move original)?
+        }
+        if count == 0 { continue }
+        if position > std.u64.MAX - (count - 1) { fail .Limit }
+        shift += count - 1
+        at = 0
+        let offset = t.start
+        for part in 0..count {
+            let end = next[at]
+            let start = offset
+            // Simple lowercase maps one scalar to one scalar, even for K -> k.
+            for c in word[at..end].chars() {
+                offset += std.text.scalar_len(source.byte(offset))
+            }
+            filter_emit(mut stream, Token {
+                text: word[at..end].clone(), start: start, end: offset, position: position + part,
+            })?
+            at = end
+        }
+    }
+    stream.output
+}

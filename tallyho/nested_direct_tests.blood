@@ -1,0 +1,162 @@
+namespace tallyho
+
+// A unary AND preserves the root result while forcing the general evaluator.
+// Fixtures fit on one page. Include rejected and filtered rows in the checks.
+priv fn compare_nested_group(index: Index, q: Query, expected: Vec<str>) fails { Error } {
+    let tree = q.clone()
+    let root = tree.nodes.len() - 1
+    tree.nodes.push(Node { kind: "and", children: [root] })
+    assert direct_minimum(tree, prepare_query(tree, index.count)?, index.count) is .None
+    let page = search(index, q)?
+    let reference = search(index, tree)?
+    assert page.total == expected.len() && page.hits.len() == expected.len()
+    assert reference.total == page.total && reference.hits.len() == page.hits.len()
+    assert count(index, q)? == page.total && count(index, tree)? == page.total
+    for i in 0..page.hits.len() {
+        let hit = page.hits[i]
+        assert expected.contains(hit.id) && hit.id == reference.hits[i].id
+        assert hit.score == reference.hits[i].score && hit.score == explain(index, q, hit.id)?.score
+    }
+    for row in index.segments[0].meta.rows {
+        let why = explain(index, q, row.id)?
+        let other = explain(index, tree, row.id)?
+        assert why.matched == expected.contains(row.id) && why.matched == other.matched
+        assert why.passed_filters == other.passed_filters && why.score == other.score
+        for i in 0..why.nodes.len() {
+            assert why.nodes[i].matched == other.nodes[i].matched && why.nodes[i].score == other.nodes[i].score
+        }
+    }
+}
+
+test "direct groups count literal sets once and retain zero weight matches through filters" {
+    let batch = Batch {}
+    for id in ["both", "set", "term", "miss", "range", "excluded"] {
+        let text = if id == "set" { "red red blue" } else if id == "term" { "green" }
+                   else if id == "miss" { "amber" } else { "red blue green" }
+        let doc = example_text(id, text)
+        doc.numbers.push(Number { name: "rank", value: if id == "range" { 2 } else { 1 } })
+        batch.documents.push(move doc)
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query {
+        allowed_ids: .Some(["both", "set", "term", "miss", "range"]),
+        ranges: [Range { name: "rank", low: 1, high: 1 }],
+        clauses: [Clause { kind: "raw_term_set", field: "title", terms: ["red", "red", "blue", "AMBER"], boost: 3.0 },
+                  Clause { field: "title", text: "green", boost: 0.0 }],
+        nodes: [Node { kind: "leaf", clause: 1 }, Node { kind: "leaf" },
+                Node { kind: "or", children: [1, 0], minimum: 2, boost: 2.5 }]
+    }
+    assert (direct_minimum(q, prepare_query(q, index.count)?, index.count) ?? 99) == 2
+    compare_nested_group(index, q, ["both"])?
+    assert search(index, q)?.hits[0].score == 7.5
+    q.nodes[2].minimum = 1
+    compare_nested_group(index, q, ["both", "set", "term"])?
+    q.nodes[2].minimum = 0
+    compare_nested_group(index, q, ["both", "set", "term", "miss"])?
+    q.nodes[2] = Node { kind: "and", children: [1, 0], boost: 0.0 }
+    assert (direct_minimum(q, prepare_query(q, index.count)?, index.count) ?? 99) == 2
+    compare_nested_group(index, q, ["both"])?
+    assert search(index, q)?.hits[0].score == 0.0
+    q.clauses[1].text = "absent"
+    compare_nested_group(index, q, [])?
+    q.clauses[1].occur = "not"
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try count(index, q)) is .Err(.Invalid)
+}
+
+test "identical direct clauses agree with two references to one leaf across gaps" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "red red"), example_text("b", "gray"), example_text("c", "red")
+    ] })?
+    defer close(move index)
+    let term = Clause { field: "title", text: "red" }
+    let q = Query {
+        clauses: [term.clone(), term.clone()],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "or", minimum: 2, children: [0, 1] }]
+    }
+    compare_nested_group(index, q, ["a", "c"])?
+    let page = search(index, q)?
+    q.clauses = [term.clone()]
+    q.nodes[1].clause = 0
+    assert direct_minimum(q, prepare_query(q, 3)?, 3) is .None
+    let repeated = search(index, q)?
+    assert repeated.total == 2 && count(index, q)? == 2
+    for i in 0..page.hits.len() {
+        let hit = page.hits[i]
+        assert repeated.hits[i].id == hit.id && repeated.hits[i].score == hit.score
+        assert hit.score == 2.0 * explain(index, q, hit.id)?.clauses[0].score
+    }
+}
+
+test "direct sum respects child order and falls back when unit contributions must combine first" {
+    let index = in_memory(Batch { documents: [Document { id: "x" }] })?
+    defer close(move index)
+    let big = 9_007_199_254_740_992.0
+    let q = Query {
+        clauses: [Clause { kind: "all", boost: big }, Clause { kind: "id", text: "x" }, Clause { kind: "all" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "leaf", clause: 2 },
+                Node { kind: "and", children: [0, 1, 2], boost: 0.5 }]
+    }
+    assert (direct_minimum(q, prepare_query(q, 1)?, 1) ?? 0) == 3
+    compare_nested_group(index, q, ["x"])?
+    assert search(index, q)?.hits[0].score == big * 0.5
+    q.nodes[3].children = [1, 2, 0]
+    assert direct_minimum(q, prepare_query(q, 1)?, 1) is .None
+    compare_nested_group(index, q, ["x"])?
+    assert search(index, q)?.hits[0].score == (big + 2.0) * 0.5
+}
+
+test "multi-field scores round within each leaf but count-only groups can accumulate directly" {
+    let doc = example_text("x", "red reed")
+    doc.text.push(Field { name: "body", value: "red" })
+    let index = in_memory(Batch { documents: [move doc, example_text("y", "gray")] })?
+    defer close(move index)
+    let big = 9_007_199_254_740_992.0
+    let q = Query {
+        clauses: [Clause { kind: "all", boost: big }, Clause { kind: "prefix", text: "re" },
+                  Clause { field: "title", text: "red" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "leaf", clause: 2 },
+                Node { kind: "or", minimum: 3, children: [0, 1, 2] }]
+    }
+    assert direct_minimum(q, prepare_query(q, 2)?, 2) is .None
+    compare_nested_group(index, q, ["x"])?
+    let why = explain(index, q, "x")?
+    assert why.clauses[1].score == 2.0 && why.clauses[2].score > 0.0
+    assert why.score == (big + 2.0) + why.clauses[2].score
+    q.limit = 0
+    let plan = prepare_query(q, 2)?
+    assert !plan.needs_bm25 && (direct_minimum(q, plan, 2) ?? 0) == 3
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits.is_empty()
+    q.limit = 10
+    q.clauses[1].boost = 0.0
+    q.clauses[0].boost = 1.0
+    assert (direct_minimum(q, prepare_query(q, 2)?, 2) ?? 0) == 3
+    compare_nested_group(index, q, ["x"])?
+    assert search(index, q)?.hits[0].score == 1.0 + why.clauses[2].score
+}
+
+test "direct budget guard includes the last pair and exact term scoring errors precede exhaustion" {
+    let json_work = JSON_QUERY_WORK
+    let index = in_memory(Batch { documents: [example_text("a", "red"), example_text("b", "red")] })?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { field: "title", text: "red" }, Clause { kind: "all" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "or", children: [0, 1] }]
+    }
+    let plan = prepare_query(q, index.count)?
+    assert (direct_minimum(q, plan, 8_388_608) ?? 0) == 1
+    assert direct_minimum(q, plan, 8_388_609) is .None
+    assert direct_minimum(q, plan, std.u64.MAX) is .None
+    let fields = collect_stats(index, plan)?
+    let rows = Vec.filled<RowMatch>(2, RowMatch { blocked: false })
+    let seg = index.segments[0]
+    assert (try nested_hits(seg, plan.clauses[0], 1, fields, mut rows, 1, mut json_work)) is .Err(.Limit)
+    rows[0].blocked = true
+    let list = nested_hits(seg, plan.clauses[0], 1, fields, mut rows, 1, mut json_work)?
+    assert list.len() == 1 && list[0].row == 1
+    let _ = fields.remove("title")
+    assert (try nested_hits(seg, plan.clauses[0], 1, fields, mut rows, 0, mut json_work)) is .Err(.Corrupt)
+}

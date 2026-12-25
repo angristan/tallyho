@@ -1,0 +1,85 @@
+namespace tallyho
+
+// Keep the declaration on disk and compile it once per batch or replay.
+@derive(std.Json, bind.Pack)
+priv struct FieldAnalysis {
+    name: str
+    analyzer: Analyzer
+}
+
+priv fn field_declarations(schema: Option<Schema>) -> Vec<FieldAnalysis> {
+    let result: Vec<FieldAnalysis> = []
+    if schema is .Some(s) {
+        for field in s.fields {
+            if field.analyzer is .Some(config) {
+                result.push(FieldAnalysis { name: field.name.clone(), analyzer: config.clone() })
+            }
+        }
+    }
+    result
+}
+
+priv fn same_declarations(a: Vec<FieldAnalysis>, b: Vec<FieldAnalysis>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || !same_analysis(a[i].analyzer, b[i].analyzer) { return false }
+    }
+    true
+}
+
+priv struct AnalysisPlans {
+    fields: Map<str, u64> = Map.new()
+    plans: Vec<AnalysisPlan>
+}
+
+priv fn compile_analysis(defaults: Analyzer, declarations: Vec<FieldAnalysis>) -> AnalysisPlans fails { Error } {
+    let result = AnalysisPlans { plans: [analysis_plan(defaults)?] }
+    for field in declarations {
+        result.fields.insert(field.name.clone(), result.plans.len())
+        result.plans.push(analysis_plan(field.analyzer)?)
+    }
+    result
+}
+
+priv fn plan_slot(plans: AnalysisPlans, field: str) -> u64 {
+    if plans.fields.len() == 0 { return 0 }
+    plans.fields.lookup(field) ?? 0
+}
+
+/// Return the analyzer used by indexed text or JSON strings in this snapshot.
+pub fn field_analyzer(index: Index, field: str) -> Analyzer fails { Error } {
+    if !valid_name(field) { fail .Invalid }
+    if index.schema is .Some(schema) {
+        for f in schema.fields {
+            if f.name != field { continue }
+            if !(f.kind is .Text || f.kind is .Json) || !f.indexed { fail .Invalid }
+            if f.analyzer is .Some(config) { return config.clone() }
+            return index.analyzer.clone()
+        }
+        fail .Invalid
+    }
+    index.analyzer.clone()
+}
+
+// Raw strings, including zero bytes of source, are one candidate. A
+// normalized nonempty input that folds to nothing is still filtered.
+priv fn allows_empty(defaults: Analyzer, declarations: Vec<FieldAnalysis>, name: str) -> bool {
+    for field in declarations {
+        if field.name == name { return raw_empty(field.analyzer) }
+    }
+    raw_empty(defaults)
+}
+
+// Zero identifies the contiguous legacy tokenizer. Other values bound the
+// number of distinct tokens a configured tokenizer can emit at one position.
+priv fn position_width(analyzer: Analyzer) -> u64 {
+    let .Some(config) = analyzer.tokenizer else { return 0 }
+    if config.kind == "ngram" { return config.max_gram - config.min_gram + 1 }
+    1
+}
+
+priv fn configured_fields(declarations: Vec<FieldAnalysis>) -> Map<str, u64> {
+    let result = Map.new<str, u64>()
+    for field in declarations { result.insert(field.name.clone(), position_width(field.analyzer)) }
+    result
+}

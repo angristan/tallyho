@@ -1,0 +1,85 @@
+namespace tallyho
+
+priv fn check_float_average(values: Vec<f64>, expected: f64, overflow: bool) fails { Error } {
+    let docs: Vec<Document> = []
+    for i in 0..values.len() { docs.push(metric_doc("$i", 0, values[i])?) }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    check_float_results(index, expected, overflow)?
+}
+
+priv fn check_float_results(index: Index, expected: f64, overflow: bool) fails { Error } {
+    let request = Aggregation { levels: [Level { kind: "avg", field: "x", numeric_type: "f64" }] }
+    let rows = aggregate(index, Query {}, request)?
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+    assert rows[0].avg == expected
+    assert reduce_aggregations(shards, request)?[0].avg == expected
+    if overflow {
+        request.levels[0].kind = "sum"
+        let sums: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+        assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+        assert (try reduce_aggregations(sums, request)) is .Err(.Limit)
+    }
+}
+
+test "float averages survive correction overflow with and without prior scaling" {
+    let largest = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    let signs: Vec<f64> = [1.0, -1.0]
+    for sign in signs {
+        let x = sign * largest
+        let y = sign * 9.0e291
+        check_float_average([x, y, y], (x * 0.5 + y) / 1.5, true)?
+        check_float_average([x, x, y * 2.0, y * 2.0], x * 0.5 + y, true)?
+        let tiny = sign * std.f64.from_bits(1)
+        check_float_average([tiny, tiny, tiny], tiny, false)?
+        check_float_average([x, x, -x, -x, tiny * 4.0], tiny, false)?
+    }
+}
+
+test "schema reduction checks depth before comparing shard levels and rejects stray intervals" {
+    let index = in_memory_typed(TypedBatch { schema: metric_schema(), documents: [] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "terms", field: "tag" }] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+    request.levels[0].interval = 2
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[0].interval = 1
+    for i in 0..8 { request.levels.push(Level { kind: "terms", field: "tag" }) }
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+}
+
+test "repeated numeric bucket memberships collect the full row once per parent" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .Date, multiple: true }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "n", value: .Date(-1) },
+            TypedField { name: "n", value: .Date(12) },
+            TypedField { name: "n", value: .Date(-1) },
+        ] },
+    ] })?
+    defer close(move index)
+    for parent in [
+        Level { kind: "histogram", field: "n", interval: 10 },
+        Level { kind: "date_histogram", field: "n", calendar: "month" },
+        Level { kind: "range", field: "n", ranges: [
+            BucketRange { key: "all" }, BucketRange { key: "negative", to_value: .Some(0) },
+        ] },
+    ] {
+        let request = Aggregation { levels: [parent.clone(), Level { kind: "stats", field: "n" }], max_buckets: 4 }
+        let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+        let rows = reduce_aggregations(shards, request)?
+        assert rows.len() == 4 && rows[0].count == 1 && rows[2].count == 1
+        assert rows[1].count == 3 && rows[1].sum == 10.0
+        assert rows[3].count == 3 && rows[3].sum == 10.0
+    }
+    let request = Aggregation { levels: [Level { kind: "percentiles", field: "n", percentiles: [50.0] }] }
+    assert aggregate(index, Query {}, request)?[0].percentiles == [-1.0]
+    request.levels = [Level { kind: "numeric_cardinality", field: "n" }]
+    assert aggregate(index, Query {}, request)?[0].count == 2
+    // One field lookup and two keys exhaust this budget before the repeat.
+    request.levels = [Level { kind: "histogram", field: "n", interval: 10 }]
+    let state = new_collector(request)
+    state.work = 3
+    assert (try collect_groups(mut state, request.levels, 0, 0, index.segments[0].columns, 0)) is .Err(.Limit)
+}
