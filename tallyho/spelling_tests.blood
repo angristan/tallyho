@@ -1,0 +1,128 @@
+namespace tallyho
+
+priv fn spelling_doc(id: str, text: str) -> Document {
+    Document { id: id.clone(), text: [Field { name: "body", value: text.clone() }] }
+}
+
+test "spelling keeps exact terms and uses OR and normal BM25 for longer questions" {
+    let index = in_memory(Batch { documents: [
+        spelling_doc("a", "flight flight"), spelling_doc("b", "flight"),
+        spelling_doc("c", "rockets"), spelling_doc("d", "flights"),
+        Document { id: "e", text: [Field { name: "title", value: "filght" }] },
+    ] })?
+    defer close(move index)
+    let request = SpellingQuery { field: "body", text: "What do I know about the art of filght, or rockets?" }
+    let page = spelling_search(index, request)?
+    let exact = Query {}
+    for word in analyze("What do I know about the art of flight, or rockets?", Analyzer {})? {
+        exact.clauses.push(Clause { field: "body", text: word.clone() })
+    }
+    assert page.total == 3 && page.hits[0].id == "c"
+    assert std.json.encode(page) == std.json.encode(search_exhaustive(index, exact)?)
+    request.text = "flight"
+    assert spelling_search(index, request)?.total == 2
+    request.text = "filght"
+    request.max_edits = 0
+    assert spelling_search(index, request)?.total == 0
+}
+
+test "spelling counts Unicode scalars and permits two disjoint swaps only on request" {
+    let index = in_memory(Batch { documents: [
+        spelling_doc("c", "café"), spelling_doc("d", "猫犬羊"), spelling_doc("a", "abcdefgh")
+    ] })?
+    defer close(move index)
+    let request = SpellingQuery { field: "body", text: "caéf" }
+    assert spelling_search(index, request)?.hits[0].id == "c"
+    request.text = "猫羊犬"
+    assert spelling_search(index, request)?.total == 0
+    request.text = "acbdegfh"
+    assert spelling_search(index, request)?.total == 0
+    request.max_edits = 2
+    assert spelling_search(index, request)?.hits[0].id == "a"
+}
+
+test "spelling prunes by minimum distance then live frequency across segments then spelling" {
+    let memory = open_memory(Analyzer {})?
+    defer close_memory(move memory)
+    let first = Batch { documents: [
+        spelling_doc("gone", "boat"), spelling_doc("a", "coat"), spelling_doc("b", "boar"),
+        spelling_doc("c", "boats"), spelling_doc("d", "coats"), spelling_doc("old", "coat")
+    ] }
+    let _ = commit_memory(mut memory, first, .None)?
+    let next = Batch { deletes: ["gone"], documents: [spelling_doc("e", "boats"), spelling_doc("old", "else")] }
+    let _ = commit_memory(mut memory, next, .None)?
+    let index = memory_view(memory)
+    let request = SpellingQuery { field: "body", text: "boat" }
+    let q = spelling_query(index, request)?
+    assert q.clauses.len() == 2 && q.clauses[0].text == "boats" && q.clauses[1].text == "boar"
+    assert q.clauses[0].boost == 0.5 && q.clauses[1].boost == 0.5
+    request.max_alternatives = 1
+    assert spelling_search(index, request)?.total == 2
+    request.text = "coat"
+    assert spelling_search(index, request)?.total == 1
+}
+
+test "spelling avoids IDs and raw fields, and never stems its raw clauses twice" {
+    let index = in_memory(Batch { documents: [spelling_doc("a", "ab12 boat boat1")] })?
+    defer close(move index)
+    for text in ["ab13", "boar1", "BOAR", "boAr", "boar_001", "boar-001", "boar@host"] {
+        assert spelling_search(index, SpellingQuery { field: "body", text: text.clone() })?.total == 0
+    }
+    let raw = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) },
+        documents: [spelling_doc("b", "boat")] })?
+    defer close(move raw)
+    assert spelling_search(raw, SpellingQuery { field: "body", text: "boar" })?.total == 0
+    let schema = Schema { fields: [SchemaField { name: "body", kind: .Text,
+        analyzer: .Some(Analyzer { language: "en" }) }, SchemaField { name: "id", kind: .Keyword }] }
+    let stem = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [text_value("body", "housings")] }
+    ] })?
+    defer close(move stem)
+    let request = SpellingQuery { field: "body", text: "huosings" }
+    assert spelling_query(stem, request)?.clauses[0].text == "hous"
+    assert spelling_search(stem, request)?.total == 1
+    request.field = "id"
+    assert (try spelling_search(stem, request)) is .Err(.Invalid)
+}
+
+test "spelling reserves clauses, handles empty input and enforces explicit limits" {
+    let index = in_memory(Batch { documents: [spelling_doc("a", "boat coat"), spelling_doc("b", "jet")] })?
+    defer close(move index)
+    let request = SpellingQuery { field: "body", text: "?" }
+    assert spelling_search(index, request)?.total == 0
+    request.text = "goat ${std.text.repeat("x ", 254)}jet"
+    let q = spelling_query(index, request)?
+    assert q.clauses.len() == 256 && q.clauses[0].text == "boat" && q.clauses[255].text == "jet"
+    request.text.push(" x")
+    assert (try spelling_query(index, request)) is .Err(.Limit)
+    request.text = std.text.repeat("a", 16385)
+    assert (try spelling_query(index, request)) is .Err(.Limit)
+    request.text = "goat"
+    request.max_alternatives = 9
+    assert (try spelling_query(index, request)) is .Err(.Invalid)
+    request.max_alternatives = 1
+    request.max_edits = 3
+    assert (try spelling_query(index, request)) is .Err(.Invalid)
+}
+
+test "spelling rejects broad expansions before taking a dictionary prefix" {
+    let words = ""
+    for i in 0..257 {
+        words.push("abc")
+        words.push_char(std.text.Char((0x4e00 + i).to_u32()))
+        words.push(" ")
+    }
+    let index = in_memory(Batch { documents: [spelling_doc("all", words)] })?
+    defer close(move index)
+    assert (try spelling_query(index, SpellingQuery { field: "body", text: "abcd" })) is .Err(.Limit)
+}
+
+test "spelling chooses the closest radius before ranking alternatives by frequency" {
+    let index = in_memory(Batch { documents: [
+        spelling_doc("a", "abcdefgh"), spelling_doc("b", "abcdezyx"), spelling_doc("c", "abcdezyx")
+    ] })?
+    defer close(move index)
+    let request = SpellingQuery { field: "body", text: "abcdefgx", max_edits: 2 }
+    let page = spelling_search(index, request)?
+    assert page.total == 1 && page.hits[0].id == "a"
+}

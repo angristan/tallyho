@@ -52,9 +52,10 @@ def flat(writer, reader, index):
     def doc(key, text):
         return dict(id=key, text=[dict(name="body", value=text)])
 
-    count = 4100
+    segments = [("a", 4100), ("z", 8193)]
+    total = sum(count for _, count in segments)
     special = []
-    for generation, prefix in enumerate(("a", "z"), 1):
+    for generation, (prefix, count) in enumerate(segments, 1):
         docs = []
         for i in range(count):
             key = f"{prefix}{i + int(prefix == 'z' and i >= 4096):05d}"
@@ -62,18 +63,27 @@ def flat(writer, reader, index):
             if i in (0, 4095, 4096, count - 1):
                 special.append(key)
                 text = "blue café 海 🌏"
+            elif i % 200 == 0:
+                text = "blue blue green"
             docs.append(doc(key, text))
         assert writer("commit", index, documents=docs)["generation"] == generation
-        # Flat wire flag and decimal suffix width in the directory header.
+        # Both flat segments have impacts; only the second has a paged directory.
         with (index / f"seg-{generation}.th").open("rb") as f:
             header = f.read(42)
-        assert int.from_bytes(header[4:8], "little") & 0x01000000
+        wire = int.from_bytes(header[4:8], "little")
+        assert wire & 0x09000000 == 0x09000000
+        assert bool(wire & 0x02000000) == (prefix == "z")
         assert int.from_bytes(header[40:42], "little") >> 9 == (5 if prefix == "a" else 0)
 
-    assert reader("verify", index)["documents"] == 2 * count
+    assert reader("verify", index)["documents"] == total
     reader("get", index, "z04096", reject=True)
-    broad = page(writer, reader, "search", index, clauses=[dict(field="body", text="blue")])
-    assert broad["total"] == 2 * count and broad["hits"][0]["score"] > 0
+    clauses = [dict(field="body", text="blue")]
+    broad = page(writer, reader, "search", index, clauses=clauses, limit=32)
+    assert broad["total"] == total and broad["hits"][0]["score"] > 0
+    # One more hit forces the ordinary postings path.
+    full = page(writer, reader, "search", index, clauses=clauses, limit=33)
+    assert full["total"] == total and len(full["hits"]) == 33
+    compare(broad["hits"], full["hits"][:32])
     rare = dict(clauses=[dict(field="body", text="café")])
     assert ids(page(writer, reader, "search", index, **rare)) == special
     for key in special:
@@ -83,13 +93,32 @@ def flat(writer, reader, index):
     reader("commit", index, deletes=[removed], documents=[doc(changed, "plum")])
     for generation in (3, 4):
         stats = writer("verify", index)
-        assert (stats["generation"], stats["documents"]) == (generation, 2 * count - 1)
+        assert (stats["generation"], stats["documents"]) == (generation, total - 1)
         writer("get", index, removed, reject=True)
         assert writer("get", index, changed)["text"][0]["value"] == "plum"
         assert ids(page(writer, reader, "search", index, **rare)) == [
             key for key in special if key not in (removed, changed)]
         if generation == 3:
             reader("compact", index)
+
+
+def columns(writer, reader, index):
+    # Exercise dictionary tags and compressed tag blocks, including a one-row tail.
+    docs = [dict(id=f"海:{i}", text=[dict(name="title", value="café"), dict(name="body", value=f"tea {i}")],
+                 tags=[dict(name="group", value=str(i % 4)), dict(name="label", value=f"item {i}")],
+                 numbers=[dict(name="price", value=i - 128)], stored=f"source {i}") for i in range(513)]
+    writer("commit", index, documents=docs)
+    wire = int.from_bytes((index / "seg-1.th").read_bytes()[4:8], "little")
+    assert wire & 0x14000000 == 0x14000000  # Packed directory with split tag columns.
+    assert reader("verify", index)["documents"] == len(docs)
+    for i in (127, 128, 512):
+        doc = docs[i]
+        assert reader("header", index, doc["id"]) == {k: doc[k] for k in ("id", "tags", "numbers")}
+        assert reader("get", index, doc["id"]) == doc
+    result = page(writer, reader, "search", index, clauses=[dict(field="title", text="café")],
+                  tags=[dict(name="group", value="0")], ranges=[dict(name="price", low=-4, high=4)],
+                  sort="price", ascending=True)
+    assert ids(result) == ["海:124", "海:128", "海:132"]
 
 
 def typed(writer, reader, index):
@@ -191,6 +220,17 @@ def vectors(writer, reader, index):
     assert ids(fused) == ["kitten", "cat"]
     compare(fused["hits"][0]["score"], 1 / 61 + 1 / 62)
 
+    graph = index.with_suffix(".ann")
+    assert writer("build-ann", index, graph, field="dense", model="example/v1", dimensions=2)["vectors"] == 3
+    query = dict(embedding=vector(1, 0), k=3)
+    ann = page(writer, reader, "ann-knn", index, graph, query=query)
+    compare(ann["hits"], nearest["hits"])
+    reader("commit-vectors", index, schema=SCHEMA, deletes=["cat"],
+           documents=[dict(document("stone"), embeddings=[vector(1, 0)])])
+    assert reader("sync-ann", index, graph)["changes"] == dict(upserts=1, deletes=1, unchanged=1)
+    assert writer("sync-ann", index, graph)["changes"] == dict(upserts=0, deletes=0, unchanged=2)
+    assert ids(page(writer, reader, "ann-knn", index, graph, query=query)) == ["stone", "kitten"]
+
 
 def main():
     if not __debug__:
@@ -204,7 +244,7 @@ def main():
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
     for writer, reader in [(host, target), (target, host)]:
         with TemporaryDirectory(prefix="th-cross-") as root:
-            for check in (flat, typed, extensions, learned, vectors):
+            for check in (flat, columns, typed, extensions, learned, vectors):
                 check(writer, reader, Path(root) / check.__name__)
     print("Cross-platform CLI checks passed in both directions")
 

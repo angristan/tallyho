@@ -57,7 +57,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
         "search-sorted" | "top-hits" | "fast-values" | "fast-json" | "fast-stats" | "numeric-buckets" => 2,
         "filter-buckets" | "missing-bucket" | "multi-terms" | "multi-collect" |
         "collect-facets" | "facet-filter" | "best-passage" | "similar-text" => 2,
-        "commit-vectors" | "knn" | "hybrid" => 2,
+        "commit-vectors" | "knn" | "hybrid" | "suggest" | "typo-search" | "spelling-search" => 2,
+        "header" | "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" => 3,
         "train-model" | "encode-text" | "model-info" => 2,
         "commit-text" | "search-text" => 3,
         "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
@@ -74,6 +75,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
     match op {
         "help" | "--help" | "-h" => line(help())?,
         "append" => append(args[1])?,
+        "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" => line(ann_command(op, args[1], args[2])?)?,
         "encode-facet" => line(std.json.encode(tallyho.encode_facet_components(request<Vec<str>>()?)?))?,
         "decode-facet" => line(std.json.encode(tallyho.decode_facet_components(request<str>()?)?))?,
         "tokenize" | "with-stopwords" | "analyze-tokens" | "split-compounds" | "shingles" |
@@ -126,6 +128,10 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
     match op {
         "search-text" => std.json.encode(tallyho.search_text(index, tallyho.load_text_model(args[2])?, request<tallyho.TextSearch>()?)?),
         "knn" => std.json.encode(tallyho.knn(index, request<tallyho.KnnQuery>()?)?),
+        "suggest" => std.json.encode(tallyho.suggest(index, request<tallyho.SuggestQuery>()?)?),
+        "typo-search" => std.json.encode(tallyho.typo_search(index, request<tallyho.SuggestQuery>()?)?),
+        "spelling-search" => std.json.encode(tallyho.spelling_search(index, request<tallyho.SpellingQuery>()?)?),
+        "header" => std.json.encode(tallyho.header(index, args[2])?),
         "hybrid" => std.json.encode(tallyho.hybrid_search(index, request<tallyho.HybridQuery>()?)?),
         "field-stats" => std.json.encode(tallyho.field_stats(index, request<FieldRequest>()?.field)?),
         "term-stats" => {

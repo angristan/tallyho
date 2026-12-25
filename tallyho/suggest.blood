@@ -1,0 +1,337 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct SuggestQuery {
+    pub field: str
+    pub text: str
+    pub limit: u64 = 10
+    pub max_edits: u64 = 2
+    pub prefix: bool = true
+    pub allowed_ids: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+pub struct Suggestion {
+    pub text: str
+    pub score: f64
+    pub documents: u64
+    pub edits: u64
+}
+
+priv struct SuggestWord { word: str, edits: u64, quality: f64, df: u64 = 0 }
+
+@derive(Copy)
+priv struct SuggestTerm { ordinal: u64, slot: u64 }
+
+priv struct SuggestPlan {
+    analysis: AnalysisPlan
+    tokens: Vec<Token>
+    words: Vec<SuggestWord> = []
+    terms: Vec<Vec<SuggestTerm>> = []
+    ids: Set<str> = Set.new()
+    remaining: u64 = 4_000_000
+    bytes: u64 = 134_217_728
+}
+
+priv fn suggest_visible(seg: Segment, row: u64, restricted: bool, ids: Set<str>) -> bool {
+    if !row_live(seg, row) { return false }
+    if !restricted { return true }
+    if seg.flat.digits != 0 { return ids.contains(numbered_id(seg.flat, row)) }
+    ids.contains(stored_id(seg, row))
+}
+
+// A longer prefix may have lower cost than the first accepted FST state.
+priv fn suggest_word(q: Vec<u32>, token: str, word: str, prefix: bool, radius: u64) -> SuggestWord {
+    let exact = word == token
+    let key = distance_scalars(word)
+    let edits: u64 = 0
+    let extra: u64 = 0
+    if prefix && word.starts_with(token) {
+        extra = key.len() - q.len()
+    } else if prefix {
+        // Expansion guarantees a match. At equal cost take the latest
+        // accepting scalar boundary, leaving the shortest free suffix.
+        edits = radius
+        let state = DistanceState {}
+        for c in key {
+            let .Some(next) = distance_step(state, q, c, radius, true) else { break }
+            state = next
+            if distance_accepts(state, q.len(), edits) {
+                edits = state.row[q.len() + 3 - state.depth].to_u64()
+                extra = key.len() - state.depth
+            }
+        }
+    } else if !exact {
+        edits = if radius == 2 && !distance_word(q, word, false, 1, true) { 2u64 } else { 1u64 }
+    }
+    let quality = if exact { 10.0 } else if edits == 0 { 8.0 } else if edits == 1 { 6.0 } else { 4.0 }
+    if extra > 0 { quality -= 0.6 * extra.to_f64() / (extra + 4).to_f64() }
+    if edits > 0 && key[0] == q[0] { quality += 0.25 }
+    SuggestWord { word: word.clone(), edits, quality }
+}
+
+priv fn suggest_expand(seg: Segment, field: str, token: str, prefix: bool, radius: u64,
+                       maximum: u64) -> Vec<u64> fails { Error } {
+    if !seg.has_live { return [] }
+    if seg.version == 1 && term_count(seg) > 16384 { fail .Limit }
+    if radius == 0 {
+        if prefix { return bounded_lookup(seg, field, token, "prefix", maximum)? }
+        return exact_terms(seg, field, token)?
+    }
+    distance_expand(seg, field, token, prefix, radius, true, maximum)?
+}
+
+priv fn suggest_plan(index: Index, request: SuggestQuery) -> SuggestPlan fails { Error } {
+    if request.limit > 100 || request.text.len() > 1024 || request.field.len() > 1024 ||
+       index.segments.len() > 1024 { fail .Limit }
+    if request.max_edits > 2 { fail .Invalid }
+    if index.schema is .Some(schema) { require_access(schema, request.field, .TextIndex)? }
+    let analysis = analysis_plan(field_analyzer(index, request.field)?)?
+    let stream = analysis_stream(analysis)
+    let tokens = analyze_value(request.text, analysis, mut stream)?
+    if tokens.len() > 8 { fail .Limit }
+    let plan = SuggestPlan { analysis: move analysis, tokens: move tokens }
+    if request.allowed_ids is .Some(ids) {
+        if ids.len() > 65536 { fail .Limit }
+        let bytes: u64 = 4_194_304
+        for id in ids {
+            json_charge(mut bytes, id.len())?
+            let _ = plan.ids.insert_str_view(id)
+        }
+    }
+    let previous: u64 = 0
+    let remaining: u64 = 16384
+    for i in 0..plan.tokens.len() {
+        let t = plan.tokens[i]
+        if t.start < previous || t.end <= t.start || t.text.is_empty() { fail .Invalid }
+        previous = t.end
+        if t.text.len() > 256 { fail .Limit }
+        let q = distance_scalars(t.text)
+        let prefix = request.prefix && t.end == request.text.len()
+        let radius = std.num.min(request.max_edits,
+            if q.len() >= 7 { 2u64 } else if q.len() >= 3 { 1u64 } else { 0u64 })
+        let base = plan.words.len()
+        let slots = Map.new<str, u64>()
+        for seg in index.segments {
+            let terms: Vec<SuggestTerm> = []
+            let ordinals = suggest_expand(seg, request.field, t.text, prefix, radius, remaining)?
+            json_charge(mut remaining, ordinals.len())?
+            for ordinal in ordinals {
+                let key = term_word(seg, ordinal)?
+                if key.is_empty() || key.len() > 256 { continue }
+                let slot = base + slots.ensure_str(key, 0)
+                if slot == plan.words.len() {
+                    plan.words.push(suggest_word(q, t.text, key, prefix, radius))
+                }
+                let info = term_info(seg, ordinal)?
+                let df: u64 = 0
+                if !seg.all_live || request.allowed_ids.is_some() {
+                    json_charge(mut plan.remaining, info.df)?
+                    json_charge(mut plan.bytes, info.length)?
+                    let _ = scan_frequencies(seg, ordinal, .None) { item =>
+                        if suggest_visible(seg, item.row, request.allowed_ids.is_some(), plan.ids) { df += 1 }
+                        true
+                    }?
+                } else { df = info.df }
+                if df == 0 { continue }
+                plan.words[slot].df += df
+                terms.push(SuggestTerm { ordinal, slot })
+            }
+            plan.terms.push(move terms)
+        }
+    }
+    for w in mut plan.words {
+        let popularity = std.f64.ln(1.0 + w.df.to_f64())
+        w.quality += 0.8 * popularity / (2.0 + popularity)
+    }
+    move plan
+}
+
+@derive(Copy)
+priv struct SuggestRow {
+    matched: u64 = 0
+    // At most 16,384 term expansions across all tokens and segments.
+    choices: [u16; 8] = [0; 8]
+    score: f64 = 0.0
+    best: f64 = 0.0
+    prior: f64 = 0.0
+    edits: u64 = 0
+}
+
+priv fn suggest_render(request: SuggestQuery, plan: SuggestPlan, row: SuggestRow) -> str {
+    let text = ""
+    let start: u64 = 0
+    for i in 0..plan.tokens.len() {
+        let t = plan.tokens[i]
+        let word = plan.words[row.choices[i].to_u64()].word
+        if t.text == word { continue }
+        text.push(request.text[start..t.start])
+        // Keep the user's casing on a simple completion, but avoid
+        // extending a transformed stem or synonym as if it were literal.
+        if request.prefix && word.starts_with(t.text) && t.end == request.text.len() &&
+           normalize_token(request.text, t.start, t.end, Tokenizer {}) == t.text {
+            text.push(request.text[t.start..t.end])
+            text.push(word[t.text.len()..word.len()])
+        } else { text.push(word) }
+        start = t.end
+    }
+    text.push(request.text[start..request.text.len()])
+    move text
+}
+
+priv struct SuggestOutput {
+    counts: Map<str, u64> = Map.new()
+    results: Vec<Suggestion> = []
+    heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    budget: HitBudget = HitBudget {}
+    stream: TokenStream = TokenStream {}
+    total: u64 = 0
+    render_bytes: u64 = 33_554_432
+}
+
+// Indexed forms are not necessarily valid query spellings. For example,
+// stemming "closings" twice gives "clos", then "clo". Check the entire
+// proposal so token boundaries and multiword filters also round-trip.
+priv fn suggest_round_trip(text: str, plan: SuggestPlan, row: SuggestRow, mut stream: TokenStream)
+    -> bool fails { Error } {
+    let items = analyze_value(text, plan.analysis, mut stream)?
+    if items.len() != plan.tokens.len() { return false }
+    let end: u64 = 0
+    for i in 0..items.len() {
+        let token = items[i]
+        if token.start < end || token.end <= token.start ||
+           token.text != plan.words[row.choices[i].to_u64()].word { return false }
+        end = token.end
+    }
+    true
+}
+
+priv fn suggest_add(mut output: SuggestOutput, request: SuggestQuery, plan: SuggestPlan, row: SuggestRow,
+                    score: f64, edits: u64, count: u64) fails { Error } {
+    let text = suggest_render(request, plan, row)
+    if text.len() > 1024 { return }
+    if output.counts.get_cloned(text) is .Some(slot) {
+        if slot != std.u64.MAX { output.results[slot].documents += count }
+        return
+    }
+    if output.counts.len() >= 16384 { fail .Limit }
+    if !suggest_round_trip(text, plan, row, mut output.stream)? {
+        output.counts.insert(move text, std.u64.MAX)
+        return
+    }
+    output.counts.insert(text.clone(), output.results.len())
+    output.results.push(Suggestion { text: move text, score, edits, documents: count })
+}
+
+// One best correction per earlier token and row. Emit every compatible
+// final spelling for suggestions, but only the best one for search.
+priv fn suggest_segment(seg: Segment, s: u64, stride: u64, request: SuggestQuery, plan: SuggestPlan,
+                        search_hits: bool, mut output: SuggestOutput) fails { Error } {
+    let rows = Map.new<u64, u64>()
+    let states: Vec<SuggestRow> = []
+    for i in 0..plan.tokens.len() {
+        let last = i + 1 == plan.tokens.len()
+        let terms = plan.terms[i * stride + s]
+        if terms.is_empty() { return }
+        for term in terms {
+            let w = plan.words[term.slot]
+            let _ = scan_frequencies(seg, term.ordinal, .None) { item =>
+                if !suggest_visible(seg, item.row, request.allowed_ids.is_some(), plan.ids) { return true }
+                let slot = if i == 0 { rows.ensure(item.row, states.len()) }
+                    else if rows.get_cloned(item.row) is .Some(at) { at } else { return true }
+                if slot == states.len() {
+                    if slot >= 262144 { fail .Limit }
+                    states.push(SuggestRow {})
+                }
+                let state = states[slot]
+                if state.matched < i { return true }
+                if last && !search_hits {
+                    state.choices[i] = term.slot.to_u16()
+                    json_charge(mut output.render_bytes, request.text.len() + 256 * plan.tokens.len())?
+                    suggest_add(mut output, request, plan, state, state.score + w.quality, state.edits + w.edits, 1)?
+                    return true
+                }
+                let score = w.quality
+                if search_hits {
+                    score += 0.4 / plan.tokens.len().to_f64() * item.count.to_f64() / (item.count.to_f64() + 0.2 * item.length.to_f64() + 1.0)
+                }
+                if state.matched > i {
+                    if state.best >= score { return true }
+                    state.score = state.prior
+                    state.edits -= plan.words[state.choices[i].to_u64()].edits
+                }
+                state.matched = i + 1
+                state.choices[i] = term.slot.to_u16()
+                state.prior = state.score
+                state.score += score
+                state.edits += w.edits
+                state.best = score
+                states[slot] = state
+                true
+            }?
+        }
+    }
+    if search_hits {
+        for i in 0..states.len() {
+            if states[i].matched != plan.tokens.len() { continue }
+            output.total += 1
+            if request.limit == 0 { continue }
+            let row = rows.keys_view()[i]
+            if seg.flat.digits == 0 {
+                keep_ranked(mut output.heap, request.limit, stored_id(seg, row), states[i].score,
+                            .None, .None, mut output.budget)?
+            } else {
+                keep_ranked(mut output.heap, request.limit, numbered_id(seg.flat, row), states[i].score,
+                            .None, .None, mut output.budget)?
+            }
+        }
+    }
+}
+
+priv fn suggest_run(index: Index, request: SuggestQuery, search_hits: bool) -> SuggestOutput fails { Error } {
+    let plan = suggest_plan(index, request)?
+    let output = SuggestOutput {}
+    if plan.tokens.is_empty() { return move output }
+    if !search_hits && plan.tokens.len() == 1 {
+        for i in 0..plan.words.len() {
+            let w = plan.words[i]
+            if w.df == 0 { continue }
+            let state = SuggestRow {}
+            state.choices[0] = i.to_u16()
+            suggest_add(mut output, request, plan, state, w.quality, w.edits, w.df)?
+        }
+    } else {
+        for s in 0..index.segments.len() {
+            let seg = index.segments[s]
+            for i in 0..plan.tokens.len() {
+                for term in plan.terms[i * index.segments.len() + s] {
+                    let info = term_info(seg, term.ordinal)?
+                    json_charge(mut plan.remaining, info.df)?
+                    json_charge(mut plan.bytes, info.length)?
+                }
+            }
+            suggest_segment(seg, s, index.segments.len(), request, plan, search_hits, mut output)?
+        }
+    }
+    move output
+}
+
+/// Complete the last token and correct spelling using visible field terms.
+pub fn suggest(index: Index, request: SuggestQuery) -> Vec<Suggestion> fails { Error } {
+    let output = suggest_run(index, request, false)?
+    for item in mut output.results {
+        let context = std.f64.ln(1.0 + item.documents.to_f64())
+        item.score += 1.2 * context / (1.0 + context)
+    }
+    output.results.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.text.cmp(b.text) }
+    }
+    if output.results.len() > request.limit { output.results.truncate(request.limit) }
+    move output.results
+}
+
+/// Require a match for each analyzed token, scoring its best alternative once.
+pub fn typo_search(index: Index, request: SuggestQuery) -> Page fails { Error } {
+    let output = suggest_run(index, request, true)?
+    Page { generation: index.generation, total: output.total, hits: page_hits(move output.heap, 0) }
+}

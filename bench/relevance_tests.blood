@@ -1,0 +1,119 @@
+namespace measure
+
+priv fn sample_collection() -> Collection fails { tallyho.Error } {
+    let raw = "{\"documents\":[{\"id\":\"a\",\"title\":\"Flight\",\"body\":\"jet\"},{\"id\":\"b\",\"title\":\"\",\"body\":\"ship\"}],\"queries\":[{\"id\":\"1\",\"text\":\"Flight?!\",\"judgments\":[{\"id\":\"a\",\"grade\":2}]},{\"id\":\"2\",\"text\":\"JET: or (sea)?\",\"judgments\":[{\"id\":\"b\",\"grade\":1}]}]}"
+    std.json.decode<Collection>(raw) catch { e => fail tallyho.Error.Invalid }
+}
+
+test "all eight runs keep misses and unchanged topics in the denominator" {
+    let report = evaluate(sample_collection()?)?
+    assert report.changed == 1 && report.queries == 2 && report.documents == 2
+    assert report.runs.len() == 8
+    for run in report.runs {
+        assert run.queries.len() == 2 && run.queries[0].id == "1"
+        assert run.queries[1].terms.len() == 3 && run.queries[1].terms[0] == "jet"
+        assert run.queries[1].ranking.hits[0].grade == 0
+        let first = run.queries[0]
+        if run.variant == "typo" { assert first.terms[0] == "filght" }
+        else { assert first.terms[0] == "flight" }
+        if run.mode == "typo_search" {
+            assert first.fallback == "" && run.queries[1].fallback == "empty"
+        }
+        if run.variant == "typo" && run.mode == "lexical" {
+            assert first.ranking.hits.is_empty() && run.mean.ndcg10 == 0.0
+        } else {
+            assert first.ranking.hits[0].id == "a" && first.ranking.hits[0].grade == 2
+            assert run.mean.ndcg10 == 0.5 && run.mean.mrr10 == 0.5 && run.mean.recall100 == 0.5
+        }
+    }
+    assert std.json.encode(report) == std.json.encode(evaluate(sample_collection()?)?)
+}
+
+test "linear gain uses all judgments for the ideal and counts unjudged hits as zero" {
+    let ids = Set.new<str>()
+    for id in ["a", "b", "c"] { assert ids.insert_str_view(id) }
+    let truth = reference([Judgment { id: "a", grade: 1 }, Judgment { id: "b", grade: 3 }], ids)?
+    let hits: Vec<tallyho.Hit> = [tallyho.Hit { id: "c", score: 9.0 }, tallyho.Hit { id: "a", score: 0.0 }]
+    let m = assess(truth, hits, ids)?.metrics
+    let discount = 0.6309297535714574
+    assert (m.ndcg10 - discount / (3.0 + discount)).abs() < 1e-12
+    assert m.mrr10 == 0.5 && m.recall100 == 0.5
+    assert (try assess(truth, [hits[0].clone(), hits[0].clone()], ids)).is_err()
+}
+
+test "ranks ten and one hundred are included and later ranks excluded" {
+    let ids = Set.new<str>()
+    let hits: Vec<tallyho.Hit> = []
+    for rank in 1..=101 {
+        assert ids.insert("$rank")
+        hits.push(tallyho.Hit { id: "$rank", score: 1.0 })
+    }
+    let truth = reference([Judgment { id: "11", grade: 1 }, Judgment { id: "100", grade: 1 },
+                           Judgment { id: "101", grade: 1 }], ids)?
+    let m = assess(truth, hits, ids)?.metrics
+    assert m.ndcg10 == 0.0 && m.mrr10 == 0.0 && m.recall100 == 2.0 / 3.0
+    let tenth = reference([Judgment { id: "10", grade: 1 }], ids)?
+    let r = assess(tenth, hits, ids)?
+    assert r.hits.len() == 100 && r.metrics.mrr10 == 0.1
+    assert (r.metrics.ndcg10 - 0.2890648263178879).abs() < 1e-12
+}
+
+test "invalid topics and ambiguous or dangling labels fail the batch" {
+    let data = sample_collection()?
+    data.queries[0].judgments[0].grade = 0
+    assert (try evaluate(data)).is_err()
+    data.queries[0].judgments[0].grade = 1
+    data.queries[0].judgments[0].id = "missing"
+    assert (try evaluate(data)).is_err()
+    data.queries[0].judgments[0].id = "a"
+    data.queries[0].judgments.push(Judgment { id: "a", grade: 0 })
+    assert (try evaluate(data)).is_err()
+    data.queries[0].judgments = [Judgment { id: "a", grade: 1 }]
+    data.queries[0].text = "?!"
+    assert (try evaluate(data)).is_err()
+    data.queries[0].text = "flight"
+    data.queries[0].id = "2"
+    assert (try evaluate(data)).is_err()
+    data.queries[0].id = "1"
+    data.documents[0].id = "b"
+    assert (try evaluate(data)).is_err()
+}
+
+test "typo picks the first longest eligible term and skips repeated letters" {
+    let words: Vec<str> = ["ship", "aaaaaaa", "coffee", "flight", "猫"]
+    assert perturb(mut words)
+    assert words[0] == "ship" && words[1] == "aaaaaaa"
+    assert words[2] == "cfofee" && words[3] == "flight" && words[4] == "猫"
+    let short: Vec<str> = ["jet", "aaaa", "猫猫"]
+    assert !perturb(mut short)
+}
+
+test "ideal truncates at ten while recall includes all relevant documents" {
+    let ids = Set.new<str>()
+    let labels: Vec<Judgment> = []
+    let hits: Vec<tallyho.Hit> = []
+    for rank in 1..=11 {
+        assert ids.insert("$rank")
+        labels.push(Judgment { id: "$rank", grade: 1 })
+        if rank <= 10 { hits.push(tallyho.Hit { id: "$rank", score: 0.0 }) }
+    }
+    let truth = reference(labels, ids)?
+    let m = assess(truth, hits, ids)?.metrics
+    assert m.ndcg10 == 1.0 && m.mrr10 == 1.0 && m.recall100 == 10.0 / 11.0
+}
+
+test "suggestion limits fall back to the full BM25 query" {
+    let data = sample_collection()?
+    data.queries[0].text = "one two three four five six seven eight flight"
+    let report = evaluate(data)?
+    for run in report.runs {
+        if run.mode == "spelling" {
+            assert run.queries[0].fallback == ""
+            assert run.queries[0].ranking.hits[0].id == "a"
+        }
+        if run.mode == "typo_search" && run.variant == "clean" {
+            assert run.queries[0].fallback == "limit"
+            assert run.queries[0].ranking.hits[0].id == "a"
+        }
+    }
+}

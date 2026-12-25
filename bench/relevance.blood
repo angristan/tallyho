@@ -1,0 +1,242 @@
+namespace measure
+
+@derive(std.Json)
+priv struct RelevanceDocument { id: str, title: str, body: str }
+
+@derive(std.Json)
+priv struct Judgment { id: str, grade: u64 }
+
+@derive(std.Json)
+priv struct Topic { id: str, text: str, judgments: Vec<Judgment> }
+
+@derive(std.Json)
+priv struct Collection { documents: Vec<RelevanceDocument>, queries: Vec<Topic> }
+
+@derive(Copy, std.Json)
+priv struct Quality { ndcg10: f64 = 0.0, mrr10: f64 = 0.0, recall100: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct Ranking { metrics: Quality, hits: Vec<Judgment> }
+
+@derive(std.Json)
+priv struct Trial { id: str, terms: Vec<str>, relevant: u64, fallback: str, ranking: Ranking }
+
+@derive(std.Json)
+priv struct RelevanceRun {
+    mode: str
+    variant: str
+    mean: Quality = Quality {}
+    queries: Vec<Trial> = []
+}
+
+@derive(std.Json)
+priv struct RelevanceReport {
+    documents: u64
+    queries: u64
+    changed: u64 = 0
+    runs: Vec<RelevanceRun> = []
+}
+
+priv struct Reference {
+    grades: Map<str, u64> = Map.new()
+    relevant: u64 = 0
+    ideal: f64 = 0.0
+}
+
+priv fn gain(grade: u64, rank: u64) -> f64 {
+    grade.to_f64() * std.f64.ln(2.0) / std.f64.ln((rank + 1).to_f64())
+}
+
+priv fn reference(judgments: Vec<Judgment>, ids: Set<str>) -> Reference fails { tallyho.Error } {
+    let result = Reference {}
+    let positive: Vec<u64> = []
+    for j in judgments {
+        if !ids.contains(j.id) || result.grades.contains(j.id) || j.grade > 255 { fail .Invalid }
+        result.grades.insert(j.id.clone(), j.grade)
+        if j.grade > 0 { positive.push(j.grade) }
+    }
+    if positive.is_empty() { fail .Invalid }
+    positive.sort()
+    result.relevant = positive.len()
+    for rank in 1..=10 {
+        if rank > positive.len() { break }
+        result.ideal += gain(positive[positive.len() - rank], rank)
+    }
+    move result
+}
+
+// No engine scores or query text enter the metric calculation.
+priv fn assess(truth: Reference, hits: Vec<tallyho.Hit>, ids: Set<str>) -> Ranking fails { tallyho.Error } {
+    let result = Ranking { metrics: Quality {}, hits: [] }
+    let seen = Set.new<str>()
+    let found: u64 = 0
+    for hit in hits {
+        if result.hits.len() == 100 { break }
+        if !ids.contains(hit.id) || !seen.insert_str_view(hit.id) { fail .Corrupt }
+        let grade = truth.grades.get_cloned(hit.id) ?? 0
+        result.hits.push(Judgment { id: hit.id.clone(), grade })
+        if grade == 0 { continue }
+        found += 1
+        let rank = result.hits.len()
+        if rank <= 10 {
+            result.metrics.ndcg10 += gain(grade, rank)
+            if found == 1 { result.metrics.mrr10 = 1.0 / rank.to_f64() }
+        }
+    }
+    result.metrics.ndcg10 /= truth.ideal
+    result.metrics.recall100 = found.to_f64() / truth.relevant.to_f64()
+    move result
+}
+
+// Select independently of dictionary membership and judgments.
+// ASCII-only swaps preserve UTF-8 boundaries even in mixed-script tokens.
+priv fn perturb(mut terms: Vec<str>) -> bool {
+    let longest: u64 = 0
+    let token: u64 = 0
+    let at: u64 = 0
+    for i in 0..terms.len() {
+        let word = terms[i]
+        if word.len() < 4 || word.len() <= longest { continue }
+        for j in 1..word.len() - 2 {
+            let a = word.byte(j)
+            let b = word.byte(j + 1)
+            if a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z' && a != b {
+                token = i
+                at = j
+                longest = word.len()
+                break
+            }
+        }
+    }
+    if longest == 0 { return false }
+    let s = terms[token]
+    let replacement = "${s[0..at]}${s[at + 1..at + 2]}${s[at..at + 1]}${s[at + 2..longest]}"
+    terms[token] = move replacement
+    true
+}
+
+priv fn retrieve(index: tallyho.Index, terms: Vec<str>, mode: str, mut fallback: str)
+    -> Vec<tallyho.Hit> fails { tallyho.Error } {
+    if mode == "typo_search" || mode == "spelling" {
+        let text = ""
+        for word in terms {
+            if !text.is_empty() { text.push(" ") }
+            text.push(word)
+        }
+        if mode == "spelling" {
+            let request = tallyho.SpellingQuery { field: "body", text: move text, limit: 100 }
+            let page = tallyho.spelling_search(index, request) catch {
+                tallyho.Error.Limit => {
+                    fallback = "limit"
+                    return lexical_hits(index, terms, false)?
+                },
+                e => fail e,
+            }
+            return std.mem.take(mut page.hits)
+        }
+        let request = tallyho.SuggestQuery { field: "body", text: move text, limit: 100, prefix: false }
+        let page = tallyho.typo_search(index, request) catch {
+            tallyho.Error.Limit => {
+                fallback = "limit"
+                return lexical_hits(index, terms, false)?
+            },
+            e => fail e,
+        }
+        if !page.hits.is_empty() { return std.mem.take(mut page.hits) }
+        fallback = "empty"
+    }
+    lexical_hits(index, terms, mode == "fuzzy")?
+}
+
+priv fn lexical_hits(index: tallyho.Index, terms: Vec<str>, fuzzy: bool) -> Vec<tallyho.Hit> fails { tallyho.Error } {
+    let q = tallyho.Query { limit: 100 }
+    for word in terms {
+        let clause = tallyho.Clause { field: "body", kind: "raw_term", text: word.clone() }
+        if fuzzy && word.len() >= 4 {
+            let count = tallyho.visit_postings(index, "body", word) { _ => false }?
+            if count == 0 {
+                clause.kind = "raw_fuzzy"
+                clause.max_expansions = .Some(128)
+            }
+        }
+        q.clauses.push(move clause)
+    }
+    tallyho.top_k(index, q)?
+}
+
+priv fn evaluate(data: Collection) -> RelevanceReport fails { tallyho.Error } {
+    if data.documents.is_empty() || data.queries.is_empty() { fail .Invalid }
+    if data.documents.len() > 10000 || data.queries.len() > 512 { fail .Limit }
+    let ids = Set.new<str>()
+    let batch = tallyho.Batch {}
+    for d in data.documents {
+        if d.id.is_empty() || !ids.insert_str_view(d.id) { fail .Invalid }
+        if d.id.len() > 128 { fail .Limit }
+        batch.documents.push(tallyho.Document {
+            id: d.id.clone(), text: [tallyho.Field { name: "body", value: "${d.title}\n${d.body}" }]
+        })
+    }
+    let report = RelevanceReport { documents: ids.len(), queries: data.queries.len() }
+    for mode in ["lexical", "fuzzy", "typo_search", "spelling"] {
+        for variant in ["clean", "typo"] {
+            report.runs.push(RelevanceRun { mode: mode.clone(), variant: variant.clone() })
+        }
+    }
+    let index = tallyho.in_memory(batch)?
+    defer tallyho.close(move index)
+    let topics = Set.new<str>()
+    for topic in data.queries {
+        if topic.id.is_empty() || !topics.insert_str_view(topic.id) { fail .Invalid }
+        if topic.id.len() > 128 || topic.text.len() > 4096 { fail .Limit }
+        let truth = reference(topic.judgments, ids)?
+        let clean = tallyho.analyze(topic.text, batch.analyzer)?
+        if clean.is_empty() { fail .Invalid }
+        if clean.len() > 256 { fail .Limit }
+        let typo = clean.clone()
+        if perturb(mut typo) { report.changed += 1 }
+        for run in mut report.runs {
+            let terms = if run.variant == "clean" { clean.clone() } else { typo.clone() }
+            let fallback = ""
+            let hits = retrieve(index, terms, run.mode, mut fallback)?
+            let ranking = assess(truth, hits, ids)?
+            run.mean.ndcg10 += ranking.metrics.ndcg10
+            run.mean.mrr10 += ranking.metrics.mrr10
+            run.mean.recall100 += ranking.metrics.recall100
+            run.queries.push(Trial { id: topic.id.clone(), terms: move terms, relevant: truth.relevant,
+                                     fallback: move fallback, ranking: move ranking })
+        }
+    }
+    for run in mut report.runs {
+        let count = run.queries.len().to_f64()
+        run.mean.ndcg10 /= count
+        run.mean.mrr10 /= count
+        run.mean.recall100 /= count
+    }
+    move report
+}
+
+priv fn read_collection() -> Collection needs { std.sys.Stdio } fails { tallyho.Error } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
+        if buf.len() > 32 * 1024 * 1024 { fail .Limit }
+    }
+    let raw = buf.to_str() catch { e => fail tallyho.Error.Invalid }
+    std.json.decode<Collection>(raw) catch { e => fail tallyho.Error.Invalid }
+}
+
+priv fn relevance() -> u8 needs { std.sys.Stdio } {
+    let data = read_collection() catch {
+        e => {
+            std.sys.Stdio.eprintln("relevance input: ${benchmark_error(e)}")
+            return 1
+        }
+    }
+    let report = evaluate(data) catch {
+        e => {
+            std.sys.Stdio.eprintln("relevance: ${benchmark_error(e)}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

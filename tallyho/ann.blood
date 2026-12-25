@@ -1,0 +1,132 @@
+namespace tallyho
+
+/// An immutable pairing. Only sync_ann can attach a graph to a reader.
+pub linear struct Ann {
+    priv index: Index
+    priv cache: AnnCache
+    priv changes: AnnChanges
+    priv longest_id: u64
+}
+
+@derive(Copy, std.Json)
+pub struct AnnChanges {
+    pub upserts: u64 = 0
+    pub deletes: u64 = 0
+    pub unchanged: u64 = 0
+}
+
+/// Detached caches cannot answer queries. Slots index consecutive BLAKE3 digests.
+pub struct AnnCache {
+    priv graph: Hnsw
+    priv slots: Map<str, u64> = Map.new()
+    priv digests: Vec<u8> = []
+}
+
+pub fn ann_index(reader: Ann) -> view Index { reader.index }
+pub fn ann_options(reader: Ann) -> view HnswOptions { hnsw_options(reader.cache.graph) }
+pub fn ann_count(reader: Ann) -> u64 { hnsw_count(reader.cache.graph) }
+pub fn ann_changes(reader: Ann) -> AnnChanges { reader.changes }
+
+pub fn close_ann(move reader: Ann) {
+    let Ann { index, .. } = move reader
+    close(move index)
+}
+
+/// Release the pinned snapshot while retaining the graph for the next sync.
+pub fn detach_ann(move reader: Ann) -> AnnCache {
+    let Ann { index, cache, .. } = move reader
+    close(move index)
+    move cache
+}
+
+pub fn build_ann(move index: Index, options: HnswOptions) -> Ann fails { Error } {
+    let graph = new_hnsw(options) catch {
+        e => {
+            close(move index)
+            fail e
+        }
+    }
+    sync_ann(move index, AnnCache { graph: move graph })?
+}
+
+// Validate a cache's vector as well as its digest. An intact table alone
+// cannot establish the graph's association between IDs and coordinates.
+priv fn ann_check_vector(graph: Hnsw, id: str, item: DecodedEmbedding) fails { Error } {
+    let .Some(slot) = graph.latest.lookup(id) else { fail .Corrupt }
+    let node = graph.nodes[slot]
+    if !node.live { fail .Corrupt }
+    for i in 0..item.value.values.len() {
+        let x = item.value.values[i] / item.scale
+        if graph.options.quantized {
+            if node.vector.codes[i] != hnsw_code(x) { fail .Corrupt }
+        } else if node.vector.values[i] != x { fail .Corrupt }
+    }
+}
+
+/// Scan even at equal generation: generations are local to each directory.
+/// A failed sync consumes both inputs, never exposing a partly updated graph.
+pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } {
+    errdefer close(move index)
+    let AnnCache { graph, slots: previous, digests: fingerprints } = move cache
+    let options = hnsw_options(graph).to_owned()
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let column = embedding_column(schema, options.field)?
+    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let slots = Map.new<str, u64>()
+    let digests: Vec<u8> = []
+    let scratch: Vec<u8> = []
+    let changes = AnnChanges {}
+    let longest_id: u64 = 0
+    let pending: Vec<Address> = []
+    for s in 0..index.segments.len() {
+        let seg = index.segments[s]
+        for row in 0..seg.meta.rows.len() {
+            if !seg.live[row] { continue }
+            // Documents without a vector can still enter the lexical window.
+            longest_id = std.num.max(longest_id, seg.meta.rows[row].id.len())
+            let .Some(item) = row_embedding(seg, row, schema, projection, options.field, column)? else { continue }
+            if item.value.model != options.model { continue }
+            if item.value.values.len() != options.dimensions { fail .Invalid }
+            let id = seg.meta.rows[row].id
+            let slot = slots.len()
+            if slot >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
+            if slots.ensure_str(id, slot) != slot { fail .Corrupt }
+            scratch.clear()
+            for value in item.value.values { scratch.push_u64_le(value.to_bits()) }
+            let digest = std.hash.blake3(scratch.view_of())
+            digests.push_bytes(digest)
+            if previous.lookup(id) is .Some(old) {
+                if std.bytes.eq(digest, fingerprints.view_of()[old * 32..old * 32 + 32]) {
+                    ann_check_vector(graph, id, item)?
+                    changes.unchanged += 1
+                    continue
+                }
+                if !hnsw_retire(mut graph, id) { fail .Corrupt }
+            }
+            if previous.len() == 0 {
+                hnsw_upsert(mut graph, id, item.value)?
+            } else {
+                pending.push(Address { segment: s, row })
+            }
+            changes.upserts += 1
+        }
+    }
+    for id in previous.keys_view() {
+        if slots.lookup(id).is_some() { continue }
+        if !hnsw_retire(mut graph, id) { fail .Corrupt }
+        changes.deletes += 1
+    }
+    // At capacity even a single new ID can require a deletion first.
+    // Reclaim all retired nodes in one pass, then replay only changed rows.
+    if graph.count * 4 <= graph.nodes.len() * 3 || graph.nodes.len() + pending.len() > HNSW_SLOTS {
+        compact_hnsw(mut graph)
+    }
+    for at in pending {
+        let seg = index.segments[at.segment]
+        let .Some(item) = row_embedding(seg, at.row, schema, projection, options.field, column)? else { fail .Corrupt }
+        hnsw_upsert(mut graph, seg.meta.rows[at.row].id, item.value)?
+    }
+    if hnsw_count(graph) != slots.len() { fail .Corrupt }
+    let updated = AnnCache { graph: move graph, slots: move slots, digests: move digests }
+    Ann { index: move index, cache: move updated, changes, longest_id }
+}

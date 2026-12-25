@@ -32,6 +32,7 @@ def check_text():
                "commit-with-payload", "commit-typed-with-payload", "import-json-with-payload", "append INDEX",
                "query-typed", "parse-typed", "train-model", "encode-text", "model-info",
                "commit-text", "search-text", "commit-vectors", "knn", "hybrid",
+               "build-ann", "sync-ann", "ann-knn", "ann-hybrid", "suggest", "typo-search", "spelling-search",
                "fast-values", "fast-field-values", "terms-with-prefix", "fast-stats",
                "top-hits", "search-sorted", "numeric-buckets",
                "fast-json", "fast-json-stats", "visit-fast-json", "typed-fast-range", "import-json",
@@ -577,6 +578,49 @@ def check_vector_frames(root):
     assert value("knn", index, embedding=vector)["total"] == 3
 
 
+def check_ann_and_suggestions(root):
+    index, graph = root + "/books", root + "/books.ann"
+    schema = dict(fields=[dict(name="body", kind="Text"),
+                          dict(name="dense", kind="Bytes", indexed=False, stored=True, fast=True)])
+    space = dict(field="dense", model="v1")
+
+    def book(key, text, coords):
+        return dict(id=key, fields=[dict(name="body", value=dict(Text=dict(value=text)))],
+                    embeddings=[dict(space, values=coords)])
+
+    value("commit-vectors", index, schema=schema, documents=[
+        book("a", "summer reading", [1, 0]), book("b", "summer reading", [0, 1])])
+    options = dict(space, dimensions=2)
+    invoke("build-ann", index, graph + ".txt", data=options, reject=True)
+    assert value("build-ann", index, graph, **options) == dict(
+        generation=1, vectors=2, changes=dict(upserts=2, deletes=0, unchanged=0))
+    query = dict(embedding=dict(space, values=[1, 0]), k=2)
+    invoke("ann-knn", index, graph, data=dict(query=query, search=dict(ef=1)), reject=True)
+    typo = dict(field="body", text="sumemr rea")
+    suggestion, = value("suggest", index, **typo)
+    assert (suggestion["text"], suggestion["edits"], suggestion["documents"]) == ("summer reading", 1, 2)
+    page = value("typo-search", index, **typo, allowed_ids=["b"])
+    assert page["total"] == 1 and page["hits"][0]["id"] == "b"
+    spelling = dict(field="body", text="sumemr")
+    assert value("spelling-search", index, **spelling)["total"] == 2
+    invoke("suggest", index, data=dict(typo, max_edits=3), reject=True)
+    invoke("typo-search", index, data=dict(typo, field="dense"), reject=True)
+    invoke("spelling-search", index, data=dict(spelling, max_alternatives=0), reject=True)
+
+    value("commit-vectors", index, schema=schema, deletes=["a"], documents=[book("b", "winter", [1, 0])])
+    assert value("suggest", index, **typo) == []
+    assert value("typo-search", index, **typo) == dict(generation=2, total=0, hits=[])
+    assert value("spelling-search", index, **spelling)["total"] == 0
+    # Queries refresh the stale graph in memory, leaving both changes for the first sync.
+    assert value("ann-knn", index, graph, query=query, search=dict(ef=2, rerank=False)) == dict(
+        generation=2, candidates=1, hits=[dict(id="b", score=1)])
+    hybrid = dict(query, lexical=dict(clauses=[dict(field="body", text="winter")]))
+    assert value("ann-hybrid", index, graph, query=hybrid) == value("hybrid", index, **hybrid)
+    for changes in (dict(upserts=1, deletes=1, unchanged=0), dict(upserts=0, deletes=0, unchanged=1)):
+        assert json.loads(invoke("sync-ann", index, graph, data="")) == dict(
+            generation=2, vectors=1, changes=changes)
+
+
 def check_semantic(root):
     model, index = root + "/topics.thl", root + "/topics"
     training = [item + " pedals road commute" for item in ("bike", "bicycle", "cycling", "cyclist")]
@@ -617,6 +661,7 @@ def check_semantic(root):
 
 with TemporaryDirectory() as root:
     check_vector_frames(root)
+    check_ann_and_suggestions(root)
     check_semantic(root)
     check_append(root)
     check_text()

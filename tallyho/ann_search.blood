@@ -1,0 +1,81 @@
+namespace tallyho
+
+@derive(Copy, std.Json)
+pub struct AnnSearch {
+    pub ef: u64 = 100
+    pub rerank: bool = true
+}
+
+@derive(std.Json)
+pub struct AnnPage {
+    pub generation: u64
+    /// Eligible candidates found, before trimming to k. Not an exact total.
+    pub candidates: u64
+    pub hits: Vec<Hit>
+}
+
+priv fn check_ann_query(reader: Ann, embedding: Embedding) -> f64 fails { Error } {
+    let options = ann_options(reader)
+    if embedding.field != options.field || embedding.model != options.model ||
+       embedding.values.len() != options.dimensions { fail .Invalid }
+    embedding_scale(embedding)?
+}
+
+pub fn ann_knn(reader: Ann, request: KnnQuery, search: AnnSearch) -> AnnPage fails { Error } {
+    if request.k > VECTOR_WINDOW || search.ef > VECTOR_WINDOW { fail .Limit }
+    if request.k == 0 || search.ef < request.k { fail .Invalid }
+    let scale = check_ann_query(reader, request.embedding)?
+    let .Some(schema) = reader.index.schema else { fail .Invalid }
+    let column = embedding_column(schema, request.embedding.field)?
+    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let filter = Query { tags: request.tags.clone(), ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
+    let plan = plan_index(reader.index, filter, 0)?
+    let query: Vec<f64> = []
+    let norm = 0.0
+    if search.rerank {
+        for value in request.embedding.values {
+            let x = value / scale
+            query.push(x)
+            norm += x * x
+        }
+    }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let budget = HitBudget {}
+    let candidates: u64 = 0
+    let found = hnsw_candidates(reader.cache.graph, request.embedding, search.ef, search.ef)?
+    for hit in found {
+        let id = reader.cache.graph.nodes[hit.slot].id
+        let .Some(at) = locate_id(reader.index, id) else { continue }
+        let seg = reader.index.segments[at.segment]
+        if !allowed(seg, at.row, filter, plan) { continue }
+        let .Some(item) = row_embedding(seg, at.row, schema, projection, request.embedding.field, column)? else { continue }
+        if item.value.model != request.embedding.model { continue }
+        let score = if search.rerank { cosine_score(query, norm, item)? } else { hit.score }
+        keep_ranked(mut heap, request.k, id, score, .None, .None, mut budget)?
+        candidates += 1
+    }
+    AnnPage { generation: reader.index.generation, candidates, hits: page_hits(move heap, 0) }
+}
+
+pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> HybridPage fails { Error } {
+    let fusion = Fusion {
+        k: request.k, window: request.window, rank_constant: request.rank_constant,
+        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight
+    }
+    check_fusion(request.lexical, fusion)?
+    let hits: Vec<HybridHit> = []
+    let slots = Map.new<str, u64>()
+    if request.vector_weight > 0.0 {
+        let page = ann_knn(reader, KnnQuery {
+            embedding: request.embedding.clone(), k: request.window, tags: request.lexical.tags.clone(),
+            ranges: request.lexical.ranges.clone(), allowed_ids: request.lexical.allowed_ids.clone()
+        }, search)?
+        fuse_hits(mut hits, mut slots, page.hits, false, request.vector_weight, request.rank_constant)?
+    } else { let _ = check_ann_query(reader, request.embedding)? }
+    if request.lexical_weight > 0.0 {
+        let budget = HitBudget {}
+        let ranked = fusion_lexical(reader.index, request.lexical, request.window, reader.longest_id, mut budget)?
+        fuse_hits(mut hits, mut slots, ranked, true, request.lexical_weight, request.rank_constant)?
+    } else { let _ = plan_index(reader.index, request.lexical, 0)? }
+    finish_fusion(reader.index, fusion, move hits)
+}

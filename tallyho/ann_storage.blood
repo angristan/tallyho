@@ -1,0 +1,66 @@
+namespace tallyho
+
+priv const ANN_BYTES: u64 = 1_073_741_824
+
+// THA v1: count, length-prefixed stable IDs and 32-byte coordinate digests,
+// then the complete graph frame. The outer checksum binds both parts together.
+priv fn encode_ann(cache: AnnCache) -> Vec<u8> fails { Error } {
+    let data: Vec<u8> = [84, 72, 65, 1]
+    bind.Pack.pack(cache.slots.len(), mut data.items)
+    for i in 0..cache.slots.len() {
+        let id = cache.slots.keys_view()[i]
+        let slot = cache.slots.values_view()[i]
+        bind.Pack.pack(id, mut data.items)
+        data.push_bytes(cache.digests.view_of()[slot * 32..slot * 32 + 32])
+        if data.len() > ANN_BYTES - 32 { fail .Limit }
+    }
+    let frame = encode_hnsw(cache.graph)?
+    if frame.len() > ANN_BYTES - 32 - data.len() { fail .Limit }
+    data.push_bytes(frame.view_of())
+    let digest = std.hash.blake3(data.view_of())
+    data.push_bytes(digest)
+    move data
+}
+
+priv fn decode_ann(bytes: [u8]) -> AnnCache fails { Error } {
+    if bytes.len > ANN_BYTES { fail .Limit }
+    if bytes.len < 37 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 65 { fail .Corrupt }
+    if bytes[3] != 1 { fail .Unsupported }
+    let data = bytes[0..bytes.len - 32]
+    let digest = std.hash.blake3(data)
+    if !std.bytes.eq(digest, bytes[data.len..bytes.len]) { fail .Corrupt }
+    let r = bind.reader_with_budget(4, ANN_BYTES, 0)
+    let n = json_row_count(data, mut r, HNSW_SLOTS, 34)?
+    let slots = Map.new<str, u64>()
+    let digests: Vec<u8> = []
+    for i in 0..n {
+        let id = json_row_text(data, mut r, HNSW_ID)?
+        if id.is_empty() || data.len - r.at < 32 || slots.ensure(move id, i) != i { fail .Corrupt }
+        digests.push_bytes(data[r.at..r.at + 32])
+        r.at += 32
+    }
+    let graph = decode_hnsw(data[r.at..data.len])?
+    if hnsw_count(graph) != n { fail .Corrupt }
+    for node in graph.nodes {
+        if node.live && slots.lookup(node.id).is_none() { fail .Corrupt }
+    }
+    AnnCache { graph: move graph, slots: move slots, digests: move digests }
+}
+
+/// Atomically replace an explicit cache path separate from all index files.
+pub fn save_ann(path: str, reader: Ann) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { fail .Invalid }
+    let data = encode_ann(reader.cache)?
+    publish(path, data.view_of(), true)?
+}
+
+/// A loaded cache still requires sync_ann before it can serve queries.
+pub fn load_ann(path: str) -> AnnCache needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, ANN_BYTES) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    decode_ann(bytes.view_of())?
+}

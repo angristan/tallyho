@@ -1,0 +1,341 @@
+namespace measure
+
+priv const ANN_DIM: u64 = 48
+priv const ANN_K: u64 = 10
+
+@derive(Copy, std.Json)
+priv struct AnnTiming {
+    filtered: bool
+    ef: u64
+    rerank: bool
+    recall_at_k: f64
+    returned: u64
+    total_ns: u64
+    p50_ns: u64
+    p95_ns: u64
+    p99_ns: u64
+}
+
+@derive(std.Json)
+priv struct AnnRun {
+    variant: str
+    open_ns: u64
+    build_or_sync_ns: u64
+    graph_bytes: u64 = 0
+    sidecar_bytes: u64 = 0
+    timings: Vec<AnnTiming> = []
+}
+
+@derive(std.Json)
+priv struct AnnPhase {
+    phase: str
+    live: u64
+    typed_commit_ns: u64
+    index_bytes: u64
+    runs: Vec<AnnRun> = []
+}
+
+@derive(std.Json)
+priv struct AnnReport {
+    distribution: str
+    documents: u64
+    queries: u64
+    dimensions: u64 = ANN_DIM
+    k: u64 = ANN_K
+    changes_per_phase: u64
+    phases: Vec<AnnPhase> = []
+}
+
+// Park-Miller streams keyed independently by example and cluster.
+priv fn ann_draw(mut state: u64) -> f64 {
+    state = state * 48271 % 2147483647
+    state.to_f64() / 1073741824.0 - 1.0
+}
+
+priv fn ann_vector(i: u64, clustered: bool) -> tallyho.Embedding {
+    // Fifth powers permute nonzero residues here. Document and held-out
+    // ranges therefore cannot start the same noise stream.
+    let x = i + 1
+    let square = x * x % 2147483647
+    let seed = (square * square % 2147483647) * x % 2147483647
+    let cluster = std.hash.crc32("class:$i") % 64
+    let center = std.hash.crc32("center:$cluster").to_u64() % 2147483646 + 1
+    let values = Vec.with_capacity<f64>(ANN_DIM)
+    for _ in 0..ANN_DIM {
+        let noise = ann_draw(mut seed)
+        values.push(if clustered { ann_draw(mut center) + 1.2 * noise } else { noise })
+    }
+    tallyho.Embedding { field: "dense", model: "synthetic/v1", values: move values }
+}
+
+priv fn ann_batch(n: u64, phase: str, clustered: bool) -> tallyho.TypedBatch fails { tallyho.Error } {
+    let batch = tallyho.TypedBatch { schema: tallyho.Schema { fields: [
+        tallyho.SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
+        tallyho.SchemaField { name: "group", kind: .Keyword }
+    ] } }
+    let count = if phase == "build" { n } else { n / 20 }
+    for j in 0..count {
+        if phase == "delete" {
+            batch.deletes.push(fixture_id(j * 20 + 1))
+            continue
+        }
+        let i = if phase == "update" { j * 20 } else { j }
+        let sample = if phase == "update" { 100000 + j } else { j }
+        batch.documents.push(tallyho.TypedDocument { id: fixture_id(i), fields: [
+            tallyho.embedding_field(ann_vector(sample, clustered))?,
+            tallyho.TypedField { name: "group", value: .Keyword("g${i % 7}") }
+        ] })
+    }
+    move batch
+}
+
+priv fn ann_commit(root: str, n: u64, phase: str, clustered: bool)
+    -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
+    let batch = ann_batch(n, phase, clustered)?
+    let begin = std.perf.now_ns()
+    let _ = tallyho.commit_typed(root, batch)?
+    std.perf.now_ns() - begin
+}
+
+priv struct AnnProbe {
+    query: tallyho.KnnQuery
+    truth: Vec<tallyho.Hit> = []
+}
+
+priv fn ann_probes(count: u64, clustered: bool) -> Vec<AnnProbe> {
+    let probes: Vec<AnnProbe> = []
+    for filtered in [false, true] {
+        for i in 0..count {
+            let query = tallyho.KnnQuery { embedding: ann_vector(200000 + i, clustered), k: ANN_K }
+            if filtered { query.tags.push(tallyho.Field { name: "group", value: "g${i % 7}" }) }
+            probes.push(AnnProbe { query: move query })
+        }
+    }
+    move probes
+}
+
+priv fn ann_summary(mut samples: Vec<u64>, matched: u64, returned: u64, filtered: bool,
+                    ef: u64, rerank: bool) -> AnnTiming {
+    let total: u64 = 0
+    for ns in samples { total += ns }
+    samples.sort()
+    let n = samples.len()
+    AnnTiming {
+        filtered, ef, rerank, recall_at_k: matched.to_f64() / (n * ANN_K).to_f64(), returned,
+        total_ns: total, p50_ns: nearest_rank(samples, 50),
+        p95_ns: nearest_rank(samples, 95), p99_ns: nearest_rank(samples, 99)
+    }
+}
+
+priv fn ann_reference(root: str, mut probes: Vec<AnnProbe>, mut phase: AnnPhase)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let start = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let run = AnnRun { variant: "exact", open_ns: std.perf.now_ns() - start, build_or_sync_ns: 0 }
+    let stats = tallyho.stats(index)
+    if stats.documents != phase.live { fail .Corrupt }
+    phase.index_bytes = segment_size(root, stats.segments)? + file_size("$root/CURRENT")?
+    for filtered in [false, true] {
+        let samples: Vec<u64> = []
+        for probe in mut probes {
+            if filtered == probe.query.tags.is_empty() { continue }
+            let begin = std.perf.now_ns()
+            let page = tallyho.knn(index, probe.query)?
+            samples.push(std.perf.now_ns() - begin)
+            if page.hits.len() != ANN_K { fail .Corrupt }
+            probe.truth = std.mem.take(mut page.hits)
+        }
+        let expected = samples.len() * ANN_K
+        run.timings.push(ann_summary(mut samples, expected, expected, filtered, 0, false))
+    }
+    phase.runs.push(move run)
+}
+
+priv fn ann_measure(reader: tallyho.Ann, probes: Vec<AnnProbe>, filtered: bool, search: tallyho.AnnSearch,
+                    deleted: bool) -> AnnTiming fails { tallyho.Error } {
+    let samples: Vec<u64> = []
+    let matched: u64 = 0
+    let returned: u64 = 0
+    for probe in probes {
+        if filtered == probe.query.tags.is_empty() { continue }
+        let begin = std.perf.now_ns()
+        let page = tallyho.ann_knn(reader, probe.query, search)?
+        samples.push(std.perf.now_ns() - begin)
+        returned += page.hits.len()
+        let seen = Set.new<str>()
+        for hit in page.hits {
+            if !seen.insert_str_view(hit.id) { fail .Corrupt }
+            let id = std.num.parse_u64(hit.id[1..hit.id.len()]) catch { _ => fail .Corrupt }
+            if deleted && id % 20 == 1 && id / 20 < tallyho.ann_changes(reader).deletes { fail .Corrupt }
+            if filtered && probe.query.tags[0].value != "g${id % 7}" { fail .Corrupt }
+            for winner in probe.truth {
+                if winner.id == hit.id { matched += 1; break }
+            }
+        }
+    }
+    ann_summary(mut samples, matched, returned, filtered, search.ef, search.rerank)
+}
+
+// THA v1 adds magic/version, packed count, a fixed-width ID and digest per
+// live row, and a checksum. Use the same Pack implementation for lengths.
+priv fn ann_overhead(n: u64) -> u64 {
+    let size: Vec<u8> = []
+    bind.Pack.pack(n, mut size.items)
+    let id: Vec<u8> = []
+    bind.Pack.pack(fixture_id(0), mut id.items)
+    36 + size.len() + n * (id.len() + 32)
+}
+
+priv fn ann_graph_run(root: str, path: str, variant: str, probes: Vec<AnnProbe>, changes: u64,
+                      mut phase: AnnPhase) needs { std.sys.Fs } fails { tallyho.Error } {
+    let build = phase.phase == "build"
+    let cache: Option<tallyho.AnnCache> = if build { .None } else { .Some(tallyho.load_ann(path)?) }
+    let options = tallyho.HnswOptions { field: "dense", model: "synthetic/v1", dimensions: ANN_DIM,
+        neighbors: 12, ef_construction: 80, quantized: variant == "quantized" }
+    let start = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    let opened = std.perf.now_ns()
+    let reader = if move cache is .Some(previous) {
+        tallyho.sync_ann(move index, move previous)?
+    } else { tallyho.build_ann(move index, options)? }
+    defer tallyho.close_ann(move reader)
+    let elapsed = std.perf.now_ns() - opened
+    let delta = tallyho.ann_changes(reader)
+    let deletes = if phase.phase == "delete" { changes } else { 0 }
+    let upserts = if build { phase.live } else { changes - deletes }
+    if tallyho.ann_count(reader) != phase.live || delta.deletes != deletes || delta.upserts != upserts ||
+       delta.unchanged != phase.live - upserts || tallyho.ann_options(reader).quantized != options.quantized {
+        fail .Corrupt
+    }
+    let run = AnnRun { variant: variant.clone(), open_ns: opened - start, build_or_sync_ns: elapsed }
+    for filtered in [false, true] {
+        for ef in [10u64, 64, 200, 1000] {
+            for rerank in [false, true] {
+                run.timings.push(ann_measure(reader, probes, filtered, tallyho.AnnSearch { ef, rerank }, deletes > 0)?)
+            }
+        }
+    }
+    tallyho.save_ann(path, reader)?
+    run.sidecar_bytes = file_size(path)?
+    let overhead = ann_overhead(phase.live)
+    if run.sidecar_bytes <= overhead { fail .Corrupt }
+    run.graph_bytes = run.sidecar_bytes - overhead
+    phase.runs.push(move run)
+}
+
+priv fn ann_study(mode: str, distribution: str, n: u64, count: u64, output: str = "")
+    -> AnnReport needs { std.sys.Fs, std.sys.Env } fails { tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-ann-study") catch { e => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = if output.is_empty() { std.r#test.TempDir.join(temp, "run") catch { e => fail .Io } }
+        else { output.clone() }
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail .Io }
+    let root = "$dir/index"
+    let clustered = distribution == "clustered"
+    let probes = ann_probes(count, clustered)
+    let report = AnnReport { distribution: distribution.clone(), documents: n, queries: count, changes_per_phase: n / 20 }
+    for phase in ["build", "update", "delete"] {
+        let elapsed = ann_commit(root, n, phase, clustered)?
+        let live = if phase == "delete" { n - n / 20 } else { n }
+        let result = AnnPhase { phase: phase.clone(), live, typed_commit_ns: elapsed, index_bytes: 0 }
+        ann_reference(root, mut probes, mut result)?
+        for variant in ["full", "quantized"] {
+            if mode != "all" && mode != variant { continue }
+            ann_graph_run(root, "$dir/$variant.ann", variant, probes, n / 20, mut result)?
+        }
+        report.phases.push(move result)
+    }
+    move report
+}
+
+// Check the first deletion and replacement after timing. An interrupted
+// update-only study can still have a perfectly synchronized graph.
+priv fn ann_check_sample(index: tallyho.Index, clustered: bool) fails { tallyho.Error } {
+    if !((try tallyho.header(index, fixture_id(1))) is .Err(.Missing)) { fail .Corrupt }
+    let row = tallyho.get_typed(index, fixture_id(0))?
+    for field in row.fields {
+        if field.name == "dense" {
+            let actual = tallyho.decode_embedding(field)?
+            let expected = ann_vector(100000, clustered)
+            if actual.model != expected.model || actual.values != expected.values { fail .Corrupt }
+            return
+        }
+    }
+    fail .Corrupt
+}
+
+// Fresh processes separate reader memory from the build, temporary
+// serialization buffers, and exact reference calculations.
+@derive(std.Json)
+priv struct AnnRead {
+    variant: str
+    open_ns: u64
+    load_ns: u64 = 0
+    sync_ns: u64 = 0
+    first_ns: u64 = 0
+    hits: Vec<tallyho.Hit> = []
+}
+
+priv fn ann_read(dir: str, mode: str, clustered: bool) -> AnnRead needs { std.sys.Fs } fails { tallyho.Error } {
+    let q = tallyho.KnnQuery { embedding: ann_vector(200000, clustered), k: ANN_K }
+    let begin = std.perf.now_ns()
+    let index = tallyho.open_index("$dir/index")?
+    let opened = std.perf.now_ns()
+    let report = AnnRead { variant: mode.clone(), open_ns: opened - begin }
+    if mode == "exact" {
+        defer tallyho.close(move index)
+        let page = tallyho.knn(index, q)?
+        report.first_ns = std.perf.now_ns() - opened
+        report.hits = std.mem.take(mut page.hits)
+        ann_check_sample(index, clustered)?
+    } else {
+        let cache = tallyho.load_ann("$dir/$mode.ann") catch {
+            e => { tallyho.close(move index); fail e }
+        }
+        let loaded = std.perf.now_ns()
+        let reader = tallyho.sync_ann(move index, move cache)?
+        defer tallyho.close_ann(move reader)
+        let synced = std.perf.now_ns()
+        let page = tallyho.ann_knn(reader, q, tallyho.AnnSearch { ef: 200 })?
+        report.first_ns = std.perf.now_ns() - synced
+        report.load_ns = loaded - opened
+        report.sync_ns = synced - loaded
+        report.hits = std.mem.take(mut page.hits)
+        let delta = tallyho.ann_changes(reader)
+        if delta.upserts != 0 || delta.deletes != 0 ||
+           tallyho.ann_options(reader).quantized != (mode == "quantized") { fail .Corrupt }
+        ann_check_sample(tallyho.ann_index(reader), clustered)?
+    }
+    if report.hits.len() != ANN_K { fail .Corrupt }
+    move report
+}
+
+pub fn ann(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 5 { return 2 }
+    if args.len() == 4 && args[0] == "read" {
+        if args[1] != "exact" && args[1] != "full" && args[1] != "quantized" { return 2 }
+        if args[2] != "clustered" && args[2] != "uniform" { return 2 }
+        let read = ann_read(args[3], args[1], args[2] == "clustered") catch {
+            e => { std.sys.Stdio.eprintln("ann: ${benchmark_error(e)}"); return 1 }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(read)}\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let mode = if args.is_empty() { "all" } else { args[0].clone() }
+    let distribution = if args.len() < 2 { "clustered" } else { args[1].clone() }
+    let n = if args.len() < 3 { 10000u64 } else { (try std.num.parse_u64(args[2])).ok() ?? 0 }
+    let count = if args.len() < 4 { 100u64 } else { (try std.num.parse_u64(args[3])).ok() ?? 0 }
+    if (mode != "all" && mode != "exact" && mode != "full" && mode != "quantized") ||
+       (distribution != "clustered" && distribution != "uniform") ||
+       n < 100 || n > 100000 || count == 0 || count > 10000 { return 2 }
+    let output = if args.len() < 5 { "" } else { args[4].clone() }
+    let report = ann_study(mode, distribution, n, count, output) catch {
+        e => {
+            std.sys.Stdio.eprintln("ann: ${benchmark_error(e)}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

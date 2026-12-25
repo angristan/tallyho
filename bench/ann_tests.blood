@@ -1,0 +1,51 @@
+namespace measure
+
+test "run synthetic ANN workload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        assert ann(["unknown"]) == 2
+        if std.sys.Env.var("TALLYHO_ANN") is .Some(args) {
+            assert ann(args.split(" ")) == 0
+        }
+    }
+}
+
+test "ANN benchmark rejects an interrupted study without the deletion phase" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-partial")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "study")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let _ = ann_commit("$dir/index", 120, "build", true)?
+        let _ = ann_commit("$dir/index", 120, "update", true)?
+        assert (try ann_read(dir, "exact", true)) is .Err(.Corrupt)
+    }
+}
+
+test "ANN benchmark smoke exercises both variants through update and delete" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "study")?
+        let report = ann_study("all", "clustered", 120, 2, dir)?
+        for mode in ["exact", "full", "quantized"] {
+            assert ann_read(dir, mode, true)?.hits.len() == ANN_K
+        }
+        assert (try ann_read(dir, "exact", false)) is .Err(.Corrupt)
+        std.sys.Fs.rename("$dir/quantized.ann", "$dir/full.ann")?
+        assert (try ann_read(dir, "full", true)) is .Err(.Corrupt)
+        assert report.phases.len() == 3 && report.phases[2].live == 114
+        for phase in report.phases {
+            assert phase.runs.len() == 3 && phase.runs[0].timings.len() == 2
+            for i in 1..3 {
+                let run = phase.runs[i]
+                assert run.timings.len() == 16 && run.graph_bytes > 0 && run.sidecar_bytes > run.graph_bytes
+                for item in run.timings {
+                    assert item.recall_at_k >= 0.0 && item.recall_at_k <= 1.0 && item.returned <= 20
+                    if item.ef >= phase.live && item.rerank {
+                        assert item.recall_at_k == 1.0 && item.returned == 20
+                    }
+                }
+            }
+        }
+    }
+}

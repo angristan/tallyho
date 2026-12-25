@@ -1,0 +1,159 @@
+namespace tallyho
+
+/// Natural-language OR query for one indexed text field. Each unknown word
+/// can contribute a bounded set of nearest full dictionary spellings.
+@derive(std.Json)
+pub struct SpellingQuery {
+    pub field: str
+    pub text: str
+    pub limit: u64 = 10
+    pub max_edits: u64 = 1
+    pub max_alternatives: u64 = 2
+}
+
+@derive(Copy)
+priv struct SpellingBudget {
+    probes: u64 = 4096
+    legacy: u64 = 262144
+    candidates: u64 = 4096
+    rows: u64 = 4_000_000
+    bytes: u64 = 134_217_728
+}
+
+priv struct SpellingChoice { word: str, documents: u64 }
+
+priv fn spelling_letters(word: view str) -> u64 {
+    let count: u64 = 0
+    for scalar: u32 in word.chars() {
+        let c = std.text.Char(scalar)
+        if !std.text.is_alphabetic(c) { return 0 }
+        count += 1
+    }
+    count
+}
+
+priv fn spelling_separator(c: u8) -> bool {
+    c == '_' || c == '-' || c == '/' || c == '@'
+}
+
+// Avoid correcting product codes, mixed case identifiers and fragments
+// adjacent to common ID delimiters. Inspect the source before lowercasing.
+priv fn spelling_radius(request: SpellingQuery, token: Token) -> u64 {
+    if request.max_edits == 0 || token.text.len() > 256 || token.end <= token.start ||
+       token.end > request.text.len() || token.end - token.start > 256 { return 0 }
+    let size = spelling_letters(token.text)
+    if size < 4 || size > 64 { return 0 }
+    let text = request.text
+    if token.start > 0 && spelling_separator(text.byte(token.start - 1)) { return 0 }
+    if token.end < text.len() && spelling_separator(text.byte(token.end)) { return 0 }
+    let source = text[token.start..token.end]
+    let n: u64 = 0
+    for scalar: u32 in source.chars() {
+        let c = std.text.Char(scalar)
+        if !std.text.is_alphabetic(c) || (n > 0 && std.text.lower_char(c) != c) { return 0 }
+        n += 1
+    }
+    if n < 4 { return 0 }
+    if size >= 8 { request.max_edits } else { 1 }
+}
+
+priv fn spelling_frequency(seg: Segment, ordinal: u64, mut budget: SpellingBudget) -> u64 fails { Error } {
+    let info = term_info(seg, ordinal)?
+    if seg.all_live { return info.df }
+    json_charge(mut budget.rows, info.df)?
+    json_charge(mut budget.bytes, info.length)?
+    live_frequency(seg, ordinal, false)?
+}
+
+priv fn spelling_known(index: Index, field: str, word: str, mut budget: SpellingBudget) -> bool fails { Error } {
+    for seg in index.segments {
+        if !seg.has_live { continue }
+        for ordinal in exact_terms(seg, field, word)? {
+            if spelling_frequency(seg, ordinal, mut budget)? > 0 { return true }
+        }
+    }
+    false
+}
+
+// Finish the entire radius across all segments before pruning. This keeps
+// duplicate keys, tombstones and segment order out of the tie breaker.
+priv fn spelling_choices(index: Index, field: str, word: str, radius: u64,
+                         mut budget: SpellingBudget) -> Vec<SpellingChoice> fails { Error } {
+    if radius == 0 || spelling_known(index, field, word, mut budget)? { return [] }
+    for distance in 1..=radius {
+        let counts = Map.new<str, u64>()
+        let remaining: u64 = 256
+        for seg in index.segments {
+            if !seg.has_live { continue }
+            json_charge(mut budget.probes, 1)?
+            if seg.version == 1 { json_charge(mut budget.legacy, term_count(seg))? }
+            let ordinals = distance_expand(seg, field, word, false, distance, true,
+                                           std.num.min(remaining, budget.candidates))?
+            json_charge(mut remaining, ordinals.len())?
+            json_charge(mut budget.candidates, ordinals.len())?
+            for ordinal in ordinals {
+                let key = term_word(seg, ordinal)?
+                if spelling_letters(key) == 0 { continue }
+                let frequency = spelling_frequency(seg, ordinal, mut budget)?
+                if frequency == 0 { continue }
+                let slot = counts.ensure_str(key, 0)
+                let values = counts.values_view_mut()
+                values[slot] += frequency
+            }
+        }
+        if counts.len() == 0 { continue }
+        let choices: Vec<SpellingChoice> = []
+        for entry in move counts.into_entries() {
+            let (candidate, documents) = move entry
+            choices.push(SpellingChoice { word: move candidate, documents })
+        }
+        choices.sort_by { a, b =>
+            if a.documents > b.documents { .Less } else if a.documents < b.documents { .Greater }
+            else { a.word.cmp(b.word) }
+        }
+        return move choices
+    }
+    []
+}
+
+/// Inspect or extend the raw BM25 clauses, then search the same snapshot.
+pub fn spelling_query(index: Index, request: SpellingQuery) -> Query fails { Error } {
+    if request.max_edits > 2 || request.max_alternatives == 0 || request.max_alternatives > 8 { fail .Invalid }
+    if request.field.len() > 1024 || request.text.len() > 16384 ||
+       request.limit > 10000 || index.segments.len() > 1024 { fail .Limit }
+    if index.schema is .Some(schema) { require_access(schema, request.field, .TextIndex)? }
+    let analyzer = field_analyzer(index, request.field)?
+    let tokens = analyze_tokens(request.text, analyzer)?
+    if tokens.len() > 256 { fail .Limit }
+    let query = Query { limit: request.limit }
+    if tokens.is_empty() {
+        query.clauses.push(Clause { kind: "none" })
+        return move query
+    }
+    let simple = analyzer.tokenizer is .None ||
+        (analyzer.tokenizer is .Some(config) && config.kind == "simple")
+    let budget = SpellingBudget {}
+    let extra = 256 - tokens.len()
+    for token in tokens {
+        if token.text.len() > 65536 { fail .Limit }
+        let radius = if simple { spelling_radius(request, token) } else { 0u64 }
+        let choices = spelling_choices(index, request.field, token.text, radius, mut budget)?
+        if choices.is_empty() {
+            query.clauses.push(Clause { kind: "raw_term", field: request.field.clone(), text: token.text.clone() })
+            continue
+        }
+        // Reserve at least one clause for every subsequent source term.
+        let count = std.num.min(choices.len(), std.num.min(request.max_alternatives, extra + 1))
+        extra -= count - 1
+        for i in 0..count {
+            query.clauses.push(Clause { kind: "raw_term", field: request.field.clone(),
+                                       text: choices[i].word.clone(), boost: 1.0 / count.to_f64() })
+        }
+    }
+    move query
+}
+
+/// Full-word typo correction with normal BM25 ranking and an exact total.
+pub fn spelling_search(index: Index, request: SpellingQuery) -> Page fails { Error } {
+    search(index, spelling_query(index, request)?)?
+}

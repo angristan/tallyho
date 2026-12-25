@@ -1,0 +1,237 @@
+namespace tallyho
+
+test "suggest and search correct swaps and complete the final token" {
+    let index = in_memory(Batch { documents: [example_text("a", "summer reading")] })?
+    defer close(move index)
+    let request = SuggestQuery { field: "title", text: "sumemr rea" }
+    assert suggest(index, request)?[0].text == "summer reading"
+    assert typo_search(index, request)?.total == 1
+}
+
+test "exact words beat popular completions and replacements without stacking synonyms" {
+    let index = in_memory(Batch { documents: [
+        example_text("b", "plane plane plane"), example_text("a", "plane plane plane"),
+        example_text("c", "plant planet planets"), example_text("exact", "plan"),
+        example_text("d", "plum"), example_text("e", "clan")
+    ] })?
+    defer close(move index)
+    let request: SuggestQuery = std.json.decode("{\"field\":\"title\",\"text\":\"plan\"}")?
+    let items = suggest(index, request)?
+    assert items[0].text == "plan" && items[0].edits == 0
+    assert items[1].text == "plane" && items[1].documents == 2
+    assert items[2].text == "plant"
+    assert items[items.len() - 1].text == "clan"
+    let page = typo_search(index, request)?
+    assert page.total == 5 && page.hits[0].id == "exact"
+    assert page.hits[1].id == "a" && page.hits[2].id == "b"
+    request.prefix = false
+    request.max_edits = 0
+    assert typo_search(index, request)?.total == 1
+    assert suggest(index, request)?.len() == 1
+}
+
+test "graded scalar edits and transpositions preserve unaffected UTF8 spans" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "café migration"), example_text("b", "café migrationx"),
+        example_text("c", "café migartionx"), example_text("d", "猫éab")
+    ] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "  CAFÉ—migration! " }
+    let items = suggest(index, q)?
+    assert items.len() == 3 && items[0].text == q.text
+    assert items[1].text == "  CAFÉ—migrationx! " && items[1].edits == 1
+    assert items[2].edits == 2 && items[1].score > items[2].score
+    assert typo_search(index, q)?.hits[2].id == "c"
+    q.max_edits = 1
+    assert typo_search(index, q)?.total == 2
+    q.text = "猫aéb"
+    assert suggest(index, q)?[0].text == "猫éab"
+    q.text = "猫é"
+    assert suggest(index, q)?[0].text == "猫éab"
+    q.text = "猫é "
+    assert suggest(index, q)?.is_empty()
+}
+
+test "context is required and visible frequency reranks completions" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "green pear peach"), example_text("b", "green peach"),
+        example_text("c", "red plum"), example_text("d", "red pear"),
+        example_text("e", "green"), example_text("f", "pear")
+    ] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "Green  p" }
+    let items = suggest(index, q)?
+    assert items.len() == 2 && items[0].text == "Green  peach"
+    assert items[0].documents == 2 && items[1].documents == 1
+    assert typo_search(index, q)?.total == 2
+    q.allowed_ids = .Some(["a", "a", "c"])
+    let visible = suggest(index, q)?
+    assert visible.len() == 2 && visible[0].text == "Green  pear"
+    assert visible[1].documents == 1 && visible[1].score < items[0].score
+    assert typo_search(index, q)?.total == 1
+    q.allowed_ids = .Some([])
+    assert suggest(index, q)?.is_empty() && typo_search(index, q)?.total == 0
+    q.text = "p"
+    assert suggest(index, q)?.is_empty()
+}
+
+test "mapped suggestions collapse spellings across segments and follow snapshot liveness" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-suggest")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let q = SuggestQuery { field: "title", text: "re", max_edits: 0 }
+        let _ = commit(root, Batch { documents: [
+            example_text("a", "red"), example_text("b", "retired"), example_text("c", "removed")
+        ] })?
+        let old = open_index(root)?
+        defer close(move old)
+        let _ = commit(root, Batch { documents: [
+            example_text("b", "red"), example_text("d", "red")
+        ], deletes: ["c"] })?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert suggest(old, q)?.len() == 3
+        let items = suggest(fresh, q)?
+        assert items.len() == 1 && items[0].documents == 3 && items[0].text == "red"
+        let page = typo_search(fresh, q)?
+        assert page.generation == 2 && page.total == 3
+        assert page.hits[0].id == "a" && page.hits[1].id == "b" && page.hits[2].id == "d"
+        q.allowed_ids = .Some(["b", "c"])
+        assert suggest(fresh, q)?[0].documents == 1
+        assert typo_search(fresh, q)?.total == 1
+        let _ = compact(root)?
+        let merged = open_index(root)?
+        defer close(move merged)
+        assert std.json.encode(suggest(fresh, q)?) == std.json.encode(suggest(merged, q)?)
+    }
+}
+
+test "suggestions use the selected field analyzer and reject unsupported selectors" {
+    let index = in_memory_typed(variant_batch())?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "Ru", max_edits: 0 }
+    assert suggest(index, q)?[0].text == "Ruby"
+    q.text = "ru"
+    assert suggest(index, q)?.is_empty()
+    q.field = "body"
+    assert suggest(index, q)?[0].text == "ruby"
+    q.text = "the alias f"
+    assert suggest(index, q)?[0].text == "the alias fox"
+    assert typo_search(index, q)?.total == 2
+    q.field = "unknown"
+    assert (try suggest(index, q)) is .Err(.Invalid)
+}
+
+test "suggestion limits apply before expansion and zero preserves hit count" {
+    let index = in_memory(Batch { documents: [example_text("a", "path"), example_text("b", "past")] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "pa", limit: 1 }
+    assert suggest(index, q)?[0].text == "past" && suggest(index, q)?.len() == 1
+    assert typo_search(index, q)?.hits.len() == 1
+    q.limit = 0
+    assert suggest(index, q)?.is_empty()
+    let page = typo_search(index, q)?
+    assert page.hits.is_empty() && page.total == 2
+    q.limit = 101
+    assert (try suggest(index, q)) is .Err(.Limit)
+    q.limit = 10
+    q.text = " --- "
+    assert suggest(index, q)?.is_empty() && typo_search(index, q)?.total == 0
+    q.text = "one two three four five six seven eight nine"
+    assert (try typo_search(index, q)) is .Err(.Limit)
+    q.text = std.text.repeat("x", 257)
+    assert (try suggest(index, q)) is .Err(.Limit)
+    q.text = "pa"
+    q.max_edits = 3
+    assert (try suggest(index, q)) is .Err(.Invalid)
+}
+
+test "completion retains typed prefix casing and corrects earlier tokens" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "summer reading"), example_text("b", "summer holiday"),
+        example_text("c", "winter reading"), example_text("d", "summer résumé")
+    ] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "Sumemr—RÉ", limit: 1 }
+    assert suggest(index, q)?[0].text == "summer—RÉsumé"
+    q.text = "SUMMER—Re"
+    assert suggest(index, q)?[0].text == "SUMMER—Reading"
+    q.text = "SUMMER—Raed"
+    assert suggest(index, q)?[0].text == "SUMMER—reading"
+    q.prefix = false
+    assert typo_search(index, q)?.total == 0
+}
+
+test "corrected completions penalize only scalars after the longest cheapest prefix" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "abad猫"), example_text("b", "abzd"),
+        example_text("c", "abadx"), example_text("d", "abdc")
+    ] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "abcd" }
+    let items = suggest(index, q)?
+    assert items.len() == 4 && items[0].text == "abdc" && items[1].text == "abzd"
+    assert items[0].score == items[1].score && items[1].score > items[2].score
+    assert items[2].score == items[3].score && items[3].edits == 1
+    let page = typo_search(index, q)?
+    assert page.hits[0].id == "b" && page.hits[1].id == "d"
+}
+
+test "only literal completions preserve the source prefix case" {
+    let index = in_memory(Batch { documents: [example_text("a", "cats")] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "Cat", prefix: false }
+    let corrected = suggest(index, q)?
+    assert corrected[0].text == "cats" && corrected[0].edits == 1
+    q.prefix = true
+    let completed = suggest(index, q)?
+    assert completed[0].text == "Cats" && completed[0].edits == 0
+}
+
+test "only suggest spellings that recover the selected terms after analysis" {
+    let index = in_memory(Batch { analyzer: Analyzer { language: "en" }, documents: [
+        example_text("a", "silver closings"), example_text("b", "silver ships"),
+        example_text("c", "silver housings")
+    ] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "colsings", prefix: false }
+    assert typo_search(index, q)?.hits[0].id == "a"
+    assert suggest(index, q)?.is_empty()
+    q.text = "silver colsings"
+    assert suggest(index, q)?.is_empty()
+    q.text = "silver closings"
+    assert suggest(index, q)?[0].text == q.text
+    q.text = "silver huosings"
+    assert suggest(index, q)?[0].text == "silver hous"
+    q.text = "silver sihps"
+    let proposals = suggest(index, q)?
+    assert proposals.len() == 1 && proposals[0].text == "silver ship"
+    q.text = proposals[0].text.clone()
+    q.max_edits = 0
+    assert typo_search(index, q)?.hits[0].id == "b"
+}
+
+test "typo search limits the total bytes in retained IDs and supports count only" {
+    let suffix = std.text.repeat("x", 8_388_608)
+    let index = in_memory(Batch { documents: [
+        example_text("b$suffix", "summer"), example_text("a$suffix", "summer")
+    ] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "sumemr", limit: 0 }
+    assert typo_search(index, q)?.total == 2
+    q.limit = 1
+    assert typo_search(index, q)?.hits[0].id == "a$suffix"
+    q.limit = 2
+    assert (try typo_search(index, q)) is .Err(.Limit)
+}
+
+test "broad prefix expansion fails without returning a partial ranking" {
+    let text = ""
+    for i in 0..16385 { text.push(" word$i") }
+    let index = in_memory(Batch { documents: [example_text("a", text)] })?
+    defer close(move index)
+    let q = SuggestQuery { field: "title", text: "w", limit: 1 }
+    assert (try suggest(index, q)) is .Err(.Limit)
+    assert (try typo_search(index, q)) is .Err(.Limit)
+}

@@ -1,0 +1,290 @@
+namespace tallyho
+
+priv fn hnsw_fixture(quantized: bool) -> Hnsw fails { Error } {
+    new_hnsw(HnswOptions { field: "dense", model: "example/v1", dimensions: 2, quantized })?
+}
+
+test "HNSW validates even an empty search" {
+    let g = hnsw_fixture(true)?
+    assert hnsw_search(g, sample_embedding(1.0, 0.0), 10000, 10000)?.is_empty()
+    assert (try hnsw_search(g, sample_embedding(0.0, 0.0), 1, 1)) is .Err(.Invalid)
+}
+
+test "HNSW applies the retained ID budget to hits, independently of beam width" {
+    let g = hnsw_fixture(true)?
+    let q = sample_embedding(1.0, 0.0)
+    let suffix = std.text.repeat("x", 65533)
+    for i in 100..357 { hnsw_upsert(mut g, "$i$suffix", q)? }
+    assert hnsw_candidates(g, q, 257, 257)?.len() == 257
+    assert hnsw_search(g, q, 1, 257)?[0].id == "100$suffix"
+    assert (try hnsw_search(g, q, 257, 257)) is .Err(.Limit)
+}
+
+test "HNSW signed order ties and incremental changes" {
+    for mode in [true, false] {
+        let g = hnsw_fixture(mode)?
+        let q = sample_embedding(1.0, 0.0)
+        hnsw_upsert(mut g, "z", q)?
+        hnsw_upsert(mut g, "a", q)?
+        hnsw_upsert(mut g, "b", sample_embedding(-1.0, 0.0))?
+        hnsw_upsert(mut g, "c", sample_embedding(0.0, 1.0))?
+        let hits = hnsw_search(g, q, 10, 10)?
+        assert hits.len() == 4 && hits[0].id == "a" && hits[1].id == "z"
+        assert hits[2].id == "c" && hits[2].score == 0.0
+        assert hits[3].id == "b" && hits[3].score == -1.0
+        hnsw_upsert(mut g, "z", sample_embedding(-1.0, 0.0))?
+        assert hnsw_count(g) == 4
+        assert hnsw_delete(mut g, "a") && !hnsw_delete(mut g, "a")
+        assert hnsw_search(g, q, 1, 2)?[0].id == "c"
+        assert hnsw_options(g).quantized == mode
+        assert hnsw_stats(g).live == 3
+    }
+}
+
+test "HNSW snapshot round trips routing and incremental state" {
+    for mode in [true, false] {
+        let g = hnsw_fixture(mode)?
+        let empty = encode_hnsw(g)?
+        assert hnsw_count(decode_hnsw(empty.view_of())?) == 0
+        for i in 0..250 {
+            hnsw_upsert(mut g, "row$i", sample_embedding(i.to_f64() - 125.0, 1.0))?
+        }
+        let q = sample_embedding(0.0, 1.0)
+        hnsw_upsert(mut g, "row0", q)?
+        assert hnsw_delete(mut g, "row1")
+        let bytes = encode_hnsw(g)?
+        let loaded = decode_hnsw(bytes.view_of())?
+        assert hnsw_stats(loaded).layers > 1 && hnsw_stats(loaded).retired == 2
+        let hits = hnsw_search(loaded, q, 10000, 10000)?
+        assert hits.len() == 249 && hits[0].id == "row0"
+        assert hits[1].id == "row125"
+        for hit in hits { assert hit.id != "row1" }
+        hnsw_upsert(mut loaded, "new", q)?
+        hnsw_upsert(mut g, "new", q)?
+        assert std.bytes.eq(encode_hnsw(loaded)?.view_of(), encode_hnsw(g)?.view_of())
+    }
+}
+
+priv fn hnsw_wide(mode: bool) -> Hnsw fails { Error } {
+    new_hnsw(HnswOptions { field: "wide", model: "fixture", dimensions: 128, quantized: mode })?
+}
+
+@overflow(wrap)
+priv fn hnsw_generated(seed: u64) -> Embedding {
+    let v: Vec<f64> = Vec.with_capacity(128)
+    let x = seed + 1
+    for _ in 0..128 {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        v.push((x >> 48).to_f64() - 32768.0)
+    }
+    Embedding { field: "wide", model: "fixture", values: move v }
+}
+
+test "HNSW 128D multi-layer traversal finds inserted rows and respects degree bounds" {
+    let g = hnsw_wide(true)?
+    for i in 0..2048 { hnsw_upsert(mut g, "$i", hnsw_generated(i))? }
+    let stats = hnsw_stats(g)
+    assert stats.layers >= 3 && stats.links > 2048 * 12
+    assert stats.coordinate_bytes == 2048 * 128
+    for node in g.nodes {
+        assert node.vector.values.is_empty() && node.vector.codes.len() == 128
+        for level in 0..node.layers.len() {
+            assert node.layers[level].len() <= hnsw_degree(g.options, level)
+        }
+    }
+    let found: u64 = 0
+    for i in 0..32 {
+        let row = i * 63
+        let hits = hnsw_search(g, hnsw_generated(row), 5, 64)?
+        assert hits.len() == 5
+        if hits[0].id == "$row" && hits[0].score > 0.999 { found += 1 }
+    }
+    assert found >= 30
+
+    // Compare held-out queries with exhaustive ranking of the same codes.
+    let overlap: u64 = 0
+    for i in 0..10 {
+        let q = hnsw_generated(5000 + i)
+        let approx = hnsw_search(g, q, 10, 80)?
+        let exhaustive = hnsw_search(g, q, 10, 2048)?
+        for hit in approx {
+            for exact in exhaustive {
+                if hit.id == exact.id { overlap += 1 }
+            }
+        }
+    }
+    assert overlap >= 85
+}
+
+test "HNSW quantization reduces resident coordinates and encoded size" {
+    let small = hnsw_wide(true)?
+    let large = hnsw_wide(false)?
+    for i in 0..80 {
+        let v = hnsw_generated(i)
+        hnsw_upsert(mut small, "$i", v)?
+        hnsw_upsert(mut large, "$i", v)?
+    }
+    assert hnsw_stats(small).coordinate_bytes * 8 == hnsw_stats(large).coordinate_bytes
+    assert encode_hnsw(small)?.len() * 4 < encode_hnsw(large)?.len()
+    for i in 0..10 {
+        let q = hnsw_generated(i + 100)
+        let a = hnsw_search(small, q, 80, 80)?
+        let b = hnsw_search(large, q, 80, 80)?
+        for hit in a {
+            for exact in b {
+                if hit.id == exact.id { assert (hit.score - exact.score).abs() < 0.005 }
+            }
+        }
+    }
+}
+
+test "HNSW validates options, query windows and replacement before mutation" {
+    let o = HnswOptions { field: "dense", model: "example/v1", dimensions: 2 }
+    o.neighbors = 1
+    assert (try new_hnsw(o)) is .Err(.Invalid)
+    o.neighbors = 65
+    assert (try new_hnsw(o)) is .Err(.Limit)
+    o.neighbors = 12
+    o.ef_construction = 11
+    assert (try new_hnsw(o)) is .Err(.Invalid)
+    o.ef_construction = 80
+    o.dimensions = 0
+    assert (try new_hnsw(o)) is .Err(.Invalid)
+    o.dimensions = 16385
+    assert (try new_hnsw(o)) is .Err(.Limit)
+    o.dimensions = 2
+    o.field = "not-valid"
+    assert (try new_hnsw(o)) is .Err(.Invalid)
+    o.field = "dense"
+    o.model = " "
+    assert (try new_hnsw(o)) is .Err(.Invalid)
+    let g = hnsw_fixture(false)?
+    let q = sample_embedding(0.0, 1.0)
+    assert (try hnsw_search(g, q, 0, 1)) is .Err(.Invalid)
+    assert (try hnsw_search(g, q, 2, 1)) is .Err(.Invalid)
+    assert (try hnsw_search(g, q, 1, 65537)) is .Err(.Limit)
+    assert (try hnsw_upsert(mut g, "", q)) is .Err(.Invalid)
+    hnsw_upsert(mut g, "x", q)?
+    let bad = q.clone()
+    bad.field = "other"
+    assert (try hnsw_upsert(mut g, "x", bad)) is .Err(.Invalid)
+    bad.field = "dense"
+    bad.model = "other"
+    assert (try hnsw_search(g, bad, 1, 1)) is .Err(.Invalid)
+    bad.model = "example/v1"
+    bad.values = [1.0]
+    assert (try hnsw_upsert(mut g, "x", bad)) is .Err(.Invalid)
+    bad.values = [0.0, std.f64.from_bits(0x7ff0000000000000)]
+    assert (try hnsw_upsert(mut g, "x", bad)) is .Err(.Invalid)
+    assert (try hnsw_upsert(mut g, "x", sample_embedding(0.0, 0.0))) is .Err(.Invalid)
+    assert hnsw_count(g) == 1 && hnsw_search(g, q, 1, 1)?[0].score == 1.0
+}
+
+test "HNSW scales extreme coordinates and orders equal negative scores by ID" {
+    let tiny = std.f64.from_bits(1)
+    let huge = std.f64.from_bits(0x7fefffffffffffff)
+    for mode in [true, false] {
+        let g = hnsw_fixture(mode)?
+        let q = sample_embedding(huge, -huge)
+        hnsw_upsert(mut g, "small", sample_embedding(tiny, -tiny))?
+        hnsw_upsert(mut g, "z", sample_embedding(-huge, huge))?
+        hnsw_upsert(mut g, "a", sample_embedding(-tiny, tiny))?
+        let hits = hnsw_search(g, q, 3, 3)?
+        assert hits[0].id == "small" && hits[0].score > 0.999999
+        assert hits[1].id == "a" && hits[2].id == "z" && hits[2].score < -0.999999
+    }
+}
+
+test "HNSW churn bounds retired slots, including deleted entry points" {
+    let g = hnsw_fixture(true)?
+    let q = sample_embedding(1.0, 0.0)
+    for i in 0..100 { hnsw_upsert(mut g, "$i", q)? }
+    let entry = g.nodes[g.entry].id.clone()
+    assert hnsw_delete(mut g, entry)
+    let remaining = hnsw_search(g, q, 100, 100)?
+    assert remaining.len() == 99
+    for hit in remaining { assert hit.id != entry }
+    hnsw_upsert(mut g, entry, q)?
+    for i in 0..250 {
+        let id = i % 100
+        hnsw_upsert(mut g, "$id", sample_embedding(1.0, i.to_f64()))?
+        assert hnsw_count(g) == 100 && hnsw_stats(g).retired <= 33
+    }
+    compact_hnsw(mut g)
+    assert hnsw_stats(g).retired == 0
+    let ids: Set<str> = Set.new()
+    for hit in hnsw_search(g, q, 100, 100)? { assert ids.insert(hit.id.clone()) }
+    assert ids.len() == 100
+    for i in 0..100 { assert hnsw_delete(mut g, "$i") }
+    assert hnsw_count(g) == 0 && hnsw_stats(g).layers == 0
+    hnsw_upsert(mut g, "again", q)?
+    assert hnsw_search(g, q, 2, 2)?[0].id == "again"
+}
+
+test "HNSW rejects truncation, bit flips, extra data and unknown versions" {
+    let g = hnsw_fixture(true)?
+    hnsw_upsert(mut g, "α", sample_embedding(1.0, 0.0))?
+    let bytes = encode_hnsw(g)?
+    let n = bytes.len()
+    for i in 0..n {
+        assert (try decode_hnsw(bytes.view_of()[0..i])) is .Err(.Corrupt)
+        if i == 3 { continue }
+        bytes[i] = bytes[i] ^ 1
+        assert (try decode_hnsw(bytes.view_of())) is .Err(.Corrupt)
+        bytes[i] = bytes[i] ^ 1
+    }
+    bytes[3] = 2
+    assert (try decode_hnsw(bytes.view_of())) is .Err(.Unsupported)
+    bytes[3] = 1
+    bytes.truncate(n - 4)
+    bytes.push(0)
+    let crc = std.hash.crc32(bytes.view_of())
+    bytes.push_u32_le(crc)
+    assert (try decode_hnsw(bytes.view_of())) is .Err(.Corrupt)
+}
+
+priv fn hnsw_corrupt(g: Hnsw) -> bool fails { Error } {
+    let bytes = encode_hnsw(g)?
+    (try decode_hnsw(bytes.view_of())) is .Err(.Corrupt)
+}
+
+test "HNSW validates IDs, norms, graph references and counts even with a valid checksum" {
+    let q = sample_embedding(1.0, 0.0)
+    let g = hnsw_fixture(true)?
+    for i in 0..5 { hnsw_upsert(mut g, "$i", q)? }
+    g.nodes[0].id = "1"
+    assert hnsw_corrupt(g)?
+    g.nodes[0].id = "0"
+    g.nodes[0].vector.codes[0] = 255
+    assert hnsw_corrupt(g)?
+    g.nodes[0].vector.codes[0] = 127
+    assert hnsw_corrupt(g)?
+    g.nodes[0].vector.codes[0] = 254
+    g.nodes[0].layers[0][0].slot = 0
+    assert hnsw_corrupt(g)?
+    g.nodes[0].layers[0][0].slot = 5
+    assert hnsw_corrupt(g)?
+    let duplicate = g.nodes[0].layers[0][1].slot
+    g.nodes[0].layers[0][0].slot = duplicate
+    assert hnsw_corrupt(g)?
+    let full = hnsw_fixture(false)?
+    hnsw_upsert(mut full, "x", q)?
+    full.nodes[0].vector.values[0] = std.f64.from_bits(0x7ff8000000000000)
+    assert hnsw_corrupt(full)?
+    full.nodes[0].vector.values[0] = 0.25
+    assert hnsw_corrupt(full)?
+    full.nodes[0].vector.values[0] = 1.0
+    full.nodes[0].live = false
+    assert hnsw_corrupt(full)?
+}
+
+test "HNSW large search window survives a snapshot reload" {
+    let g = new_hnsw(HnswOptions { field: "wide", model: "fixture", dimensions: 128, neighbors: 6, ef_construction: 16 })?
+    for i in 0..12000 { hnsw_upsert(mut g, "$i", hnsw_generated(i))? }
+    assert hnsw_count(g) == 12000
+    let bytes = encode_hnsw(g)?
+    let loaded = decode_hnsw(bytes.view_of())?
+    assert hnsw_count(loaded) == 12000
+    let hits = hnsw_search(loaded, hnsw_generated(7537), 10000, 10000)?
+    assert hits.len() == 10000 && hits[0].id == "7537"
+}

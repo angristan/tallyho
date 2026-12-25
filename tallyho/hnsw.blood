@@ -1,0 +1,398 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct HnswOptions {
+    pub field: str
+    pub model: str
+    pub dimensions: u64
+    pub neighbors: u64 = 12
+    pub ef_construction: u64 = 80
+    pub quantized: bool = true
+}
+
+priv const HNSW_SLOTS: u64 = 1_000_000
+priv const HNSW_ID: u64 = 65536
+priv const HNSW_WINDOW: u64 = 65536
+priv const HNSW_LEVELS: u64 = 24
+
+// Both representations have a maximum absolute coordinate of 1 or 127.
+// Codes use an offset of 127; no scale is needed for cosine.
+priv struct HnswVector {
+    codes: Vec<u8> = []
+    values: Vec<f64> = []
+    inverse: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct HnswEdge { slot: u64, score: f64 }
+
+priv struct HnswNode {
+    id: str
+    vector: HnswVector
+    layers: Vec<Vec<HnswEdge>> = []
+    live: bool = true
+}
+
+pub struct Hnsw {
+    options: HnswOptions
+    nodes: Vec<HnswNode> = []
+    latest: Map<str, u64> = Map.new()
+    entry: u64 = 0
+    count: u64 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct HnswStats {
+    pub live: u64
+    pub retired: u64
+    pub layers: u64
+    pub links: u64
+    pub coordinate_bytes: u64
+}
+
+pub fn new_hnsw(options: HnswOptions) -> Hnsw fails { Error } {
+    if options.field.len() > 1024 || options.model.len() > 1024 || options.dimensions > EMBEDDING_DIMENSIONS ||
+       options.neighbors > 64 || options.ef_construction > HNSW_WINDOW { fail .Limit }
+    if !valid_name(options.field) || options.model.trim().is_empty() || options.dimensions == 0 ||
+       options.neighbors < 2 || options.ef_construction < options.neighbors { fail .Invalid }
+    Hnsw { options: options.clone() }
+}
+
+pub fn hnsw_options(graph: Hnsw) -> view HnswOptions { graph.options }
+
+pub fn hnsw_count(graph: Hnsw) -> u64 { graph.count }
+
+priv fn hnsw_height(graph: Hnsw) -> u64 {
+    if graph.nodes.is_empty() { return 0 }
+    graph.nodes[graph.entry].layers.len()
+}
+
+pub fn hnsw_stats(graph: Hnsw) -> HnswStats {
+    let links: u64 = 0
+    for node in graph.nodes {
+        for layer in node.layers { links += layer.len() }
+    }
+    let width: u64 = if graph.options.quantized { 1 } else { 8 }
+    HnswStats { live: graph.count, retired: graph.nodes.len() - graph.count, layers: hnsw_height(graph),
+                links, coordinate_bytes: graph.nodes.len() * graph.options.dimensions * width }
+}
+
+@inline
+priv fn hnsw_code(x: f64) -> u8 {
+    (std.f64.round(x * 127.0) + 127.0).to_u8()
+}
+
+priv fn hnsw_vector(options: HnswOptions, e: Embedding, quantize: bool) -> HnswVector fails { Error } {
+    if e.field != options.field || e.model != options.model || e.values.len() != options.dimensions { fail .Invalid }
+    let scale = embedding_scale(e)?
+    let v = HnswVector {}
+    let norm = 0.0
+    if quantize {
+        v.codes.reserve(options.dimensions)
+        for value in e.values {
+            let code = hnsw_code(value / scale)
+            v.codes.push(code)
+            let x = code.to_f64() - 127.0
+            norm += x * x
+        }
+    } else {
+        v.values.reserve(options.dimensions)
+        for value in e.values {
+            let x = value / scale
+            v.values.push(x)
+            norm += x * x
+        }
+    }
+    v.inverse = 1.0 / std.f64.sqrt(norm)
+    move v
+}
+
+// Validated lengths and code ranges bound the sum by 16384 * 127^2.
+// Modular arithmetic yields the same signed result without per-lane traps.
+@overflow(wrap)
+priv fn hnsw_code_dot(x: [u8], y: [u8]) -> i32 {
+    let sum: i32 = 0
+    for i in 0..std.num.min(x.len, y.len) {
+        sum += (x[i].to_i32() - 127) * (y[i].to_i32() - 127)
+    }
+    sum
+}
+
+priv fn hnsw_similarity(a: HnswVector, b: HnswVector) -> f64 {
+    let dot = 0.0
+    if !a.codes.is_empty() {
+        dot = hnsw_code_dot(a.codes.view_of(), b.codes.view_of()).to_f64()
+    } else if !b.codes.is_empty() {
+        let x = a.values.view_of()
+        let y = b.codes.view_of()
+        for i in 0..x.len { dot += x[i] * (y[i].to_f64() - 127.0) }
+    } else {
+        let x = a.values.view_of()
+        let y = b.values.view_of()
+        for i in 0..x.len { dot += x[i] * y[i] }
+    }
+    std.num.max(-1.0, std.num.min(1.0, dot * (a.inverse * b.inverse)))
+}
+
+@inline
+priv fn hnsw_edge(g: Hnsw, q: HnswVector, slot: u64) -> HnswEdge {
+    HnswEdge { slot, score: hnsw_similarity(q, g.nodes[slot].vector) }
+}
+
+@inline
+priv fn hnsw_better(g: Hnsw, a: HnswEdge, b: HnswEdge) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if g.nodes[a.slot].id != g.nodes[b.slot].id { return g.nodes[a.slot].id < g.nodes[b.slot].id }
+    a.slot < b.slot
+}
+
+// Opposite heaps for the frontier and the retained results. Compare IDs
+// through the graph so traversing the frontier never allocates ID copies.
+priv fn hnsw_push(g: Hnsw, mut heap: Vec<HnswEdge>, edge: HnswEdge, best: bool) {
+    let i = heap.len()
+    heap.push(edge)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        let p = heap[parent]
+        if hnsw_better(g, edge, p) != best { break }
+        heap[i] = p
+        i = parent
+    }
+    heap[i] = edge
+}
+
+priv fn hnsw_pop(g: Hnsw, mut heap: Vec<HnswEdge>, best: bool) -> HnswEdge {
+    let top = heap[0]
+    let tail = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    if heap.is_empty() { return top }
+    let i: u64 = 0
+    while i * 2 + 1 < heap.len() {
+        let child = i * 2 + 1
+        if child + 1 < heap.len() && hnsw_better(g, heap[child + 1], heap[child]) == best { child += 1 }
+        let c = heap[child]
+        if hnsw_better(g, c, tail) != best { break }
+        heap[i] = c
+        i = child
+    }
+    heap[i] = tail
+    top
+}
+
+priv fn hnsw_descend(g: Hnsw, q: HnswVector, stop: u64) -> u64 {
+    let current = hnsw_edge(g, q, g.entry)
+    let level = hnsw_height(g)
+    while level > stop {
+        level -= 1
+        loop {
+            let start = current.slot
+            for edge in g.nodes[start].layers[level] {
+                let next = hnsw_edge(g, q, edge.slot)
+                if hnsw_better(g, next, current) { current = next }
+            }
+            if current.slot == start { break }
+        }
+    }
+    current.slot
+}
+
+priv struct HnswBeam {
+    seen: Set<u64> = Set.new()
+    frontier: Vec<HnswEdge> = []
+    kept: Vec<HnswEdge> = []
+}
+
+priv fn hnsw_visit(g: Hnsw, q: HnswVector, mut beam: HnswBeam, slot: u64, ef: u64) {
+    if !beam.seen.insert(slot) { return }
+    let edge = hnsw_edge(g, q, slot)
+    if beam.kept.len() == ef && !hnsw_better(g, edge, beam.kept[0]) { return }
+    hnsw_push(g, mut beam.frontier, edge, true)
+    if !g.nodes[slot].live { return }
+    if beam.kept.len() == ef { let _ = hnsw_pop(g, mut beam.kept, false) }
+    hnsw_push(g, mut beam.kept, edge, false)
+}
+
+priv fn hnsw_layer(g: Hnsw, q: HnswVector, start: u64, level: u64, ef: u64, take: u64) -> Vec<HnswEdge> {
+    let beam = HnswBeam {}
+    let width = std.num.min(ef, g.nodes.len())
+    beam.seen.reserve(std.num.min(g.nodes.len(), std.num.min(4096, width * g.options.neighbors)))
+    beam.kept.reserve(width)
+    beam.frontier.reserve(width)
+    hnsw_visit(g, q, mut beam, start, ef)
+    while !beam.frontier.is_empty() {
+        let current = hnsw_pop(g, mut beam.frontier, true)
+        if beam.kept.len() == ef && hnsw_better(g, beam.kept[0], current) { break }
+        for edge in g.nodes[current.slot].layers[level] {
+            hnsw_visit(g, q, mut beam, edge.slot, ef)
+        }
+        // Two implicit links keep level zero connected despite pruning.
+        if level == 0 {
+            if current.slot > 0 { hnsw_visit(g, q, mut beam, current.slot - 1, ef) }
+            if current.slot + 1 < g.nodes.len() { hnsw_visit(g, q, mut beam, current.slot + 1, ef) }
+        }
+    }
+    let result: Vec<HnswEdge> = []
+    while !beam.kept.is_empty() {
+        let edge = hnsw_pop(g, mut beam.kept, false)
+        if beam.kept.len() < take { result.push(edge) }
+    }
+    result.reverse()
+    move result
+}
+
+// A slot is valid while the graph is borrowed. In particular, callers
+// filtering or reranking a wide beam need never own all candidate IDs.
+priv fn hnsw_candidates(graph: Hnsw, embedding: Embedding, k: u64, ef: u64) -> Vec<HnswEdge> fails { Error } {
+    if k == 0 || ef < k { fail .Invalid }
+    if ef > HNSW_WINDOW { fail .Limit }
+    let q = hnsw_vector(graph.options, embedding, false)?
+    if graph.count == 0 { return [] }
+    let start = hnsw_descend(graph, q, 1)
+    hnsw_layer(graph, q, start, 0, ef, k)
+}
+
+pub fn hnsw_search(graph: Hnsw, embedding: Embedding, k: u64, ef: u64) -> Vec<Hit> fails { Error } {
+    let edges = hnsw_candidates(graph, embedding, k, ef)?
+    let budget = HitBudget {}
+    for edge in edges {
+        let length = graph.nodes[edge.slot].id.len()
+        if length > budget.output { fail .Limit }
+        budget.output -= length
+    }
+    let hits = Vec.with_capacity<Hit>(edges.len())
+    for edge in edges {
+        hits.push(Hit { id: graph.nodes[edge.slot].id.clone(), score: edge.score })
+    }
+    move hits
+}
+
+// SplitMix64 finalizer on insertion order gives reproducible geometric
+// promotion without random state in the snapshot.
+@overflow(wrap)
+priv fn hnsw_levels(slot: u64, m: u64) -> u64 {
+    let x = slot + 0x9e3779b97f4a7c15u64
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+    x = x ^ (x >> 31)
+    let levels: u64 = 1
+    while levels < HNSW_LEVELS && x % m == 0 {
+        levels += 1
+        x /= m
+    }
+    levels
+}
+
+priv fn hnsw_degree(options: HnswOptions, level: u64) -> u64 {
+    if level == 0 { options.neighbors * 2 } else { options.neighbors }
+}
+
+// Prefer distinct directions; fill unused slots with the nearest rejects.
+priv fn hnsw_choose(g: Hnsw, candidates: Vec<HnswEdge>) -> Vec<HnswEdge> {
+    let m = g.options.neighbors
+    let selected: Vec<HnswEdge> = []
+    let rejected: Vec<HnswEdge> = []
+    for edge in candidates {
+        let distinct = for other in selected {
+            if hnsw_similarity(g.nodes[edge.slot].vector, g.nodes[other.slot].vector) > edge.score {
+                break false
+            }
+        } else { true }
+        if distinct {
+            selected.push(edge)
+            if selected.len() == m { break }
+        } else if rejected.len() < m { rejected.push(edge) }
+    }
+    for edge in rejected {
+        if selected.len() == m { break }
+        selected.push(edge)
+    }
+    move selected
+}
+
+priv fn hnsw_backlink(mut g: Hnsw, slot: u64, level: u64, edge: HnswEdge) {
+    let limit = hnsw_degree(g.options, level)
+    if g.nodes[slot].layers[level].len() < limit {
+        g.nodes[slot].layers[level].push(edge)
+        return
+    }
+    let worst: u64 = 0
+    for i in 0..limit {
+        let old = g.nodes[slot].layers[level][i]
+        if !g.nodes[old.slot].live {
+            g.nodes[slot].layers[level][i] = edge
+            return
+        }
+        if hnsw_better(g, g.nodes[slot].layers[level][worst], old) { worst = i }
+    }
+    if hnsw_better(g, edge, g.nodes[slot].layers[level][worst]) {
+        g.nodes[slot].layers[level][worst] = edge
+    }
+}
+
+priv fn hnsw_insert(mut g: Hnsw, move id: str, move vector: HnswVector) {
+    let slot = g.nodes.len()
+    let height = hnsw_levels(slot, g.options.neighbors)
+    let old = hnsw_height(g)
+    let layers: Vec<Vec<HnswEdge>> = []
+    for _ in 0..height { layers.push([]) }
+    if old > 0 {
+        let start = hnsw_descend(g, vector, height)
+        let level = std.num.min(old, height)
+        while level > 0 {
+            level -= 1
+            let candidates = hnsw_layer(g, vector, start, level, g.options.ef_construction, g.options.neighbors * 4)
+            if !candidates.is_empty() { start = candidates[0].slot }
+            layers[level] = hnsw_choose(g, candidates)
+        }
+    }
+    g.latest.insert(id.clone(), slot)
+    g.nodes.push(HnswNode { id: move id, vector: move vector, layers: move layers })
+    g.count += 1
+    if height > old { g.entry = slot }
+    for level in 0..height {
+        let n = g.nodes[slot].layers[level].len()
+        for i in 0..n {
+            let edge = g.nodes[slot].layers[level][i]
+            hnsw_backlink(mut g, edge.slot, level, HnswEdge { slot, score: edge.score })
+        }
+    }
+}
+
+/// Rebuild from the stored representation, preserving live insertion order.
+pub fn compact_hnsw(mut graph: Hnsw) {
+    if graph.count == graph.nodes.len() { return }
+    let old = std.mem.replace(mut graph.nodes, [])
+    graph.latest = Map.new()
+    graph.count = 0
+    graph.entry = 0
+    for node in move old {
+        if node.live { hnsw_insert(mut graph, move node.id, move node.vector) }
+    }
+}
+
+priv fn hnsw_retire(mut graph: Hnsw, id: str) -> bool {
+    let .Some(slot) = graph.latest.get_cloned(id) else { return false }
+    if !graph.nodes[slot].live { return false }
+    graph.nodes[slot].live = false
+    graph.count -= 1
+    true
+}
+
+pub fn hnsw_delete(mut graph: Hnsw, id: str) -> bool {
+    if !hnsw_retire(mut graph, id) { return false }
+    if graph.count * 4 <= graph.nodes.len() * 3 { compact_hnsw(mut graph) }
+    true
+}
+
+pub fn hnsw_upsert(mut graph: Hnsw, id: str, embedding: Embedding) fails { Error } {
+    if id.is_empty() { fail .Invalid }
+    if id.len() > HNSW_ID { fail .Limit }
+    let v = hnsw_vector(graph.options, embedding, graph.options.quantized)?
+    if graph.count == HNSW_SLOTS {
+        let .Some(slot) = graph.latest.get_cloned(id) else { fail .Limit }
+        if !graph.nodes[slot].live { fail .Limit }
+    }
+    let _ = hnsw_delete(mut graph, id)
+    if graph.nodes.len() == HNSW_SLOTS { compact_hnsw(mut graph) }
+    hnsw_insert(mut graph, id.clone(), move v)
+}

@@ -1,0 +1,202 @@
+namespace tallyho
+
+priv fn ann_example() -> HnswOptions {
+    HnswOptions { field: "dense", model: "example/v1", dimensions: 2 }
+}
+
+test "ANN rechecks shared filters before ranking and weighted fusion" {
+    let docs: Vec<TypedDocument> = [
+        vector_doc("a", "kitten", 1.0, 0.0)?, vector_doc("b", "kitten", 1.0, 0.0)?,
+        vector_doc("c", "kitten", 1.0, 0.0)?, vector_doc("d", "kitten", 0.8, 0.6)?,
+        vector_doc("e", "kitten", 0.0, 0.0)?
+    ]
+    docs[0].fields[1].value = .Keyword("de")
+    docs[1].fields[2].value = .I64(1999)
+    let other = sample_embedding(1.0, 0.0)
+    other.model = "v2"
+    docs[4].fields.push(embedding_field(other)?)
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: move docs })?
+    let reader = build_ann(move index, ann_example())?
+    defer close_ann(move reader)
+    assert ann_count(reader) == 4 && ann_changes(reader).upserts == 4
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 1,
+        tags: [Field { name: "lang", value: "en" }], ranges: [Range { name: "year", low: 2025, high: 2025 }],
+        allowed_ids: .Some(["a", "b", "d", "e"]) }
+    let page = ann_knn(reader, q, AnnSearch {})?
+    assert page.candidates == 1 && page.hits[0].id == "d" && page.hits[0].score == 0.8
+    let raw = ann_knn(reader, q, AnnSearch { rerank: false })?
+    assert raw.candidates == 1 && raw.hits[0].id == "d"
+    let hybrid = HybridQuery { lexical: Query { clauses: [Clause { field: "body", text: "kitten" }],
+        tags: q.tags.clone(), ranges: q.ranges.clone(), allowed_ids: q.allowed_ids.clone() },
+        embedding: q.embedding.clone(), k: 2, window: 2, vector_weight: 3.0 }
+    let result = ann_hybrid(reader, hybrid, AnnSearch {})?
+    assert result.candidates == 2 && result.hits[0].id == "d" && result.hits[1].vector.is_none()
+    assert std.json.encode(result) == std.json.encode(hybrid_search(ann_index(reader), hybrid)?)
+    hybrid.vector_weight = 0.0
+    assert std.json.encode(ann_hybrid(reader, hybrid, AnnSearch {})?) == std.json.encode(hybrid_search(ann_index(reader), hybrid)?)
+    q.allowed_ids = .Some([])
+    assert ann_knn(reader, q, AnnSearch {})?.hits.is_empty()
+    assert (try ann_knn(reader, q, AnnSearch { ef: 0 })) is .Err(.Invalid)
+    q.embedding = move other
+    assert (try ann_knn(reader, q, AnnSearch {})) is .Err(.Invalid)
+}
+
+test "ANN cache resyncs unrelated snapshots even at equal generation" {
+    let first = in_memory_typed(TypedBatch { schema: vector_schema(false, false), documents: [
+        vector_doc("a", "cat", 1.0, 0.0)?, vector_doc("b", "mouse", 0.0, 1.0)?
+    ] })?
+    let reader = build_ann(move first, ann_example())?
+    let generation = stats(ann_index(reader)).generation
+    let cache = detach_ann(move reader)
+    let second = in_memory_typed(TypedBatch { schema: vector_schema(false, false), documents: [
+        vector_doc("a", "cat", -1.0, 0.0)?, vector_doc("b", "mouse", 0.0, 1.0)?
+    ] })?
+    let current = sync_ann(move second, move cache)?
+    defer close_ann(move current)
+    assert ann_changes(current).upserts == 1 && ann_changes(current).unchanged == 1
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+    let page = ann_knn(current, q, AnnSearch { rerank: false })?
+    assert page.generation == generation && page.hits[0].id == "b" && page.hits[1].score < 0.0
+}
+
+test "ANN budgets lexical-only IDs and borrows vector candidates through filtering" {
+    let docs: Vec<TypedDocument> = [vector_doc("a", "cat", 1.0, 0.0)?, vector_doc("long name", "cat", 0.0, 0.0)?,
+                                    vector_doc("b", "dog", 0.0, 1.0)?]
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false),
+                                                      documents: move docs })?, ann_example())?
+    defer close_ann(move reader)
+    assert reader.longest_id == 9
+    let query = Query { clauses: [Clause { field: "body", text: "cat" }] }
+    let budget = HitBudget { output: 9 }
+    assert (try fusion_lexical(ann_index(reader), query, 2, reader.longest_id, mut budget)) is .Err(.Limit)
+    budget = HitBudget { output: 10 }
+    assert fusion_lexical(ann_index(reader), query, 2, reader.longest_id, mut budget)?.len() == 2
+    assert budget.output == 0
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 1, allowed_ids: .Some(["b"]) }
+    let found = hnsw_candidates(reader.cache.graph, q.embedding, 10000, 10000)?
+    assert found.len() == 2 && reader.cache.graph.nodes[found[0].slot].id == "a"
+    assert ann_knn(reader, q, AnnSearch { ef: 10000 })?.hits[0].id == "b"
+}
+
+test "ANN sidecar checks damage and follows replacements deletes and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let path = std.r#test.TempDir.join(temp, "cache")?
+        assert (try load_ann(path)) is .Err(.Missing)
+        let schema = vector_schema(false, true)
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            vector_doc("a", "first", 1.0, 0.0)?, vector_doc("b", "second", 0.0, 1.0)?,
+            vector_doc("c", "third", -1.0, 0.0)?, vector_doc("d", "fourth", 1.0, 1.0)?
+        ] })? == 1
+        let reader = build_ann(open_index(root)?, ann_example())?
+        defer close_ann(move reader)
+        let bytes = encode_ann(reader.cache)?
+        bytes[4] = 0
+        publish(path, bytes.view_of(), true)?
+        assert (try load_ann(path)) is .Err(.Corrupt)
+        bytes[3] = 2
+        assert (try decode_ann(bytes.view_of())) is .Err(.Unsupported)
+        save_ann(path, reader)?
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            vector_doc("b", "updated", 1.0, 0.0)?, vector_doc("d", "removed", 0.0, 0.0)?
+        ], deletes: ["a"] })? == 2
+        let cache = load_ann(path)?
+        let next = sync_ann(open_index(root)?, move cache)?
+        let changes = ann_changes(next)
+        let saved = detach_ann(move next)
+        assert changes.upserts == 1 && changes.deletes == 2 && changes.unchanged == 1
+        assert compact(root)? == 3
+        let after = sync_ann(open_index(root)?, move saved)?
+        defer close_ann(move after)
+        assert ann_changes(after).unchanged == 2 && ann_changes(after).upserts == 0
+        let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+        let page = ann_knn(after, q, AnnSearch {})?
+        assert page.generation == 3 && page.candidates == 2 && page.hits[0].id == "b"
+        assert std.json.encode(page.hits) == std.json.encode(knn(ann_index(after), q)?.hits)
+        assert ann_knn(reader, q, AnnSearch {})?.candidates == 4
+    }
+}
+
+priv fn ann_example_count(move doc: TypedDocument) -> u64 fails { Error } {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [move doc] })?
+    let reader = build_ann(move index, ann_example())?
+    defer close_ann(move reader)
+    ann_count(reader)
+}
+
+test "ANN validates live frames and supports empty spaces" {
+    let malformed = vector_doc("bad", "cat", 0.0, 0.0)?
+    malformed.fields.push(TypedField { name: "dense", value: .Bytes([1, 2]) })
+    assert (try ann_example_count(move malformed)) is .Err(.Corrupt)
+    let short = sample_embedding(1.0, 0.0)
+    short.values = [1.0]
+    assert (try ann_example_count(TypedDocument { id: "bad", fields: [embedding_field(short)?] })) is .Err(.Invalid)
+    short.model = "other"
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(false, false), documents: [
+        TypedDocument { id: "other", fields: [embedding_field(short)?] }
+    ] })?
+    let reader = build_ann(move index, ann_example())?
+    defer close_ann(move reader)
+    assert ann_count(reader) == 0
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+    assert ann_knn(reader, q, AnnSearch {})?.hits.is_empty()
+    q.ranges = [Range { name: "year", low: 2, high: 1 }]
+    assert (try ann_knn(reader, q, AnnSearch {})) is .Err(.Invalid)
+    let hybrid = HybridQuery { lexical: Query {}, embedding: q.embedding.clone(), lexical_weight: 0.0 }
+    assert ann_hybrid(reader, hybrid, AnnSearch {})?.hits.is_empty()
+    hybrid.rank_constant = 0
+    assert (try ann_hybrid(reader, hybrid, AnnSearch {})) is .Err(.Invalid)
+}
+
+test "ANN rejects mismatched graph IDs and substituted coordinates with valid checksums" {
+    let source = TypedBatch { schema: vector_schema(true, false),
+        documents: [vector_doc("a", "cat", 1.0, 0.0)?] }
+    for quantized in [true, false] {
+        let options = ann_example()
+        options.quantized = quantized
+        let reader = build_ann(in_memory_typed(source)?, options)?
+        let cache = detach_ann(move reader)
+        cache.graph.nodes[0].id = "b"
+        let bytes = encode_ann(cache)?
+        assert (try decode_ann(bytes.view_of())) is .Err(.Corrupt)
+        cache.graph.nodes[0].id = "a"
+        cache.graph.nodes[0].vector = hnsw_vector(options, sample_embedding(0.0, 1.0), quantized)?
+        let frame = encode_ann(cache)?
+        let mismatched = decode_ann(frame.view_of())?
+        let unexpected = sync_ann(in_memory_typed(source)?, move mismatched) catch {
+            Error.Corrupt => continue,
+            e => fail e,
+        }
+        close_ann(move unexpected)
+        assert false
+    }
+}
+
+test "ANN sync retires a full replacement batch before applying new IDs" {
+    let first = TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "cat", 1.0, 0.0)?, vector_doc("b", "mouse", 0.0, 1.0)?,
+        vector_doc("c", "bird", 1.0, 1.0)?
+    ] }
+    let second = TypedBatch { schema: first.schema.clone(), documents: [
+        vector_doc("d", "bird", -1.0, 0.0)?, vector_doc("b", "mouse", 1.0, 0.0)?,
+        vector_doc("c", "cat", 1.0, 1.0)?
+    ] }
+    let previous = detach_ann(build_ann(in_memory_typed(first)?, ann_example())?)
+    let current = sync_ann(in_memory_typed(second)?, move previous)?
+    defer close_ann(move current)
+    let delta = ann_changes(current)
+    assert delta.deletes == 1 && delta.upserts == 2 && delta.unchanged == 1
+    assert hnsw_stats(current.cache.graph).retired == 0
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+    assert std.json.encode(ann_knn(current, q, AnnSearch {})?.hits) == std.json.encode(knn(ann_index(current), q)?.hits)
+}
+
+test "HNSW rounds signed values before adding the unsigned offset" {
+    let low = 0.003937007874015747
+    let high = 0.003937007874015749
+    assert hnsw_code(low) == 127 && hnsw_code(-low) == 127
+    assert hnsw_code(high) == 128 && hnsw_code(-high) == 126
+    assert hnsw_code(-1.0) == 0 && hnsw_code(1.0) == 254
+}

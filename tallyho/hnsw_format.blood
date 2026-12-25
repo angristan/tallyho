@@ -1,0 +1,144 @@
+namespace tallyho
+
+priv const HNSW_FRAME: u64 = 536_870_912
+priv const HNSW_BUDGET: u64 = 1_073_741_824
+
+priv fn hnsw_width(o: HnswOptions) -> u64 {
+    if o.quantized { o.dimensions } else { o.dimensions * 8 }
+}
+
+// Conservative charge for IDs, the lookup table, layers and cached scores.
+// The same limits apply when writing and reading.
+priv fn hnsw_node_cost(o: HnswOptions, id: str, levels: u64) -> u64 {
+    384 + 2 * id.len() + hnsw_width(o) + 64 * levels
+}
+
+/// THG v1. Preserve even retired routing nodes and edge order, so a reload
+/// doesn't change the search path or the next insertion's promotion.
+pub fn encode_hnsw(graph: Hnsw) -> Vec<u8> fails { Error } {
+    let o = graph.options
+    let out: Vec<u8> = [84, 72, 71, 1]
+    bind.Pack.pack(o.field, mut out.items)
+    bind.Pack.pack(o.model, mut out.items)
+    bind.Pack.pack(o.dimensions, mut out.items)
+    bind.Pack.pack(o.neighbors, mut out.items)
+    bind.Pack.pack(o.ef_construction, mut out.items)
+    out.push(if o.quantized { 1 } else { 0 })
+    bind.Pack.pack(graph.nodes.len(), mut out.items)
+    let budget = HNSW_BUDGET
+    for node in graph.nodes {
+        let cost = hnsw_node_cost(o, node.id, node.layers.len())
+        if cost > budget { fail .Limit }
+        budget -= cost
+        bind.Pack.pack(node.id, mut out.items)
+        out.push(if node.live { 1 } else { 0 })
+        for code in node.vector.codes { out.push(code) }
+        for value in node.vector.values { out.push_u64_le(value.to_bits()) }
+        for layer in node.layers {
+            if layer.len() > budget / 16 { fail .Limit }
+            budget -= layer.len() * 16
+            bind.Pack.pack(layer.len(), mut out.items)
+            for edge in layer { bind.Pack.pack(edge.slot, mut out.items) }
+        }
+        if out.len() > HNSW_FRAME - 4 { fail .Limit }
+    }
+    let crc = std.hash.crc32(out.view_of())
+    out.push_u32_le(crc)
+    move out
+}
+
+priv fn hnsw_read_vector(bytes: [u8], mut r: bind.Reader, o: HnswOptions) -> HnswVector fails { Error } {
+    if hnsw_width(o) > bytes.len - r.at { fail .Corrupt }
+    let v = HnswVector {}
+    let peak = 0.0
+    let norm = 0.0
+    if o.quantized {
+        v.codes.reserve(o.dimensions)
+        for _ in 0..o.dimensions {
+            let code = bytes[r.at]
+            r.at += 1
+            if code > 254 { fail .Corrupt }
+            v.codes.push(code)
+            let x = code.to_f64() - 127.0
+            peak = std.num.max(peak, x.abs())
+            norm += x * x
+        }
+        if peak != 127.0 { fail .Corrupt }
+    } else {
+        v.values.reserve(o.dimensions)
+        for _ in 0..o.dimensions {
+            let x = std.f64.from_bits(std.bytes.load_u64_le(bytes, r.at))
+            r.at += 8
+            if !x.is_finite() || x.abs() > 1.0 { fail .Corrupt }
+            v.values.push(x)
+            peak = std.num.max(peak, x.abs())
+            norm += x * x
+        }
+        if peak != 1.0 { fail .Corrupt }
+    }
+    v.inverse = 1.0 / std.f64.sqrt(norm)
+    move v
+}
+
+priv fn hnsw_read_layer(bytes: [u8], mut r: bind.Reader, o: HnswOptions, level: u64,
+                         slot: u64, n: u64, mut budget: u64) -> Vec<HnswEdge> fails { Error } {
+    let count = json_row_count(bytes, mut r, hnsw_degree(o, level), 1)?
+    json_row_charge(mut budget, count * 16)?
+    let layer: Vec<HnswEdge> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let target = posting_uint(bytes, mut r, n - 1)?
+        if target == slot || hnsw_levels(target, o.neighbors) <= level { fail .Corrupt }
+        for edge in layer { if edge.slot == target { fail .Corrupt } }
+        layer.push(HnswEdge { slot: target, score: 0.0 })
+    }
+    move layer
+}
+
+pub fn decode_hnsw(bytes: [u8]) -> Hnsw fails { Error } {
+    if bytes.len < 8 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 71 { fail .Corrupt }
+    if bytes[3] != 1 { fail .Unsupported }
+    if bytes.len > HNSW_FRAME { fail .Limit }
+    let data = bytes[0..bytes.len - 4]
+    if std.hash.crc32(data) != std.bytes.load_u32_le(bytes, data.len) { fail .Corrupt }
+    let r = bind.reader_with_budget(4, HNSW_FRAME, 0)
+    let field = json_row_text(data, mut r, 1024)?
+    let model = json_row_text(data, mut r, 1024)?
+    let dimensions = posting_uint(data, mut r, EMBEDDING_DIMENSIONS)?
+    let neighbors = posting_uint(data, mut r, 64)?
+    let ef_construction = posting_uint(data, mut r, HNSW_WINDOW)?
+    let quantized = posting_uint(data, mut r, 1)? == 1
+    let o = HnswOptions { field: move field, model: move model, dimensions, neighbors, ef_construction, quantized }
+    let g = new_hnsw(o) catch { _ => fail .Corrupt }
+    let n = json_row_count(data, mut r, HNSW_SLOTS, hnsw_width(o) + 4)?
+    let budget = HNSW_BUDGET
+    for slot in 0..n {
+        let id = json_row_text(data, mut r, HNSW_ID)?
+        if id.is_empty() { fail .Corrupt }
+        if g.latest.get_cloned(id) is .Some(previous) && g.nodes[previous].live { fail .Corrupt }
+        let live = posting_uint(data, mut r, 1)? == 1
+        let height = hnsw_levels(slot, neighbors)
+        json_row_charge(mut budget, hnsw_node_cost(o, id, height))?
+        let vector = hnsw_read_vector(data, mut r, o)?
+        let layers: Vec<Vec<HnswEdge>> = []
+        for level in 0..height {
+            layers.push(hnsw_read_layer(data, mut r, o, level, slot, n, mut budget)?)
+        }
+        if height > hnsw_height(g) { g.entry = slot }
+        if live { g.count += 1 }
+        g.latest.insert(id.clone(), slot)
+        g.nodes.push(HnswNode { id: move id, live, vector: move vector, layers: move layers })
+    }
+    if r.at != data.len || (n > 0 && g.count * 4 <= n * 3) { fail .Corrupt }
+    // Targets may point forward; populate derived scores only after all
+    // coordinates and references have passed validation.
+    for slot in 0..n {
+        for level in 0..g.nodes[slot].layers.len() {
+            for i in 0..g.nodes[slot].layers[level].len() {
+                let target = g.nodes[slot].layers[level][i].slot
+                let score = hnsw_similarity(g.nodes[slot].vector, g.nodes[target].vector)
+                g.nodes[slot].layers[level][i].score = score
+            }
+        }
+    }
+    move g
+}

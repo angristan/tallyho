@@ -70,12 +70,7 @@ pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { E
 
 priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Option<Embedding>,
                     request: Fusion) -> HybridPage fails { Error } {
-    if request.window > VECTOR_WINDOW || request.rank_constant > 1_000_000 { fail .Limit }
-    if request.k == 0 || request.k > request.window || request.rank_constant == 0 ||
-       !request.lexical_weight.is_finite() || request.lexical_weight < 0.0 ||
-       !request.vector_weight.is_finite() || request.vector_weight < 0.0 ||
-       (request.lexical_weight == 0.0 && request.vector_weight == 0.0) { fail .Invalid }
-    if lexical.offset != 0 || !lexical.sort.is_empty() || !lexical.tie_break.is_empty() { fail .Invalid }
+    check_fusion(lexical, request)?
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 && embedding.is_some() {
@@ -91,15 +86,41 @@ priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Op
         let _ = embedding_column(schema, field)?
     }
     if request.lexical_weight > 0.0 {
-        let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
         let budget = HitBudget {}
-        let _ = scan_ranked(index, lexical) { item =>
-            keep_hit(mut heap, item, request.window, mut budget)?
-            true
-        }?
-        let ranked = page_hits(move heap, 0)
+        let ranked = fusion_lexical(index, lexical, request.window, std.u64.MAX, mut budget)?
         fuse_hits(mut hits, mut slots, ranked, true, request.lexical_weight, request.rank_constant)?
     } else { let _ = plan_index(index, lexical, 0)? }
+    finish_fusion(index, request, move hits)
+}
+
+// A graph sync already visited all live IDs. When that bound proves the
+// complete window fits, keep sparse and competitive lexical plans available.
+// Otherwise enforce the byte cap as each hit enters the heap.
+priv fn fusion_lexical(index: Index, lexical: Query, window: u64, longest_id: u64,
+                       mut budget: HitBudget) -> Vec<Hit> fails { Error } {
+    if longest_id <= budget.output / window {
+        let q = lexical.clone()
+        q.limit = window
+        return top_k(index, q)?
+    }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let _ = scan_ranked(index, lexical) { item =>
+        keep_hit(mut heap, item, window, mut budget)?
+        true
+    }?
+    page_hits(move heap, 0)
+}
+
+priv fn check_fusion(lexical: Query, request: Fusion) fails { Error } {
+    if request.window > VECTOR_WINDOW || request.rank_constant > 1_000_000 { fail .Limit }
+    if request.k == 0 || request.k > request.window || request.rank_constant == 0 ||
+       !request.lexical_weight.is_finite() || request.lexical_weight < 0.0 ||
+       !request.vector_weight.is_finite() || request.vector_weight < 0.0 ||
+       (request.lexical_weight == 0.0 && request.vector_weight == 0.0) { fail .Invalid }
+    if lexical.offset != 0 || !lexical.sort.is_empty() || !lexical.tie_break.is_empty() { fail .Invalid }
+}
+
+priv fn finish_fusion(index: Index, request: Fusion, move hits: Vec<HybridHit>) -> HybridPage {
     hits.sort_by { a, b =>
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) }
     }

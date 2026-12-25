@@ -1,0 +1,35 @@
+namespace th
+
+@derive(Copy, std.Json)
+priv struct AnnReceipt { generation: u64, vectors: u64, changes: tallyho.AnnChanges }
+
+@derive(std.Json)
+priv struct AnnRequest { query: tallyho.KnnQuery, search: tallyho.AnnSearch = tallyho.AnnSearch {} }
+
+@derive(std.Json)
+priv struct AnnHybridRequest { query: tallyho.HybridQuery, search: tallyho.AnnSearch = tallyho.AnnSearch {} }
+
+// Every invocation pins the authoritative snapshot. Only explicit build
+// and sync commands replace a sidecar, never a read-only query.
+priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    if !path.ends_with(".ann") { fail .Invalid }
+    let reader = if op == "build-ann" {
+        let options = request<tallyho.HnswOptions>()?
+        tallyho.build_ann(tallyho.open_index(root)?, options)?
+    } else {
+        let cache = tallyho.load_ann(path)?
+        tallyho.sync_ann(tallyho.open_index(root)?, move cache)?
+    }
+    defer tallyho.close_ann(move reader)
+    if op == "ann-knn" {
+        let input = request<AnnRequest>()?
+        return std.json.encode(tallyho.ann_knn(reader, input.query, input.search)?)
+    }
+    if op == "ann-hybrid" {
+        let input = request<AnnHybridRequest>()?
+        return std.json.encode(tallyho.ann_hybrid(reader, input.query, input.search)?)
+    }
+    tallyho.save_ann(path, reader)?
+    std.json.encode(AnnReceipt { generation: tallyho.stats(tallyho.ann_index(reader)).generation,
+                                 vectors: tallyho.ann_count(reader), changes: tallyho.ann_changes(reader) })
+}
