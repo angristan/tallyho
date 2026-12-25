@@ -156,8 +156,37 @@ let summary = Level { kind: "percentiles", field: "n", percentiles: [25.0, 50.0,
 ```
 
 By default, a missing field skips that level and its descendants. Parents
-keep their counts. With no samples, a metric emits no row. A range or
-histogram can still emit empty buckets when explicitly requested.
+keep their counts. Most metrics omit the row when there are no samples.
+See [value counts](value-count.md) and [metric options](metric-missing.md)
+for zero counts and missing-value substitutes. A range or histogram can
+still emit empty buckets when explicitly requested.
+
+### Limit exact metrics
+
+Set `max_values` on a metric level to bound the values it retains **per
+parent bucket**. For example, this `th aggregate INDEX` request counts the
+distinct priorities across all matches and fails if it finds a third:
+
+```json
+{"aggregation":{"levels":[{"kind":"numeric_cardinality","field":"priority","max_values":2}]}}
+```
+
+| Metric | What counts | Default | Maximum |
+| --- | --- | ---: | ---: |
+| `cardinality`, `numeric_cardinality` | Each distinct key once per parent | 100,000 | 200,000 |
+| `percentiles` | Every sample, including repeated values | 1,000,000 | 2,000,000 |
+
+These are also shared limits. Levels at or below the default share the
+default allowance across all parents. A level above the default can use
+the larger allowance. **All** levels together must stay within the maximum
+for their metric family, including across collectors in
+[multi-collect](multi-collect.md). For example, two cardinality metrics
+with `max_values: 150000` cannot each retain 110,000 distinct keys.
+
+Zero and unsupported level kinds return `Invalid`. Exceeding a limit
+returns `Limit` without partial results. The engine keeps exact keys and
+samples, so larger limits may cost more memory. The other [limits](#limits)
+still apply. [Capacity tests](../tallyho/exact_capacity_tests.blood)
 
 ## Typed numeric fields
 
@@ -251,9 +280,10 @@ Reduction merges numeric totals, variance accumulators,
 distinct sets and raw percentile samples before computing metrics and
 applying `size`. Floating-point totals and variance statistics can round
 differently across shard layouts. You can reuse the shards with different
-`order`, `min_doc_count`, `size`, histogram extensions and `max_buckets`. Keep all other
-level options identical, including `count_values`, `missing`, range order and percentile
-order. A mismatch returns `Error.Invalid`.
+`order`, `min_doc_count`, `size`, histogram extensions, `max_buckets` and
+`max_values`. The reducer checks `max_values` again on the union of keys
+or the concatenated samples. Keep `count_values`, `missing`, range order
+and percentile order identical. A mismatch returns `Error.Invalid`.
 
 [Named trees](aggregation-tree.md) also check the fields and effective
 text analysis used by selections and, for positive-size `top_hits`, the
@@ -272,11 +302,10 @@ Use one to eight levels. Field names follow query syntax. Each field name
 and prefix can occupy up to 1,024 bytes. `max_buckets` defaults to 10,000
 and accepts 1 through 100,000. It counts every path before trimming, including
 parents, metric rows and generated empty buckets. Filling runs only
-under surviving parents. Cardinality sets share a separate limit of 100,000
-entries. A range level accepts 1 to 1,024 ranges with keys of at most
-1,024 bytes each. A percentile level accepts 1 to 1,000 ranks and retains
-at most 1,000,000 samples across all groups, including repeated contributions
-to overlapping buckets. The 16 MiB budget covers bucket paths, distinct
+under surviving parents. A range level accepts 1 to 1,024 ranges with keys
+of at most 1,024 bytes each. A percentile level accepts 1 to 1,000 ranks.
+The [exact metric limits](#limit-exact-metrics) count repeated contributions
+to overlapping buckets separately. The 16 MiB budget covers bucket paths, distinct
 keys and eight bytes per requested percentile per populated group.
 
 Collection holds matches for one segment at a time. It allows 16,777,216

@@ -194,7 +194,8 @@ Call `aggregate_tree_shard` on up to 100,000 indexes with disjoint live
 documents, then `reduce_aggregation_trees(shards, request)`. Keep spec
 names, order, parents, tuple fields and types, selection queries, labels
 and collection settings identical. You can change bucket thresholds,
-ordering, bucket sizes, histogram extensions and `max_buckets`.
+ordering, bucket sizes, histogram extensions, `max_buckets` and
+[`max_values`](analytics.md#limit-exact-metrics).
 
 Reduction checks compatibility even for empty shards. With
 [zero shards](aggregation-selections.md#validation-without-shards),

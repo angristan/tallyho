@@ -114,8 +114,11 @@ roots and name maps use no bucket slots. Name maps still cost path bytes.
 
 Linear aggregations and the tree share 16,777,216 work units,
 256 MiB of charged input, 16 MiB for paths, distinct keys, retained tree
-hit IDs and percentile outputs, 100,000 distinct entries and 1,000,000
-samples. Range keys in the request have a separate combined 16 MiB cap.
+hit IDs and percentile outputs. They also share the
+[exact metric limits](analytics.md#limit-exact-metrics): by default
+100,000 distinct entries and 1,000,000 samples. Setting `max_values` on
+individual levels can raise the combined ceilings to 200,000 entries
+and 2,000,000 samples. Range keys have a separate combined 16 MiB cap.
 Tree filter declarations
 have their own 16 MiB allowance. Tuple combinations and their encoded
 keys consume shared work and bytes before trimming. These counters bound collector

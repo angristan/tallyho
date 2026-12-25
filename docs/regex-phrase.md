@@ -63,11 +63,17 @@ In each segment the phrase can expand to 1,024 dictionary entries across
 all slots. Repeated patterns consume the
 budget each time: two patterns matching 512 terms each use the entire budget.
 A larger expansion returns `Limit` before decoding postings. A slot with
-no terms ends the search in that segment. Each segment permits 16,777,216
-dictionary comparisons over at most 256 MiB of term text, and 33,554,432
-units of posting work. Each slot
-charges nine units per posting plus one per encoded byte, including
-repeated expansions.
+no terms ends the search in that segment.
+
+Each segment permits 16,777,216 regex tests over at most 256 MiB of term
+text across the slots. When a pattern has a required literal prefix, the
+reader seeks to that prefix. Only terms passed to the matcher consume the
+test and byte budgets. Seeking and checking where the prefix ends are free.
+The [prefix rules](expansion.md) also apply to ordinary regex queries.
+
+Each segment has a separate allowance of 33,554,432 units of posting work.
+Each slot charges nine units per posting plus one per encoded byte,
+including repeated expansions.
 
 The matcher merges each slot's postings by row, sorts and deduplicates
 positions, then intersects them with the surviving starts in ordered mode.

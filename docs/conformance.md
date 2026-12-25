@@ -27,9 +27,11 @@ for each part of the engine:
   from an indexed seed or supplied text.
 - [Ranked prefixes and batched fast fields](inspection-compatibility.md)
   before and after updates, deletions and compaction.
-- [Typed fields](typed-conformance.md), [fast ranges](fast-range-conformance.md),
+- [Typed fields](typed-conformance.md), [exact typed BM25](exact-score.md),
+  [numeric weighting](weight.md), [fast ranges](fast-range-conformance.md),
   [JSON paths](json-conformance.md) and [JSON scoring](json-score-conformance.md).
 - [Aggregations](aggregation-conformance.md), [metrics](metric-conformance.md),
+  [composite bucket pages](composite.md),
   [pages per bucket](hit-pages-conformance.md) and
   [pages with sibling metrics](aggregation-options-conformance.md).
 

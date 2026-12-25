@@ -1,12 +1,43 @@
 # Persistent search benchmark
 
-Run the [driver](../tests/tantivy.py) on Linux with release builds of `th`
-and `bench-th`, Python 3.14 and the pinned official Tantivy Python binding.
-Use a writable temporary directory with space for the batch and both indexes.
+See the [0.1.0 candidate results and trial data](benchmarks/0.1.0.md).
+The [driver](../tests/tantivy.py) needs Linux, release builds of `th` and
+`bench-th`, Python 3.14 and the official Tantivy Python binding. Use a
+writable temporary directory with space for the batch and both indexes.
+
+## Prepare the workspace
+
+The Nix package installs `th` and builds `bench-th` as a check. To keep
+both binaries, start in a clean disposable copy of the source tree. These
+commands use the compiler and library sources from [pkgs.nix](../pkgs.nix):
 
 ```sh
-binding=/nix/store/ayc04c2173k4bw7148g582j5d69czg41-python3.14-tantivy-0.26.2/lib/python3.14/site-packages
-python3 -ISB tests/tantivy.py ./th ./bench-th --binding "$binding" \
+compiler=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood')
+src=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood.src')
+python=$(nix-build --no-out-link -E '(import ./pkgs.nix).python3')
+export PATH="$compiler/bin:$python/bin:$PATH"
+export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local
+mkdir pkg
+cp -R "$src/pkg/regex" "$src/pkg/verify" pkg/
+blood build --release --opt 3 th.main -o ./th
+blood build --release --opt 3 measure.main -o ./bench-th
+```
+
+The reference binding is a separate input. The compiler's nixpkgs
+revision supplies Tantivy 0.27.0; the comparisons here used **0.26.2**.
+Set `TANTIVY_PATH` to the trusted `site-packages` directory for that
+version. The x86-64 Linux reference used this signed Nix store artifact:
+
+```sh
+export TANTIVY_PATH=/nix/store/ayc04c2173k4bw7148g582j5d69czg41-python3.14-tantivy-0.26.2/lib/python3.14/site-packages
+```
+
+The SHA-256 of `tantivy/tantivy.cpython-314-x86_64-linux-gnu.so` there is
+`1788898d3f90c89ab5d3d00b09d90ecbcc7bcede77efc72c9db7ca84a63c3ef7`.
+Use an isolated environment with synthetic data. From the prepared workspace:
+
+```sh
+python3 -ISB tests/tantivy.py ./th ./bench-th --binding "$TANTIVY_PATH" \
   --short 10000 --long 2000 --limit 20 --repeats 101 > report.json
 ```
 
@@ -32,10 +63,11 @@ prefix `migart` (one transposition from `migrat`). Only `migration` and
 `migratory` match that prefix in this vocabulary.
 
 The first two runs use 256 documents per profile and request every hit from
-both collectors. Each result must contain precisely the expected IDs. These
-runs take one sample per case for verification; exclude them from latency
-comparisons. The next two runs check exact totals, page lengths, unique
-matching IDs and descending finite scores. Tallyho's two collectors must
+both collectors. Each result must contain precisely the expected IDs. Each
+control makes a first call and one warm repetition per query and collector.
+Exclude the controls from latency comparisons. The next two runs check
+exact totals, page lengths, unique matching IDs and descending finite
+scores. Tallyho's two collectors must
 agree on the ranked page. Across engines the report shows exact-page ID
 overlap, strict pair reversals among shared IDs (ties excluded) and maximum
 absolute score difference. Ties at the cutoff can change membership. Field

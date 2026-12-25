@@ -9,6 +9,10 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 
+See the [0.1.0 candidate notes](docs/release-0.1.0.md) for compatibility,
+known limitations and validation, and the [benchmark report](docs/benchmarks/0.1.0.md)
+for indexing, opening and search times.
+
 ## Try it
 
 Run this script from the repository root with Nix. The [default build](default.nix)
@@ -113,7 +117,8 @@ persistent example, failure handling and limits.
 - **Queries:** [Boolean groups, ranges, boosts, regex and phrases](docs/query.md),
   [fuzzy matching](docs/distance.md), [typed parsing with the index](docs/index-parse.md),
   [fast ranges and presence tests](docs/parse-operators.md), [expansion limits](docs/expansion.md)
-  and [scoring](docs/scoring.md). Find [similar documents](docs/relevance.md#finding-similar-documents)
+  and [scoring](docs/scoring.md). Rank by [exact typed term rarity](docs/exact-score.md)
+  or [a numeric signal](docs/weight.md). Find [similar documents](docs/relevance.md#finding-similar-documents)
   from an indexed ID or external text.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
@@ -123,8 +128,10 @@ persistent example, failure handling and limits.
   [prefix suggestions and batch reads](docs/inspection-compatibility.md)
   and [document term vectors](docs/terms.md).
 - **Analytics:** [named aggregation trees](docs/aggregation-tree.md) with
-  [paged hits per bucket](docs/tree-hit-pages.md), [terms summaries](docs/terms-metadata.md),
-  [value counts](docs/value-count.md), [missing values](docs/metric-missing.md)
+  [paged hits per bucket](docs/tree-hit-pages.md), [composite bucket pagination](docs/composite.md),
+  [terms summaries](docs/terms-metadata.md),
+  [value counts](docs/value-count.md), [exact metric limits](docs/analytics.md#limit-exact-metrics),
+  [missing values](docs/metric-missing.md)
   and [extended statistics](docs/extended-stats.md).
   [Collect hits and aggregations together](docs/multi-collect.md).
 - **Storage:** [buffered writes and retries](docs/writer.md),
@@ -132,7 +139,8 @@ persistent example, failure handling and limits.
   [writer limits](docs/writer.md#choosing-limits), [atomic transactions](docs/transactions.md),
   [deletes with pending writes](docs/ordered-delete.md), [maintenance](docs/maintenance.md),
   [automatic merges during ingestion](docs/automatic-maintenance.md),
-  [stored-record benchmark](docs/storage-bench.md) and [design history](docs/design.md).
+  [stored-record benchmark](docs/storage-bench.md), [reader refresh benchmark](docs/lifecycle.md)
+  and [design history](docs/design.md).
 
 ## Operate a local index
 
