@@ -26,6 +26,12 @@ use [`suggest` or `typo-search`](suggestions.md) for short queries and
 for longer queries. `th header INDEX ID` retrieves tags and numbers
 without reading the stored text.
 
+For [long conversations](conversations.md), preview message boundaries
+with `split-passages`. Use `plan-passages INDEX` and `commit-passages INDEX`
+to replace conversations, then `search-passages INDEX` or
+`ann-passages INDEX GRAPH.ann` to find evidence grouped by conversation.
+Reserve a separate index directory for this schema and its checkpoint.
+
 ## Preview tokens and queries
 
 These commands run without an index:

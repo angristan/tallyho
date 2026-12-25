@@ -4,7 +4,8 @@ See [native results through two million documents](benchmarks/scale.md),
 the [earlier ordered index](benchmarks/ordered.md) and the
 [0.1.0 candidate measurements](benchmarks/0.1.0.md).
 Separate benchmarks measure [HNSW retrieval](ann-benchmark.md),
-[pretrained embeddings and compact storage](recall-benchmark.md) and
+[pretrained embeddings and compact storage](recall-benchmark.md),
+[answer retrieval in long conversations](passage-benchmark.md) and
 [search quality on judged queries](relevance.md#search-quality-on-judged-queries).
 The [driver](../tests/tantivy.py) needs Linux, release builds of `th` and
 `bench-th`, Python 3.14 and either the [native Rust comparator](../tests/native-tantivy/README.md)

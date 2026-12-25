@@ -62,6 +62,11 @@ documents when moving from another engine such as Tantivy.
   Upgrade the writer and query clients before using either option.
   Keep full-precision sources if you may need to rebuild. A graph
   cache cannot restore lost precision.
+- [Conversation search](conversations.md) uses a dedicated typed schema
+  and a versioned checkpoint for model widths. Its passage IDs and
+  citations belong to the same snapshot. Keep the original conversations.
+  Use the passage update API for edits. Older generic writers can break
+  the relationship between the rows, citations and checkpoint.
 - The [HNSW graph](hnsw.md) (`THG` v1) and [snapshot cache](ann.md)
   (`THA` v1) are independent of segment versions. Rebuild the cache
   from the typed index if the cache cannot be loaded. A read-only
@@ -107,7 +112,8 @@ ran through a Linux AArch64 executable under QEMU user-mode emulation.
 The [cross-platform driver](../tests/cross_platform.py) swaps reader and
 writer roles. It checks UTF-8 retrieval, ordered and gapped IDs, paged
 postings, impacts, packed columns, updates, compaction, typed queries,
-model reuse, cosine and fused rankings, ANN sidecar synchronization and
+model reuse, cosine and fused rankings, grouped passage citations,
+reuse after editing an exchange, ANN sidecar synchronization and
 rejection of damaged input. This covers two little-endian Linux targets.
 It gives no native ARM timing, big-endian, Windows or macOS guarantee.
 

@@ -3,6 +3,8 @@
 Call `tallyho.best_passage(index, request)` with a `tallyho.PassageRequest`
 to select one excerpt from a stored text field. The existing
 [`snippet`](analysis.md#rendering-a-preview) API still centers on the first match.
+For search across conversations, [index individual exchanges](conversations.md)
+and retrieve the highest-scoring passage from each conversation.
 
 ```json
 {

@@ -11,6 +11,8 @@ The [replay instructions](../recall-benchmark.md) cover all inputs and
 metrics. The [recorded runs](recall.json) contain aggregate scores,
 input fingerprints, timing summaries and storage measurements. No
 private conversations or notes were used.
+The [conversation study](passages.md) measures whether the winning
+exchange contains the answer, even when the source ranks first.
 
 ## What should rank first?
 

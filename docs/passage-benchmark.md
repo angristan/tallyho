@@ -1,0 +1,206 @@
+# Measure retrieval inside conversations
+
+The [passage search API](conversations.md) returns a conversation and
+the exchange that matched. The first benchmark asks how often each is
+correct. The second measures the cost and recall of grouped search as
+the index grows. Both use a native Blood executable and disposable
+indexes. See the [recorded results](benchmarks/passages.md).
+
+## Replay questions with known answers
+
+Build `bench-th` as in [Prepare the workspace](benchmark.md#prepare-the-workspace).
+Run the examples from the root of that disposable checkout, with a
+private temporary directory. The two fixtures are fictional:
+
+| Input | Conversations | Exchanges | Questions |
+| --- | ---: | ---: | ---: |
+| [Development](../tests/recall/passages.json) | 12 | 104 | 24 |
+| [Held out](../tests/recall/passages-heldout.json) | 8 | 64 | 16 |
+
+Each question identifies one source and one complete assistant reply.
+The four equally sized groups cover identifiers, paraphrases,
+French–English retrieval and decisions. The long version interleaves
+64 extra exchanges per source. It preserves the original questions,
+replies and relative order. The extra exchanges come from the same
+[81 fictional notes](../tests/recall/memory.json) for both fixtures.
+They are distinct within each conversation and recur across sources.
+This isolates the effect of extra material. Count each question once
+when reporting the number of independent judgments.
+
+Start with lexical and local LSA runs in Bash:
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+export TMPDIR="$work"
+for set in passages passages-heldout; do
+  input="tests/recall/$set.json"
+  ./bench-th --passages export < "$input" > "$work/$set.json"
+  ./bench-th --passages export-long tests/recall/memory.json \
+    < "$input" > "$work/$set-long.json"
+  for name in "$set" "$set-long"; do
+    for mode in lexical lsa; do
+      ./bench-th --passages "$mode" < "$work/$name.json" > "$work/$name-$mode.json"
+    done
+  done
+done
+```
+
+For the pretrained runs, keep the same shell and working directory.
+Use the [optional offline encoder](recall-benchmark.md#use-pretrained-vectors)
+with your own trusted runtime, model and dispatch directory. Set
+`python`, `model` and `dispatch` as described there. The engine
+itself has no model or inference runtime dependency.
+
+```bash
+for name in passages passages-long passages-heldout passages-heldout-long; do
+  encoded="$work/$name-encoded.json"
+  "$python" -BsP tests/recall/encode.py "$model" "$dispatch" \
+    < "$work/$name.json" > "$encoded"
+  for form in lexical lsa 768-F64 768-F32 768-I8 512-I8 256-I8 512-I8-100 512-I8-500; do
+    IFS=- read -ra args <<< "$form"
+    ./bench-th --passages "${args[@]}" < "$encoded" > "$work/$name-$form.json"
+  done
+done
+```
+
+The arguments select a coordinate prefix (1–4,096), the storage
+precision and optionally HNSW search breadth `ef` (100–10,000). A
+missing `ef` selects exhaustive cosine. For every run, both index
+layouts receive the same question vectors. The optional encoder sees
+an empty title, a newline and the document body after its document
+prefix. Prefix truncation happens after inference. Query coordinates
+stay unquantized. The LSA baseline fits one model on up to 2,048
+evenly spaced passage texts from the current corpus, then uses it for
+both layouts. It never trains on the questions.
+
+### Input contract
+
+`export` reads `scope`, ordered `sources` and `queries`. A source
+contains `id` and `messages` in the [passage input format](conversations.md#split-at-message-boundaries).
+Each question has a unique `id`, `text`, `group`, `source` and `message`.
+Use at most 4,096 bytes and 1–256 analyzed terms per question.
+`message` must name an assistant reply contained in one passage. A
+fragment of a longer answer would be ambiguous. `export-long` requires
+1–64 alternating user/assistant pairs per source and at most 100
+sources. It validates the original judgment before adding distractors.
+
+The export contains whole conversations first, followed by passages in
+source and ordinal order. Each whole body joins the message texts with
+one newline. One body can use at most 65,536 bytes. The two layouts use
+the same schema, with one synthetic `whole` message per conversation
+for the whole-document control. Inputs may contain up to 5,000 sources,
+10,000 documents across both layouts and 512 questions. A replay reads
+at most 96 MiB of JSON and builds one [writer batch](writer.md) per
+layout. Writer limits can be reached first.
+
+An alternative encoder can fill in `model`, `dimensions` and each
+document and query `vector` using the [recall format](recall-benchmark.md#json-contract).
+Keep the export and its encoded copy together. The driver regenerates
+the document order and text and checks the vector representation.
+Only the caller can establish that a vector came from the specified
+model and exact text. Re-encode after edits and record input digests.
+
+### Read the report
+
+- `whole` and `passage` report document count, index bytes (segments
+  plus `CURRENT`), commit, open and graph construction time. `graph_bytes`
+  measures the separate quantized sidecar. Commit includes planning,
+  checking the encoder input order, frame encoding and publication.
+- Each method returns at most five distinct sources, with a branch
+  window of 12. `lexical` uses the analyzed question terms as optional
+  `body` clauses. `vector` uses cosine. `hybrid` uses equal weights and
+  rank constant 60. `weighted` uses lexical weight 1, vector weight 2
+  and rank constant 1. No group labels or answer IDs enter ranking.
+- `parent` counts the correct conversation in first place and in the
+  first five. In `passage`, `answer` also requires the labeled reply
+  in that conversation's primary passage. `with_second` adds the next
+  best eligible match from the winning branch. `with_context` instead
+  adds the immediate neighbors. Each count credits a question at most
+  once. A second exchange can reveal the answer without improving the
+  primary answer count or changing the conversation's rank.
+- Per-question `primary_ns` times retrieval without extra evidence.
+  `query_ns` times the response with one neighbor per side and a second
+  match when available. The passage benchmark alternates which runs
+  first and checks that the primary IDs and scores agree. Whole runs
+  use a single measurement for both. Timing excludes encoding, opening,
+  graph construction, evaluation and writing the JSON report. A missing
+  LSA query projection counts as a vector miss with null timings; the
+  hybrid methods can still use the lexical query.
+- On graph runs, `graph_candidates` records the size of the deterministic
+  candidate pool per query, checked in an untimed replay. Compare it
+  with `graph_vectors` to spot exhaustive walks on small indexes. A
+  partial pool that cannot fill the requested source count triggers
+  `exact_fallback` on that query. Hybrid needs 12 sources, so this always
+  happens for a partial pool on the eight-source fixture. Use the larger
+  workload below to measure approximation.
+
+For example, inspect the misses on the longer held-out conversations
+with `jq`. This joins by input position, checks each question ID and
+tests both the source ID and the original message ID:
+
+```bash
+jq --slurpfile gold "$work/passages-heldout-long.json" '
+  .passage.methods[] | select(.method == "vector") | .queries
+  | to_entries[] | .value as $row | $gold[0].queries[.key] as $q
+  | if $q.id != $row.id then error("question order") else $row.hits[0] end
+  | select(.source != $q.source or (.messages | index($q.message)) == null)
+  | {id: $q.id, question: $q.text, expected: [$q.source, $q.message],
+     source, messages, second: .second.messages}
+' "$work/passages-heldout-long-512-I8.json"
+```
+
+To reproduce the exploratory identifier check, find all matches of
+`[A-Za-z0-9]+(?:[-_/.][A-Za-z0-9]+)+` in the question. Keep only strings
+with both a digit and a letter. If exactly one survives, search the
+passage index with that string as the sole `phrase` clause on `body`.
+Use `k: 5`, `window: 100` and `context: 0`. Accept the primary hit only
+if `candidates == 1` and its text contains the original case-sensitive
+string. Otherwise use the 512 I8 cosine result. One candidate means one
+conversation; it can still have multiple matching passages.
+
+## Measure grouped search at scale
+
+```bash
+for trial in 1 2 3; do
+  for sources in 2000 5000; do
+    ./bench-th --passage-scale "$sources" 100 > "$work/scale-$sources-$trial.json"
+  done
+done
+```
+
+The command accepts 100–5,000 sources and 1–128 queries (defaults:
+1,000 and 24). Each source has 16 exchanges and a unique project number
+per exchange. The workload generates [clustered vectors](ann-benchmark.md#workload)
+with 256 dimensions on disjoint streams for documents, the edit and
+queries. These coordinates have no semantic relation to the text.
+The writer stores scaled I8 vectors in batches of 250 conversations.
+
+Each query asks for ten distinct sources and a neighbor on each side.
+`exact` and `ann[].probes` include ordered `source:ordinal` pairs and
+latency in nanoseconds. Compare each quantized, reranked HNSW run
+(`ef` 100, 500, 1,000) with the exact top ten. `parents` counts shared
+sources at any rank. `passages` additionally requires the same winning
+ordinal. The driver verifies citation IDs and neighbor boundaries. An
+extra ordinal-zero query at `ef=10` must fall back and reproduce the
+filtered exhaustive page, with no neighboring text.
+
+The first 16 probes also measure the common term `ready`, one unique
+project number and paired evidence at `ef=500`. `paired_opportunities`
+counts all ten slots per probe. `paired_ann_total` counts shared primary
+passages. `paired_ann_correct` counts those with a matching runner-up.
+Divide by the first denominator for joint recall and the second for
+agreement given the right primary. The flat `paired_*_ordinals` arrays
+follow each method's own primary order. `paired_fallbacks` counts
+searches that needed a full scan.
+
+`update_ns` changes one exchange; `noop_ns` repeats the same source
+unchanged. Both open fresh snapshots. `graph_load_ns`, `reopen_ns`,
+`graph_sync_ns` and `graph_resave_ns` cover separate stages of refreshing
+the sidecar. The benchmark then opens a retained reader, checks the
+unchanged source 16 times (`warm_noop_ns`), restores the original
+exchange (`warm_update_ns`) and refreshes the reader (`reader_refresh_ns`).
+These update times include synthetic vector generation where required.
+They exclude neural inference.

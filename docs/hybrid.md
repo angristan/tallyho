@@ -11,6 +11,8 @@ For approximate retrieval on the same typed index, see
 [recall and memory comparison](ann-benchmark.md).
 For measured quality and storage costs, see the
 [pretrained retrieval study](benchmarks/recall.md).
+For [conversation search](conversations.md), Tallyho can index one
+vector per exchange, group the results by source and return citations.
 
 ## Try the CLI
 

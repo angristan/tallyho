@@ -139,6 +139,10 @@ for a persistent example, failure handling and limits.
   independently of the graph. Compare [pretrained embeddings, lexical
   and hybrid search](docs/benchmarks/recall.md) and
   [ANN recall, latency and reader memory](docs/ann-benchmark.md).
+- **Long conversations:** [index and search individual exchanges](docs/conversations.md).
+  Return one hit per conversation with original message IDs, byte ranges
+  and nearby context. [Compare whole conversations with passages](docs/benchmarks/passages.md)
+  on synthetic bilingual histories.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
   and [facets](docs/facet-collector.md).

@@ -6,6 +6,8 @@ metrics run in Blood. Start with lexical search and a locally trained
 encoder. Pretrained runs also need document and query vectors.
 See the [measured results](benchmarks/recall.md) and
 [coordinate formats](hybrid.md#coordinate-precision).
+Use the [passage benchmark](passage-benchmark.md) to compare a single
+vector per conversation with one per exchange.
 
 ## Run a fixture
 

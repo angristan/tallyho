@@ -54,6 +54,10 @@ unchanged vectors.
 
 ## Candidate limits and filters
 
+For [grouped conversation search](conversations.md#read-the-evidence),
+`ann_passages` rescores selected conversations and can fall back to an
+exact scan. The limits below describe `ann_knn` and `ann_hybrid`.
+
 `AnnSearch.ef` defaults to 100. It sets both the graph search breadth and
 the number of candidates requested. Choose `k <= ef <= 10000` for `ann_knn`
 or `k <= window <= ef <= 10000` for hybrid with an enabled vector branch.
