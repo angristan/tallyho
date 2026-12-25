@@ -58,7 +58,7 @@ against Tantivy. To measure a 2-million-document corpus in bounded batches:
 python3 -ISB tests/tantivy.py ./th ./bench-th \
   --native ./tests/native-tantivy/target/release/native-tantivy \
   --short 2000000 --long 2000 --limit 20 --repeats 11 --tantivy-norms \
-  --batch-size 50000 --gets 512 --compact > large.json
+  --batch-size 50000 --gets 512 --reader-profiles 5 --compact > large.json
 ```
 
 With `--batch-size` both writers commit every batch. Keep each serialized
@@ -70,6 +70,14 @@ The driver checks count, body bytes and CRC32 over each sequence.
 `--compact` measures Tallyho's rewrite and verification separately, then
 checks the exact and top-k pages against the pre-compaction results. It
 doesn't request a forced Tantivy merge.
+
+`--reader-profiles N` launches N extra fresh processes per engine for
+each of four cases: open only, rare term, dense OR, and dense phrase. Each
+nonempty request runs both collectors twice and must reproduce the original
+pages. `engines.*.reader_profiles` records each child's opening time, wall
+time, CPU, peak RSS and minor and major page faults. File-backed pages
+contribute to RSS. These runs follow the main measurement with a warm OS
+cache. Each sample covers the full process lifetime, including startup.
 
 If exact top-k ID sets differ, `cutoff_audit` records how many IDs appeared
 in only one set. Each engine scores the union again outside the timers.

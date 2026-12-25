@@ -177,7 +177,7 @@ pid = os.posix_spawnp(sys.argv[2], sys.argv[2:], os.environ, file_actions=output
 _, status, usage = os.wait4(pid, 0)
 elapsed = time.perf_counter_ns() - start
 print(os.waitstatus_to_exitcode(status), elapsed, usage.ru_maxrss,
-      usage.ru_utime, usage.ru_stime)
+      usage.ru_utime, usage.ru_stime, usage.ru_minflt, usage.ru_majflt)
 """
 
 
@@ -187,14 +187,38 @@ def child(command, source):
         metrics = subprocess.check_output(
             [sys.executable, "-ISB", "-c", LAUNCH, str(fd), *command],
             stdin=stdin, pass_fds=(fd,))
-        code, elapsed, rss, user, system = metrics.split()
+        code, elapsed, rss, user, system, minor, major = metrics.split()
         status = int(code)
         if status:
             raise subprocess.CalledProcessError(status, command)
         stdout.seek(0)
         data = json.load(stdout)
     return data, dict(wall_ns=int(elapsed), peak_rss_kib=int(rss),
-                      user_s=float(user), system_s=float(system))
+                      user_s=float(user), system_s=float(system),
+                      minor_faults=int(minor), major_faults=int(major))
+
+
+def reader_profiles(command, source, queries, baseline, trials):
+    """Measure resident pages touched by opening and individual queries separately."""
+    profiles = {}
+    for name in ("open", "rare_term", "dense_or", "dense_phrase"):
+        slots = [] if name == "open" else [list(CASES).index(name)]
+        source.write_text(json.dumps(dict(queries=[queries[i] for i in slots], repeats=1)))
+        samples = profiles[name] = []
+        for _ in range(trials):
+            report, usage = child(command, source)
+            for key in ("documents", "segments"):
+                if report[key] != baseline[key]:
+                    raise ValueError(f"{name}: unstable {key}")
+            for mode in ("exact", "top_k"):
+                if len(report[mode]) != len(slots):
+                    raise ValueError(f"{name}: wrong {mode} result count")
+                for i, current in zip(slots, report[mode], strict=True):
+                    previous = baseline[mode][i]
+                    if current["hits"] != previous["hits"] or current.get("total") != previous.get("total"):
+                        raise ValueError(f"{name}: changed {mode} ranking on reopen")
+            samples.append(dict(open_ns=report["open_ns"], **usage))
+    return profiles
 
 
 def validate(reports, expected, limit, size, reference="tantivy_py"):
@@ -328,6 +352,9 @@ def compare(args, profile, size, length, verify):
                                    segments=report["segments"],
                                    index_bytes=sum(p.stat().st_size for p in directory.rglob("*")
                                                    if p.is_file()))
+            if not verify and args.reader_profiles:
+                metrics[engine]["reader_profiles"] = reader_profiles(
+                    read, root / "profile-request", queries, report, args.reader_profiles)
         rows = validate(reports, expected, limit, size, reference)
         if args.native:
             audit_cutoffs(args, th, tv, queries, reports, rows, root / "rescore.json")
@@ -364,6 +391,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=0, help="stream batches of this many documents")
     parser.add_argument("--gets", type=int, default=0, help="also check random and sequential ID lookups")
     parser.add_argument("--compact", action="store_true", help="verify the Tallyho rewrite and rerun queries")
+    parser.add_argument("--reader-profiles", type=int, default=0,
+                        help="additional fresh processes per open-only and single-query memory profile")
     parser.add_argument("--tantivy-norms", action="store_true")
     parser.add_argument("--short", type=int, default=10000)
     parser.add_argument("--long", type=int, default=2000)
@@ -374,6 +403,8 @@ def main():
         parser.error("sizes and limit must be positive; repeats must be in 1..100000")
     if not 0 <= args.gets <= 1_000_000 or args.batch_size < 0:
         parser.error("gets must be in 0..1000000 and batch-size must be nonnegative")
+    if not 0 <= args.reader_profiles <= 100:
+        parser.error("reader-profiles must be in 0..100")
     if (args.batch_size or args.gets) and not args.native:
         parser.error("batch-size and gets require --native")
     if max(args.short, args.long) > 100_000_000:
