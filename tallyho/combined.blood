@@ -7,16 +7,35 @@ pub struct CombinedPage {
     pub hits: Vec<Hit>
 }
 
-// Probe the smaller live directory for each pair. Bound both the number
-// of lookups and the ID bytes without copying all IDs into a new map.
+// In a partially masked flat range, enumerating one live ID can require
+// examining thousands of rows. Charge that traversal and, when possible,
+// enumerate the other shard instead. Fully hidden ranges take one check.
+priv fn directory_work(index: Index) -> u64 {
+    if index.base_order.is_empty() || index.count == 0 { return index.count }
+    let rows = index.locations.len()
+    for s in index.base_order {
+        let seg = index.segments[s]
+        rows += if seg.has_live { row_count(seg) } else { 1u64 }
+    }
+    rows
+}
+
 priv fn disjoint_ids(small: Index, large: Index, mut work: u64, mut bytes: u64) fails { Error } {
-    json_charge(mut work, small.count)?
+    if small.count == 0 { return }
+    json_charge(mut work, directory_work(small))?
     if small.direct_ids {
         for seg in small.segments {
             for i in 0..row_count(seg) { check_disjoint_id(large, row_id(seg, i), mut bytes)? }
         }
     } else {
         for id in small.locations.keys_view() { check_disjoint_id(large, id, mut bytes)? }
+        for s in small.base_order {
+            let seg = small.segments[s]
+            if !seg.has_live { continue }
+            for i in 0..row_count(seg) {
+                if seg.live[i] { check_disjoint_id(large, row_id(seg, i), mut bytes)? }
+            }
+        }
     }
 }
 
@@ -29,6 +48,7 @@ priv fn combined_count(shards: Vec<Index>, mut work: u64, mut bytes: u64) -> u64
     if shards.is_empty() { fail .Invalid }
     if shards.len() > 256 { fail .Limit }
     let count: u64 = 0
+    let costs: Vec<u64> = Vec.with_capacity(shards.len())
     for i in 0..shards.len() {
         if i != 0 {
             json_charge(mut bytes, builder_json_size(shards[i].schema) + builder_json_size(shards[i].analyzer))?
@@ -37,8 +57,9 @@ priv fn combined_count(shards: Vec<Index>, mut work: u64, mut bytes: u64) -> u64
         }
         if shards[i].count > std.u64.MAX - count { fail .Limit }
         count += shards[i].count
+        costs.push(directory_work(shards[i]))
         for j in 0..i {
-            if shards[i].count < shards[j].count {
+            if costs[i] < costs[j] {
                 disjoint_ids(shards[i], shards[j], mut work, mut bytes)?
             } else {
                 disjoint_ids(shards[j], shards[i], mut work, mut bytes)?

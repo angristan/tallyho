@@ -99,7 +99,7 @@ Opening checks the same structures as `open_index`; later reads can still
 discover corrupt data. Use `verify(index)?` for a full scan.
 
 Keep the directory in place. The reader rejects a generation rollback,
-different segment IDs or checkpoint at the same generation, and incompatible
-analysis or schema. These checks cannot identify an unrelated index with
+different segment IDs, storage guards or checkpoint at the same generation,
+and incompatible analysis or schema. These checks cannot identify an unrelated index with
 matching metadata. Existing `open_index` readers keep their manual
 [reload behavior](writer.md#readers-and-merges).

@@ -14,6 +14,14 @@ segments. The manifest keeps this guard across incremental updates; a full
 rewrite recomputes it. `compact` preserves increasing ID order for disjoint
 ranges. Eligibility is checked again for each output chunk.
 
+For an index that starts with disjoint flat ranges in increasing ID order,
+an update need only store the newer live IDs in a hash map. On open, each
+newer ID or deletion masks the matching base row. Point reads consult the
+map first, then the still-visible base rows. A full rewrite with up to
+262,144 live edits sorts their map slots and merges them into the ordered
+stream. Larger edits use the ordinary segment traversal. A suffix merge
+still preserves deletes needed to hide older documents.
+
 The directory uses little-endian integers. Its first 32 bytes contain the
 generation (u64), the end of the postings, the FST length and CRC32, the row
 and word counts (five u32s), the ID layout and the number of common codes

@@ -1,0 +1,163 @@
+namespace tallyho
+
+// An extra, absent tombstone on the oldest segment forces resolution of
+// all IDs into the map. Compare the same physical rows and generations.
+priv fn full_map(root: str) -> Index needs { std.sys.Fs } fails { Error } {
+    let raw = snapshot(pin(root)?)?
+    let last = raw.segments.len() - 1
+    raw.segments[last].meta.deletes.push("never")
+    finish_index(move raw)?
+}
+
+priv fn compare_base(index: Index, reference: Index) fails { Error } {
+    assert !index.direct_ids && !index.base_order.is_empty()
+    assert !reference.direct_ids && reference.base_order.is_empty()
+    assert index.count == reference.count && index.physical_rows == reference.physical_rows
+    assert std.json.encode(stats(index)) == std.json.encode(stats(reference))
+    assert std.json.encode(field_stats(index, "body")?) == std.json.encode(field_stats(reference, "body")?)
+    for i in 0..index.segments.len() {
+        assert index.segments[i].live == reference.segments[i].live
+        assert index.segments[i].all_live == reference.segments[i].all_live
+        assert index.segments[i].has_live == reference.segments[i].has_live
+    }
+    for id in reference.locations.keys_view() {
+        let expected = fast_location(reference, id)?
+        let actual = fast_location(index, id)?
+        assert actual.segment == expected.segment && actual.row == expected.row
+    }
+    for clause in [Clause { text: "blue", field: "body" }, Clause { text: "updated" },
+                   Clause { text: "blue green", kind: "phrase" }] {
+        let q = Query { clauses: [clause.clone()], limit: 32 }
+        assert std.json.encode(search(index, q)?) == std.json.encode(search(reference, q)?)
+    }
+    verify(index)?
+}
+
+test "sparse edits mask flat base IDs once across ranges, deletes and resurrection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-base")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        let _ = commit(root, batch)?
+        for i in 0..batch.documents.len() { batch.documents[i].id = "id${20000 + i}" }
+        batch.documents[4095].id = "id25000"
+        let _ = commit(root, batch)?
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let _ = commit(root, Batch {
+            documents: [competitive_doc("id10001", "old"), competitive_doc("id25000", "old")],
+            deletes: ["id10000", "id14095", "id20000", "id24095", "id15000"]
+        })?
+        let _ = commit(root, Batch {
+            documents: [competitive_doc("id15000", "updated gap"), competitive_doc("id10000", "updated first"),
+                        competitive_doc("id25000", "updated last")],
+            deletes: ["id10001", "id20000", "id14095"]
+        })?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.base_order == [3, 2] && index.locations.len() == 3 && index.count == 8190
+        assert !index.segments[1].has_live
+        let reference = full_map(root)?
+        defer close(move reference)
+        compare_base(index, reference)?
+        for id in ["id10001", "id14095", "id20000", "id24095", "id1000", "id2"] {
+            assert locate_id(index, id).is_none()
+        }
+        assert get(index, "id10000")?.text[0].value == "updated first"
+        assert get(index, "id25000")?.text[0].value == "updated last"
+        assert get(pinned, "id10000")?.text[0].value == ""
+        let other = in_memory(Batch { documents: [competitive_doc("id10001", "gone")] })?
+        defer close(move other)
+        let work = index.count
+        let bytes = index.count * 7
+        assert (try disjoint_ids(index, other, mut work, mut bytes)) is .Err(.Limit)
+        work = 8192 + 3
+        disjoint_ids(index, other, mut work, mut bytes)?
+        assert work == 0 && bytes == 0
+        for id in ["id15000", "id20001"] {
+            let duplicate = in_memory(Batch { documents: [competitive_doc(id, "duplicate")] })?
+            defer close(move duplicate)
+            work = directory_work(index)
+            bytes = index.count * 7
+            assert (try disjoint_ids(index, duplicate, mut work, mut bytes)) is .Err(.Invalid)
+        }
+        assert merge_snapshot(root, index, 2)? is .Some(5)
+        let partial = open_index(root)?
+        defer close(move partial)
+        assert partial.base_order == [2, 1] && partial.count == index.count
+        let after = full_map(root)?
+        defer close(move after)
+        compare_base(partial, after)?
+        for id in ["id10001", "id14095", "id20000"] { assert locate_id(partial, id).is_none() }
+        assert get(partial, "id10000")?.text[0].value == "updated first"
+        assert get(partial, "id25000")?.text[0].value == "updated last"
+        let _ = compact(root)?
+        let compacted = open_index(root)?
+        defer close(move compacted)
+        verify(compacted)?
+        assert compacted.direct_ids && compacted.segments[0].flat.count == 8190
+        assert compacted.count == index.count && locate_id(compacted, "id10001").is_none()
+        assert get(compacted, "id15000")?.text[0].value == "updated gap"
+        assert get(compacted, "id25000")?.text[0].value == "updated last"
+        let split = merge_budget(root, compacted, 1, 200000)?
+        assert split.is_some()
+        let chunks = open_index(root)?
+        defer close(move chunks)
+        assert chunks.direct_ids && chunks.segments.len() > 1 && chunks.count == compacted.count
+        verify(chunks)?
+    }
+}
+
+test "shard overlap checks account for mostly deleted flat ranges and choose the cheaper traversal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-sparse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        let _ = commit(root, batch)?
+        let drop = Batch {}
+        for i in 0..4095 { drop.deletes.push(batch.documents[i].id.clone()) }
+        let _ = commit(root, drop)?
+        let shards = Vec.new_linear<Index>()
+        defer shards.drain_with { move index => close(move index) }
+        shards.push_linear(open_index(root)?)
+        shards.push_linear(in_memory(Batch { documents: [competitive_doc("x", "a"), competitive_doc("y", "b")] })?)
+        assert shards[0].count == 1 && directory_work(shards[0]) == 4096
+        let work: u64 = 1
+        let bytes: u64 = 7
+        assert (try disjoint_ids(shards[0], shards[1], mut work, mut bytes)) is .Err(.Limit)
+        work = 2
+        bytes = 100000
+        assert combined_count(shards, mut work, mut bytes)? == 3 && work == 0
+    }
+}
+
+test "complete replacement of an ordered range excludes its physical statistics" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-replace")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        let _ = commit(root, batch)?
+        for doc in mut batch.documents { doc.text[0].value = "updated" }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.base_order == [1] && index.physical_rows == 4096
+        assert !index.segments[1].has_live && index.segments[0].all_live
+        let reference = full_map(root)?
+        defer close(move reference)
+        compare_base(index, reference)?
+        assert (term_stats(index, "body", "blue")?).documents == 0
+        let all = Batch {}
+        for doc in batch.documents { all.deletes.push(doc.id.clone()) }
+        let _ = commit(root, all)?
+        let empty_view = open_index(root)?
+        defer close(move empty_view)
+        let empty_reference = full_map(root)?
+        defer close(move empty_reference)
+        compare_base(empty_view, empty_reference)?
+        assert empty_view.count == 0 && empty_view.physical_rows == 0
+    }
+}

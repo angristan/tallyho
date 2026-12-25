@@ -173,6 +173,20 @@ test "numbered ID ranges reject invalid suffixes, carry overflow and gaps" {
     assert numbered_id(padded, 2) == "a-000100" && numbered_row(padded, "a-000101") == .Some(3)
 }
 
+test "adjacent word comparison agrees with byte order across widths and buffer tails" {
+    let words: Vec<str> = ["a", "aa", "b", "ab", "abc", "abca", "abcdefg", "abcdefgh", "abcdefghi",
+                            "abcdefghj", "abcdefghi0123456789", "é", "éé", "中", "🦊", "🦊a"]
+    for left in words {
+        for right in words {
+            for suffix in ["", "tail", "arbitrary next term"] {
+                let text = "$left$right$suffix"
+                let less = ordered_words(text, 0, left.len(), left.len() + right.len())
+                assert less == (left.cmp(right) is .Less)
+            }
+        }
+    }
+}
+
 test "flat word boundaries reject invalid UTF-8, split characters and out-of-order terms" {
     let batch = flat_fixture()
     batch.documents[5] = competitive_doc("id10005", "a aa éèè 中")

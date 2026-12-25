@@ -5,6 +5,39 @@ priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
     rewrite_segments(root, index, n, budget, false)?
 }
 
+// A flat base is untyped. Merge a bounded vector of map slots into its
+// live ID stream; never collect or sort the base documents in memory.
+priv fn merge_edit(index: Index, slot: u64, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+    let at = index.locations.values_view()[slot]
+    let cache = RecordCache {}
+    let doc = cached_document(index.segments[at.segment], at.row, mut cache)?
+    reserve_chunk(mut out, builder_json_size(doc))?
+    out.batch.documents.push(move doc)
+}
+
+priv fn merge_flat_base(index: Index, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+    let keys = index.locations.keys_view()
+    let edits = Vec.with_capacity<u64>(keys.len())
+    for i in 0..keys.len() { edits.push(i) }
+    edits.sort_unstable_by { a, b => keys[a].cmp(keys[b]) }
+    let next: u64 = 0
+    for s in index.base_order {
+        let seg = index.segments[s]
+        if !seg.has_live { continue }
+        for r in 0..row_count(seg) {
+            if !seg.live[r] { continue }
+            let doc = flat_document(seg, r)?
+            while next < edits.len() && keys[edits[next]].cmp(doc.id) is .Less {
+                merge_edit(index, edits[next], mut out)?
+                next += 1
+            }
+            reserve_chunk(mut out, builder_json_size(doc))?
+            out.batch.documents.push(move doc)
+        }
+    }
+    for i in next..edits.len() { merge_edit(index, edits[i], mut out)? }
+}
+
 priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportunistic: bool)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
     if n > index.segments.len() { fail .Invalid }
@@ -14,14 +47,22 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
     } else { AnalysisPlans { plans: [] } }
     let path = staging_dir(root)?
     defer discard_stage(path)
-    let out = Chunks { path: path.clone(), last: index.generation, budget, schema: index.schema.clone(),
+    let ids = Vec.with_capacity<u64>(index.segments.len())
+    for i in 0..index.segments.len() { ids.push(index.segments[index.segments.len() - 1 - i].meta.generation) }
+    let base = Manifest { segments: move ids, guards: index.guards, payload: index.payload.clone(),
+                          schema: index.schema.clone(), analyzer: index.analyzer.clone() }
+    let out = Chunks { path: path.clone(), last: index.generation, budget, base: move base,
                        batch: Batch { analyzer: index.analyzer.clone() } }
     let deleted = Set.new<str>()
     // Snapshots keep newest segments first. For disjoint ordered ranges,
     // carry ID order across chunk boundaries, including suffix rewrites.
-    // An overlapping or deleted range still takes the visibility path.
     let order = index.id_order.view_of()
     let ranges = if order.len == 0 { n } else { order.len }
+    if !index.base_order.is_empty() && n == index.segments.len() && index.schema.is_none() &&
+       index.locations.len() <= 262144 {
+        merge_flat_base(index, mut out)?
+        ranges = 0
+    }
     for pos in 0..ranges {
         let s = if order.len == 0 { pos } else { order[pos] }
         if s >= n { continue }
@@ -54,7 +95,7 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
     // Selection measures disk bytes. Count actual staged segments after
     // uncompressed chunking and any further splits at builder limits.
     if opportunistic && out.last - index.generation >= n { return .None }
-    install_chunks(root, out, index.generation, n, .None)?
+    install_chunks(root, out, n, .None)?
 }
 
 priv fn merge_snapshot(root: str, index: Index, n: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {

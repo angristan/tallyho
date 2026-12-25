@@ -31,32 +31,6 @@ pub fn request_index(mut reader: AutoReader) -> view Index needs { std.sys.Fs } 
 
 priv fn check_reader(mut reader: AutoReader, now: u64) needs { std.sys.Fs } fails { Error } {
     if now >= reader.checked_ns && now - reader.checked_ns < reader.interval_ns { return }
-    refresh_current(mut reader)?
+    let _ = reload_if_changed(reader.root, mut reader.current)?
     reader.checked_ns = now
-}
-
-// Compare and pin under one shared lease. A stale manifest must never move
-// a long-lived reader backwards, even if the old files are still present.
-priv fn refresh_current(mut reader: AutoReader) needs { std.sys.Fs } fails { Error } {
-    let pinned = {
-        let lock = lease(reader.root, .Shared)?
-        defer std.sys.Fs.close_quiet(move lock)
-        let list = manifest(reader.root)?
-        let generation = last_id(list)
-        if generation < reader.current.generation { fail .Corrupt }
-        if !same_analysis(reader.current.analyzer, list.analyzer) ||
-           !same_schema(reader.current.schema, list.schema) { fail .Invalid }
-        if generation == reader.current.generation {
-            let n = list.segments.len()
-            if list.payload != reader.current.payload || n != reader.current.segments.len() { fail .Corrupt }
-            for i in 0..n {
-                if list.segments[i] != reader.current.segments[n - 1 - i].meta.generation { fail .Corrupt }
-            }
-            return
-        }
-        pin_manifest(reader.root, move list)?
-    }
-    let fresh = finish_index(snapshot(move pinned)?)?
-    let old = std.mem.replace(mut reader.current, move fresh)
-    close(move old)
 }

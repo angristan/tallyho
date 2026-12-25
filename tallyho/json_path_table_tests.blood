@@ -173,12 +173,19 @@ test "JSON path guards survive staged writes, reload and partial merge and clear
         assert publish_prepared(move tx)? is .Some(3)
         assert rollback_and_reload(mut writer)? == 3
         assert (writer.base.guards & JSON_PATH_FORMAT) != 0 && writer_payload(writer) == "offset"
+        let auto = open_auto_reader(root, 0)?
+        defer close_auto_reader(move auto)
         let changed = writer.base.clone()
         changed.guards ^= JSON_PATH_FORMAT
         save_manifest(root, changed)?
         assert (try pin_stats(root)) is .Err(.Corrupt)
+        assert (try request_generation(mut auto)) is .Err(.Corrupt)
+        assert payload(current_index(auto)) == "offset"
         assert (try refresh_writer(mut writer)) is .Err(.Corrupt)
+        assert (try commit_writer(mut writer)) is .Err(.Corrupt)
+        assert !std.sys.Fs.exists("$root/seg-4.th")?
         save_manifest(root, writer.base)?
+        assert request_generation(mut auto)? == 3
         assert reload_if_changed(root, mut reader)?
         assert !reader.segments[0].meta.path_ids && reader.segments[1].meta.path_ids
         assert !reader.segments[2].meta.path_ids
@@ -193,6 +200,7 @@ test "JSON path guards survive staged writes, reload and partial merge and clear
         delete_all(mut writer)
         assert commit_writer(mut writer)? is .Some(6)
         assert manifest(root)?.guards == 0
+        assert request_generation(mut auto)? == 6 && current_index(auto).guards == 0
         let _ = write_chunk(root, typed_projection(input)?, 7, .Some(input.schema.clone()))?
         let report = garbage_collect_files(root)?
         assert report.removed.len() == 1 && report.removed[0] == 7 && report.skipped.is_empty()

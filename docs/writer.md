@@ -183,8 +183,8 @@ Both reload operations use the same analyzer and schema checks as opening.
 They adopt the manifest's declarations and checkpoint, keep the typed
 projection and return the base generation. Reload requires the existing
 directory and lock. Once the writer has a committed generation, it also
-requires `CURRENT`. A lower generation or a changed segment list or
-checkpoint at the same generation returns `Corrupt`. Any failure leaves
+requires `CURRENT`. A lower generation or a changed segment list, storage
+guard or checkpoint at the same generation returns `Corrupt`. Any failure leaves
 the writer unchanged. These checks cannot identify an unrelated index
 with matching metadata, so keep the index directory in place.
 
@@ -225,6 +225,9 @@ still holds the published batch, check for later edits before using
   If a competing first commit advanced the generation, the stale writer
   gets `None` even with different declarations. If a recovered manifest has
   generation zero, incompatible analysis or schema returns `Invalid`.
+- At the same generation the segment IDs, storage guards and checkpoint
+  must still match the prepared base. A change returns `Corrupt` before
+  any staged segment is installed. This also applies to a staged merge.
 - On staging or installation failure the buffer remains available. Fix the
   cause and retry if the generation is still current. A failed publication
   consumes the prepared handle, so stage again. Cleanup is best effort;
@@ -235,10 +238,14 @@ still holds the published batch, check for later edits before using
 ## Readers and merges
 
 Call `reload_if_changed(root, mut reader)` with the same root passed to
-`open_index`. It compares generations, returns `false` if equal and otherwise
-opens a fresh snapshot before releasing the old one. A failed reload keeps
-the reader valid. Generations are local to an index; avoid replacing the
-directory or comparing unrelated readers. A later write can race the check.
+`open_index`. It returns `false` for an unchanged manifest. A newer
+generation is pinned under the same lease as the comparison and opened
+before releasing the old view. A rollback or a change to the segment IDs,
+storage guards or checkpoint at the same generation returns `Corrupt`.
+Incompatible schema or analysis returns `Invalid`. A failed reload keeps
+the reader valid. [Automatic readers](live-readers.md) use the same check.
+Generations are local to an index; avoid replacing the directory or
+comparing unrelated readers. A later write can race the check.
 
 `merge_latest(root, n)` rewrites the newest `n` segments once, preserving
 the checkpoint and tombstones needed by older segments. Choose `1` through

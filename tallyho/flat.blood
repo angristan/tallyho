@@ -212,19 +212,20 @@ priv fn read_flat(bytes: [u8], size: u64, mut flat: FlatDirectory, mut lengths: 
     flat.records = 12 + r.at
     let at = stored
     let end = size - fst_length
-    lengths = Vec.with_capacity(docs)
+    lengths = Vec.filled(docs, 0u32)
     let total: u64 = 0
-    for _ in 0..docs {
-        let stop = (std.bytes.load_u32_le(bytes, r.at) >> 1).to_u64()
-        let tokens = std.bytes.load_u32_le(bytes, r.at + 8)
+    for i in 0..docs {
+        let slot = r.at + i * 12
+        let stop = (std.bytes.load_u32_le(bytes, slot) >> 1).to_u64()
+        let tokens = std.bytes.load_u32_le(bytes, slot + 8)
         if stop <= at || stop > end || stop - at > BUILDER_DOCUMENT_LIMIT ||
            tokens.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
-        lengths.push(tokens)
+        lengths[i] = tokens
         total += tokens.to_u64()
         at = stop
-        r.at += 12
     }
     if at != end { fail .Corrupt }
+    r.at += docs * 12
     flat.total = total
     flat.dictionary = r.at + 12
     flat.words = words
@@ -254,7 +255,7 @@ priv fn read_flat(bytes: [u8], size: u64, mut flat: FlatDirectory, mut lengths: 
         if i < 32768 && (df > frequency.to_u64() || (df == frequency.to_u64() && i <= tail)) { rank += 1 }
         if next <= key || next > text.len || next - key > BUILDER_DOCUMENT_LIMIT ||
            !flat.vocabulary.is_char_boundary(next) { fail .Corrupt }
-        if i != 0 && !(std.bytes.cmp(text[previous..key], text[key..next]) is .Less) { fail .Corrupt }
+        if i != 0 && !ordered_words(text, previous, key, next) { fail .Corrupt }
         previous = key
         key = next
         r.at += 16
@@ -262,6 +263,22 @@ priv fn read_flat(bytes: [u8], size: u64, mut flat: FlatDirectory, mut lengths: 
     }
     if at != stored || key != text.len || rank != common { fail .Corrupt }
     Metadata { generation, fst_length, fst_crc, flat: true, rows: [], terms: [], deletes: [] }
+}
+
+// Most adjacent keys are shorter than a machine word. Compare only the
+// common width, then lengths on a tie. Never read past the vocabulary.
+@inline
+priv fn ordered_words(text: [u8], left: u64, right: u64, end: u64) -> bool {
+    let a = right - left
+    let b = end - right
+    let width = std.num.min(a, b)
+    if width <= 8 && text.len - right >= 8 {
+        let shift = (8 - width) * 8
+        let x = std.bytes.load_u64_be(text, left) >> shift
+        let y = std.bytes.load_u64_be(text, right) >> shift
+        return x < y || (x == y && a < b)
+    }
+    std.bytes.cmp(text[left..right], text[right..end]) is .Less
 }
 
 // Big-endian loads compare lexicographically. For 8..16-byte IDs, the

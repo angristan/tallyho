@@ -15,9 +15,7 @@ priv fn reload_writer_base(writer: Writer) -> Manifest needs { std.sys.Fs } fail
     let prior = last_id(writer.base)
     let (fresh, _) = write_base(writer.root, writer.base.analyzer, writer.base.schema, prior == 0)?
     let current = last_id(fresh)
-    if current < prior || (current == prior &&
-        (fresh.guards != writer.base.guards ||
-         fresh.segments != writer.base.segments || fresh.payload != writer.base.payload)) { fail .Corrupt }
+    if current < prior || (current == prior && !same_publication(fresh, writer.base)) { fail .Corrupt }
     if !same_analysis(writer.base.analyzer, fresh.analyzer) || !same_schema(writer.base.schema, fresh.schema) {
         fail .Invalid
     }

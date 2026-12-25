@@ -1,5 +1,46 @@
 namespace tallyho
 
+test "staged publication and pinned readers reject an altered base at the same generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-changed-base")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, flat_fixture())? == 1
+        assert commit_with_payload(root, Batch {}, "offset")? == 2
+        let reader = open_index(root)?
+        defer close(move reader)
+        let writer = open_writer(root, Analyzer {})?
+        let clean = open_writer(root, Analyzer {})?
+        upsert(mut writer, search_doc("added", "blue"))?
+        let saved = manifest(root)?
+        assert saved.guards == FLAT_FORMAT && saved.segments == [1, 2]
+        for i in 0..3 {
+            let changed = saved.clone()
+            if i == 0 { changed.guards = 0 }
+            if i == 1 { changed.segments = [2] }
+            if i == 2 { changed.payload = "unexpected" }
+            let tx = prepare(writer, .Some("new"))?
+            let altered = try save_manifest(root, changed)
+            let result = try publish_prepared(move tx)
+            assert altered is .Ok(_) && result is .Err(.Corrupt)
+            assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+            assert stats(reader).documents == 4096 && payload(reader) == "offset"
+            assert (try delete_query(mut clean, Query {})) is .Err(.Corrupt)
+            assert !writer_stats(clean).dirty
+            assert (try commit_writer(mut writer)) is .Err(.Corrupt)
+            assert (try merge_snapshot(root, reader, 1)) is .Err(.Corrupt)
+            assert same_publication(manifest(root)?, changed)
+            assert !std.sys.Fs.exists("$root/seg-3.th")? && !std.sys.Fs.exists("$root/.txn-0")?
+            save_manifest(root, saved)?
+            assert !reload_if_changed(root, mut reader)?
+        }
+        assert commit_writer(mut writer)? is .Some(3)
+        assert reload_if_changed(root, mut reader)?
+        assert get(reader, "added")?.id == "added" && payload(reader) == "offset"
+        verify(reader)?
+    }
+}
+
 test "escaped checkpoints cannot initialize a fresh index or install orphan segments" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-checkpoint")?

@@ -12,7 +12,7 @@ The writer uses its analyzer and schema even before the first commit. As with
 still requires a clean writer.
 
 `None` means another generation has been published. A regressed generation
-or a changed segment list or checkpoint at the same generation raises
+or a changed segment list, storage guard or checkpoint at the same generation raises
 `Corrupt`. Incompatible declarations raise `Invalid` at the same generation.
 Both `None` and errors preserve all prior pending changes.
 

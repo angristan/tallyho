@@ -119,6 +119,12 @@ priv fn last_id(list: Manifest) -> u64 {
     if list.segments.is_empty() { 0 } else { list.segments[list.segments.len() - 1] }
 }
 
+// Analysis and schema compatibility are checked separately so either
+// declaration can be compared using its normalized form.
+priv fn same_publication(a: Manifest, b: Manifest) -> bool {
+    a.guards == b.guards && a.payload == b.payload && a.segments == b.segments
+}
+
 priv fn manifest_format(list: Manifest) -> u32 {
     let version = if list.analyzer.tokenizer.is_some() { POSITION_FORMAT } else { FORMAT }
     let filtered = filtered_analysis(list.analyzer)
@@ -372,6 +378,7 @@ priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
     let index = empty()
     errdefer close(move index)
     index.generation = last_id(pinned.list)
+    index.guards = pinned.list.guards
     index.analyzer = pinned.list.analyzer.clone()
     index.schema = pinned.list.schema.clone()
     index.payload = pinned.list.payload.clone()

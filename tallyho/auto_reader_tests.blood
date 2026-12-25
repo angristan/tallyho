@@ -24,6 +24,38 @@ priv fn request_generation(mut reader: AutoReader) -> u64 needs { std.sys.Fs } f
     stats(request_index(mut reader)?).generation
 }
 
+test "auto reader checks the original guard bits even when the generation is unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-live-guards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, flat_fixture())?
+        let saved = manifest(root)?
+        assert saved.guards == FLAT_FORMAT
+        let reader = open_auto_reader(root, 0)?
+        defer close_auto_reader(move reader)
+        let changed = saved.clone()
+        changed.guards = 0
+        save_manifest(root, changed)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        assert get(current_index(reader), "id10001")?.id == "id10001"
+        changed.guards = FLAT_FORMAT | RECORD_FORMAT
+        save_manifest(root, changed)?
+        // A retained guard is valid in a fresh snapshot, but changing it
+        // in place contradicts the reader's pinned generation.
+        assert pin_stats(root)?.documents == 4096
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        save_manifest(root, saved)?
+        assert request_generation(mut reader)? == 1
+        let _ = commit(root, Batch { deletes: ["id10001"] })?
+        assert request_generation(mut reader)? == 2
+        let _ = compact(root)?
+        assert request_generation(mut reader)? == 3 && current_index(reader).guards == 0
+        assert request_generation(mut reader)? == 3
+    }
+}
+
 test "failed automatic refresh preserves old mappings across compaction and retries" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-live")?

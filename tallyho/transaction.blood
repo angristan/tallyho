@@ -69,17 +69,19 @@ priv fn stage_chunk(path: str, batch: Batch, last: u64, schema: Option<Schema>, 
 
 priv struct Chunks {
     path: str
+    // Keep the original declarations and manifest identity until the
+    // exclusive publication lease. Output guards describe new files only.
+    base: Manifest
     guards: u32 = 0
     create: bool = false
     last: u64
     batch: Batch
-    schema: Option<Schema> = .None
     budget: u64
     used: u64 = 0
 }
 
 priv fn flush_chunk(mut out: Chunks) needs { std.sys.Fs } fails { Error } {
-    out.last = stage_chunk(out.path, out.batch, out.last, out.schema, out.budget, mut out.guards)?
+    out.last = stage_chunk(out.path, out.batch, out.last, out.base.schema, out.budget, mut out.guards)?
     out.batch.documents.clear()
     out.batch.deletes.clear()
     out.used = 0
@@ -115,22 +117,24 @@ priv fn preflight_manifest(base: Manifest, replace: u64, last: u64, checkpoint: 
     let _ = encode_manifest(list)?
 }
 
-priv fn install_chunks(root: str, out: Chunks, base: u64, replace: u64, checkpoint: Option<str>)
+priv fn install_chunks(root: str, out: Chunks, replace: u64, checkpoint: Option<str>)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let .Some(list) = install_manifest(root, out, base, replace, checkpoint)? else { return .None }
+    let .Some(list) = install_manifest(root, out, replace, checkpoint)? else { return .None }
     .Some(last_id(list))
 }
 
 // The manifest lists the oldest segment first. Retire files only after
 // durable publication, since an uncertain outcome may need either set.
-priv fn install_manifest(root: str, out: Chunks, base: u64, replace: u64, checkpoint: Option<str>)
+priv fn install_manifest(root: str, out: Chunks, replace: u64, checkpoint: Option<str>)
     -> Option<Manifest> needs { std.sys.Fs } fails { Error } {
+    let base = last_id(out.base)
     let lock = lease(root, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
-    let (list, fresh) = write_base(root, out.batch.analyzer, out.schema, out.create && base == 0 && replace == 0)?
+    let (list, fresh) = write_base(root, out.batch.analyzer, out.base.schema, out.create && base == 0 && replace == 0)?
     if last_id(list) != base { return .None }
+    if !same_publication(list, out.base) { fail .Corrupt }
     if replace > list.segments.len() || out.last <= base { fail .Corrupt }
-    if !same_analysis(list.analyzer, out.batch.analyzer) || !same_schema(list.schema, out.schema) { fail .Invalid }
+    if !same_analysis(list.analyzer, out.batch.analyzer) || !same_schema(list.schema, out.base.schema) { fail .Invalid }
     let first = list.segments.len() - replace
     let retired = list.segments.slice(first, list.segments.len())
     // Keep every guard until a full replacement drops all older segments.
@@ -176,14 +180,13 @@ priv fn append_one(root: str, batch: Batch, checkpoint: Option<str>, schema: Opt
     .Some(id)
 }
 
-priv fn staging_base(root: str, analyzer: Analyzer, schema: Option<Schema>, expected: Option<u64>)
-    -> Option<Manifest> needs { std.sys.Fs } fails { Error } {
-    let lock = lease(root, if expected.is_some() { .Shared } else { .Exclusive })?
+priv fn staging_base(root: str, analyzer: Analyzer, schema: Option<Schema>)
+    -> Manifest needs { std.sys.Fs } fails { Error } {
+    let lock = lease(root, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
     let (list, _) = write_base(root, analyzer, schema, true)?
-    if expected is .Some(id) && last_id(list) != id { return .None }
     if !same_analysis(list.analyzer, analyzer) || !same_schema(list.schema, schema) { fail .Invalid }
-    .Some(move list)
+    move list
 }
 
 priv fn append_budget(root: str, batch: Batch, checkpoint: Option<str>, budget: u64)
@@ -200,13 +203,13 @@ priv fn append_configured(root: str, batch: Batch, checkpoint: Option<str>, budg
     // One ID namespace across all chunks, including tombstones.
     let sizes = builder_validate(batch, schema)?
     loop {
-        let .Some(list) = staging_base(root, batch.analyzer, schema, .None)? else { fail .Corrupt }
+        let list = staging_base(root, batch.analyzer, schema)?
         let generation = last_id(list)
         if generation == std.u64.MAX { fail .Limit }
         preflight_manifest(list, 0, generation + 1, checkpoint)?
         let path = staging_dir(root)?
         defer discard_stage(path)
-        let out = Chunks { path: path.clone(), create: true, last: generation, budget, schema: schema.clone(),
+        let out = Chunks { path: path.clone(), create: true, last: generation, budget, base: move list,
                            batch: Batch { analyzer: batch.analyzer.clone() } }
         for i in 0..sizes.len() {
             reserve_chunk(mut out, sizes[i])?
@@ -217,7 +220,7 @@ priv fn append_configured(root: str, batch: Batch, checkpoint: Option<str>, budg
             out.batch.deletes.push(id.clone())
         }
         flush_chunk(mut out)?
-        if install_chunks(root, out, generation, 0, checkpoint)? is .Some(id) { return id }
+        if install_chunks(root, out, 0, checkpoint)? is .Some(id) { return id }
     }
 }
 

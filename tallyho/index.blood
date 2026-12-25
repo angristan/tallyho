@@ -433,22 +433,30 @@ priv fn row_hints(rows: Vec<Row>) -> Vec<u32> {
 }
 
 priv fn locate_id(index: Index, id: str) -> Option<Address> {
-    if !index.direct_ids { return index.locations.lookup(id) }
+    if index.direct_ids { return ordered_address(index.segments, index.id_order, id) }
+    if index.base_order.is_empty() { return index.locations.lookup(id) }
+    if index.locations.lookup(id) is .Some(at) { return .Some(at) }
+    let .Some(at) = ordered_address(index.segments, index.base_order, id) else { return .None }
+    if !index.segments[at.segment].live[at.row] { return .None }
+    .Some(at)
+}
+
+priv fn ordered_address(segments: Vec<Segment>, order: Vec<u64>, id: str) -> Option<Address> {
     let segment: u64 = 0
-    if !index.id_order.is_empty() {
+    if !order.is_empty() {
         // Find the last range starting at or before id. The row lookup
         // also rejects gaps between ranges.
         let lo: u64 = 0
-        let hi = index.id_order.len()
+        let hi = order.len()
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            if stored_id(index.segments[index.id_order[mid]], 0).cmp(id) is .Greater { hi = mid }
+            if stored_id(segments[order[mid]], 0).cmp(id) is .Greater { hi = mid }
             else { lo = mid + 1 }
         }
         if lo == 0 { return .None }
-        segment = index.id_order[lo - 1]
+        segment = order[lo - 1]
     }
-    let seg = index.segments[segment]
+    let seg = segments[segment]
     if seg.flat.digits != 0 {
         let .Some(row) = numbered_row(seg.flat, id) else { return .None }
         return .Some(Address { segment, row })
@@ -473,6 +481,49 @@ priv fn locate_id(index: Index, id: str) -> Option<Address> {
         }
     }
     .None
+}
+
+// Keep the oldest run of strictly increasing, non-overlapping flat
+// ranges. All newer segments (including out-of-order ranges) still go
+// through the usual duplicate and tombstone checks, newest first.
+priv fn flat_base(segments: Vec<Segment>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let s = segments.len()
+    while s > 0 {
+        s -= 1
+        let seg = segments[s]
+        if seg.flat.count == 0 || !direct_directory(seg) { break }
+        if !order.is_empty() {
+            let prev = segments[s + 1]
+            if !(row_id(prev, row_count(prev) - 1).cmp(stored_id(seg, 0)) is .Less) { break }
+        }
+        order.push(s)
+    }
+    move order
+}
+
+// A newer live row and a still older tombstone can both name the same
+// base row. Mask it once for point reads, postings and live statistics.
+priv fn hide_base_id(mut segments: Vec<Segment>, order: Vec<u64>, id: str) -> u64 {
+    let .Some(at) = ordered_address(segments, order, id) else { return 0 }
+    if !segments[at.segment].live[at.row] { return 0 }
+    segments[at.segment].live[at.row] = false
+    segments[at.segment].all_live = false
+    1
+}
+
+priv fn resolve_base(mut segments: Vec<Segment>, order: Vec<u64>, locations: Map<str, Address>,
+                     deleted: Set<str>) -> u64 {
+    let count: u64 = 0
+    for s in order {
+        let n = row_count(segments[s])
+        segments[s].ordered_ids = true
+        segments[s].live = Vec.filled(n, true)
+        count += n
+    }
+    for id in locations.keys_view() { count -= hide_base_id(mut segments, order, id) }
+    for id in deleted.items_view() { count -= hide_base_id(mut segments, order, id) }
+    count
 }
 
 // Cache per-field totals and ID lookup once. An address always belongs to
@@ -541,7 +592,12 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
         index.id_order = directory_order(index.segments)
         index.direct_ids = !index.id_order.is_empty()
     }
-    let locations = Map.with_capacity<str, Address>(if index.direct_ids { 0 } else { std.num.min(rows, 262144) })
+    if !index.direct_ids { index.base_order = flat_base(index.segments) }
+    let first = index.segments.len() - index.base_order.len()
+    let mapped = if index.direct_ids { 0u64 } else { rows }
+    for s in index.base_order { mapped -= row_count(index.segments[s]) }
+    let locations = Map.with_capacity<str, Address>(std.num.min(mapped, 262144))
+    let base_count: u64 = 0
     let deleted = Set.new<str>()
     let declarations = field_declarations(index.schema)
     let layout = field_layout(index.schema)
@@ -577,11 +633,16 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
             index.segments[s].ordered_ids = true
             index.segments[s].live = Vec.filled(row_count(index.segments[s]), true)
             index.segments[s].id_hints = row_hints(index.segments[s].meta.rows)
-        } else {
+        } else if s < first {
             resolve_live(mut index.segments[s], s, mut locations, mut deleted)?
+            if index.segments[s].flat.count != 0 {
+                index.segments[s].all_live = !index.segments[s].live.contains(false)
+            }
+        } else if s == first {
+            base_count = resolve_base(mut index.segments, index.base_order, locations, deleted)
         }
         // Tantivy drops a segment once its last document disappears.
-        if !index.segments[s].live.contains(true) {
+        if !(index.direct_ids && row_count(index.segments[s]) != 0) && !index.segments[s].live.contains(true) {
             index.segments[s].has_live = false
             index.segments[s].all_live = false
             continue
@@ -597,7 +658,7 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
     }
     index.json_totals = move json_totals
     index.fields = move fields
-    index.count = if index.direct_ids { rows } else { locations.len() }
+    index.count = if index.direct_ids { rows } else { base_count + locations.len() }
     index.locations = move locations
     index.bytes = bytes
     move index
@@ -608,7 +669,7 @@ priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool
         let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
         let totals = fields.values_view_mut()
         totals[slot].physical_length += seg.flat.total
-        if seg.all_live && !seg.live.contains(false) {
+        if seg.all_live {
             totals[slot].documents += seg.flat.count
             totals[slot].length += seg.flat.total
             return true
