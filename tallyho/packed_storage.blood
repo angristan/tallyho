@@ -5,12 +5,25 @@ namespace tallyho
 priv const PACKED_DIRECTORY_BYTES: u64 = 16_777_216
 priv const PACKED_RECORD_BYTES: u64 = 16384
 
-priv fn packed_candidate(batch: Batch) -> bool {
-    if batch.documents.len() < 64 || !same_analysis(batch.analyzer, Analyzer {}) { return false }
-    for doc in batch.documents {
+priv fn packed_candidate(analyzer: Analyzer, documents: [Document]) -> bool {
+    if documents.len() < 64 || !same_analysis(analyzer, Analyzer {}) { return false }
+    for doc in documents {
         if doc.text.len() < 2 { return false }
     }
     true
+}
+
+// Checkpoints count against the expanded directory budget. Retry the
+// smaller layout before asking the writer to split an oversized batch.
+priv fn packed_directory(mut meta: Metadata, capacity: u64, paths: Map<str, u64>, columns: Columns)
+    -> Vec<u8> fails { Error } {
+    encode_packed(meta, capacity, paths, columns) catch {
+        e => {
+            if !(e is .Limit) || !meta.mapped_table { fail e }
+            meta.mapped_table = false
+            encode_packed(meta, capacity, paths, columns)?
+        }
+    }
 }
 
 // Preserve the generation patch at offset zero. The compressed image
@@ -18,6 +31,10 @@ priv fn packed_candidate(batch: Batch) -> bool {
 priv fn encode_packed(meta: Metadata, capacity: u64, paths: Map<str, u64>, columns: Columns = empty_columns()) -> Vec<u8> fails { Error } {
     let plain = if meta.split { encode_table(meta, columns, capacity)? }
         else { encode_directory(meta, std.num.min(capacity, PACKED_DIRECTORY_BYTES), paths)? }
+    if meta.mapped_table {
+        append_stripes(meta.rows, columns, capacity, mut plain)?
+        return move plain
+    }
     plain.put_u64_le(0, 0)
     let gzip = std.compress.gzip.compress(plain.view_of())
     if 12 + gzip.len() > capacity { fail .Limit }

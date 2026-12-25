@@ -62,8 +62,16 @@ priv struct Fusion {
     min_cosine: Option<f64>
 }
 
-/// Weighted reciprocal rank fusion. Tags, ranges and allowed IDs restrict
-/// both branches before ranking. Clauses and nodes affect lexical hits only.
+priv fn fusion_knn(lexical: Query, move embedding: Embedding, request: Fusion) -> KnnQuery {
+    KnnQuery {
+        embedding: move embedding, k: request.window, min_cosine: request.min_cosine,
+        tags: lexical.tags.clone(), tag_filters: lexical.tag_filters.clone(),
+        ranges: lexical.ranges.clone(), allowed_ids: lexical.allowed_ids.clone()
+    }
+}
+
+/// Weighted reciprocal rank fusion. Tags, grouped tag filters, ranges and
+/// allowed IDs restrict both branches. Clauses and nodes affect lexical hits only.
 pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { Error } {
     fuse_search(index, request.lexical, request.embedding.field, .Some(request.embedding.clone()), Fusion {
         k: request.k, window: request.window, rank_constant: request.rank_constant,
@@ -78,10 +86,7 @@ priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Op
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 && embedding.is_some() {
         let .Some(value) = move embedding else { fail .Invalid }
-        let page = knn(index, KnnQuery {
-            embedding: move value, k: request.window, min_cosine: request.min_cosine,
-            tags: lexical.tags.clone(), ranges: lexical.ranges.clone(), allowed_ids: lexical.allowed_ids.clone()
-        })?
+        let page = knn(index, fusion_knn(lexical, move value, request))?
         fuse_hits(mut hits, mut slots, page.hits, false, request.vector_weight, request.rank_constant)?
     } else {
         if embedding is .Some(value) { let _ = embedding_scale(value)? }

@@ -84,18 +84,52 @@ def gate(samples, mode):
                 unanswered_false_positives=sum(not pos for pos, _ in accepted))
 
 
+def matches_tag(values, choices, substring):
+    if substring:
+        return any(choice in value for choice in choices for value in values)
+    return not values.isdisjoint(choices)
+
+
 def eligible(q, doc, app):
+    """Any included value suffices, but a veto on any value rejects the row.
+
+    >>> q = {"lexical": {"tag_filters": [{"name": "dir", "include": ["api", "web"],
+    ...                                  "exclude": ["tmp"], "substring": True}],
+    ...                  "ranges": [{"name": "n", "low": 1, "high": 2, "exclude": True}]}}
+    >>> app = {"tags": [{"name": "dir", "value": "/web"}]}
+    >>> eligible(q, {}, app), eligible(q, {}, {})
+    (True, False)
+    >>> eligible(q, {}, dict(app, numbers=[{"name": "n", "value": 2}, {"name": "n", "value": 3}]))
+    False
+    >>> app["tags"].append({"name": "dir", "value": "/tmp"})
+    >>> eligible(q, {}, app)
+    False
+    """
     if doc.get("scope", "") != q.get("scope", ""):
         return False
     lexical = q.get("lexical") or {}
     allowed = lexical.get("allowed_ids")
     if allowed is not None and doc["id"] not in allowed:
         return False
-    if app:
-        tags = {(x["name"], x["value"]) for x in app.get("tags", [])}
-        numbers = {x["name"]: x["value"] for x in app.get("numbers", [])}
-        return all((f["name"], f["value"]) in tags for f in lexical.get("tags", [])) and all(
-            f["name"] in numbers and f["low"] <= numbers[f["name"]] <= f["high"] for f in lexical.get("ranges", []))
+    if app is None:
+        return q.get("lexical") is None
+    tags = collections.defaultdict(set)
+    for tag in app.get("tags", []):
+        tags[tag["name"]].add(tag["value"])
+    if any(f["value"] not in tags[f["name"]] for f in lexical.get("tags", [])):
+        return False
+    for f in lexical.get("tag_filters", []):
+        values = tags[f["name"]]
+        substring = f.get("substring", False)
+        if matches_tag(values, f.get("exclude", []), substring):
+            return False
+        if f.get("include") and not matches_tag(values, f["include"], substring):
+            return False
+    for f in lexical.get("ranges", []):
+        found = any(x["name"] == f["name"] and f["low"] <= x["value"] <= f["high"]
+                    for x in app.get("numbers", []))
+        if found == bool(f.get("exclude")):
+            return False
     return True
 
 

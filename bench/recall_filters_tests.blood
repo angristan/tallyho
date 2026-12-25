@@ -1,0 +1,11 @@
+namespace measure
+
+test "custom recall replays preserve grouped tags and numeric exclusions for vector ranking" {
+    let query = tallyho.Query {
+        tag_filters: [tallyho.TagFilter { name: "dir", include: ["repo"], exclude: ["tmp"], substring: true }],
+        ranges: [tallyho.Range { name: "stamp", low: 0, high: 100, exclude: .Some(true) }]
+    }
+    let vector = recall_knn(query, tallyho.Embedding { field: "dense", model: "test", values: [1.0, 0.0] })
+    assert std.json.encode(vector.tag_filters) == std.json.encode(query.tag_filters)
+    assert std.json.encode(vector.ranges) == std.json.encode(query.ranges)
+}

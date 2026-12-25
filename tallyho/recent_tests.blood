@@ -101,6 +101,19 @@ test "recent ties use the largest repeated value then ID including missing pages
     }
 }
 
+test "recent constant pages compare literal UTF-8 IDs after masking missing values" {
+    let batch = TypedBatch { schema: Schema { fields: [SchemaField { name: "v", kind: .I64 }] } }
+    for i in 0..139 {
+        let prefix = if i < 64 { "東京" } else if i % 2 == 0 { "é" } else { "è" }
+        let doc = TypedDocument { id: "$prefix-${999 - i}" }
+        if i % 5 != 0 { doc.fields.push(TypedField { name: "v", value: .I64(-7) }) }
+        batch.documents.push(move doc)
+    }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    check_recent(index, Query { tie_break: "v", offset: 3, limit: 9 })?
+}
+
 test "recent tag masks deduplicate repeated values and drop replaced sparse rows" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-recent-tags")?

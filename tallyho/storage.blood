@@ -57,13 +57,18 @@ priv fn seal(magic: u32, header: [u8], data: [u8], cap: u64) -> Vec<u8> fails { 
     seal_version(magic, FORMAT, header, data, cap)?
 }
 
-priv fn seal_version(magic: u32, version: u32, header: [u8], data: [u8], cap: u64) -> Vec<u8> fails { Error } {
-    let size = 16 + header.len() + data.len()
-    if size > cap { fail .Limit }
+priv fn frame_prefix(magic: u32, version: u32, length: u64, size: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_u32_le(magic)
     out.push_u32_le(version)
-    out.push_u32_le(header.len().to_u32())
+    out.push_u32_le(length.to_u32())
+    move out
+}
+
+priv fn seal_version(magic: u32, version: u32, header: [u8], data: [u8], cap: u64) -> Vec<u8> fails { Error } {
+    let size = 16 + header.len() + data.len()
+    if size > cap { fail .Limit }
+    let out = frame_prefix(magic, version, header.len(), size)
     out.push_bytes(header)
     let crc = std.hash.crc32(out.view_of())
     out.push_bytes(data)
@@ -107,6 +112,10 @@ priv fn publish(path: str, bytes: [u8], final_manifest: bool) needs { std.sys.Fs
     file.write_all(bytes) catch {
         e => { std.sys.AtomicFile.abort(move file); fail .Io }
     }
+    commit_file(move file, final_manifest)?
+}
+
+priv fn commit_file(move file: std.sys.AtomicFile, final_manifest: bool) needs { std.sys.Fs } fails { Error } {
     std.sys.AtomicFile.commit_durable_staged(move file, .Stable) catch {
         e => {
             if final_manifest && e.is_published() { fail .Uncertain }
@@ -323,7 +332,7 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
         std.json.decode_bytes<Metadata>(raw[12..start]) catch { e => fail .Corrupt }
     }
     if meta.generation != id || !same_analysis(meta.analyzer, analyzer) { fail .Corrupt }
-    if version < FORMAT && (meta.flat || meta.paged || meta.packed || meta.split || meta.impacts || !meta.record_blocks.is_empty() ||
+    if version < FORMAT && (meta.flat || meta.paged || meta.packed || meta.split || meta.mapped_table || meta.impacts || !meta.record_blocks.is_empty() ||
        filtered_analysis(meta.analyzer) || extended_analysis(meta.analyzer)) { fail .Corrupt }
     if version >= FORMAT && directory_format(meta) != wire { fail .Corrupt }
     if version < POSITION_FORMAT && !meta.extents.is_empty() { fail .Corrupt }
@@ -336,7 +345,7 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
     if std.bytes.load_u32_le(raw, 4) == 1 {
         if meta.fst_length != 0 || !same_analysis(meta.analyzer, Analyzer {}) { fail .Corrupt }
     } else {
-        if (meta.terms.is_empty() && table.terms.is_empty() && flat.words == 0) != (meta.fst_length == 0) { fail .Corrupt }
+        if (meta.terms.is_empty() && table.bands.is_empty() && flat.words == 0) != (meta.fst_length == 0) { fail .Corrupt }
         let bytes = raw[end - meta.fst_length..end]
         let crc = std.hash.crc32(bytes)
         if meta.paged { crc = routing_crc(flat, raw, crc) }
@@ -443,6 +452,7 @@ priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix:
             (!seg.meta.record_blocks.is_empty() && (pinned.list.guards & RECORD_FORMAT) == 0))) ||
            (seg.meta.impacts && (pinned.list.guards & IMPACT_FORMAT) == 0) ||
            (seg.meta.split && (pinned.list.guards & SPLIT_FORMAT) == 0) ||
+           (seg.meta.mapped_table && (pinned.list.guards & MAPPED_TABLE_FORMAT) == 0) ||
            (seg.meta.flat && (pinned.list.guards & FLAT_FORMAT) == 0) ||
            (seg.meta.paged && (pinned.list.guards & PAGED_FORMAT) == 0) {
             close_segment(move seg)
@@ -500,12 +510,39 @@ priv fn sync_parent(root: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.sync_dir_os(path) catch { e => fail .Io }
 }
 
+// The frame CRC covers the prefix and directory. Write the large buffers
+// directly to the same staging file, then append the checksum.
+priv fn write_frame_parts(file: std.sys.AtomicFile, wire: u32, directory: [u8], data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let edge = frame_prefix(SEG_MAGIC, wire, directory.len(), 16)
+    let crc = std.hash.crc32_from(std.hash.crc32(edge.view_of()), directory)
+    edge.push_u32_le(crc)
+    file.write_all(edge.view_of()[0..12])?
+    file.write_all(directory)?
+    if data.len() > 0 { file.write_all(data)? }
+    file.write_all(edge.view_of()[12..16])?
+}
+
 priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
     if seg.version != storage_version(seg.meta) || seg.directory.len() < DIRECTORY_BYTES { fail .Corrupt }
     seg.meta.generation = id
     seg.directory.put_u64_le(0, id)
-    let bytes = seal_version(SEG_MAGIC, directory_format(seg.meta), seg.directory.view_of(), segment_bytes(seg), MAX_FILE)?
-    publish("$root/seg-$id.th", bytes.view_of(), false)?
+    let path = "$root/seg-$id.th"
+    let wire = directory_format(seg.meta)
+    let header = seg.directory.view_of()
+    let data = segment_bytes(seg)
+    let size = 16 + header.len() + data.len()
+    if size > MAX_FILE { fail .Limit }
+    // A single write is cheaper for small segments.
+    if size <= 65536 {
+        let bytes = seal_version(SEG_MAGIC, wire, header, data, MAX_FILE)?
+        return publish(path, bytes.view_of(), false)?
+    }
+    let file = std.sys.AtomicFile.create(path, 384) catch { _ => fail .Io }
+    write_frame_parts(file, wire, header, data) catch {
+        _ => { std.sys.AtomicFile.abort(move file); fail .Io }
+    }
+    commit_file(move file, false)?
 }
 
 // Read the base under the exclusive lease. On first use leave the directory

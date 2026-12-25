@@ -1,0 +1,175 @@
+namespace tallyho
+
+/// Match an indexed keyword (a raw tag on untyped indexes). Any included
+/// key suffices; any excluded key vetoes the whole row. Missing tags pass
+/// only when include is empty. Separate filters are ANDed.
+@derive(std.Json)
+pub struct TagFilter {
+    pub name: str
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    /// Case-sensitive literal containment instead of equality.
+    pub substring: bool = false
+}
+
+priv fn tag_choice(key: str, values: Vec<str>, substring: bool) -> bool {
+    for value in values {
+        if substring {
+            if key.contains(value) { return true }
+        } else if key == value { return true }
+    }
+    false
+}
+
+priv fn full_mask(n: u64) -> Vec<u64> {
+    let words = Vec.filled<u64>((n + 63) / 64, std.u64.MAX)
+    if n % 64 != 0 { words[n / 64] = std.u64.mask_below(n % 64) }
+    move words
+}
+
+priv fn filter_tags(seg: Segment, filter: TagFilter, mut words: Vec<u64>, stop: std.sync.WaitFlag) {
+    let n = row_count(seg)
+    let optional = filter.include.is_empty()
+    let .Some(col) = seg.columns.tags.get_view(filter.name) else {
+        if !optional { words = Vec.filled<u64>((n + 63) / 64, 0) }
+        return
+    }
+    let keys = col.dictionary.keys_view()
+    // 0 = neutral, 1 = included, 2 = excluded.
+    let codes = Vec.with_capacity<u8>(keys.len)
+    let accepted: u64 = 0
+    for i in 0..keys.len {
+        if i % 256 == 0 && stop.is_set() { return }
+        if tag_choice(keys[i], filter.exclude, filter.substring) { codes.push(2) }
+        else if optional || tag_choice(keys[i], filter.include, filter.substring) {
+            codes.push(1)
+            accepted += 1
+        } else { codes.push(0) }
+    }
+    let dense = col.rows.is_empty()
+    let present = if dense { col.ordinals.len() } else { col.rows.len() }
+    if accepted == keys.len && (optional || present == n) { return }
+    if accepted == 0 && (!optional || present == n) {
+        words = Vec.filled<u64>((n + 63) / 64, 0)
+        return
+    }
+    let next = if optional { full_mask(n) } else { Vec.filled<u64>((n + 63) / 64, 0) }
+    for slot in 0..present {
+        if slot % 2048 == 0 && stop.is_set() { return }
+        let row = if dense { slot } else { col.rows[slot] }
+        let pass = false
+        if dense { pass = codes[col.ordinals[slot].to_u64()] == 1 }
+        else {
+            for ord in tag_slot(col, slot) {
+                let code = codes[ord.to_u64()]
+                if code == 2 { pass = false; break }
+                if code == 1 { pass = true }
+            }
+        }
+        if pass != optional { next[row / 64] ^= 1u64 << (row % 64) }
+    }
+    if words.is_empty() { words = move next; return }
+    for p in 0..words.len() { words[p] &= next[p] }
+}
+
+// Unsigned gaps from the minimum also work on full-width signed pages.
+priv fn below_range(block: NumericBlock, low: i64) -> bool {
+    block.base < low && low.to_u64().wrapping_sub(block.base.to_u64()) >
+        std.u64.mask_below(block.width.to_u64() * 8)
+}
+
+priv fn range_bits(col: NumericColumn, block: NumericBlock, r: Range, candidates: u64) -> u64 {
+    let bits = block.present & candidates
+    if bits == 0 || block.base > r.high || below_range(block, r.low) { return 0 }
+    if block.base >= r.low && (r.high == std.i64.MAX ||
+        r.high.to_u64().wrapping_sub(block.base.to_u64()) >= std.u64.mask_below(block.width.to_u64() * 8)) {
+        return bits
+    }
+    let hits: u64 = 0
+    while bits != 0 {
+        let bit = bits.trailing_zeros()
+        bits &= bits - 1
+        let span = block_span(col, block, bit)
+        for i in 0..span.len {
+            let value = numeric_at(col, span, i)
+            if value >= r.low && value <= r.high { hits |= 1u64 << bit; break }
+        }
+    }
+    hits
+}
+
+priv fn filter_range(seg: Segment, r: Range, mut words: Vec<u64>, stop: std.sync.WaitFlag) {
+    let .Some(col) = seg.columns.numbers.get_view(r.name) else {
+        if !(r.exclude ?? false) { words = Vec.filled<u64>((row_count(seg) + 63) / 64, 0) }
+        return
+    }
+    if words.is_empty() { words = full_mask(row_count(seg)) }
+    let slot: u64 = 0
+    for p in 0..words.len() {
+        if p % 32 == 0 && stop.is_set() { return }
+        let hits: u64 = 0
+        if slot < col.pages.len() && col.pages[slot] == p {
+            hits = range_bits(col, col.blocks[slot], r, words[p])
+            slot += 1
+        }
+        if r.exclude ?? false { words[p] ^= hits } else { words[p] = hits }
+    }
+}
+
+priv fn filter_masks(seg: Segment, query: Query, stop: std.sync.WaitFlag) -> Vec<u64> {
+    let words = recent_masks(seg, query.tags, stop)
+    for filter in query.tag_filters {
+        if stop.is_set() { return [] }
+        filter_tags(seg, filter, mut words, stop)
+    }
+    for r in query.ranges {
+        if stop.is_set() { return [] }
+        filter_range(seg, r, mut words, stop)
+    }
+    move words
+}
+
+priv fn initial_rows(seg: Segment, query: Query, plan: SearchPlan, stop: std.sync.WaitFlag) -> Vec<RowMatch> {
+    if stop.is_set() { return [] }
+    let direct = query.allowed_ids.is_some() || query.tags.len() > 1 ||
+                 (row_count(seg) <= 64 && query.tag_filters.is_empty())
+    let words: Vec<u64> = if direct { [] } else { filter_masks(seg, query, stop) }
+    let rows = Vec.with_capacity<RowMatch>(row_count(seg))
+    for i in 0..row_count(seg) {
+        if i % 2048 == 0 && stop.is_set() { return [] }
+        let pass = if direct { allowed(seg, i, query, plan) }
+                   else { words.is_empty() || ((words[i / 64] >> (i % 64)) & 1) != 0 }
+        rows.push(RowMatch { blocked: !pass })
+    }
+    move rows
+}
+
+/// Visit live raw numeric keys inside an inclusive interval in storage
+/// order, including repeated values. Return false to stop early.
+pub fn visit_number_range(index: Index, name: str, low: i64, high: i64, stop: std.sync.WaitFlag,
+                          visit: i64 -> bool) fails { Error } {
+    inspect_field(name)?
+    check_access(index.schema, name, .FastNumber)?
+    if low > high { fail .Invalid }
+    for seg in index.segments {
+        if stop.is_set() { return }
+        let .Some(col) = seg.columns.numbers.get_view(name) else { continue }
+        for slot in 0..col.pages.len() {
+            if slot % 32 == 0 && stop.is_set() { return }
+            let block = col.blocks[slot]
+            if block.base > high || below_range(block, low) { continue }
+            let bits = block.present
+            while bits != 0 {
+                let bit = bits.trailing_zeros()
+                bits &= bits - 1
+                if !row_live(seg, col.pages[slot] * 64 + bit) { continue }
+                let span = block_span(col, block, bit)
+                for i in 0..span.len {
+                    if i != 0 && i % 2048 == 0 && stop.is_set() { return }
+                    let value = numeric_at(col, span, i)
+                    if value >= low && value <= high && !visit(value) { return }
+                }
+            }
+        }
+    }
+}

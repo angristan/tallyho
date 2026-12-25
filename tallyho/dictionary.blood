@@ -7,7 +7,7 @@ priv struct TermInfo { offset: u64, length: u64, df: u64, crc: u32 }
 
 @inline
 priv fn term_count(seg: Segment) -> u64 {
-    if !seg.table.terms.is_empty() { return seg.table.terms.len() }
+    if !seg.table.bands.is_empty() { return seg.table.bands[seg.table.bands.len() - 1].end }
     if seg.flat.count == 0 { seg.meta.terms.len() } else { seg.flat.words }
 }
 
@@ -19,6 +19,8 @@ priv fn term_field(seg: Segment, i: u64) -> view str from { seg } {
 
 @inline
 priv fn term_info(seg: Segment, i: u64) -> TermInfo fails { Error } {
+    if i >= term_count(seg) { fail .Corrupt }
+    if seg.meta.mapped_table && seg.start != 0 { return mapped_entry(seg, i)?.info }
     if !seg.table.terms.is_empty() { return table_info(seg.table, i) }
     if seg.flat.count == 0 {
         let t = seg.meta.terms[i]
@@ -50,8 +52,14 @@ priv fn mapped_term(seg: Segment, i: u64) -> TermInfo fails { Error } {
                crc: std.bytes.load_u32_le(bytes, at + 8) }
 }
 
-@inline
-priv fn term_word(seg: Segment, i: u64) -> str fails { Error } {
+// A scan can reject candidates using just their UTF-8 bytes. Check the
+// spelling against the FST before accepting a candidate or exposing it.
+priv fn candidate_word(seg: Segment, i: u64) -> str fails { Error } {
+    if seg.meta.mapped_table && seg.start != 0 {
+        let entry = mapped_entry(seg, i)?
+        let bytes = seg.map.view_of()[12..seg.start]
+        return std.bytes.to_str(bytes[entry.start..entry.end]) catch { _ => fail .Corrupt }
+    }
     if !seg.table.terms.is_empty() { return table_word(seg.table, i) }
     if seg.flat.count == 0 { return seg.meta.terms[i].word.clone() }
     if seg.meta.paged { return paged_word(seg, i)? }
@@ -60,6 +68,18 @@ priv fn term_word(seg: Segment, i: u64) -> str fails { Error } {
     let start = if i == 0 { 0u64 } else { std.bytes.load_u32_le(bytes, at - 4).to_u64() }
     let end = std.bytes.load_u32_le(bytes, at + 12).to_u64()
     seg.flat.vocabulary[start..end].clone()
+}
+
+priv fn check_word(seg: Segment, i: u64, word: str) fails { Error } {
+    if !seg.meta.mapped_table || seg.start == 0 { return }
+    let ids = lookup_terms(seg, term_field(seg, i), word, "term")?
+    if ids.len() != 1 || ids[0] != i { fail .Corrupt }
+}
+
+priv fn term_word(seg: Segment, i: u64) -> str fails { Error } {
+    let word = candidate_word(seg, i)?
+    check_word(seg, i, word)?
+    move word
 }
 
 // A single binary search works for a field, term, prefix or exclusive
@@ -90,7 +110,7 @@ priv fn field_end(seg: Segment, start: u64, field: view str) -> u64 {
 }
 
 priv fn exact_terms(seg: Segment, field: str, word: str) -> Vec<u64> fails { Error } {
-    if !seg.table.terms.is_empty() { return lookup_terms(seg, field, word, "term")? }
+    if !seg.table.bands.is_empty() { return lookup_terms(seg, field, word, "term")? }
     if seg.flat.count == 0 { return expand(seg.meta.terms, field, word, "term") }
     if !field.is_empty() && field != seg.flat.field { return [] }
     let pos = term_bound(seg, seg.flat.field, word, false)?

@@ -32,12 +32,19 @@ priv fn discard_stage(path: str) needs { std.sys.Fs } {
 }
 
 priv fn write_chunk(path: str, batch: Batch, id: u64, schema: Option<Schema>) -> bool needs { std.sys.Fs } fails { Error } {
-    write_chunk_target(path, batch, id, schema, CHUNK_BYTES)? != 0
+    let plans = compile_analysis(batch.analyzer, field_declarations(schema))?
+    let sizes = builder_validate(batch, schema)?
+    write_chunk_range(path, batch, sizes, plans, 0, sizes.len() + batch.deletes.len(), id, schema, CHUNK_BYTES)? != 0
 }
 
-priv fn write_chunk_target(path: str, batch: Batch, id: u64, schema: Option<Schema>, target: u64)
+priv fn write_chunk_range(path: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlans, start: u64, end: u64,
+                          id: u64, schema: Option<Schema>, target: u64)
     -> u32 needs { std.sys.Fs } fails { Error } {
-    let seg = build_configured_segment(batch, 0, schema, .Some(target))?
+    let a = std.num.min(start, sizes.len())
+    let b = std.num.min(end, sizes.len())
+    let seg = build_validated_segment(batch.analyzer, batch.documents.view_of()[a..b],
+                                      batch.deletes.slice(start - a, end - b), sizes.view_of()[a..b],
+                                      plans, 0, schema, .Some(target), true)?
     defer close_segment(move seg)
     write_segment(path, id, mut seg)?
     directory_format(seg.meta) & SEGMENT_GUARDS
@@ -51,16 +58,16 @@ priv fn batch_part(batch: Batch, start: u64, end: u64) -> Batch {
             deletes: batch.deletes.slice(start - a, end - b) }
 }
 
-priv fn stage_chunk(path: str, batch: Batch, last: u64, schema: Option<Schema>, target: u64, mut guards: u32)
+priv fn stage_range(path: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlans, start: u64, end: u64, last: u64,
+                    schema: Option<Schema>, target: u64, mut guards: u32)
     -> u64 needs { std.sys.Fs } fails { Error } {
     if last == std.u64.MAX { fail .Limit }
-    let bits = write_chunk_target(path, batch, last + 1, schema, target) catch {
+    let bits = write_chunk_range(path, batch, sizes, plans, start, end, last + 1, schema, target) catch {
         e => {
-            let count = batch.documents.len() + batch.deletes.len()
-            if !(e is .Limit) || count < 2 { fail e }
-            let mid = count / 2
-            let next = stage_chunk(path, batch_part(batch, 0, mid), last, schema, target, mut guards)?
-            return stage_chunk(path, batch_part(batch, mid, count), next, schema, target, mut guards)?
+            if !(e is .Limit) || end - start < 2 { fail e }
+            let mid = start + (end - start) / 2
+            let next = stage_range(path, batch, sizes, plans, start, mid, last, schema, target, mut guards)?
+            return stage_range(path, batch, sizes, plans, mid, end, next, schema, target, mut guards)?
         }
     }
     guards |= bits
@@ -81,7 +88,10 @@ priv struct Chunks {
 }
 
 priv fn flush_chunk(mut out: Chunks) needs { std.sys.Fs } fails { Error } {
-    out.last = stage_chunk(out.path, out.batch, out.last, out.base.schema, out.budget, mut out.guards)?
+    let plans = compile_analysis(out.batch.analyzer, field_declarations(out.base.schema))?
+    let sizes = builder_validate(out.batch, out.base.schema)?
+    out.last = stage_range(out.path, out.batch, sizes, plans, 0, sizes.len() + out.batch.deletes.len(),
+                           out.last, out.base.schema, out.budget, mut out.guards)?
     out.batch.documents.clear()
     out.batch.deletes.clear()
     out.used = 0
@@ -155,9 +165,10 @@ priv fn install_manifest(root: str, out: Chunks, replace: u64, checkpoint: Optio
 }
 
 // Only a segment construction limit can be resolved by splitting the batch.
-priv fn append_one(root: str, batch: Batch, checkpoint: Option<str>, schema: Option<Schema>)
+priv fn append_one(root: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlans, checkpoint: Option<str>, schema: Option<Schema>)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let seg = build_configured_segment(batch, 0, schema, .Some(CHUNK_BYTES)) catch {
+    let seg = build_validated_segment(batch.analyzer, batch.documents.view_of(), batch.deletes.clone(),
+                                      sizes.view_of(), plans, 0, schema, .Some(CHUNK_BYTES), true) catch {
         e => {
             if e is .Limit && batch.documents.len() + batch.deletes.len() >= 2 { return .None }
             fail e
@@ -194,14 +205,34 @@ priv fn append_budget(root: str, batch: Batch, checkpoint: Option<str>, budget: 
     append_configured(root, batch, checkpoint, budget, .None)?
 }
 
+// The untyped document sizes already include JSON escaping. Only the
+// empty batch envelope, separators and delete strings remain. A typed
+// projection can remove shared text, so retain its original route check.
+priv fn fits_batch(batch: Batch, sizes: Vec<u64>, budget: u64, typed: bool) -> bool {
+    if sizes.len() + batch.deletes.len() < 2 { return true }
+    if typed { return builder_json_size(batch) <= budget }
+    let remaining = budget
+    for size in sizes {
+        if size > remaining { return false }
+        remaining -= size
+    }
+    for id in batch.deletes {
+        let size = builder_json_size(id)
+        if size > remaining { return false }
+        remaining -= size
+    }
+    let commas = std.u64.saturating_sub(sizes.len(), 1) + std.u64.saturating_sub(batch.deletes.len(), 1)
+    builder_json_size(Batch { analyzer: batch.analyzer.clone() }) + commas <= remaining
+}
+
 priv fn append_configured(root: str, batch: Batch, checkpoint: Option<str>, budget: u64, schema: Option<Schema>)
     -> u64 needs { std.sys.Fs } fails { Error } {
-    if batch.documents.len() + batch.deletes.len() < 2 || builder_json_size(batch) <= budget {
-        if append_one(root, batch, checkpoint, schema)? is .Some(id) { return id }
-    }
-    validate_analyzer(batch.analyzer)?
+    let plans = compile_analysis(batch.analyzer, field_declarations(schema))?
     // One ID namespace across all chunks, including tombstones.
     let sizes = builder_validate(batch, schema)?
+    if fits_batch(batch, sizes, budget, schema.is_some()) {
+        if append_one(root, batch, sizes, plans, checkpoint, schema)? is .Some(id) { return id }
+    }
     loop {
         let list = staging_base(root, batch.analyzer, schema)?
         let generation = last_id(list)
@@ -211,15 +242,19 @@ priv fn append_configured(root: str, batch: Batch, checkpoint: Option<str>, budg
         defer discard_stage(path)
         let out = Chunks { path: path.clone(), create: true, last: generation, budget, base: move list,
                            batch: Batch { analyzer: batch.analyzer.clone() } }
-        for i in 0..sizes.len() {
-            reserve_chunk(mut out, sizes[i])?
-            out.batch.documents.push(batch.documents[i].clone())
+        let count = sizes.len() + batch.deletes.len()
+        let start: u64 = 0
+        let used: u64 = 0
+        for i in 0..count {
+            let size = if i < sizes.len() { sizes[i] } else { builder_json_size(batch.deletes[i - sizes.len()]) }
+            if needs_chunk_flush(used, size, budget) {
+                out.last = stage_range(out.path, batch, sizes, plans, start, i, out.last, schema, budget, mut out.guards)?
+                start = i
+                used = 0
+            }
+            used += size
         }
-        for id in batch.deletes {
-            reserve_chunk(mut out, builder_json_size(id))?
-            out.batch.deletes.push(id.clone())
-        }
-        flush_chunk(mut out)?
+        out.last = stage_range(out.path, batch, sizes, plans, start, count, out.last, schema, budget, mut out.guards)?
         if install_chunks(root, out, 0, checkpoint)? is .Some(id) { return id }
     }
 }

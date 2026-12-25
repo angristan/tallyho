@@ -50,13 +50,14 @@ priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first
     let overhead = if plain.len < 16384 { 11u64 } else { 12u64 }
     if packed + overhead >= plain.len { return false }
     let budget = plain.len - packed - overhead
-    let large: u64 = 0
+    // A gzip member costs at least 20 bytes and the original length
+    // word can shrink by at most two bytes.
+    let minimum = 20u64 - 2
+    let remaining: u64 = 0
     for i in first..end {
-        // Even a minimal gzip member costs 20 bytes and the original
-        // length word can shrink by at most two bytes.
-        if rows[i].length >= RECORD_GZIP_MIN { large += rows[i].length - 18 }
+        if rows[i].length >= RECORD_GZIP_MIN { remaining += rows[i].length - minimum }
     }
-    if large < budget { return true }
+    if remaining < budget { return true }
     for i in first..end {
         let row = rows[i]
         if row.length < RECORD_GZIP_MIN { continue }
@@ -66,6 +67,9 @@ priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first
             if saving >= budget { return false }
             budget -= saving
         }
+        // Only untested rows can still close the gap, even with ideal gzip.
+        remaining -= row.length - minimum
+        if remaining < budget { return true }
     }
     true
 }
@@ -93,12 +97,12 @@ priv fn flush_records(plain: [u8], mut rows: Vec<Row>, first: u64, end: u64,
     }
 }
 
-priv fn store_records(batch: Batch, selective: bool, shared: Set<str>, mut rows: Vec<Row>,
+priv fn store_records(documents: [Document], selective: bool, shared: Set<str>, mut rows: Vec<Row>,
                       mut data: Vec<u8>, enabled: bool) -> Vec<RecordBlock> fails { Error } {
-    store_sized_records(batch, selective, shared, mut rows, mut data, if enabled { RECORD_BYTES } else { 0u64 })?
+    store_sized_records(documents, selective, shared, mut rows, mut data, if enabled { RECORD_BYTES } else { 0u64 })?
 }
 
-priv fn store_sized_records(batch: Batch, selective: bool, shared: Set<str>, mut rows: Vec<Row>,
+priv fn store_sized_records(documents: [Document], selective: bool, shared: Set<str>, mut rows: Vec<Row>,
                             mut data: Vec<u8>, limit: u64) -> Vec<RecordBlock> fails { Error } {
     let scratch: Vec<u8> = []
     let plain: Vec<u8> = []
@@ -108,8 +112,8 @@ priv fn store_sized_records(batch: Batch, selective: bool, shared: Set<str>, mut
     let group = limit != 0 && rows.len() >= 4
     let first: u64 = 0
     for i in 0..rows.len() {
-        if selective { encode_selective_record(batch.documents[i], shared, mut scratch) }
-        else { encode_record(batch.documents[i], mut scratch) }
+        if selective { encode_selective_record(documents[i], shared, mut scratch) }
+        else { encode_record(documents[i], mut scratch) }
         if scratch.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
         if scratch.len() > limit - plain.len() && !plain.is_empty() {
             flush_records(plain.view_of(), mut rows, first, i, mut blocks, mut data)?

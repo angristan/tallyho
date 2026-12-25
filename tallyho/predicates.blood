@@ -204,6 +204,10 @@ priv fn matches_predicate(seg: Segment, i: u64, c: SearchClause) -> bool {
     if c.kind == "all" { return true }
     if c.kind == "id" {
         if seg.flat.digits != 0 { return numbered_row(seg.flat, c.words[0]) == .Some(i) }
+        if seg.table.id_start != 0 {
+            let id = c.words[0]
+            return id.starts_with(seg.table.prefix) && std.bytes.cmp(mapped_suffix(seg, i), id[seg.table.prefix.len()..id.len()]) is .Equal
+        }
         return stored_id(seg, i) == c.words[0]
     }
     if c.kind == "number_set" {

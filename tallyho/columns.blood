@@ -161,6 +161,10 @@ priv struct NumericSpan {
 }
 
 priv fn packed_number_uint(col: NumericColumn, offset: u64, width: u64) -> u64 {
+    if width == 0 { return 0 }
+    if offset + 8 <= col.data.len() {
+        return std.bytes.load_u64_le(col.data.view_of(), offset) & std.u64.mask_below(8 * width)
+    }
     let delta: u64 = 0
     for j in 0..width {
         delta |= col.data[offset + j].to_u64() << (8 * j)
@@ -242,7 +246,7 @@ priv fn tag_slot(col: TagColumn, i: u64) -> [u32] {
 
 priv fn column_accepts(columns: Columns, row: u64, query: Query) -> bool {
     for r in query.ranges {
-        if !column_in_range(columns, row, r.name, r.low, r.high) { return false }
+        if column_in_range(columns, row, r.name, r.low, r.high) == (r.exclude ?? false) { return false }
     }
     for tag in query.tags {
         let .Some(col) = columns.tags.get_view(tag.name) else { return false }
@@ -251,6 +255,17 @@ priv fn column_accepts(columns: Columns, row: u64, query: Query) -> bool {
             if code.to_u64() == ordinal { break true }
         } else { false }
         if !found { return false }
+    }
+    for filter in query.tag_filters {
+        let included = filter.include.is_empty()
+        if columns.tags.get_view(filter.name) is .Some(col) {
+            for ord in tag_ordinals(col, row) {
+                let key = col.dictionary.keys_view()[ord.to_u64()]
+                if tag_choice(key, filter.exclude, filter.substring) { return false }
+                if !included && tag_choice(key, filter.include, filter.substring) { included = true }
+            }
+        }
+        if !included { return false }
     }
     true
 }

@@ -74,7 +74,12 @@ priv fn plan_configured(query: Query, count: u64, analyzer: Analyzer, schema: Op
 // A reducer with no shards still has enough information to check the
 // query grammar and limits, but no declaration for field access or analysis.
 priv fn check_query_shape(query: Query) fails { Error } {
-    if query.clauses.len() > 256 || query.tags.len() + query.ranges.len() > 1024 { fail .Limit }
+    let filters = query.tags.len() + query.ranges.len() + query.tag_filters.len()
+    if query.clauses.len() > 256 || filters > 1024 { fail .Limit }
+    for filter in query.tag_filters {
+        if !valid_name(filter.name) { fail .Invalid }
+        if filter.include.len() + filter.exclude.len() > 1024 { fail .Limit }
+    }
     if query.ascending && query.sort.is_empty() { fail .Invalid }
     if !query.sort.is_empty() && !valid_name(query.sort) { fail .Invalid }
     for tag in query.tags {
@@ -521,8 +526,8 @@ priv fn single_list(seg: Segment, clause: SearchClause, query: Query, plan: Sear
 priv fn allowed(seg: Segment, i: u64, query: Query, plan: SearchPlan) -> bool {
     if !row_live(seg, i) { return false }
     if query.allowed_ids.is_some() {
-        if seg.flat.digits != 0 {
-            if !plan.allowed.contains(numbered_id(seg.flat, i)) { return false }
+        if generated_ids(seg) {
+            if !plan.allowed.contains(row_id(seg, i)) { return false }
         } else if !plan.allowed.contains(stored_id(seg, i)) { return false }
     }
     column_accepts(seg.columns, i, query)
@@ -532,11 +537,8 @@ priv fn match_rows(seg: Segment, query: Query, plan: SearchPlan,
                    fields: Map<str, FieldStats>, mut json_work: u64,
                    stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Vec<RowMatch> fails { Error } {
     if stop.is_set() { return [] }
-    let rows: Vec<RowMatch> = Vec.with_capacity(row_count(seg))
-    for i in 0..row_count(seg) {
-        if i % 2048 == 0 && stop.is_set() { return [] }
-        rows.push(RowMatch { blocked: !allowed(seg, i, query, plan) })
-    }
+    let rows = initial_rows(seg, query, plan, stop)
+    if stop.is_set() { return [] }
     if !query.nodes.is_empty() {
         evaluate_nested(seg, query, plan, fields, mut rows, mut json_work, stop)?
     } else {

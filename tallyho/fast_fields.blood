@@ -53,6 +53,38 @@ priv fn fast_location(index: Index, id: str) -> Address fails { Error } {
     at
 }
 
+/// Does every live row have a value in this projected fast field?
+/// Inspect presence only, without collecting values or distinct keys.
+pub fn fast_complete(index: Index, field: FastField) -> bool fails { Error } {
+    let plan = fast_plan(index, field)?
+    for seg in index.segments {
+        if !seg.has_live { continue }
+        let n = row_count(seg)
+        if plan.numeric {
+            let .Some(col) = seg.columns.numbers.get_view(plan.name) else { return false }
+            if !seg.table.records.is_empty() { continue }
+            for page in 0..(n + 63) / 64 {
+                let slot = column_slot(col.pages, page)
+                let present = if slot is .Some(i) { col.blocks[i].present } else { 0u64 }
+                let missing = std.u64.mask_below(std.num.min(64u64, n - page * 64)) & ~present
+                while missing != 0 {
+                    if row_live(seg, page * 64 + missing.trailing_zeros()) { return false }
+                    missing &= missing - 1
+                }
+            }
+        } else {
+            let .Some(col) = seg.columns.tags.get_view(plan.name) else { return false }
+            let present = if col.rows.is_empty() { col.ordinals.len() } else { col.rows.len() }
+            if present == n { continue }
+            if seg.all_live { return false }
+            for i in 0..n {
+                if row_live(seg, i) && tag_ordinals(col, i).len == 0 { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Read the first raw sortable key without allocating a result vector.
 pub fn fast_number(index: Index, id: str, name: str) -> Option<i64> fails { Error } {
     inspect_field(name)?

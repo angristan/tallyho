@@ -3,14 +3,11 @@ namespace tallyho
 // Keep all completed hit lists when a later term is too common for the
 // sparse accumulator. The term IDs at the switch have already been expanded.
 priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
-                      start: u64, terms: Vec<u64>, mut hits: Vec<Vec<LeafHit>>,
+                      start: u64, terms: Vec<u64>, expanded: Vec<Vec<u64>>, mut hits: Vec<Vec<LeafHit>>,
                       mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
     if stop.is_set() { return 0 }
-    let rows: Vec<RowMatch> = Vec.with_capacity(row_count(seg))
-    for r in 0..row_count(seg) {
-        if r % 2048 == 0 && stop.is_set() { return 0 }
-        rows.push(RowMatch { blocked: !allowed(seg, r, query, plan) })
-    }
+    let rows = initial_rows(seg, query, plan, stop)
+    if stop.is_set() { return 0 }
     let remaining: u64 = 16_777_216
     for i in 0..start {
         remaining -= hits[i].len()
@@ -22,6 +19,8 @@ priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
         let c = plan.clauses[i]
         hits[i] = if i == start {
             nested_term_hits(seg, c, i + 1, terms, fields, mut rows, remaining, stop)?
+        } else if i < expanded.len() {
+            nested_term_hits(seg, c, i + 1, expanded[i], fields, mut rows, remaining, stop)?
         } else {
             nested_hits(seg, c, i + 1, fields, mut rows, remaining, mut work, stop)?
         }
@@ -76,7 +75,8 @@ priv fn order_sparse_hits(mut hits: Vec<LeafHit>, stop: std.sync.WaitFlag) -> bo
     true
 }
 
-// Never touch the heap before all leaf scans have succeeded.
+// The general path completes all leaf scans before ranking. A single
+// shared posting stream can rank as it goes, deferring ranking errors.
 priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
                       mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
     -> Option<u64> fails { Error } {
@@ -94,6 +94,13 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
     let values = Vec.filled<Evaluation>(query.nodes.len(), Evaluation {})
     if evaluate_tree(query, plan.score_nodes, 0, hits, mut offsets, mut values).matched { return .None }
 
+    let expanded: Vec<Vec<u64>> = []
+    if plan.clauses.len() >= 2 && plan.clauses.len() <= 8 && n <= 16_777_216 / plan.clauses.len() &&
+       query.tags.len() <= 1 && query.allowed_ids.is_none() &&
+       shared_list(seg, plan, mut expanded, stop) is .Some(term) {
+        return .Some(rank_shared_list(seg, query, plan, fields, term, expanded, mut heap, stop)?)
+    }
+
     // Physical posting counts include duplicates and filtered rows.
     let sort_budget = std.num.min(n / 16, 16_777_216)
     let scanned: u64 = 0
@@ -105,6 +112,7 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
         let c = plan.clauses[i]
         if c.kind == "none" { continue }
         if c.kind == "tag_contains" {
+            if i < expanded.len() { continue } // already proved no key matches
             let work = JSON_QUERY_WORK
             let exceeded = false
             scan_clause(seg, c, fields, .None, mut work, stop) { r, _group, _field, _weight, _count =>
@@ -120,7 +128,7 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
             if exceeded { fail .Limit }
             continue
         }
-        let terms = clause_terms(seg, c)?
+        let terms = if i < expanded.len() { std.mem.take(mut expanded[i]) } else { clause_terms(seg, c)? }
         if terms.is_empty() { continue }
         // Single posting lists arrive sorted and need no hash table.
         // Past the candidate sort budget, collect their union by bitmap.
@@ -128,7 +136,7 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
         for term in terms {
             let df = term_info(seg, term)?.df
             if scanned > budget || df > budget - scanned {
-                return .Some(resume_nested(seg, query, plan, fields, i, terms, mut hits, mut heap, stop)?)
+                return .Some(resume_nested(seg, query, plan, fields, i, terms, expanded, mut hits, mut heap, stop)?)
             }
             scanned += df
         }

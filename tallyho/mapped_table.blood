@@ -1,0 +1,114 @@
+namespace tallyho
+
+// A checksummed, directly readable core. The FST selects an ordinal;
+// every 16th triple has an absolute cursor into each variable-width
+// stream. The final cursor also locates the CRC and spelling arrays.
+priv const MAPPED_TABLE_FORMAT: u32 = 0x20000000
+priv const TERM_GROUP: u64 = 16
+
+@derive(Copy)
+priv struct MappedTerms {
+    checkpoints: u64 = 0
+    crcs: u64 = 0
+    text: u64 = 0
+    end: u64 = 0
+    stored: u64 = 0
+    words: u64 = 0
+}
+
+@derive(Copy)
+priv struct TermMark { at: u64, stored: u64, letters: u64 }
+@derive(Copy)
+priv struct MappedEntry { info: TermInfo, start: u64, end: u64 }
+
+// Leave at least one full scalar in every suffix. A byte prefix that's
+// shared only partway through a scalar is shortened to a UTF-8 boundary.
+priv fn shared_id_bytes(rows: Vec<Row>) -> u64 {
+    let first = rows[0].id
+    let n = std.num.min(255u64, first.len() - 1)
+    for row in rows {
+        n = std.num.min(n, row.id.len() - 1)
+        let i: u64 = 0
+        while i < n && first.byte(i) == row.id.byte(i) { i += 1 }
+        if i == 0 { return 0 }
+        n = i
+    }
+    first.floor_char_boundary(n)
+}
+
+priv fn mark_terms(mut out: Vec<u8>, at: u64, stored: u64, letters: u64) {
+    let pos = out.len()
+    out.put_u32_le(at, pos.to_u32())
+    out.put_u32_le(at + 4, stored.to_u32())
+    out.put_u32_le(at + 8, letters.to_u32())
+}
+
+@inline
+priv fn term_mark(bytes: [u8], mapped: MappedTerms, group: u64) -> TermMark {
+    let at = mapped.checkpoints + 12 * group
+    TermMark { at: std.bytes.load_u32_le(bytes, at).to_u64(),
+               stored: std.bytes.load_u32_le(bytes, at + 4).to_u64(),
+               letters: std.bytes.load_u32_le(bytes, at + 8).to_u64() }
+}
+
+priv fn map_terms(bytes: [u8], at: u64, words: u64, stored: u64) -> MappedTerms fails { Error } {
+    let groups = (words + TERM_GROUP - 1) / TERM_GROUP
+    let start = at + (groups + 1) * 12
+    if start + words * 8 > bytes.len { fail .Corrupt }
+    let mapped = MappedTerms { checkpoints: at, end: bytes.len, stored, words }
+    let previous = term_mark(bytes, mapped, 0)
+    if previous.at != start || previous.stored != 0 || previous.letters != 0 { fail .Corrupt }
+    for i in 0..groups {
+        let next = term_mark(bytes, mapped, i + 1)
+        let n = std.num.min(TERM_GROUP, words - i * TERM_GROUP)
+        // Each entry has three canonical varints and nonempty postings
+        // and spelling spans. No cursor may cross the following group.
+        if next.at < previous.at + 3 * n || next.at > previous.at + 12 * n ||
+           next.stored < previous.stored + n || next.letters < previous.letters + n { fail .Corrupt }
+        previous = next
+    }
+    if previous.at + 4 * words + previous.letters != bytes.len || previous.stored != stored { fail .Corrupt }
+    mapped.crcs = previous.at
+    mapped.text = previous.at + 4 * words
+    mapped
+}
+
+// Check the complete group even for its first entry. This covers the
+// length, DF and contiguous byte ranges before using a mapped address.
+priv fn mapped_entry(seg: Segment, ordinal: u64) -> MappedEntry fails { Error } {
+    let mapped = seg.table.mapped
+    if ordinal >= mapped.words { fail .Corrupt }
+    let bytes = seg.map.view_of()[12..seg.start]
+    let group = ordinal / TERM_GROUP
+    let base = term_mark(bytes, mapped, group)
+    let stop = term_mark(bytes, mapped, group + 1)
+    let r = bind.reader_with_budget(base.at, stop.at, 0)
+    let data = bytes[0..stop.at]
+    let pos = base.stored
+    let key = base.letters
+    let entry = MappedEntry { info: TermInfo { offset: 0, length: 0, crc: 0, df: 0 }, start: 0, end: 0 }
+    for i in group * TERM_GROUP..std.num.min(mapped.words, (group + 1) * TERM_GROUP) {
+        let (size, length, df) = term_triple(data, mut r, stop.stored - pos, seg.table.records.len())?
+        if i == ordinal {
+            let crc = std.bytes.load_u32_le(bytes, mapped.crcs + i * 4)
+            entry = MappedEntry { info: TermInfo { offset: pos, length, df, crc },
+                                  start: mapped.text + key, end: mapped.text + key + size }
+        }
+        pos += length
+        key += size
+    }
+    if r.at != stop.at || pos != stop.stored || key != stop.letters { fail .Corrupt }
+    entry
+}
+
+// Full verification and standalone decoding replay every checkpoint and
+// prove spelling order and UTF-8 boundaries, including across groups.
+priv fn checked_table_terms(bytes: [u8], table: ColumnDirectory) -> Vec<Term> fails { Error } {
+    let mapped = table.mapped
+    if mapped.checkpoints == 0 { return table_terms(table) }
+    let first = term_mark(bytes, mapped, 0)
+    let r = bind.reader_with_budget(first.at, mapped.end, 0)
+    let expanded = ColumnDirectory { mapped, bands: table.bands.clone() }
+    read_term_entries(bytes[0..mapped.end], mut r, table.records.len(), mapped.words, mapped.stored, mut expanded)?
+    table_terms(expanded)
+}

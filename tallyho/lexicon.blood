@@ -16,6 +16,42 @@ priv fn tokens(text: str) -> Vec<str> {
     words
 }
 
+priv fn push_default_position(original: view str, word: str, position: u64,
+                              mut positions: Map<str, Vec<u64>>) {
+    let slot = if word.is_empty() { positions.ensure_str(original, []) }
+               else { positions.ensure_str(word, []) }
+    positions.push_at(slot, position)
+}
+
+// Borrow unchanged tokens from the field. Only a case change requires a
+// scratch string; byte offsets always refer to the original scalars.
+priv fn collect_default_tokens(text: str, base: u64, mut positions: Map<str, Vec<u64>>) -> u64 {
+    let count: u64 = 0
+    let start: u64 = 0
+    let word = ""
+    for (i, c) in text.char_indices() {
+        if std.text.is_alphanumeric(c) {
+            let lower = std.text.lower_char(c)
+            if lower != c || !word.is_empty() {
+                if word.is_empty() { word.push(text[start..i]) }
+                word.push_char(lower)
+            }
+        } else {
+            if start < i {
+                push_default_position(text[start..i], word, base | count, mut positions)
+                count += 1
+                word.clear()
+            }
+            start = i + std.text.scalar_len(text.byte(i))
+        }
+    }
+    if start < text.len() {
+        push_default_position(text[start..text.len()], word, base | count, mut positions)
+        count += 1
+    }
+    count
+}
+
 priv fn edit_tail(query: str, i: u64, word: str, j: u64, prefix: bool) -> bool {
     if !prefix && query.len() - i != word.len() - j { return false }
     word.matches_at(j, query[i..query.len()])

@@ -1,0 +1,151 @@
+namespace tallyho
+
+test "large staged segments survive retries after each frame write and keep the original encoding" {
+    let seg = build_configured_segment(mapped_fixture(2048), 0, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    assert seg.data.len() > 0 && seg.directory.len() + seg.data.len() > 65536
+    // Fail the prefix, directory, postings, checksum or file sync. Each
+    // attempt starts with a fresh disk and must discard the staging file.
+    for op in 1..=5 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let root = "/segments"
+            ensure_root(root)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: op, space: 0 })
+            assert (try write_segment(root, op, mut seg)) is .Err(.Io)
+            assert std.sys.Fs.list(root)?.is_empty()
+            write_segment(root, op + 1, mut seg)?
+            let raw = std.sys.Fs.read("$root/seg-${op + 1}.th")?
+            assert std.bytes.load_u64_le(raw.view_of(), 12) == op + 1
+            assert raw == seal_version(SEG_MAGIC, directory_format(seg.meta), seg.directory, seg.data, MAX_FILE)?
+            assert check_frame(raw, SEG_MAGIC)? == 12 + seg.directory.len()
+        }
+    }
+}
+
+test "untyped batch routing matches the encoded JSON byte boundary" {
+    let analyzer = Analyzer { language: "en", synonyms: [Field { name: "jog", value: "run" }] }
+    let docs: Vec<Document> = [search_doc("é\"\\\n", "jogging 海"), Document { id: "two", stored: "\t\"雪" }]
+    let deletes: Vec<str> = ["a\\b", "旧\n\""]
+    for batch in [
+        Batch { analyzer: move analyzer, documents: docs.clone(), deletes: deletes.clone() },
+        Batch { documents: docs.clone() },
+        Batch { deletes: deletes.clone() },
+        Batch { documents: [docs[0].clone()], deletes: [deletes[0].clone()] },
+    ] {
+        let sizes = builder_validate(batch, .None)?
+        let bytes = std.json.encode(batch).len()
+        assert !fits_batch(batch, sizes, bytes - 1, false)
+        assert fits_batch(batch, sizes, bytes, false)
+        assert fits_batch(batch, sizes, bytes + 1, false)
+    }
+}
+
+test "packed JSON bisects a nonzero range inside its tombstones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-bisect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_query_schema()
+        let input = TypedBatch { schema: schema.clone(), documents: [
+            json_query_doc("first", "{}"), json_query_doc("second", "{}"),
+            json_query_doc("a", "{\"n\":1}"), json_query_doc("b", "{\"n\":2}"),
+        ], deletes: ["w", "x", "y", "z"] }
+        input.documents[2].stored = std.text.repeat("x", 1024)
+        let batch = typed_projection(input)?
+        let sizes = builder_validate(batch, .Some(schema.clone()))?
+        // Two small rows precede a larger pair, so reusing the first two
+        // sizes would undercharge the second chunk and skip bisection.
+        // The second chunk fits exactly until JSON paths are packed. Its
+        // halves [a,b,w] and [x,y,z] require one more split on the left.
+        let budget = sizes[2] + sizes[3]
+        for id in input.deletes { budget += std.json.encode(id).len() }
+        assert append_typed(root, input, .Some("split"), budget)? == 4
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert stats(index).documents == 4 && payload(index) == "split"
+        assert index.segments[0].meta.deletes == ["x", "y", "z"]
+        assert index.segments[1].meta.deletes == ["w"] && row_id(index.segments[1], 0) == "b"
+        assert row_id(index.segments[2], 0) == "a" && row_id(index.segments[3], 0) == "first"
+        assert row_id(index.segments[3], 1) == "second"
+        assert get_typed(index, "a")?.stored == input.documents[2].stored
+        assert json_query_count(index, typed_json_equal(schema, "meta", ["n"], .I64(2))?)? == 1
+    }
+}
+
+test "split appends reject duplicate documents before staging" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-duplicates")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        let batch = Batch { documents: [search_doc("a", "one"), search_doc("b", "two"), search_doc("a", "three")] }
+        assert (try append_budget(root, batch, .None, 1)) is .Err(.Invalid)
+        assert !std.sys.Fs.exists("$root/CURRENT")? && !std.sys.Fs.exists("$root/.txn-0")?
+    }
+}
+
+test "stale split writers discard both staged ranges and can replay on a fresh base" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stale-split")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let analyzer = Analyzer { language: "en", synonyms: [Field { name: "jog", value: "run" }] }
+        let writer = open_writer_with_limits(root, analyzer, WriterLimits { target_segment_bytes: 1 })?
+        let edits: Vec<WriterOperation> = [.Upsert(search_doc("new", "jogging")), .DeleteId("old")]
+        apply_operations(mut writer, edits)?
+        let tx = prepare(writer, .Some("stale"))?
+        let winner = Batch { analyzer: analyzer.clone(),
+                             documents: [search_doc("old", "blue"), search_doc("keep", "red")] }
+        let won = try append_budget(root, winner, .Some("winner"), 1)
+        assert publish_prepared(move tx)? is .None
+        assert won is .Ok(2) && commit_if_dirty(mut writer)? is .Stale
+        assert writer_stats(writer).pending_documents == 1 && writer_stats(writer).pending_deletes == 1
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/.txn-1")?
+        assert rollback_and_reload(mut writer)? == 2 && writer_payload(writer) == "winner"
+        apply_operations(mut writer, edits)?
+        assert commit_checkpoint(mut writer, "retry")? is .Some(4)
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert payload(index) == "retry" && stats(index).documents == 2
+        assert (try get(index, "old")) is .Err(.Missing)
+        assert get(index, "keep")?.id == "keep" && count(index, parse("run")?)? == 1
+    }
+}
+
+test "pending and written tag columns agree across the 255 value dictionary limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tag-limit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        for i in 0..512 {
+            upsert(mut writer, Document { id: "id$i",
+                text: [Field { name: "title", value: "red" }, Field { name: "body", value: "blue" }],
+                tags: [Field { name: "small", value: "v${i % 255}" }, Field { name: "large", value: "v${i % 256}" }],
+            })?
+        }
+        let pending = finish_index(delete_view(writer, empty())?)?
+        defer close(move pending)
+        assert pending.segments[0].meta.split
+        assert commit_writer(mut writer)? is .Some(1)
+        let disk = open_index(root)?
+        defer close(move disk)
+        let hidden = open_projected(root, [])?
+        defer close(move hidden)
+        verify(disk)?
+        let stripes = hidden.segments[0].tag_source.stripes
+        assert stripes.len() == 2 && stripes[0].keys.len() == 255 && stripes[1].blocks.len() == 4
+        assert std.json.encode(headers(pending)) == std.json.encode(headers(disk))
+        for id in ["id254", "id255", "id256", "id511"] {
+            assert std.json.encode(original_header(hidden, id)?) == std.json.encode(header(pending, id)?)
+        }
+        for tag in [Field { name: "small", value: "v254" }, Field { name: "large", value: "v255" }] {
+            let query = Query { tags: [tag.clone()] }
+            assert count(pending, query)? == 2 && count(disk, query)? == 2
+        }
+    }
+}

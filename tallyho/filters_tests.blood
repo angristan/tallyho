@@ -1,0 +1,217 @@
+namespace tallyho
+
+test "keyword filters validate projected access and veto a whole repeated row" {
+    let index = keyword_fixture()?
+    defer close(move index)
+    let q = Query { tag_filters: [TagFilter { name: "tag", include: ["Ab-CD", "ab-cd"], exclude: ["Été"] }] }
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "b"
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "unblocked", level: Level { kind: "filter" }, filter: .Some(q.clone()) }
+    ] }
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    assert reduce_aggregation_trees(shards, tree)?[0].count == 1
+    tree.specs[0].filter = .Some(Query { tag_filters: [TagFilter { name: "tag", include: ["ab-cd"] }] })
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    q.tag_filters = [TagFilter { name: "tag", substring: true, exclude: ["CD", "cd"] }]
+    assert count(index, q)? == 2
+    q.tag_filters = [TagFilter { name: "tag", include: [""] }]
+    assert count(index, q)? == 1
+    q.limit = 0
+    for name in ["hidden", "title", "path", "unknown", "1bad"] {
+        q.tag_filters[0].name = name.clone()
+        assert (try search(index, q)) is .Err(.Invalid)
+    }
+    let legacy = in_memory_typed(TypedBatch { schema: parse_fixture(), documents: [] })?
+    defer close(move legacy)
+    q.tag_filters[0].name = "unknown"
+    assert (try count(legacy, q)) is .Err(.Invalid)
+    q.tag_filters[0].include = Vec.filled<str>(1025, "x")
+    assert (try count(index, q)) is .Err(.Limit)
+    assert !std.json.encode(Query {}).contains("tag_filters")
+    assert !std.json.encode(Range { name: "n", low: 0, high: 1 }).contains("exclude")
+}
+
+priv fn check_native_filters(index: Index, source: Query, ids: Vec<str>) fails { Error } {
+    let q = source.clone()
+    let expected = source.clone()
+    expected.tag_filters.clear()
+    expected.ranges.clear()
+    expected.allowed_ids = .Some(ids.clone())
+    let request = Aggregation { levels: [Level { kind: "terms", field: "agent" }] }
+    assert std.json.encode(aggregate(index, q, request)?) == std.json.encode(aggregate(index, expected, request)?)
+    let stop = std.sync.WaitFlag.new()
+    for limit in [0u64, 3u64, 1024u64] {
+        q.limit = limit
+        expected.limit = limit
+        let reference = search_exhaustive(index, expected)?
+        let encoded = std.json.encode(reference)
+        assert count(index, q)? == reference.total
+        assert std.json.encode(search(index, q)?) == encoded
+        assert std.json.encode(search_exhaustive(index, q)?) == encoded
+        assert std.json.encode(top_k(index, q)?) == std.json.encode(reference.hits)
+        let custom = search_custom(index, q) { _id, score => .Some(score) }?
+        assert std.json.encode(custom) == encoded
+    }
+    stop.notify_all()
+    assert search_cancellable(index, q, stop)?.is_none()
+    assert (search_custom_cancellable(index, q, stop) { _id, score => .Some(score) }?).is_none()
+}
+
+test "a grouped tag alone excludes rows from ranked unions and bitmap counts" {
+    let blocked = competitive_doc("a", "cat car")
+    blocked.tags.push(Field { name: "state", value: "draft" })
+    let index = in_memory(Batch { documents: [move blocked, competitive_doc("b", "cat")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "cat" }, Clause { text: "car" }], limit: 1,
+                    tag_filters: [TagFilter { name: "state", exclude: ["draft"] }] }
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "b"
+    assert std.json.encode(top_k(index, q)?) == std.json.encode(page.hits)
+    assert count(index, q)? == 1
+    q.clauses = [Clause { field: "body", kind: "prefix", text: "ca" }]
+    q.limit = 0
+    let union = check_term_union(index, q)?
+    assert union.total == 1 && union.hits.is_empty()
+    assert top_k(index, q)?.is_empty() && count(index, q)? == 1
+}
+
+test "column masks and direct lookups agree with explicit IDs for every ranking path" {
+    let batch = TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "dir", kind: .Keyword, multiple: true },
+        SchemaField { name: "agent", kind: .Keyword },
+        SchemaField { name: "missing", kind: .Keyword },
+        SchemaField { name: "n", kind: .I64, multiple: true },
+    ] } }
+    let ids: Vec<str> = []
+    for i in 0..521u64 {
+        let doc = TypedDocument { id: "r$i", fields: [
+            TypedField { name: "title", value: .Text(if i % 17 == 0 { "cat car rare" } else { "cat car" }) }
+        ] }
+        doc.fields.push(TypedField { name: "agent", value: .Keyword(if i % 2 == 0 { "one" } else { "two" }) })
+        if i % 3 != 0 { doc.fields.push(TypedField { name: "dir", value: .Keyword("/src/test") }) }
+        if i % 5 == 0 { doc.fields.push(TypedField { name: "dir", value: .Keyword("/src/bad") }) }
+        if i % 7 != 0 { doc.fields.push(TypedField { name: "n", value: .I64(i.to_i64()) }) }
+        if i % 11 == 0 { doc.fields.push(TypedField { name: "n", value: .I64(std.i64.MIN) }) }
+        if i % 13 == 0 { doc.fields.push(TypedField { name: "n", value: .I64(std.i64.MAX) }) }
+        if i % 3 != 0 && i % 5 != 0 && i % 11 != 0 && ((i >= 63 && i % 7 != 0) || i % 13 == 0) {
+            ids.push(doc.id.clone())
+        }
+        batch.documents.push(move doc)
+    }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let q = Query { tie_break: "n", offset: 2, tag_filters: [
+        TagFilter { name: "dir", include: ["test", "bad"], exclude: ["/bad"], substring: true },
+        TagFilter { name: "agent", include: ["one", "two"] },
+        TagFilter { name: "missing", exclude: ["x"] }
+    ], ranges: [Range { name: "n", low: 63, high: std.i64.MAX },
+                Range { name: "n", low: std.i64.MIN, high: -1, exclude: .Some(true) }] }
+    assert recent_search(index, q, plan_index(index, q, index.count)?)?.is_some()
+    check_native_filters(index, q, ids)?
+    q.tie_break = ""
+    q.clauses = [Clause { kind: "prefix", field: "title", text: "ca" }]
+    check_native_filters(index, q, ids)?
+    q.clauses = [Clause { text: "rare" }, Clause { text: "cat" }]
+    check_native_filters(index, q, ids)?
+    q.nodes = [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "or", children: [0, 1] }]
+    check_native_filters(index, q, ids)?
+    let stop = std.sync.WaitFlag.new()
+    let seen: u64 = 0
+    visit_number_range(index, "n", 63, 64, stop) { value =>
+        assert value == 64
+        seen += 1
+        true
+    }?
+    assert seen == 1
+    visit_number_range(index, "n", 0, 512, stop) { _value => seen += 1; false }?
+    assert seen == 2
+    stop.notify_all()
+    visit_number_range(index, "n", 0, 512, stop) { _value => assert false; true }?
+}
+
+test "a repeated numeric range scan notices cancellation within a single row" {
+    let values: Vec<i64> = []
+    for i in 0..8192 { values.push(i.to_i64()) }
+    let index = weighted_index([weighted_doc("many", values)])?
+    defer close(move index)
+    let stop = std.sync.WaitFlag.new()
+    let seen = 0u64
+    visit_number_range(index, "votes", 0, 8191, stop) { _value =>
+        seen += 1
+        if seen == 1 { stop.notify_all() }
+        true
+    }?
+    assert seen >= 1 && seen <= 2048
+}
+
+test "fast completeness ignores deleted or replaced missing rows and respects projections" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-complete")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        let _ = commit(root, batch)?
+        let disk = open_projected(root, ["topic"])?
+        defer close(move disk)
+        assert fast_complete(disk, .Number("price"))? && fast_complete(disk, .Keyword("topic"))?
+        assert !fast_complete(disk, .Number("missing"))? && !fast_complete(disk, .Keyword("id_tag"))?
+        let other = Batch {}
+        for i in 0..133 {
+            let doc = Document { id: "s$i" }
+            if i % 2 == 0 { doc.tags.push(Field { name: "topic", value: "" }) }
+            if i < 64 || i > 127 { doc.numbers.push(Number { name: "price", value: -1 }) }
+            other.documents.push(move doc)
+        }
+        let _ = commit(root, other)?
+        assert reload_if_changed(root, mut disk)?
+        assert !fast_complete(disk, .Number("price"))? && !fast_complete(disk, .Keyword("topic"))?
+        let changes = Batch {}
+        for i in 0..133 {
+            if i % 2 != 0 { changes.deletes.push("s$i") }
+            else if i >= 64 && i <= 127 {
+                changes.documents.push(Document { id: "s$i", tags: [Field { name: "topic", value: "" }],
+                    numbers: [Number { name: "price", value: 0 }] })
+            }
+        }
+        let _ = commit(root, changes)?
+        assert reload_if_changed(root, mut disk)?
+        assert fast_complete(disk, .Number("price"))? && fast_complete(disk, .Keyword("topic"))?
+        assert (try fast_complete(disk, .Keyword("bad-name"))) is .Err(.Invalid)
+    }
+}
+
+test "negative ranges keep missing pages and reject a match in any occurrence" {
+    let batch = TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "title", kind: .Text }, SchemaField { name: "agent", kind: .Keyword },
+        SchemaField { name: "n", kind: .I64, multiple: true }
+    ] } }
+    let ids: Vec<str> = []
+    for i in 0..257 {
+        let doc = TypedDocument { id: "x$i", fields: [
+            TypedField { name: "title", value: .Text("red tea") },
+            TypedField { name: "agent", value: .Keyword(if i % 3 == 0 { "one" } else { "two" }) }
+        ] }
+        if i < 64 || i >= 192 {
+            doc.fields.push(TypedField { name: "n", value: .I64(std.i64.MIN) })
+            if i % 2 == 0 { doc.fields.push(TypedField { name: "n", value: .I64(19) }) }
+        }
+        if (i >= 64 && i < 192) || i % 2 == 1 { ids.push(doc.id.clone()) }
+        batch.documents.push(move doc)
+    }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let q = Query { ranges: [Range { name: "n", low: 19, high: 19, exclude: .Some(true) }] }
+    check_native_filters(index, q, ids)?
+    q.tie_break = "n"
+    check_native_filters(index, q, ids)?
+    let parsed = parse_typed(batch.schema, "title:red AND title:tea", ParseOptions {})?
+    parsed.ranges = q.ranges.clone()
+    parsed.tag_filters = [TagFilter { name: "agent", include: ["one", "two"], exclude: ["one"] }]
+    let allowed: Vec<str> = []
+    for i in 0..257 {
+        if i % 3 != 0 && ids.contains("x$i") { allowed.push("x$i") }
+    }
+    check_native_filters(index, parsed, allowed)?
+}

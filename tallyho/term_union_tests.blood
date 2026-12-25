@@ -92,3 +92,107 @@ test "term union declines fieldless expansions and positional clauses" {
         assert heap.len() == 0
     }
 }
+
+test "paged term union checks packed gaps and single-position pairs" {
+    let norms = Vec.filled<u8>(16384, 255)
+    for width in 0..8u64 {
+        let postings: Vec<Posting> = []
+        let expected = Vec.filled<u64>(256, 0)
+        let marks = Vec.filled<u64>(256, 0)
+        for i in 0..128u64 {
+            let row = i << width
+            postings.push(Posting { row, positions: [i] })
+            expected[row / 64] |= 1u64 << (row % 64)
+        }
+        let bytes = encode_blocks(postings)?
+        let table = open_blocks(bytes.view_of(), norms.len())?
+        let frame = block_frame(bytes.view_of(), table, 0)?
+        assert mark_single_frame(bytes.view_of(), frame, norms.view_of(), mut marks)?
+        assert marks == expected
+        // A continuation bit is invalid even when the norm exceeds 128.
+        let pair = frame.pos - 2
+        for offset in [pair, pair + 1] {
+            let bad = bytes.clone()
+            bad[offset] ^= 128
+            assert (try mark_single_frame(bad.view_of(), frame, norms.view_of(), mut marks)) is .Err(.Corrupt)
+        }
+        norms[frame.bound.last] = 127
+        assert (try mark_single_frame(bytes.view_of(), frame, norms.view_of(), mut marks)) is .Err(.Corrupt)
+        norms[frame.bound.last] = 255
+        if width == 0 { continue }
+        // Zero gaps with matching first/last rows still require width zero.
+        let wide = bytes.clone()
+        for i in (frame.start + 1)..(frame.pos - 256) { wide[i] = 0 }
+        let dense = frame
+        dense.bound.last = 127
+        assert (try mark_single_frame(wide.view_of(), dense, norms.view_of(), mut marks)) is .Err(.Corrupt)
+        // Damage a real gap, then the otherwise unused high padding bits.
+        for offset in [frame.start + 1, frame.start + 16 * width] {
+            let bad = bytes.clone()
+            bad[offset] ^= 128
+            assert (try mark_single_frame(bad.view_of(), frame, norms.view_of(), mut marks)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "paged fuzzy union respects cancellation, deletions and filtered pagination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-union")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8193u64 {
+            let text = if i % 3 == 0 { "migration migratory" }
+                else if i % 5 == 0 { "migratory migratory" } else { "other" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10003"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[index.segments.len() - 1]
+        assert seg.flat.norms != 0 && !seg.all_live
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        let marks: Vec<u64> = []
+        mark_term_rows(seg, 0, mut marks, stop)?
+        for word in marks { assert word == 0 }
+        let q = Query {
+            clauses: [Clause { kind: "fuzzy_prefix", field: "body", text: "migart" }],
+            allowed_ids: .Some(["id10000", "id10001", "id10003", "id10005", "id10006", "id18190"]),
+            offset: 1, limit: 2,
+        }
+        let page = check_term_union(index, q)?
+        assert page.total == 4 && page.hits[0].id == "id10005" && page.hits[1].id == "id10006"
+        assert std.json.encode(top_k(index, q)?) == std.json.encode(page.hits)
+    }
+}
+
+test "single-occurrence decoder handles irregular gaps and declines wider or mixed frames" {
+    let norms = Vec.filled<u8>(32768, 255)
+    for mode in 0..5u64 {
+        let postings: Vec<Posting> = []
+        let expected = Vec.filled<u64>(512, 0)
+        let marks = Vec.filled<u64>(512, 0)
+        let row: u64 = 17
+        for i in 0..(if mode == 4 { 127u64 } else { 128u64 }) {
+            if i == 91 && mode == 1 { row += 200 }
+            let positions: Vec<u64> = if mode == 2 && i == 24 { [0, 7] }
+                                      else if mode == 3 && i == 116 { [133] } else { [i / 2] }
+            postings.push(Posting { row, positions: move positions })
+            expected[row / 64] |= 1u64 << (row % 64)
+            row += 1 + ((i * 43 + 77) % 93)
+        }
+        let bytes = encode_blocks(postings)?
+        let table = open_blocks(bytes.view_of(), norms.len())?
+        let frame = block_frame(bytes.view_of(), table, 0)?
+        let fast = mark_single_frame(bytes.view_of(), frame, norms.view_of(), mut marks)?
+        assert fast == (mode == 0)
+        if !fast {
+            let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+            frame_counts(bytes.view_of(), frame, mut items)?
+            for i in 0..frame.n { marks[items[i].row / 64] |= 1u64 << (items[i].row % 64) }
+        }
+        assert marks == expected
+    }
+}

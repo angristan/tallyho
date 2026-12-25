@@ -54,13 +54,13 @@ priv fn encode_words(doc: Document, codes: Map<str, u16>, mut out: Vec<u8>) -> b
     out.len() <= BUILDER_DOCUMENT_LIMIT
 }
 
-priv fn store_flat(batch: Batch, terms: Vec<Term>, mut common: Vec<u16>, mut rows: Vec<Row>,
+priv fn store_flat(documents: [Document], terms: Vec<Term>, mut common: Vec<u16>, mut rows: Vec<Row>,
                    mut data: Vec<u8>) fails { Error } {
     let codes = word_codes(terms, mut common)
     let scratch: Vec<u8> = []
     let plain: Vec<u8> = []
     for i in 0..rows.len() {
-        let doc = batch.documents[i]
+        let doc = documents[i]
         if encode_words(doc, codes, mut scratch) {
             // The stored payload is literal, even for word-coded text. For
             // large documents retain standalone gzip when it is smaller.

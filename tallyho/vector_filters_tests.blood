@@ -1,0 +1,119 @@
+namespace tallyho
+
+test "exact and ANN windows apply grouped keywords and excluded intervals before fusion" {
+    let schema = vector_schema(true, false)
+    schema.fields[1].multiple = true
+    let docs: Vec<TypedDocument> = [
+        vector_doc("veto", "kitten", 1.0, 0.0)?,
+        vector_doc("year", "kitten", 1.0, 0.0)?,
+        vector_doc("other", "kitten", 1.0, 0.0)?,
+        vector_doc("keep", "sleeping kitten", 0.8, 0.6)?,
+    ]
+    docs[0].fields.push(TypedField { name: "lang", value: .Keyword("private") })
+    docs[1].fields[2].value = .I64(1999)
+    docs[2].fields[1].value = .Keyword("de")
+    docs[3].fields[1].value = .Keyword("en-GB")
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?, ann_example())?
+    defer close_ann(move reader)
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 1,
+        tag_filters: [TagFilter { name: "lang", include: ["fr", "en"], exclude: ["priv"], substring: true }],
+        ranges: [Range { name: "year", low: 1990, high: 2000, exclude: .Some(true) }] }
+    let raw = std.json.encode(q)
+    let page = knn(ann_index(reader), std.json.decode<KnnQuery>(raw)?)?
+    assert page.total == 1 && page.hits[0].id == "keep"
+    for rerank in [true, false] {
+        let graph = ann_knn(reader, q, AnnSearch { rerank })?
+        assert graph.candidates == 1 && graph.hits[0].id == "keep"
+    }
+    let hybrid = fusion_query()
+    hybrid.k = 1
+    hybrid.window = 1
+    hybrid.lexical.tag_filters = q.tag_filters.clone()
+    hybrid.lexical.ranges = q.ranges.clone()
+    for mode in ["both", "lexical", "vector"] {
+        hybrid.lexical_weight = if mode == "vector" { 0.0 } else { 1.0 }
+        hybrid.vector_weight = if mode == "lexical" { 0.0 } else { 1.0 }
+        let exact = hybrid_search(ann_index(reader), hybrid)?
+        assert exact.candidates == 1 && exact.hits[0].id == "keep"
+        assert exact.hits[0].vector.is_some() == (mode != "lexical")
+        assert exact.hits[0].lexical.is_some() == (mode != "vector")
+        assert std.json.encode(ann_hybrid(reader, hybrid, AnnSearch {})?) == std.json.encode(exact)
+    }
+    q.tag_filters[0].name = "body"
+    assert (try knn(ann_index(reader), q)) is .Err(.Invalid)
+    assert (try ann_knn(reader, q, AnnSearch {})) is .Err(.Invalid)
+    assert !std.json.encode(KnnQuery { embedding: q.embedding.clone() }).contains("tag_filters")
+}
+
+test "retained graph coordinates use current eligibility after metadata replacement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-vector-filter")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = vector_schema(false, false)
+        let docs: Vec<TypedDocument> = [vector_doc("a", "kitten", 1.0, 0.0)?,
+                                        vector_doc("b", "kitten", 0.8, 0.6)?]
+        let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: docs.clone() })?
+        let reader = build_ann(open_index(root)?, ann_example())?
+        let q = KnnQuery { embedding: sample_embedding(1.0, 0.0),
+                           tag_filters: [TagFilter { name: "lang", include: ["en"] }] }
+        docs[0].fields[1].value = .Keyword("de")
+        let update = TypedBatch { schema: move schema, documents: [docs[0].clone()] }
+        let current = ann_commit_refresh(root, move reader, [move update])?
+        defer close_ann(move current)
+        assert ann_changes(current).unchanged == 2 && ann_reused(current) == 1
+        let exact = knn(ann_index(current), q)?
+        assert exact.total == 1 && exact.hits[0].id == "b"
+        assert std.json.encode(ann_knn(current, q, AnnSearch {})?.hits) == std.json.encode(exact.hits)
+    }
+}
+
+test "learned text search applies eligibility with only vector evidence" {
+    let model = topic_model()?
+    let batch = TypedBatch { schema: vector_schema(true, true), documents: [
+        vector_doc("a", "cycling", 0.0, 0.0)?,
+        vector_doc("b", "sailing", 0.0, 0.0)?
+    ] }
+    batch.documents[0].fields[1].value = .Keyword("de")
+    let (encoded, _) = embed_batch(model, move batch, "body", "dense")?
+    let index = in_memory_typed(encoded)?
+    defer close(move index)
+    let query = Query { tag_filters: [TagFilter { name: "lang", exclude: ["de"] }] }
+    let request = TextSearch { text: "bicycle", lexical: .Some(move query), lexical_weight: 0.0, k: 1, window: 1 }
+    let page = search_text(index, model, request)?
+    assert page.candidates == 1 && page.hits[0].id == "b"
+}
+
+test "passage filters govern graph refill, refinement, runner-up and contiguous context" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-filter")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let reader = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move reader)
+        let q = example_question()
+        q.k = 1
+        q.window = 1
+        q.context = 2
+        q.second_match = true
+        q.lexical.tag_filters = [TagFilter { name: "source", include: ["a", "b"], exclude: ["b"] }]
+        q.lexical.ranges = [Range { name: "ordinal", low: 1, high: 1, exclude: .Some(true) }]
+        let exact = search_passages(ann_index(reader), q)?
+        assert exact.hits.len() == 1 && exact.hits[0].passage.text == "last"
+        assert exact.hits[0].before.is_empty()
+        assert exact.hits[0].second_match is .Some(second) && second.passage.text == "first"
+        let refill = ann_passages(reader, q, AnnSearch { ef: 1 })?
+        assert refill.exact_fallback && std.json.encode(refill.hits) == std.json.encode(exact.hits)
+        let refined = ann_passages(reader, q, AnnSearch { ef: 3 })?
+        assert !refined.exact_fallback && std.json.encode(refined.hits) == std.json.encode(exact.hits)
+        q.lexical.clauses = [Clause { kind: "all" }]
+        let fused = ann_passages(reader, q, AnnSearch {})?
+        assert fused.hits[0].lexical is .Some(hit) && hit.ordinal == 0
+        assert fused.hits[0].vector is .Some(hit) && hit.ordinal == 2
+        assert std.json.encode(fused) == std.json.encode(search_passages(ann_index(reader), q)?)
+        q.embedding = .None
+        let text = search_passages(ann_index(reader), q)?
+        assert text.hits[0].passage.text == "first" && text.hits[0].after.is_empty()
+    }
+}

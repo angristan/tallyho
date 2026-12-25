@@ -62,20 +62,20 @@ priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
     move out
 }
 
-priv fn build_json_rows(batch: Batch, schema: Option<Schema>, plans: AnalysisPlans, sizes: Vec<u64>,
+priv fn build_json_rows(documents: [Document], schema: Option<Schema>, plans: AnalysisPlans, sizes: [u64],
                         chunk_target: Option<u64>) -> Vec<Vec<TypedJsonProjection>> fails { Error } {
     let .Some(s) = schema else { return [] }
     if json_schema_format(s) == 0 { return [] }
     let names = schema_lookup(s)?
-    let rows: Vec<Vec<TypedJsonProjection>> = Vec.with_capacity(batch.documents.len())
+    let rows: Vec<Vec<TypedJsonProjection>> = Vec.with_capacity(documents.len())
     let packed: Vec<u8> = []
     // Only the transaction writer can split a batch. For in-memory
     // segments bound the directory here and check the final frame later.
-    let split = chunk_target.is_some() && batch.documents.len() > 1
+    let split = chunk_target.is_some() && documents.len() > 1
     let remaining = if split { chunk_target ?? BUILDER_SEGMENT_LIMIT } else { BUILDER_SEGMENT_LIMIT }
-    for i in 0..batch.documents.len() {
+    for i in 0..documents.len() {
         if split { json_charge(mut remaining, sizes[i])? }
-        let row = json_row(s, names, plans, batch.documents[i], sizes[i], mut packed)?
+        let row = json_row(s, names, plans, documents[i], sizes[i], mut packed)?
         json_charge(mut remaining, packed.len())?
         rows.push(move row)
     }

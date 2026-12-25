@@ -44,8 +44,18 @@ priv fn row_live(seg: Segment, row: u64) -> bool {
 }
 
 @inline
+priv fn generated_ids(seg: Segment) -> bool {
+    seg.flat.digits != 0 || seg.table.id_start != 0
+}
+
+// Only row zero is always available as a complete borrowed ID. Use
+// row_id for other rows when IDs are generated or mapped.
+@inline
 priv fn stored_id(seg: Segment, row: u64) -> view str from { seg } {
-    if !seg.table.records.is_empty() { return table_id(seg.table, row) }
+    if !seg.table.records.is_empty() {
+        if seg.table.id_start != 0 { return seg.table.first }
+        return table_id(seg.table, row)
+    }
     if seg.flat.count == 0 { return seg.meta.rows[row].id }
     let at = row * seg.flat.width
     seg.flat.ids[at..at + seg.flat.width]
@@ -53,6 +63,7 @@ priv fn stored_id(seg: Segment, row: u64) -> view str from { seg } {
 
 @inline
 priv fn row_id(seg: Segment, row: u64) -> str {
+    if seg.table.id_start != 0 { return full_table_id(seg.table, seg.map.view_of()[12..seg.start], row) }
     if seg.flat.digits == 0 || row == 0 { return stored_id(seg, row).to_owned() }
     numbered_id(seg.flat, row)
 }
@@ -133,8 +144,8 @@ priv fn field_length(seg: Segment, row: u64, field: str) -> Option<i64> {
 
 // Select only plain, single-field segments. General layouts, including any
 // schema-bound source, remain on the existing directory and record paths.
-priv fn flat_candidate(batch: Batch, rows: Vec<Row>) -> bool {
-    if rows.len() < 4096 || !batch.deletes.is_empty() || !same_analysis(batch.analyzer, Analyzer {}) ||
+priv fn flat_candidate(analyzer: Analyzer, rows: Vec<Row>) -> bool {
+    if rows.len() < 4096 || !same_analysis(analyzer, Analyzer {}) ||
        rows[0].lengths.len() != 1 || rows[0].lengths[0].name.len() > 23 { return false }
     let width = rows[0].id.len()
     if width == 0 || width > 256 { return false }
@@ -319,6 +330,11 @@ priv fn ordered_words(text: [u8], left: u64, right: u64, end: u64) -> bool {
         let x = std.bytes.load_u64_be(text, left) >> shift
         let y = std.bytes.load_u64_be(text, right) >> shift
         return x < y || (x == y && a < b)
+    }
+    if width > 8 {
+        let x = std.bytes.load_u64_be(text, left)
+        let y = std.bytes.load_u64_be(text, right)
+        if x != y { return x < y }
     }
     std.bytes.cmp(text[left..right], text[right..end]) is .Less
 }

@@ -275,7 +275,13 @@ priv fn prepare_slop(seg: Segment, field: str, clause: SearchClause, mut work: u
     let order = slop_order(seg, first[0], clause.words, clause.positions, clause.slop, mut terms)?
     if order.is_empty() { return SlopPreview {} }
     let slots = Map.new<str, u64>()
-    for term in terms { slots.insert(term_word(seg, term)?, slots.len()) }
+    for term in terms {
+        let word = term_word(seg, term)?
+        // Distinct FST ordinals must still name distinct spellings when
+        // the mapped dictionary is decoded lazily. Slots index the lists.
+        if slots.contains(word) { fail .Corrupt }
+        slots.insert(move word, slots.len())
+    }
     SlopPreview { order: move order, slots: move slots }
 }
 

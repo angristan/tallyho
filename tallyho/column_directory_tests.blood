@@ -168,3 +168,29 @@ test "empty columns, sparse fallback, repeated tags and outside bounds stay read
         assert search(mixed, Query { clauses: [Clause { field: "other", text: "present" }] })?.total == 1
     }
 }
+
+test "rectangular record and norm varints reject overlong, truncated and out-of-range values" {
+    for number in [0u64, 1, 126, 127, 128, 129, 255, 256, 16382, 16383, 16384, 2097151,
+                   2097152, BUILDER_DOCUMENT_LIMIT, 2 * BUILDER_DOCUMENT_LIMIT + 1] {
+        let bytes: Vec<u8> = [57]
+        bind.Pack.pack(number, mut bytes.items)
+        let end = bytes.len()
+        for stop in 1..end {
+            let r = bind.reader_with_budget(1, stop, 0)
+            assert (try table_size(bytes.view_of()[0..stop], mut r, number)) is .Err(.Corrupt)
+        }
+        for tail in [false, true] {
+            if tail { bytes.push(127) }
+            let r = bind.reader_with_budget(1, bytes.len(), 0)
+            assert table_size(bytes, mut r, number)? == number && r.at == end
+            if number != 0 {
+                r.at = 1
+                assert (try table_size(bytes, mut r, number - 1)) is .Err(.Corrupt)
+            }
+        }
+        bytes[end - 1] |= 128
+        bytes[end] = 0
+        let r = bind.reader_with_budget(1, bytes.len(), 0)
+        assert (try table_size(bytes, mut r, std.u64.MAX)) is .Err(.Corrupt)
+    }
+}

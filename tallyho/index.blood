@@ -94,9 +94,10 @@ priv fn regex_terms(seg: Segment, field: str, word: str, maximum: u64) -> Vec<u6
         let first = if prefix.is_empty() { start } else { term_bound(seg, name, prefix, false)? }
         let remaining = maximum
         for i in first..end {
-            let key = term_word(seg, i)?
+            let key = candidate_word(seg, i)?
             if !key.starts_with(prefix) { break }
             if !regex.matches_bytes(matcher, key) { continue }
+            check_word(seg, i, key)?
             if remaining == 0 { fail .Limit }
             remaining -= 1
             hits.push(i)
@@ -137,10 +138,11 @@ priv fn matching_terms(terms: Vec<Term>, field: str, maximum: u64, matches: str 
 }
 
 priv fn postings(seg: Segment, term: u64) -> Vec<Posting> fails { Error } {
-    let data = term_bytes(seg, term)?
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
     let items = if seg.version == 1 { decode_postings(data, row_count(seg))? }
         else { decode_blocks(data, row_count(seg))? }
-    if items.len() != term_info(seg, term)?.df { fail .Corrupt }
+    if items.len() != info.df { fail .Corrupt }
     for item in items {
         if item.positions.is_empty() { fail .Corrupt }
         check_last(seg, item.row, term_field(seg, term), item.positions[item.positions.len() - 1], item.positions.len())?
@@ -181,14 +183,15 @@ priv fn checked_length(seg: Segment, row: u64, field: str, pos: u64, count: u64)
 }
 
 priv fn frequencies(seg: Segment, term: u64) -> Vec<Frequency> fails { Error } {
-    let data = term_bytes(seg, term)?
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
     let counts: Vec<Frequency> = []
     if seg.version == 1 {
         let _ = read_posting_list(data, row_count(seg), .Counts, mut counts)?
     } else {
         counts = block_counts_mode(data, row_count(seg), term_mode(seg, term))?
     }
-    if counts.len() != term_info(seg, term)?.df { fail .Corrupt }
+    if counts.len() != info.df { fail .Corrupt }
     for item in counts { check_last(seg, item.row, term_field(seg, term), item.last, item.count)? }
     counts
 }
@@ -206,12 +209,18 @@ priv fn scan_until(seg: Segment, term: u64, only: Option<u64>, stop: std.sync.Wa
     if stop.is_set() { return false }
     let legacy = if seg.version == 1 { frequencies(seg, term)? } else { [] }
     let lengths: [u64; 128] = [0; 128]
-    let data = term_bytes(seg, term)?
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let table = if seg.version == 1 {
         BlockTable { df: legacy.len(), rows: row_count(seg), blocks: 1, groups: 0, headers: 0, payload: 0 }
     } else { open_blocks_mode(data, row_count(seg), term_mode(seg, term))? }
-    if table.df != term_info(seg, term)?.df { fail .Corrupt }
+    if table.df != info.df { fail .Corrupt }
+    let field = term_field(seg, term)
+    let norms = if seg.table.records.is_empty() { seg.lengths.view_of()[0..0] } else {
+        let .Some(col) = seg.table.norms.get_view(field) else { fail .Corrupt }
+        col.values.view_of()
+    }
     let start = if only is .Some(row) && seg.version != 1 { seek_block(data, table, row)? } else { 0u64 }
     for b in start..table.blocks {
         if stop.is_set() { return false }
@@ -222,7 +231,13 @@ priv fn scan_until(seg: Segment, term: u64, only: Option<u64>, stop: std.sync.Wa
             frame_counts(data, frame, mut items)?
             n = frame.n
             for i in 0..n {
-                lengths[i] = checked_length(seg, items[i].row, term_field(seg, term), items[i].last, items[i].count)?
+                if norms.len != 0 {
+                    let length = norms[items[i].row].to_u64()
+                    if items[i].last >= length { fail .Corrupt }
+                    lengths[i] = length
+                } else {
+                    lengths[i] = checked_length(seg, items[i].row, field, items[i].last, items[i].count)?
+                }
             }
         }
         for i in 0..n {
@@ -230,7 +245,7 @@ priv fn scan_until(seg: Segment, term: u64, only: Option<u64>, stop: std.sync.Wa
             let item = if seg.version == 1 { legacy[i] } else { items[i] }
             if only is .Some(row) && item.row != row { continue }
             let length = if seg.version == 1 {
-                checked_length(seg, item.row, term_field(seg, term), item.last, item.count)?
+                checked_length(seg, item.row, field, item.last, item.count)?
             } else { lengths[i] }
             if !visit(CheckedFrequency { row: item.row, count: item.count, length })? { return false }
         }
@@ -383,8 +398,8 @@ pub fn verify(index: Index) fails { Error } {
         if seg.flat.words != 0 {
             validate_flat_fst(seg)?
             verify_impacts(seg)?
-        } else if !seg.table.terms.is_empty() {
-            validate_fst(fst_bytes(seg), table_terms(seg.table))?
+        } else if !seg.table.bands.is_empty() {
+            validate_fst(fst_bytes(seg), checked_table_terms(seg.map.view_of()[12..seg.start], seg.table)?)?
         } else if seg.version >= 2 && !seg.meta.terms.is_empty() {
             validate_fst(fst_bytes(seg), seg.meta.terms)?
         }
@@ -546,11 +561,15 @@ priv fn ordered_address(segments: Vec<Segment>, order: Vec<u64>, id: str) -> Opt
             if stored_id(seg, row) == id { return .Some(Address { segment, row }) }
         }
     }
+    if !id.starts_with(seg.table.prefix) { return .None }
+    let suffix = id[seg.table.prefix.len()..id.len()]
     let lo: u64 = 0
     let hi = row_count(seg)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        match stored_id(seg, mid).cmp(id) {
+        let cmp = if seg.table.id_start == 0 { stored_id(seg, mid).cmp(suffix) }
+                  else { std.bytes.cmp(mapped_suffix(seg, mid), suffix) }
+        match cmp {
             .Less => lo = mid + 1,
             .Greater => hi = mid,
             .Equal => return .Some(Address { segment, row: mid }),
@@ -626,11 +645,11 @@ priv fn resolve_live(mut seg: Segment, s: u64, mut locations: Map<str, Address>,
     }
     seg.live = Vec.with_capacity(row_count(seg))
     let first = locations.len()
-    let ordered = true
+    let ordered = seg.table.ordered
     for r in 0..row_count(seg) {
         let address = Address { segment: s, row: r }
-        let live = if seg.flat.digits != 0 {
-            resolve_row(numbered_id(seg.flat, r), address, first, mut locations, deleted, mut other)?
+        let live = if generated_ids(seg) {
+            resolve_row(row_id(seg, r), address, first, mut locations, deleted, mut other)?
         } else {
             let id = stored_id(seg, r)
             if seg.flat.count == 0 && ordered && r > 0 && !(stored_id(seg, r - 1).cmp(id) is .Less) { ordered = false }

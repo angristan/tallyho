@@ -121,6 +121,46 @@ def columns(writer, reader, index):
     assert ids(result) == ["海:124", "海:128", "海:132"]
 
 
+def mapped_columns(writer, reader, index, previous):
+    def documents(prefix):
+        return [dict(id=f"{prefix}🌱:{i:04d}",
+                     text=[dict(name="title", value="café"), dict(name="body", value=f"tea {i}")],
+                     tags=[dict(name="path", value=f"repo/{i % 7}"), dict(name="label", value=f"item {i}")],
+                     numbers=[dict(name="stamp", value=i - 512)], stored=f"source {i}")
+                for i in range(1025)]
+
+    old = documents("a")
+    new = documents("海")
+    if previous:
+        previous("commit", index, documents=old)
+        assert not int.from_bytes((index / "CURRENT").read_bytes()[4:8], "little") & 0x20000000
+        assert reader("verify", index)["documents"] == len(old)
+    else:
+        old = []
+    generation = writer("commit", index, documents=new)["generation"]
+    for path in (index / "CURRENT", index / f"seg-{generation}.th"):
+        assert int.from_bytes(path.read_bytes()[4:8], "little") & 0x34000000 == 0x34000000
+    if previous:
+        before = (index / "CURRENT").read_bytes()
+        previous("verify", index, reject=True)
+        previous("commit", index, documents=documents("x")[:1], reject=True)
+        assert (index / "CURRENT").read_bytes() == before
+    reader("commit", index, deletes=[new[1022]["id"]], documents=[dict(new[1015], stored="updated")])
+    assert writer("get", index, new[1015]["id"])["stored"] == "updated"
+    expected = sorted((doc for doc in old + new if doc["id"] != new[1022]["id"]
+                       and doc["tags"][0]["value"] == "repo/0" and doc["numbers"][0]["value"] > 0),
+                      key=lambda d: (-d["numbers"][0]["value"], d["id"]))
+    for compact in (False, True):
+        if compact:
+            reader("compact", index)
+        assert page(writer, reader, "verify", index)["documents"] == len(old) + len(new) - 1
+        result = page(writer, reader, "search", index, tie_break="stamp", offset=1, limit=17,
+                      tag_filters=[dict(name="path", include=["/0", "/1"], exclude=["/1"], substring=True)],
+                      ranges=[dict(name="stamp", low=-(2**63), high=0, exclude=True)])
+        assert result["total"] == len(expected) and ids(result) == [d["id"] for d in expected[1:18]]
+        assert page(writer, reader, "get", index, new[1024]["id"]) == new[1024]
+
+
 def typed(writer, reader, index):
     schema = dict(fields=[dict(name="price", kind="U64"), dict(name="meta", kind="Json")])
     docs = [dict(id=key, source=json.dumps(dict(price=price, meta=dict(delta=delta))))
@@ -286,6 +326,7 @@ def main():
     parser.add_argument("host")
     parser.add_argument("target")
     parser.add_argument("--emulator")
+    parser.add_argument("--previous", help="optional native 0.6 CLI for mixed generations and downgrade checks")
     args = parser.parse_args()
     host = cli(args.host)
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
@@ -293,6 +334,7 @@ def main():
         with TemporaryDirectory(prefix="th-cross-") as root:
             for check in (flat, columns, typed, extensions, learned, vectors, passages):
                 check(writer, reader, Path(root) / check.__name__)
+            mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
     print("Cross-platform CLI checks passed in both directions")
 
 

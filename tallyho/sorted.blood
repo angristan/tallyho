@@ -84,12 +84,15 @@ priv fn compare_row_ids(index: Index, a: SortRow, b: SortRow) -> Ordering {
     let left = index.segments[a.segment]
     let right = index.segments[b.segment]
     if a.segment == b.segment && left.ordered_ids { return a.row.cmp(b.row) }
-    if left.flat.digits == 0 && right.flat.digits == 0 {
+    if left.table.id_start != 0 && right.table.id_start != 0 && left.table.prefix == right.table.prefix {
+        return std.bytes.cmp(mapped_suffix(left, a.row), mapped_suffix(right, b.row))
+    }
+    if !generated_ids(left) && !generated_ids(right) {
         return stored_id(left, a.row).cmp(stored_id(right, b.row))
     }
-    if left.flat.digits == 0 { return stored_id(left, a.row).cmp(numbered_id(right.flat, b.row)) }
-    if right.flat.digits == 0 { return numbered_id(left.flat, a.row).cmp(stored_id(right, b.row)) }
-    numbered_id(left.flat, a.row).cmp(numbered_id(right.flat, b.row))
+    if !generated_ids(left) { return stored_id(left, a.row).cmp(row_id(right, b.row)) }
+    if !generated_ids(right) { return row_id(left, a.row).cmp(stored_id(right, b.row)) }
+    row_id(left, a.row).cmp(row_id(right, b.row))
 }
 
 priv fn sort_order(index: Index, a: SortRow, b: SortRow, key: SortKey) -> Ordering {

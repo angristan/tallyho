@@ -15,6 +15,7 @@ pub struct KnnQuery {
     /// Inclusive lower bound on the reported cosine. Absent accepts every score.
     @std.Json(omit_empty: true) pub min_cosine: Option<f64> = .None
     pub tags: Vec<Field> = []
+    @std.Json(omit_empty: true) pub tag_filters: Vec<TagFilter> = []
     pub ranges: Vec<Range> = []
     pub allowed_ids: Option<Vec<str>> = .None
 }
@@ -164,13 +165,20 @@ priv fn cosine_floor(minimum: Option<f64>) -> f64 fails { Error } {
     value
 }
 
+// Exact and graph search validate the same indexed fields and recheck
+// eligibility against the current snapshot before accepting a score.
+priv fn knn_filter(request: KnnQuery) -> Query {
+    Query { tags: request.tags.clone(), tag_filters: request.tag_filters.clone(),
+            ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
+}
+
 /// Exact cosine ranking of eligible live documents in this snapshot.
 /// Page.total counts embeddings meeting the minimum, including those outside the heap.
 pub fn knn(index: Index, request: KnnQuery) -> Page fails { Error } {
     if request.k == 0 { fail .Invalid }
     if request.k > VECTOR_WINDOW { fail .Limit }
     let scoring = exact_scoring(index, request.embedding, request.min_cosine)?
-    let filter = Query { tags: request.tags.clone(), ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
+    let filter = knn_filter(request)
     let plan = plan_index(index, filter, 0)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let budget = HitBudget {}

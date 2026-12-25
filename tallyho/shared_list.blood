@@ -1,0 +1,115 @@
+namespace tallyho
+
+// Several leaves can resolve to the very same posting list on a segment.
+// For example, a spelling and its fuzzy prefix may have no other expansion.
+// Keep the original tree and boosts: even one different ordinal or matching
+// tag requires the ordinary evaluator. Save expansions for that fallback.
+priv fn shared_list(seg: Segment, plan: SearchPlan, mut expanded: Vec<Vec<u64>>, stop: std.sync.WaitFlag)
+    -> Option<u64> {
+    let selected: Option<u64> = .None
+    for clause in plan.clauses {
+        if stop.is_set() { return .None }
+        if clause.kind == "tag_contains" {
+            if seg.columns.tags.get_view(clause.field) is .Some(col) {
+                if col.dictionary.len() > 256 { return .None }
+                for key in col.dictionary.keys_view() { if matches_tag(clause, key) { return .None } }
+            }
+            expanded.push([])
+            continue
+        }
+        if clause.kind == "none" { expanded.push([]); continue }
+        // A later expansion limit must not hide an error reading an
+        // earlier posting. Retry the failing clause in ordinary order.
+        let .Ok(terms) = try clause_terms(seg, clause) else { return .None }
+        expanded.push(move terms)
+        let list = expanded[expanded.len() - 1]
+        if list.is_empty() { continue }
+        if list.len() != 1 || (selected.is_some() && selected != .Some(list[0])) { return .None }
+        selected = .Some(list[0])
+    }
+    selected
+}
+
+priv struct SharedScores {
+    weights: Vec<Weight> = []
+    hits: Vec<Vec<LeafHit>> = []
+    offsets: Vec<u64> = []
+    values: Vec<Evaluation> = []
+    cached: [Evaluation; 512] = [Evaluation {}; 512]
+    ready: [bool; 512] = [false; 512]
+}
+
+// With a single list, tree membership and base score depend only on
+// length and term frequency. Keep the same floating-point operation
+// order as evaluate_nested. Decay, numeric weights and ties stay per row.
+priv fn shared_score(query: Query, plan: SearchPlan, hit: CheckedFrequency, mut state: SharedScores)
+    -> Evaluation fails { Error } {
+    let cache = hit.count == 1 && hit.length < 512
+    if cache && state.ready[hit.length] { return state.cached[hit.length] }
+    for i in 0..plan.clauses.len() {
+        let c = plan.clauses[i]
+        if state.hits[i].is_empty() || !c.lexical || c.boost == 0.0 { continue }
+        state.hits[i][0].score = bm25_length(state.weights[i], hit.length, hit.count)? * c.boost
+    }
+    let result = evaluate_tree(query, plan.score_nodes, 0, state.hits, mut state.offsets, mut state.values)
+    if cache {
+        state.cached[hit.length] = result
+        state.ready[hit.length] = true
+    }
+    result
+}
+
+priv fn rank_shared_list(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
+                         term: u64, expanded: Vec<Vec<u64>>, mut heap: std.BinaryHeap<Ranked>,
+                         stop: std.sync.WaitFlag) -> u64 fails { Error } {
+    let state = SharedScores { offsets: Vec.filled(plan.clauses.len(), 0),
+                               values: Vec.filled(query.nodes.len(), Evaluation {}) }
+    let field = term_field(seg, term)
+    for i in 0..plan.clauses.len() {
+        let c = plan.clauses[i]
+        if expanded[i].is_empty() {
+            state.hits.push([])
+            state.weights.push(Weight {})
+            continue
+        }
+        state.hits.push([LeafHit { row: 0, score: c.boost }])
+        let weight = if c.lexical && c.boost > 0.0 { clause_weight(fields, field, c)? } else { Weight {} }
+        state.weights.push(weight)
+    }
+    let direct = term_info(seg, term)?.df <= row_count(seg) / 64
+    let masks: Vec<u64> = if direct { [] } else { filter_masks(seg, query, stop) }
+    if stop.is_set() { return 0 }
+    // When the same timestamp determines decay and ties, resolve its
+    // column once. A rectangular page holds exactly one value per row.
+    let stamp: Option<u64> = if !seg.table.records.is_empty() && query.sort.is_empty() && query.weight_by_field.is_none() &&
+                   query.decay.amplitude != 0.0 && !query.tie_break.is_empty() && query.tie_break == query.decay.field {
+        seg.columns.numbers.index_of_str_opt(query.tie_break)
+    } else { .None }
+    let total: u64 = 0
+    let failure: Option<Error> = .None
+    let _ = scan_until(seg, term, .None, stop) { item =>
+        let row = item.row
+        if direct {
+            if !allowed(seg, row, query, plan) { return true }
+        } else if !masks.is_empty() && ((masks[row / 64] >> (row % 64)) & 1) == 0 { return true }
+        let result = shared_score(query, plan, item, mut state)?
+        if !result.matched || failure.is_some() { return true }
+        total += 1
+        // Keep checking subsequent frames: a corrupt list takes priority
+        // over a ranking error. The caller discards the heap on either.
+        if stamp is .Some(slot) {
+            let col = seg.columns.numbers.values_view()[slot]
+            let block = col.blocks[row / 64]
+            let width = block.width.to_u64()
+            let delta = packed_number_uint(col, block.offset + (row % 64) * width, width)
+            let tie: Option<i64> = .Some(block.base.to_u64().wrapping_add(delta).to_i64())
+            let score = result.score * decay_at(query, tie)
+            retain_row(mut heap, plan.k, seg, row, .None, tie, score) catch { e => failure = .Some(e) }
+        } else {
+            offer_row(mut heap, plan, seg, row, query, result.score) catch { e => failure = .Some(e) }
+        }
+        true
+    }?
+    if failure is .Some(e) { fail e }
+    total
+}

@@ -1,0 +1,189 @@
+namespace tallyho
+
+priv fn shared_fixture() -> Batch {
+    let batch = mapped_fixture(1025)
+    for i in 0..batch.documents.len() {
+        let word = if i % 7 == 0 { "quartztrail quartztrail" } else if i % 9 == 0 { "other" } else { "quartztrail" }
+        let length = if i % 101 == 0 { 525u64 } else { i % 11 }
+        let tail = std.text.repeat("thing ", length)
+        let body = "$word $tail"
+        batch.documents[i].text[2].value = move body
+    }
+    move batch
+}
+
+priv fn shared_query() -> Query {
+    Query {
+        clauses: [Clause { text: "quartztrail" }, Clause { kind: "raw_fuzzy_prefix", text: "quartztrail" },
+                  Clause { kind: "tag_contains", field: "topic", text: "missing" }],
+        nodes: [Node { kind: "leaf", boost: 5.0 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "leaf", clause: 2 }, Node { kind: "and", children: [1] },
+                Node { kind: "or", children: [0, 3, 2] }],
+        tie_break: "price", tantivy_stats: true, tantivy_norms: true,
+        decay: Decay { field: "price", now: 709, half_life: 119.0, amplitude: 1.5 }
+    }
+}
+
+priv fn check_shared(index: Index, query: Query, same: bool) fails { Error } {
+    let plan = plan_index(index, query, index.count)?
+    let expanded: Vec<Vec<u64>> = []
+    let stop = std.sync.WaitFlag.new()
+    let term = shared_list(index.segments[index.segments.len() - 1], plan, mut expanded, stop)
+    assert term.is_some() == same
+    let expected = search_exhaustive(index, query)?
+    assert std.json.encode(expected) == std.json.encode(search(index, query)?)
+    assert std.json.encode(expected.hits) == std.json.encode(top_k(index, query)?)
+    assert expected.total == count(index, query)?
+    stop.notify_all()
+    assert search_cancellable(index, query, stop)?.is_none()
+}
+
+test "shared lists preserve nested scores, decay, ties, projections, filter masks and replacements" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-shared")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = shared_fixture()
+        let _ = commit(root, batch)?
+        let q = shared_query()
+        let disk = open_projected(root, ["topic"])?
+        defer close(move disk)
+        check_shared(disk, q, true)?
+        q.limit = 200
+        q.offset = 21
+        q.tantivy_norms = false
+        q.tantivy_stats = false
+        q.tag_filters.push(TagFilter { name: "topic", include: ["group"], exclude: ["3"], substring: true })
+        q.ranges.push(Range { name: "price", low: 0, high: 239, exclude: .Some(true) })
+        check_shared(disk, q, true)?
+        let change = batch.documents[199].clone()
+        change.text[2].value = "quartztrail"
+        let _ = commit(root, Batch { documents: [move change], deletes: [batch.documents[3].id.clone()] })?
+        assert reload_if_changed(root, mut disk)?
+        check_shared(disk, q, true)?
+        q.nodes[4].kind = "dismax"
+        q.nodes[4].tie_breaker = 0.53
+        q.nodes[3].kind = "constant"
+        q.sort = "constant"
+        q.ascending = true
+        q.tie_break = "constant"
+        check_shared(disk, q, true)?
+        q.clauses[2].text = "group1"
+        check_shared(disk, q, false)?
+        q.clauses[2].text = "missing"
+        q.clauses[1].text = "oth"
+        check_shared(disk, q, false)?
+        q.clauses[1].text = "quartztrail"
+        q.clauses[1].max_expansions = .Some(0)
+        assert (try search(disk, q)) is .Err(.Limit)
+    }
+}
+
+test "shared lists validate all posting frames even with empty eligibility or an unmatched tree" {
+    let batch = shared_fixture()
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = shared_query()
+    q.tag_filters = [TagFilter { name: "topic", include: ["missing"] }]
+    q.nodes[4].kind = "and"
+    check_shared(index, q, true)?
+    let term = lookup_terms(index.segments[0], "content", "quartztrail", "term")?[0]
+    index.segments[0].meta.terms[term].df += 1
+    assert (try search(index, q)) is .Err(.Corrupt)
+    assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+}
+
+test "speculative shared expansions and early overflow never mask corruption" {
+    let index = in_memory(shared_fixture())?
+    defer close(move index)
+    let q = shared_query()
+    q.nodes[0].boost = 1.0e308
+    q.clauses[0].boost = 100.0
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try search_exhaustive(index, q)) is .Err(.Invalid)
+    // Row 700 is a hit in a later frame. Its field norm must be positive.
+    index.segments[0].meta.rows[700].lengths[2].value = 0
+    assert (try search(index, q)) is .Err(.Corrupt)
+    assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+    q.clauses[1].max_expansions = .Some(0)
+    assert (try search(index, q)) is .Err(.Corrupt)
+    assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+}
+
+test "shared lists handle rare terms, zero boosts, repeated leaves, negation and dense fallback" {
+    let batch = shared_fixture()
+    batch.documents[600].text[2].value = "oneoff"
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = shared_query()
+    q.clauses[0].text = "oneoff"
+    q.clauses[1] = Clause { kind: "regex", text: "oneo.*" }
+    q.clauses[2] = Clause { kind: "none", text: "" }
+    q.nodes[3].kind = "not"
+    q.nodes[3].children = [2]
+    q.nodes[4] = Node { kind: "leaf", clause: 0 }
+    q.nodes.push(Node { kind: "and", children: [0, 1, 4, 3] })
+    q.clauses[0].boost = 0.0
+    q.tag_filters.push(TagFilter { name: "topic", include: ["group0"] })
+    check_shared(index, q, true)?
+    assert search(index, q)?.total == 1
+    q.tag_filters[0].exclude = ["group0"]
+    check_shared(index, q, true)?
+    assert search(index, q)?.total == 0
+    q.tag_filters.clear()
+    q.clauses[0].text = "quartztrail"
+    q.clauses[1].text = ".*"
+    check_shared(index, q, false)?
+}
+
+test "shared lists use the first weight and the greatest timestamp across repeated typed values" {
+    let docs: Vec<TypedDocument> = []
+    for i in 0..387 {
+        let values: Vec<i64> = if i % 19 == 0 { [] } else { [i.to_i64() % 7 - 2, i.to_i64() + 1] }
+        docs.push(weighted_doc("note$i", values))
+    }
+    let index = weighted_index(docs)?
+    defer close(move index)
+    let q = weighted_query()
+    q.clauses = [Clause { field: "body", text: "red" }, Clause { field: "body", kind: "prefix", text: "re" }]
+    q.nodes = [Node { kind: "leaf", boost: 1.3 }, Node { kind: "leaf", clause: 1 },
+               Node { kind: "dismax", children: [0, 1], tie_breaker: 0.125 }]
+    q.decay = Decay { field: "votes", now: 384, amplitude: 2.0, half_life: 45.0 }
+    q.tie_break = "votes"
+    q.offset = 7
+    q.limit = 400
+    check_shared(index, q, true)?
+    q.tag_filters = [TagFilter { name: "team", include: ["shared"] }]
+    check_shared(index, q, true)?
+    q.weight_by_field = .None
+    check_shared(index, q, true)?
+    q.ranges = [Range { name: "votes", low: 128, high: 260, exclude: .Some(true) }]
+    // votes is fast-only, even for an exclusion.
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert !fast_complete(index, .Typed("votes"))?
+    assert fast_complete(index, .TypedOccurrences("team"))?
+}
+
+test "shared nested scoring also handles legacy posting lists" {
+    let batch = Batch {}
+    for i in 0..525 {
+        batch.documents.push(competitive_doc("v$i", if i % 7 == 0 { "red red" } else { "red" }))
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "body", text: "red" }, Clause { kind: "prefix", text: "re" }],
+        nodes: [Node { kind: "leaf", boost: 1.5 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "or", children: [0, 1] }], limit: 50, offset: 3 }
+    let expected = search_exhaustive(index, q)?
+    let encoded = encode_postings(postings(index.segments[0], 0)?)?
+    index.segments[0].version = 1
+    index.segments[0].meta.fst_length = 0
+    index.segments[0].meta.terms[0].offset = 0
+    index.segments[0].meta.terms[0].length = encoded.len()
+    index.segments[0].size = encoded.len()
+    index.segments[0].data = move encoded
+    check_shared(index, q, true)?
+    assert std.json.encode(search(index, q)?) == std.json.encode(expected)
+    index.segments[0].meta.terms[0].df -= 1
+    assert (try search(index, q)) is .Err(.Corrupt)
+}

@@ -24,12 +24,13 @@ priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 =
         let first = if prefix.is_empty() { begin } else { term_bound(seg, clause.field, prefix, false)? }
         let terms: Vec<u64> = []
         for i in first..end {
-            let key = term_word(seg, i)?
+            let key = candidate_word(seg, i)?
             if !prefix.is_empty() && !key.starts_with(prefix) { break }
             if work == 0 || key.len() > bytes { fail .Limit }
             work -= 1
             bytes -= key.len()
             if !regex.matches_bytes(matcher, key) { continue }
+            check_word(seg, i, key)?
             let term = term_info(seg, i)?
             if remaining == 0 { fail .Limit }
             remaining -= 1

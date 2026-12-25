@@ -36,7 +36,7 @@ priv struct SuggestPlan {
 priv fn suggest_visible(seg: Segment, row: u64, restricted: bool, ids: Set<str>) -> bool {
     if !row_live(seg, row) { return false }
     if !restricted { return true }
-    if seg.flat.digits != 0 { return ids.contains(numbered_id(seg.flat, row)) }
+    if generated_ids(seg) { return ids.contains(row_id(seg, row)) }
     ids.contains(stored_id(seg, row))
 }
 
@@ -277,11 +277,11 @@ priv fn suggest_segment(seg: Segment, s: u64, stride: u64, request: SuggestQuery
             output.total += 1
             if request.limit == 0 { continue }
             let row = rows.keys_view()[i]
-            if seg.flat.digits == 0 {
+            if !generated_ids(seg) {
                 keep_ranked(mut output.heap, request.limit, stored_id(seg, row), states[i].score,
                             .None, .None, mut output.budget)?
             } else {
-                keep_ranked(mut output.heap, request.limit, numbered_id(seg.flat, row), states[i].score,
+                keep_ranked(mut output.heap, request.limit, row_id(seg, row), states[i].score,
                             .None, .None, mut output.budget)?
             }
         }

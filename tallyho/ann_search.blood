@@ -31,7 +31,7 @@ priv fn ann_scoring(reader: Ann, embedding: Embedding, cutoff: Option<f64>, k: u
 
 pub fn ann_knn(reader: Ann, request: KnnQuery, search: AnnSearch) -> AnnPage fails { Error } {
     let scoring = ann_scoring(reader, request.embedding, request.min_cosine, request.k, search)?
-    let filter = Query { tags: request.tags.clone(), ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
+    let filter = knn_filter(request)
     let plan = plan_index(reader.index, filter, 0)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let budget = HitBudget {}
@@ -73,11 +73,7 @@ pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> Hybri
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 {
-        let page = ann_knn(reader, KnnQuery {
-            embedding: request.embedding.clone(), k: request.window, min_cosine: request.min_cosine,
-            tags: request.lexical.tags.clone(),
-            ranges: request.lexical.ranges.clone(), allowed_ids: request.lexical.allowed_ids.clone()
-        }, search)?
+        let page = ann_knn(reader, fusion_knn(request.lexical, request.embedding.clone(), fusion), search)?
         fuse_hits(mut hits, mut slots, page.hits, false, request.vector_weight, request.rank_constant)?
     } else { let _ = check_ann_query(reader, request.embedding)? }
     if request.lexical_weight > 0.0 {

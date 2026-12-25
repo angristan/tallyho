@@ -1,8 +1,62 @@
 namespace tallyho
 
+// A full frame of single occurrences has 127 gaps followed by 128
+// (1, position) byte pairs. For widths below eight the padding is
+// exactly one more gap, which must decode to zero. block_frame already
+// checked that 128 occurrences in 128 rows imply max_tf == 1.
+priv fn mark_single_frame(data: [u8], f: BlockFrame, norms: [u8], mut marks: Vec<u64>) -> bool fails { Error } {
+    let width = data[f.start].to_u64()
+    let start = f.start + 1
+    let pairs = start + 16 * width
+    if f.n != 128 || f.occurrences != 128 || width >= 8 || pairs + 256 != f.pos { return false }
+    let mask = (1u64 << width) - 1
+    let row = f.bound.first
+    let used: u64 = 0
+    let gap: u64 = 0
+    for group in 0..16u64 {
+        // The last load can extend into the checked pair stream.
+        let word = std.bytes.load_u64_le(data, start + group * width)
+        for j in 0..8u64 {
+            let pair = std.bytes.load_u16_le(data, pairs + group * 16 + j * 2).to_u64()
+            // Count must be one and the position must have no continuation bit.
+            if row >= norms.len || (pair & 0x80ff) != 1 || (pair >> 8) >= norms[row].to_u64() { fail .Corrupt }
+            marks[row / 64] |= 1u64 << (row % 64)
+            gap = (word >> (j * width)) & mask
+            used |= gap
+            row += gap + 1
+        }
+    }
+    if gap != 0 || row != f.bound.last + 1 || gap_width(used) != width { fail .Corrupt }
+    true
+}
+
+// As in scan_cached_rows, discard the bitmap on any error or cancellation.
+priv fn mark_paged_rows(seg: Segment, term: u64, mut marks: Vec<u64>, stop: std.sync.WaitFlag) fails { Error } {
+    if stop.is_set() { return }
+    if term >= term_count(seg) { fail .Corrupt }
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
+    let table = open_blocks(data, row_count(seg))?
+    if table.df != info.df { fail .Corrupt }
+    let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + table.rows]
+    let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    for b in 0..table.blocks {
+        if stop.is_set() { return }
+        let frame = block_frame(data, table, b)?
+        if mark_single_frame(data, frame, norms, mut marks)? { continue }
+        frame_counts(data, frame, mut items)?
+        for i in 0..frame.n {
+            let item = items[i]
+            if item.last >= norms[item.row].to_u64() { fail .Corrupt }
+            marks[item.row / 64] |= 1u64 << (item.row % 64)
+        }
+    }
+}
+
 priv fn mark_term_rows(seg: Segment, term: u64, mut marks: Vec<u64>,
                        stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) fails { Error } {
     if marks.is_empty() { marks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0) }
+    if seg.flat.norms != 0 { return mark_paged_rows(seg, term, mut marks, stop)? }
     if cached_lengths(seg) {
         scan_cached_rows(seg, term, stop) { row =>
             let bit: u64 = 1 << (row % 64)
@@ -56,7 +110,8 @@ priv fn term_union(seg: Segment, clause: SearchClause, query: Query, plan: Searc
     // Equal scores rank by ID. With monotone IDs the first k surviving
     // rows dominate all later rows of this segment, even across segments.
     let ordered = plain && seg.ordered_ids
-    let unfiltered = seg.all_live && query.allowed_ids.is_none() && query.ranges.is_empty() && query.tags.is_empty()
+    let unfiltered = seg.all_live && query.allowed_ids.is_none() && query.ranges.is_empty() &&
+                     query.tags.is_empty() && query.tag_filters.is_empty()
     for page in 0..marks.len() {
         if page % 32 == 0 && stop.is_set() { return .Some(0) }
         let bits = marks[page]

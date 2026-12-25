@@ -35,6 +35,32 @@ priv fn split_candidate(rows: Vec<Row>) -> bool {
     work <= PACKED_DIRECTORY_BYTES
 }
 
+// A rectangular disk writer needs a dictionary only for byte codes. The
+// 256th distinct value selects stripes; no more values need interning.
+// Never use these partial columns as a queryable snapshot.
+priv fn stripe_columns(rows: Vec<Row>) -> Columns {
+    let columns = empty_columns()
+    for field in 0..rows[0].numbers.len() {
+        let col = NumericColumn {}
+        let page: Vec<(u64, i64)> = Vec.with_capacity(64)
+        for i in 0..rows.len() {
+            append_number(mut col, mut page, i, rows[i].numbers[field].value)
+        }
+        flush_number_page(mut col, page)
+        columns.numbers.insert_str_view(rows[0].numbers[field].name, move col)
+    }
+    for field in 0..rows[0].tags.len() {
+        let col = TagColumn { dictionary: Map.new(), ordinals: Vec.with_capacity(rows.len()) }
+        for row in rows {
+            let code = col.dictionary.ensure_str(row.tags[field].value, 0)
+            if code == 255 { break }
+            col.ordinals.push(code.to_u32())
+        }
+        columns.tags.insert_str_view(rows[0].tags[field].name, move col)
+    }
+    move columns
+}
+
 // A short dictionary followed by one ordinal per row keeps low-cardinality
 // filters ready to use. Larger columns use independently readable gzip
 // blocks, so a projected reader can skip the values until the first hit.

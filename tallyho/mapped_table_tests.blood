@@ -1,0 +1,395 @@
+namespace tallyho
+
+priv fn mapped_fixture(n: u64) -> Batch {
+    let batch = varied_columns(n)
+    for i in 0..n {
+        batch.documents[i].id = "record:海:${10000 + i}"
+        if i % 29 == 0 { batch.documents[i].text[1].value = std.text.repeat("té ", 140) }
+    }
+    move batch
+}
+
+test "mapped tables preserve word ranges, projected tags and full prefixed IDs across edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        let memory = in_memory(batch)?
+        defer close(move memory)
+        assert commit(root, batch)? == 1
+        let full = open_index(root)?
+        defer close(move full)
+        let disk = open_projected(root, ["topic"])?
+        defer close(move disk)
+        let guard = PACKED_FORMAT | RECORD_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT
+        let saved = manifest(root)?
+        assert saved.guards == guard && disk.direct_ids
+        let bad = saved.clone()
+        bad.guards &= ~MAPPED_TABLE_FORMAT
+        save_manifest(root, bad)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        save_manifest(root, saved)?
+        {
+            let seg = disk.segments[0]
+            assert seg.meta.mapped_table && seg.table.terms.is_empty() && seg.table.vocabulary.is_empty()
+            assert seg.table.prefix == "record:海:1" && seg.table.ordered
+            assert term_count(seg) == term_count(memory.segments[0])
+            let raw = seg.map.view_of()
+            let decoded = decode_directory(raw[12..seg.start], seg.size, directory_format(seg.meta))?
+            assert decoded.rows.len() == 1025 && decoded.terms.len() == term_count(seg)
+            for i in 0..term_count(seg) {
+                let info = term_info(seg, i)?
+                assert info.df == decoded.terms[i].df && info.offset == decoded.terms[i].offset
+                assert info.length == decoded.terms[i].length && info.crc == decoded.terms[i].crc
+                assert term_word(seg, i)? == decoded.terms[i].word
+                assert term_word(seg, i)? == term_word(memory.segments[0], i)?
+            }
+            assert (try term_info(seg, term_count(seg))) is .Err(.Corrupt)
+        }
+        verify(disk)?
+        verify(full)?
+        assert std.json.encode(headers(full)) == std.json.encode(headers(memory))
+        for i in [0u64, 15, 16, 17, 127, 128, 511, 512, 1024] {
+            let id = batch.documents[i].id
+            assert std.json.encode(get(full, id)?) == std.json.encode(batch.documents[i])
+            assert std.json.encode(original_header(disk, id)?) == std.json.encode(header(memory, id)?)
+            assert get(disk, id)?.tags.len() == 1
+            assert count(disk, Query { clauses: [Clause { kind: "id", text: id.clone() }] })? == 1
+        }
+        for short in ["", "0000", "record:海:1", "record:海:20000", "record:海:11025"] {
+            assert locate_id(disk, short).is_none()
+        }
+        let ids: Vec<str> = ["record:海:11024", "record:海:10000", "record:海:10205"]
+        let q = Query { allowed_ids: .Some(ids.clone()), clauses: [Clause { field: "content", text: "tea" }] }
+        assert count(disk, q)? == 3 && std.json.encode(search(disk, q)?) == std.json.encode(search(memory, q)?)
+        let typo = SuggestQuery { allowed_ids: .Some(ids.clone()), field: "content", text: "gren" }
+        assert std.json.encode(typo_search(disk, typo)?) == std.json.encode(typo_search(memory, typo)?)
+        for c in [Clause { kind: "regex", field: "content", text: "token9.*" },
+                  Clause { kind: "prefix", field: "content", text: "token1" },
+                  Clause { kind: "fuzzy_prefix", field: "content", text: "gren" },
+                  Clause { kind: "phrase", field: "content", text: "green tea" }] {
+            let query = Query { clauses: [c.clone()], offset: 7, limit: 34 }
+            assert std.json.encode(search(disk, query)?) == std.json.encode(search(memory, query)?)
+            assert std.json.encode(top_k(disk, query)?) == std.json.encode(top_k(memory, query)?)
+        }
+        let replace = batch.documents[0].clone()
+        replace.text[2].value = "replacement"
+        assert commit(root, Batch { documents: [move replace], deletes: [ids[0].clone()] })? == 2
+        assert reload_segments(root, mut disk)? is .Some(1)
+        assert get(disk, ids[1])?.text[2].value == "replacement" && get(full, ids[1])?.text[2].value != "replacement"
+        assert (try get(disk, ids[0])) is .Err(.Missing) && count(disk, q)? == 1
+        verify(disk)?
+        let _ = compact(root)?
+        assert reload_segments(root, mut disk)? is .Some(0)
+        assert count(disk, q)? == 1 && count(full, q)? == 3
+        verify(disk)?
+    }
+}
+
+test "mapped tables allow unsorted UTF-8 suffixes, empty term streams and mixed generations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-prefix")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let first = mapped_fixture(1023)
+        assert commit(root, first)? == 1
+        let other = mapped_fixture(1024)
+        for i in 0..other.documents.len() {
+            let key = if i % 2 == 0 { "é" } else { "è" }
+            other.documents[i].id = "link:group:$key$i"
+            for f in mut other.documents[i].text { f.value = "" }
+        }
+        assert commit(root, other)? == 2
+        let disk = open_index(root)?
+        defer close(move disk)
+        assert !disk.direct_ids && !disk.segments[0].ordered_ids
+        assert disk.segments[0].table.prefix == "link:group:" && term_count(disk.segments[0]) == 0
+        assert !disk.segments[1].meta.mapped_table && disk.segments[1].meta.split
+        assert stats(disk).documents == 2047
+        verify(disk)?
+        assert get(disk, "link:group:è213")?.stored == "source 213"
+        assert get(disk, "record:海:10213")?.stored == "source 213"
+        let q = Query { allowed_ids: .Some(["link:group:è213", "record:海:10213"]) }
+        let page = search_sorted(disk, q, [SortKey { field: "", kind: "id", ascending: true }])?
+        assert page.hits.len() == 2 && page.hits[0].id == "link:group:è213"
+        let writer = open_writer(root, Analyzer {})?
+        for doc in other.documents { upsert(mut writer, doc)? }
+        let filter = Query { tags: [Field { name: "id_tag", value: "individual 902" }] }
+        assert delete_query_pending(mut writer, filter)? is .Some(2)
+        assert commit_writer(mut writer)? is .Some(_)
+        let edited = open_index(root)?
+        defer close(move edited)
+        assert count(edited, filter)? == 0 && count(disk, filter)? == 2
+        verify(edited)?
+    }
+}
+
+test "mapped dictionary cursors, prefix extents and group coverage are checked" {
+    let batch = mapped_fixture(1024)
+    let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let wire = directory_format(seg.meta)
+    assert (wire & MAPPED_TABLE_FORMAT) != 0
+    assert (try base_format(wire & ~SPLIT_FORMAT)) is .Err(.Unsupported)
+    assert (try segment_format(wire & ~PACKED_FORMAT)) is .Err(.Unsupported)
+    assert (try decode_directory(seg.directory, seg.size, wire & ~MAPPED_TABLE_FORMAT)) is .Err(.Corrupt)
+    let table = ColumnDirectory {}
+    let columns = empty_columns()
+    let source = TagSource {}
+    let _ = read_table(seg.directory, seg.size, wire, .None, mut source, mut table, mut columns)?
+    let m = table.mapped
+    let first = term_mark(seg.directory.view_of(), m, 0)
+    let last = m.checkpoints + 12 * ((m.words + TERM_GROUP - 1) / TERM_GROUP)
+    for at in [8u64, 20, 24, 28, 32, 36, 37, m.checkpoints, m.checkpoints + 4, m.checkpoints + 8,
+               m.checkpoints + 12, m.checkpoints + 16, m.checkpoints + 20,
+               last, last + 4, last + 8, first.at, m.text, m.end - 1] {
+        let bad = seg.directory.clone()
+        bad[at] = 255
+        assert (try decode_directory(bad, seg.size, wire)) is .Err(.Corrupt)
+    }
+    for at in [m.checkpoints + 12, m.checkpoints + 16, m.checkpoints + 20] {
+        let shifted = seg.directory.clone()
+        let value = std.bytes.load_u32_le(shifted.view_of(), at)
+        shifted.put_u32_le(at, value + 1)
+        assert (try decode_directory(shifted, seg.size, wire)) is .Err(.Corrupt)
+    }
+    let cut = seg.directory.clone()
+    cut.put_u32_le(cut.len() - 4, 36)
+    assert (try decode_directory(cut, seg.size, wire)) is .Err(.Corrupt)
+}
+
+test "mapped access rejects a broken triple inside a resealed frame" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mapped-crc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, mapped_fixture(1024))?
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        let start = check_frame(bytes.view_of(), SEG_MAGIC)?
+        let m = {
+            let disk = open_index(root)?
+            defer close(move disk)
+            disk.segments[0].table.mapped
+        }
+        let first = term_mark(bytes.view_of()[12..start], m, 0)
+        for at in [first.at, m.text, m.crcs] {
+            let bad = bytes.clone()
+            if at == first.at { bad[12 + at] = 0 } else { bad[12 + at] ^= 128 }
+            let crc = std.hash.crc32(bad.view_of()[0..start])
+            bad.put_u32_le(bad.len() - 4, crc)
+            std.sys.Fs.write(path, bad)?
+            let disk = open_index(root)?
+            defer close(move disk)
+            let seg = disk.segments[0]
+            if at == first.at { assert (try term_info(seg, 0)) is .Err(.Corrupt) }
+            if at == m.text { assert (try term_word(seg, 0)) is .Err(.Corrupt) }
+            if at == m.crcs { assert (try term_bytes(seg, 0)) is .Err(.Corrupt) }
+            assert (try verify(disk)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "mapped spelling consumers reject inconsistent FST ordinals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-spelling")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1024)
+        for doc in mut batch.documents { doc.text[2].value = "blue gray" }
+        let _ = commit(root, batch)?
+        let q = Query { clauses: [Clause { field: "content", kind: "phrase", text: "blue gray", slop: 1, tantivy_slop: true }] }
+        let term = TermQuery { field: "content" }
+        let request = SuggestQuery { field: "content", text: "gray", prefix: false, max_edits: 0 }
+        let at = {
+            let disk = open_index(root)?
+            defer close(move disk)
+            let seg = disk.segments[0]
+            let _ = snippet(disk, batch.documents[0].id, "content", q, 30)?
+            assert terms(disk, term)?.len() == 2
+            assert suggest(disk, request)?[0].text == "gray"
+            let second = lookup_terms(seg, "content", "gray", "term")?[0]
+            12 + mapped_entry(seg, second)?.start
+        }
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        let start = check_frame(bytes.view_of(), SEG_MAGIC)?
+        // A duplicate and an ordered but incorrect spelling.
+        for replacement in ["blue", "grey"] {
+            for i in 0..4 { bytes[at + i] = replacement.byte(i) }
+            let crc = std.hash.crc32(bytes.view_of()[0..start])
+            bytes.put_u32_le(bytes.len() - 4, crc)
+            std.sys.Fs.write(path, bytes)?
+            let disk = open_index(root)?
+            defer close(move disk)
+            assert (try snippet(disk, batch.documents[0].id, "content", q, 30)) is .Err(.Corrupt)
+            assert (try terms(disk, term)) is .Err(.Corrupt)
+            assert (try terms_with_prefix(disk, term, .None)) is .Err(.Corrupt)
+            assert (try suggest(disk, request)) is .Err(.Corrupt)
+            let regex = Query { clauses: [Clause { field: "content", kind: "regex", text: ".*" }] }
+            assert (try search(disk, regex)) is .Err(.Corrupt)
+            assert (try verify(disk)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "rectangular numeric deltas cannot wrap beyond the signed page maximum" {
+    for n in [513u64, 1024] {
+        let batch = mapped_fixture(n)
+        for doc in mut batch.documents { doc.numbers.truncate(1) }
+        let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+        defer close_segment(move seg)
+        let mapped = seg.meta.mapped_table
+        assert mapped == (n == 1024)
+        let wire = directory_format(seg.meta)
+        let core = table_core_size(seg.directory)
+        let raw = if mapped { seg.directory.clone() } else { unpack_directory(seg.directory.view_of()[0..core], seg.size)? }
+        let start = if mapped { 37 + raw[36].to_u64() } else { DIRECTORY_BYTES }
+        let stored = std.bytes.load_u32_le(raw.view_of(), if mapped { 32u64 } else { 8u64 }).to_u64()
+        let table = ColumnDirectory {}
+        let columns = empty_columns()
+        let names = Set.new<str>()
+        let r = bind.reader_with_budget(start, raw.len(), 0)
+        let _ = read_table_records(raw, mut r, n, stored, seg.size - seg.meta.fst_length, wire, mut table)?
+        read_table_columns(raw, mut r, n, mut table, mut columns, mut names)?
+        let col = columns.numbers.values_view()[0]
+        let pages = r.at - col.data.len() - 9 * col.pages.len()
+        assert col.blocks[0].base == std.i64.MIN && col.blocks[0].width == 8
+        assert col.blocks[1].width == 1
+        let valid = decode_directory(seg.directory, seg.size, wire)?
+        assert valid.rows[0].numbers[0].value == std.i64.MIN && valid.rows[1].numbers[0].value == std.i64.MAX
+        for page in [0u64, 1] {
+            let bad = raw.clone()
+            let base = if page == 0 { std.i64.MIN + 1 } else { std.i64.MAX }
+            bad.put_u64_le(pages + 9 * page, base.to_u64())
+            if mapped { assert (try decode_directory(bad, seg.size, wire)) is .Err(.Corrupt) }
+            else { reject_table_core(seg, bad) }
+        }
+    }
+}
+
+test "mapped directory retries gzip within a smaller expanded budget and clears the guard" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-budget")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1024)
+        for doc in mut batch.documents { doc.tags = [doc.tags[1].clone()] }
+        let seg = build_configured_segment(batch, 0, .None, .Some(CHUNK_BYTES))?
+        defer close_segment(move seg)
+        let capacity = std.bytes.load_u32_le(seg.directory.view_of(), 8).to_u64() +
+                       seg.directory.len() - table_core_size(seg.directory) - 1
+        assert seg.meta.mapped_table
+        assert (try encode_packed(seg.meta, capacity, Map.new(), seg.columns)) is .Err(.Limit)
+        seg.directory = packed_directory(mut seg.meta, capacity, Map.new(), seg.columns)?
+        assert !seg.meta.mapped_table && seg.meta.split
+        let guards = directory_format(seg.meta) & SEGMENT_GUARDS
+        assert guards == (PACKED_FORMAT | SPLIT_FORMAT | RECORD_FORMAT)
+        let _ = open_writer(root, Analyzer {})?
+        write_segment(root, 1, mut seg)?
+        save_manifest(root, Manifest { segments: [1], guards })?
+        assert manifest(root)?.guards == guards
+        let disk = open_projected(root, [])?
+        defer close(move disk)
+        assert !disk.segments[0].meta.mapped_table && disk.segments[0].table.prefix.is_empty()
+        assert get(disk, batch.documents[8].id)?.tags.is_empty()
+        assert original_header(disk, batch.documents[8].id)?.tags[0].value == "group0"
+        assert count(disk, Query { clauses: [Clause { text: "tea" }] })? == 1024
+        verify(disk)?
+    }
+}
+
+test "prefix caps respect UTF-8 boundaries and disjoint segments can reuse suffixes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-prefix-cap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1024)
+        let a = std.text.repeat("a", 254)
+        let b = std.text.repeat("b", 255)
+        for prefix in [b.clone(), a.clone()] {
+            for i in 0..1024 { batch.documents[i].id = "${prefix}海:${10000 + i}" }
+            let _ = commit(root, batch)?
+        }
+        let disk = open_index(root)?
+        defer close(move disk)
+        assert disk.direct_ids && disk.segments[0].table.prefix == a && disk.segments[1].table.prefix == b
+        let x = "${a}海:10000"
+        let y = "${b}海:10000"
+        assert get(disk, x)?.id == x && get(disk, y)?.id == y
+        assert locate_id(disk, "海:10000").is_none()
+        let q = Query { allowed_ids: .Some([y.clone(), x.clone()]) }
+        let page = search_sorted(disk, q, [SortKey { field: "constant" }])?
+        assert page.hits.len() == 2 && page.hits[0].id == x && page.hits[1].id == y
+        let _ = commit(root, Batch { deletes: [x.clone()] })?
+        assert reload_if_changed(root, mut disk)?
+        assert (try get(disk, x)) is .Err(.Missing) && get(disk, y)?.id == y
+        verify(disk)?
+    }
+}
+
+test "mapped IDs compare across segments with and without a common prefix" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-id-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let all = Batch {}
+        for round in 0..3 {
+            let batch = mapped_fixture(1024)
+            for i in 0..1024 {
+                let key = if round == 0 { if i < 512 { "a" } else { "z" } }
+                          else if round == 1 { "aa" } else { "a🌱" }
+                let n = 10000 + (i * 13 % 1024)
+                batch.documents[i].id = "$key$n"
+                if round == 1 && i == 0 { batch.documents[i].id = "a" }
+            }
+            let _ = commit(root, batch)?
+            for doc in move batch.documents { all.documents.push(move doc) }
+        }
+        let disk = open_index(root)?
+        defer close(move disk)
+        let memory = in_memory(all)?
+        defer close(move memory)
+        assert !disk.direct_ids && disk.segments[2].table.prefix.is_empty()
+        assert disk.segments[1].table.prefix.is_empty()
+        assert disk.segments[0].table.prefix == "a🌱1"
+        for seg in disk.segments {
+            assert seg.table.ids.is_empty() && seg.table.id_start != 0 && !seg.table.ordered
+        }
+        for i in [0u64, 1, 150, 1024, 1025, 2047, 2048, 3071] {
+            let id = all.documents[i].id
+            assert get(disk, id)?.stored == all.documents[i].stored
+            assert count(disk, Query { clauses: [Clause { kind: "id", text: id.clone() }] })? == 1
+        }
+        for offset in [0u64, 6, 510, 1023, 1532, 2050, 3060] {
+            let q = Query { tie_break: "constant", offset, limit: 34 }
+            let page = search_exhaustive(memory, q)?
+            let actual = search(disk, q)?
+            assert page.total == actual.total && std.json.encode(page.hits) == std.json.encode(actual.hits)
+            let keys: Vec<SortKey> = [SortKey { field: "constant" }]
+            q.tie_break = ""
+            assert std.json.encode(search_sorted(memory, q, keys)?.hits) == std.json.encode(search_sorted(disk, q, keys)?.hits)
+        }
+        verify(disk)?
+    }
+}
+
+test "mapped record boundaries reject a scalar split across two individually invalid IDs" {
+    let batch = mapped_fixture(1024)
+    for i in 0..1024 { batch.documents[i].id = "d${10000 + i}" }
+    let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let wire = directory_format(seg.meta)
+    let table = ColumnDirectory {}
+    let columns = empty_columns()
+    let source = TagSource {}
+    let _ = read_table(seg.directory, seg.size, wire, .None, mut source, mut table, mut columns)?
+    let at = table.id_start + table.records[0].id_end.to_u64()
+    let bad = seg.directory.clone()
+    bad[at - 1] = 195
+    bad[at] = 169
+    assert (try decode_directory(bad, seg.size, wire)) is .Err(.Corrupt)
+    bad[at - 1] = 255
+    assert (try decode_directory(bad, seg.size, wire)) is .Err(.Corrupt)
+}
