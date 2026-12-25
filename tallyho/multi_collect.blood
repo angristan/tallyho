@@ -43,6 +43,9 @@ priv struct MultiBudget {
 
 priv fn multi_range_keys(level: Level, mut remaining: u64) fails { Error } {
     if level.ranges.len() > 1024 { fail .Limit }
+    let bytes = term_options(level)?
+    if bytes > remaining { fail .Limit }
+    remaining -= bytes
     for r in level.ranges {
         if r.key.len() > remaining { fail .Limit }
         remaining -= r.key.len()
@@ -125,6 +128,16 @@ pub fn multi_collect(index: Index, request: MultiRequest) -> MultiResult fails {
     for agg in aggregations { states.push(new_collector(agg.request)) }
     let tree_slot = states.len()
     if !tree.nodes.is_empty() { states.push(new_collector(tree.nodes[0].request)) }
+    for j in 0..aggregations.len() {
+        let before = lend_budget(mut states[j], budget)
+        gather_dictionaries(mut states[j], aggregations[j], index)?
+        return_budget(states[j], before, mut budget)
+    }
+    if !tree.nodes.is_empty() {
+        let before = lend_budget(mut states[tree_slot], budget)
+        gather_tree_dictionaries(mut states[tree_slot], tree, index)?
+        return_budget(states[tree_slot], before, mut budget)
+    }
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let total: u64 = 0
     for seg in index.segments {

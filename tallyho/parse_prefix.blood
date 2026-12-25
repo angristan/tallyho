@@ -30,8 +30,8 @@ priv fn quoted_prefix(mut p: QueryParser, move clause: Clause) -> u64 fails { Er
 
 // Schema-only parsing has no snapshot default. Analyze only the marked
 // leaves, using simple analysis where no field override is available.
-priv fn check_prefixes(mut input: ParsedInput, schema: Schema, lenient: bool) fails { Error } {
-    if input.prefixes.is_empty() { return }
+priv fn finish_syntax(mut input: ParsedInput, schema: Schema, options: ParseOptions, lenient: bool) fails { Error } {
+    if input.prefixes.is_empty() && !options.tantivy_boolean { return }
     let budget = VariantBudget { mode: .Parsing }
     let keep = Vec.filled<bool>(input.result.query.clauses.len(), true)
     for i in input.prefixes {
@@ -46,16 +46,21 @@ priv fn check_prefixes(mut input: ParsedInput, schema: Schema, lenient: bool) fa
         let part = plan_single(c, .Optional, 0.0, analyzer, mut budget)?
         keep[i] = part.words.len() >= 2
     }
-    prefix_warnings(schema, input.prefixes, input.offsets, lenient, mut input.result, keep)?
-    if keep.contains(false) { prune_parsed(mut input.result.query, mut keep, input.requirements)? }
+    prefix_warnings(schema, input.prefixes, input.offsets, lenient, mut input.result, keep, input.duplicates)?
+    if options.tantivy_boolean {
+        finish_boolean(mut input.result, std.mem.take(mut input.syntax), std.mem.take(mut input.atoms),
+                       move keep, options, lenient)?
+    } else if keep.contains(false) {
+        prune_parsed(mut input.result.query, mut keep, input.requirements)?
+    }
 }
 
 priv fn prefix_warnings(schema: Schema, prefixes: Vec<u64>, offsets: Vec<u64>, lenient: bool,
-                        mut result: LenientQuery, keep: Vec<bool>) fails { Error } {
+                        mut result: LenientQuery, keep: Vec<bool>, duplicates: Set<u64>) fails { Error } {
     if prefixes.is_empty() { return }
     for i in prefixes { result.query.clauses[i].kind = "phrase_prefix" }
     for i in prefixes {
-        if keep[i] { continue }
+        if keep[i] || duplicates.contains(offsets[i]) { continue }
         // Tantivy suppresses errors for an expansion with a usable sibling.
         let viable = for j in prefixes {
             if offsets[j] == offsets[i] && keep[j] { break true }

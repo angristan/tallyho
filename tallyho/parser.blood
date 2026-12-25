@@ -268,6 +268,7 @@ priv fn query_clause(text: str, mut at: u64, field: str, punctuation: bool, quot
 }
 
 priv struct QueryParser {
+    syntax: Vec<BooleanSyntax> = []
     atom: u64 = 0
     offsets: Vec<u64> = []
     prefixes: Vec<u64> = []
@@ -283,7 +284,10 @@ priv struct QueryParser {
 }
 
 priv struct ParsedInput {
+    duplicates: Set<u64>
     result: LenientQuery
+    syntax: Vec<BooleanSyntax>
+    atoms: Vec<Node>
     requirements: Vec<u64>
     offsets: Vec<u64>
     prefixes: Vec<u64>
@@ -291,6 +295,7 @@ priv struct ParsedInput {
 
 @derive(Copy)
 priv struct QueryPart {
+    absent: bool = false
     root: u64 = 0
     filter: bool = false
     required: bool = false
@@ -309,8 +314,15 @@ priv fn query_join(mut p: QueryParser, kind: str, move children: Vec<u64>, minim
     query_node(mut p, Node { kind: kind.clone(), children: move children, minimum })?
 }
 
-priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> QueryPart fails { Error } {
-    p.atom = at
+@derive(Copy)
+priv struct QueryPrefix {
+    required: bool = false
+    excluded: bool = false
+    negations: u64 = 0
+}
+
+priv fn query_prefix(text: str, mut at: u64, mut p: QueryParser, depth: u64) -> QueryPrefix fails { Error } {
+    if p.options.tantivy_boolean { return boolean_prefix(text, mut at, mut p, depth)? }
     let negations: u64 = 0
     while query_keyword(text, mut at, "NOT") {
         p.nested = true
@@ -321,48 +333,86 @@ priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth
     let required = query_take(text, mut at, '+')
     let excluded = !required && query_take(text, mut at, '-')
     if negations != 0 && (required || excluded) { fail .Invalid }
+    QueryPrefix { required, excluded, negations }
+}
+
+priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> QueryPart fails { Error } {
+    p.atom = at
+    let QueryPrefix { required, excluded, negations } = query_prefix(text, mut at, mut p, depth)?
+    let boolean = p.options.tantivy_boolean
     let inherited = p.typed.enabled && !scope.is_empty() &&
+        (!boolean || p.typed.names.lookup(scope).is_some()) &&
         scoped_literal(text, at, typed_parse_kind(p.typed.schema, p.typed.names, scope)?)
-    let field = if inherited { "" } else { query_field(text, mut at)? }
-    if field.is_empty() { field = scope.clone() }
+    let field = if inherited || (boolean && at < text.len() && text.byte(at) == ':') { "" } else { query_field(text, mut at)? }
+    let explicit = !field.is_empty()
+    if !explicit { field = scope.clone() }
+    else if boolean { let _ = query_space(text, mut at) }
+    if boolean && (at == text.len() || text.byte(at) == ')') {
+        query_warn(mut p, at, "expected a valid operand")?
+        return QueryPart { absent: true }
+    }
+    let spelling = at
+    let unknown = boolean && p.typed.enabled && !field.is_empty() && p.typed.names.lookup(field).is_none()
     // Explicit column operators can target a fast-only field.
     let extended: Option<Clause> = if p.typed.enabled && p.options.extended_operators && !field.is_empty() {
         extended_operand(p.typed, field, text, mut at)?
     } else { .None }
-    let kind: FieldKind = if extended.is_none() && p.typed.enabled && !field.is_empty() {
+    let kind: FieldKind = if extended.is_none() && p.typed.enabled && !unknown && !field.is_empty() {
         typed_parse_kind(p.typed.schema, p.typed.names, field)?
     } else { .Text }
     let root: u64 = 0
-    if extended.is_none() && query_take(text, mut at, '(') {
+    let group = extended.is_none() && query_take(text, mut at, '(')
+    if group {
         if kind is .Json { fail .Invalid }
         p.nested = true
         root = query_group(text, mut at, mut p, field, depth + negations + 1)?
         if !query_take(text, mut at, ')') { query_warn(mut p, at, "missing closing parenthesis")? }
-        let boost = query_boost(text, mut at)?
-        p.query.nodes[root].boost *= boost
-        if !p.query.nodes[root].boost.is_finite() { fail .Invalid }
+        if !boolean {
+            let boost = query_boost(text, mut at)?
+            p.query.nodes[root].boost *= boost
+            if !p.query.nodes[root].boost.is_finite() { fail .Invalid }
+        }
     } else if !(kind is .Text) {
         root = typed_configured_operand(text, mut at, mut p, field, required, excluded)?
     } else {
         let quoted = at < text.len() && text.byte(at) == '"'
+        let literal: Option<Clause> = if boolean && extended.is_none() {
+            boolean_literal(text, mut at, mut p, field, explicit)?
+        } else { .None }
         let clause = if extended is .Some(call) { move call }
+            else if literal is .Some(c) { move c }
             else if p.typed.enabled { typed_text_clause(text, mut at, field, p)? }
             else { query_clause(text, mut at, field, p.options.punctuation,
                 if p.options.tantivy_phrase_prefix { .Prefix } else { .Simple })? }
-        if depth == 0 && !excluded && negations == 0 && clause.kind == "number_range" &&
+        if !boolean && depth == 0 && !excluded && negations == 0 && clause.kind == "number_range" &&
             clause.include_lower && clause.include_upper {
             p.query.ranges.push(Range { name: field.clone(), low: clause.low ?? std.i64.MIN,
                 high: clause.high ?? std.i64.MAX })
             return QueryPart { filter: true }
         }
-        clause.boost = query_boost(text, mut at)?
+        if !boolean { clause.boost = query_boost(text, mut at)? }
         if required { clause.occur = "must" }
         if excluded { clause.occur = "not" }
-        if quoted && p.options.tantivy_phrase_prefix && clause.kind == "phrase_prefix" {
+        if unknown {
+            if !p.lenient { fail .Invalid }
+        } else if quoted && p.options.tantivy_phrase_prefix && clause.kind == "phrase_prefix" {
             root = quoted_prefix(mut p, move clause)?
         } else {
             root = configured_operand(mut p, move clause)?
         }
+    }
+    if boolean {
+        if !group {
+            let value = text[spelling..at]
+            let atom: Option<u64> = if unknown { .None } else { .Some(root) }
+            let offset = p.atom
+            root = syntax_node(mut p, BooleanSyntax { atom, unknown, offset, spelling: "$field:$value" })?
+        }
+        // NOT is part of the operand; a leading sign belongs to its parent.
+        for _ in 0..negations { root = negative_syntax(mut p, root)? }
+        let boost = boolean_boost(text, mut at, mut p)?
+        if boost != 1.0 { p.syntax[root].boosts.push(boost) }
+        return QueryPart { root, required, excluded }
     }
     if excluded { negations += 1 }
     for _ in 0..negations {
@@ -428,7 +478,12 @@ priv fn query_warn(mut p: QueryParser, offset: u64, message: str) fails { Error 
 priv fn checked_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> QueryPart fails { Error } {
     let part = query_atom(text, mut at, mut p, scope, depth)?
     if at < text.len() && text.byte(at) != ')' && !std.text.is_whitespace(std.text.decode_char(text, at).c) {
-        fail .Invalid
+        if !p.options.tantivy_boolean || !p.lenient { fail .Invalid }
+        if text.byte(at) == '^' {
+            skip_stray_boosts(text, mut at, mut p, false)?
+        } else {
+            query_warn(mut p, at, "missing space between operands")?
+        }
     }
     part
 }
@@ -539,9 +594,13 @@ priv fn next_operand(text: str, mut at: u64, mut p: QueryParser, scope: str, dep
         let ranges = p.query.ranges.len()
         let requirements = p.requirements.len()
         let prefixes = p.prefixes.len()
+        let syntax = p.syntax.len()
         let nested = p.nested
         let result = try checked_atom(text, mut at, mut p, scope, depth)
-        if result is .Ok(part) { return .Some(part) }
+        if result is .Ok(part) {
+            if part.absent { return .None }
+            return .Some(part)
+        }
         if result is .Err(e) && !(e is .Invalid) { fail e }
         query_warn(mut p, start, "expected a valid operand")?
         p.query.clauses.truncate(clauses)
@@ -550,8 +609,12 @@ priv fn next_operand(text: str, mut at: u64, mut p: QueryParser, scope: str, dep
         p.query.ranges.truncate(ranges)
         p.requirements.truncate(requirements)
         p.prefixes.truncate(prefixes)
+        p.syntax.truncate(syntax)
         p.nested = nested
         skip_invalid_operand(text, start, mut at, p.typed, p.options, scope, depth)?
+        if p.options.tantivy_boolean && at > start {
+            return .Some(removed_boolean(text, start, at, mut p, depth)?)
+        }
         let _ = query_space(text, mut at)
         // Keep the pending join to the left of a discarded typed operand.
         if p.typed.enabled {
@@ -570,6 +633,7 @@ priv fn next_operand(text: str, mut at: u64, mut p: QueryParser, scope: str, dep
 priv fn query_group(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> u64 fails { Error } {
     if depth > 32 { fail .Limit }
     let _ = query_space(text, mut at)
+    if p.options.tantivy_boolean { return boolean_group(text, mut at, mut p, scope, depth)? }
     let parts: Vec<QueryPart> = []
     let run: Vec<QueryPart> = []
     let explicit_or = false
@@ -617,7 +681,7 @@ priv fn parse_configured(text: str, options: ParseOptions, lenient: bool) -> Len
     if text.len() > 65536 { fail .Limit }
     check_parse_options(options)?
     let input = parse_input(text, QueryParser { options: options.clone(), lenient })?
-    check_prefixes(mut input, Schema { fields: [] }, lenient)?
+    finish_syntax(mut input, Schema { fields: [] }, options, lenient)?
     input.result
 }
 
@@ -632,13 +696,21 @@ priv fn parse_input(text: str, move p: QueryParser) -> ParsedInput fails { Error
             p.offsets.push(0)
         }
     }
-    if p.nested {
+    let duplicates: Set<u64> = Set.new()
+    let atoms: Vec<Node> = []
+    if p.options.tantivy_boolean {
+        // Analyze all collected leaves, including duplicates, against one
+        // budget. The atom subtrees form a forest until occurrences are known.
+        duplicates = canonical_boolean(mut p)?
+        atoms = std.mem.take(mut p.query.nodes)
+    }
+    if p.nested || p.options.tantivy_boolean {
         for clause in mut p.query.clauses { clause.occur = "should" }
     } else {
         p.query.nodes.clear()
     }
-    ParsedInput { result: LenientQuery { query: p.query, warnings: p.warnings },
-                  requirements: p.requirements, offsets: p.offsets, prefixes: p.prefixes }
+    ParsedInput { duplicates: move duplicates, result: LenientQuery { query: p.query, warnings: p.warnings },
+                  syntax: p.syntax, atoms: move atoms, requirements: p.requirements, offsets: p.offsets, prefixes: p.prefixes }
 }
 
 /// Preserve flat occurrence queries. Boolean syntax uses postorder nodes.

@@ -1,0 +1,187 @@
+namespace tallyho
+
+priv fn json_options_schema() -> Schema {
+    Schema { retain_source: true, fields: [
+        SchemaField { name: "meta", kind: .Json, fast: .Some(true),
+                      expand_dots: .Some(true), infer_dates: .Some(true) },
+    ] }
+}
+
+test "expanded JSON preserves collisions, empty components, markers and original source" {
+    let schema = json_options_schema()
+    let source = r#"{"p.q":"one","p":{"q":"two"},"p\u002eq":"three",".é..":null,"a.b.c":[]}"#
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [json_query_doc("a", source)] })?
+    defer close(move index)
+    verify(index)?
+    assert get_typed(index, "a")?.fields[0].value is .Json(s) && s == source
+    let values = fast_json(index, "a", "meta", ["p","q"], .Text)?.values
+    assert values.len() == 3 && values[0] is .Text("one") && values[1] is .Text("two") && values[2] is .Text("three")
+    assert !fast_json(index, "a", "meta", ["p.q"], .Text)?.present
+    assert clause_ids(index, typed_json_null(schema, "meta", ["","é","",""])?)? == ["a"]
+    assert clause_ids(index, typed_json_exists(schema, "meta", ["a","b"])?)? == ["a"]
+    assert clause_ids(index, typed_json_fast_exists(schema, "meta", ["a"], true)?)?.is_empty()
+    assert clause_ids(index, typed_json_fast_exists(schema, "meta", ["p"], true)?)? == ["a"]
+    let deep = std.text.repeat(".", 32)
+    let docs: Vec<TypedDocument> = [json_query_doc("b", "{\"$deep\":1}")]
+    assert (try typed_projection(TypedBatch { schema: schema.clone(), documents: docs })) is .Err(.Limit)
+}
+
+test "JSON Date term truncation, range precision, mixed values and fast-only filters" {
+    for indexed in [true, false] {
+        let schema = fast_json_schema(indexed)
+        schema.fields[0].infer_dates = .Some(true)
+        let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+            json_query_doc("a", r#"{"a.b":["1970-01-01T01:00:00.500+01:00","1969-12-31T23:59:59.9999Z",null,500,true]}"#),
+            json_query_doc("b", r#"{"a.b":"1970-01-01T00:00:00Z"}"#),
+            json_query_doc("c", r#"{"a.b":["1970-01-01","2023-02-29T00:00:00Z","1970-01-01T00:00:00"]}"#),
+            json_query_doc("d", r#"{"a.b":"1969-12-31T23:59:59Z"}"#),
+        ] })?
+        defer close(move index)
+        verify(index)?
+        let keys: Vec<str> = ["a.b"]
+        let values = fast_json(index, "a", "meta", keys, .Date)?
+        assert values.has_null && values.values.len() == 2
+        assert values.values[0] is .Date(500) && values.values[1] is .Date(-1)
+        assert fast_json(index, "a", "meta", keys, .Text)?.values.is_empty()
+        assert fast_json(index, "c", "meta", keys, .Text)?.values.len() == 3
+        assert clause_ids(index, typed_json_fast_exists(schema, "meta", keys, false)?)? == ["a","b","c","d"]
+        let filter = typed_json_fast_range(schema, "meta", keys, .Some(.Date(0)), .Some(.Date(500)), true, false)?
+        assert clause_ids(index, filter)? == ["b"]
+        assert aggregate_tree(index, Query {}, identity_filter(Query { clauses: [filter.clone()] }))?[0].count == 1
+        let sort = json_sort_key(keys, .Date)
+        assert sorted_ids(index, Query {}, [sort.clone()])? == ["a","b","d","c"]
+        sort.ascending = true
+        assert sorted_ids(index, Query {}, [sort.clone()])? == ["d","a","b","c"]
+        let selector = JsonFastField { field: "meta", keys: keys.clone(), kind: .Date }
+        let stats = fast_json_stats(index, selector)?.values
+        assert stats.count == 4 && stats.missing == 1 && stats.min is .Some(.Date(-1000))
+        let level = Level { kind: "date_histogram", interval: 1000, json: .Some(selector.clone()) }
+        let buckets = aggregate(index, Query {}, Aggregation { levels: [level] })?
+        assert buckets.len() == 2 && buckets[0].count == 2 && buckets[1].count == 2
+        if indexed {
+            assert clause_ids(index, typed_json_equal(schema, "meta", keys, .Date(500))?)? == ["a","b"]
+            let q = parse_typed(schema, r#"meta:["a.b"]@date:1969-12-31T23:59:59.5Z"#, ParseOptions {})?
+            check_count_ids(index, q, ["a","b"])?
+            let range = parse_typed(schema, r#"meta:["a.b"]@date:[1970-01-01T00:00:00Z TO 0]"#, ParseOptions {})?
+            check_count_ids(index, range, ["b"])?
+            assert clause_ids(index, typed_json_term(schema, "meta", keys, "1970")?)? == ["c"]
+            assert clause_ids(index, typed_json_exact(schema, "meta", keys, "1970-01-01T00:00:00Z")?)?.is_empty()
+        } else {
+            assert (try typed_json_equal(schema, "meta", keys, .Date(0))) is .Err(.Invalid)
+        }
+    }
+}
+
+test "JSON options protect both frames and survive inline and dictionary compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-options")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_options_schema()
+        let source = r#"{ "event.at" : "1970-01-01T00:00:00.125Z" }"#
+        let batch = TypedBatch { schema: schema.clone(), documents: [json_query_doc("a", source)] }
+        assert commit_typed(root, batch)? == 1
+        for name in ["CURRENT", "seg-1.th"] {
+            let path = "$root/$name"
+            let raw = std.sys.Fs.read(path)?
+            let magic = if name == "CURRENT" { LIST_MAGIC } else { SEG_MAGIC }
+            let bytes = raw.view_of()
+            let start = check_frame(bytes, magic)?
+            assert std.bytes.load_u32_le(bytes, 4) == (FAST_JSON_FORMAT | JSON_OPTIONS_FORMAT)
+            let forged = seal_version(magic, FAST_JSON_FORMAT, bytes[12..start], bytes[start..bytes.len - 4], MAX_FILE)?
+            std.sys.Fs.write(path, forged)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            std.sys.Fs.write(path, raw)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert !index.segments[0].meta.path_ids
+        batch.documents.clear()
+        for i in 0..10 { batch.documents.push(json_query_doc("row$i", source)) }
+        assert commit_typed(root, batch)? == 2
+        assert compact(root)? == 3
+        assert reload_if_changed(root, mut index)?
+        verify(index)?
+        assert index.segments[0].meta.path_ids
+        assert get_typed(index, "a")?.fields[0].value is .Json(s) && s == source
+        let keys: Vec<str> = ["event","at"]
+        assert json_query_count(index, typed_json_equal(schema, "meta", keys, .Date(0))?)? == 11
+        assert fast_json(index, "a", "meta", keys, .Date)?.values[0] is .Date(125)
+    }
+}
+
+test "JSON date and dot options are independent and schema-bound" {
+    let s = json_options_schema()
+    let original = s.clone()
+    s.fields[0].infer_dates = .None
+    assert !same_fields(s, original)
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        json_query_doc("a", r#"{"x.y":"1970-01-01T00:00:00Z"}"#),
+    ] })?
+    defer close(move index)
+    let keys: Vec<str> = ["x","y"]
+    assert clause_ids(index, typed_json_exact(s, "meta", keys, "1970-01-01T00:00:00Z")?)? == ["a"]
+    let bad = typed_json_equal(original, "meta", keys, .Date(0))?
+    assert (try json_query_count(index, bad)) is .Err(.Invalid)
+    assert (try typed_json_fast_range(s, "meta", keys, .None, .Some(.Date(0)), true, true)) is .Err(.Invalid)
+    assert (try parse_typed(s, r#"meta:["x","y"]@date:0"#, ParseOptions {})) is .Err(.Invalid)
+    s.fields[0].kind = .Text
+    assert (try validate_schema(s)) is .Err(.Invalid)
+    s.fields[0].expand_dots = .None
+    s.fields[0].infer_dates = .Some(false)
+    assert (try validate_schema(s)) is .Err(.Invalid)
+}
+
+test "date streams require a guard, a compatible declaration and a nonempty payload" {
+    let schema = json_options_schema()
+    let row = TypedJsonProjection { name: "meta", roots: 1, groups: [
+        JsonGroup { path: "_61", has_null: true, booleans: [1], dates: [-1,0,1] },
+    ] }
+    let bytes = json_directory_bytes([row])?
+    let data = bytes.view_of()
+    assert (try decode_json_groups(data)) is .Err(.Corrupt)
+    for i in 0..data.len {
+        let table = JsonPathReader { allow_dates: true }
+        assert (try decode_json_row(data[0..i], mut table)) is .Err(.Corrupt)
+    }
+    let table = JsonPathReader { allow_dates: true }
+    let fields = decode_json_row(data, mut table)?
+    assert json_directory_bytes(fields)? == bytes
+    assert check_json_groups(fields, schema, schema_lookup(schema)?, Analyzer {})? == 1
+    schema.fields[0].infer_dates = .Some(false)
+    assert (try check_json_groups(fields, schema, schema_lookup(schema)?, Analyzer {})) is .Err(.Corrupt)
+    let empty = bytes.clone()
+    empty[bytes.len() - 4] = 0
+    assert (try decode_json_row(empty.view_of()[0..bytes.len() - 3], mut table)) is .Err(.Corrupt)
+    assert (try segment_format(JSON_OPTIONS_FORMAT | CAPABILITY_FORMAT)) is .Err(.Unsupported)
+    // Legacy inline layout: field count/name, root and group counts, path,
+    // null flag, then signed, unsigned, float, Boolean and string counts.
+    let old: Vec<u8> = [1,1,106,1,1,1,95,1,0,0,0,0,0]
+    assert json_directory_bytes(decode_json_groups(old.view_of())?)? == old
+}
+
+test "JSON reductions reject different path and date projection rules on empty shards" {
+    let schema = json_options_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move index)
+    let key = json_sort_key(["a","b"], .Text)
+    let tree = combined_hits(1)
+    tree.specs[0].hit_sort = [key.clone()]
+    let level = Level { kind: "terms", json: key.json.clone() }
+    let request = Aggregation { levels: [level.clone()] }
+    let predicate = typed_json_fast_exists(schema, "meta", ["a","b"], true)?
+    let filter = identity_filter(Query { clauses: [predicate.clone()] })
+    for dots in [true, false] {
+        let changed = schema.clone()
+        if dots { changed.fields[0].expand_dots = .None } else { changed.fields[0].infer_dates = .None }
+        let other = in_memory_typed(TypedBatch { schema: changed })?
+        defer close(move other)
+        let parts: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?, aggregate_shard(other, Query {}, request)?]
+        assert (try reduce_aggregations(parts, request)) is .Err(.Invalid)
+        for t in [tree.clone(), filter.clone(), json_agg_root(level)] {
+            let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, t)?, aggregate_tree_shard(other, Query {}, t)?]
+            assert (try reduce_aggregation_trees(shards, t)) is .Err(.Invalid)
+        }
+    }
+}

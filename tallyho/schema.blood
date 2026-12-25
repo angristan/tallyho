@@ -1,7 +1,7 @@
 namespace tallyho
 
 @derive(Copy, std.Json)
-pub enum FieldKind { Text, Keyword, Facet, I64, U64, F64, Bool, Date, Ip, Bytes, Json, FacetEscaped }
+pub enum FieldKind { Text, Keyword, Facet, I64, U64, F64, Bool, Date, Ip, Bytes, Json, FacetEscaped, IpMapped }
 
 @derive(std.Json)
 pub struct SchemaField {
@@ -15,6 +15,8 @@ pub struct SchemaField {
     @std.Json(omit_empty: true) pub analyzer: Option<Analyzer> = .None
     @std.Json(omit_empty: true) pub index_option: Option<str> = .None
     @std.Json(omit_empty: true) pub fieldnorms: Option<bool> = .None
+    @std.Json(omit_empty: true) pub expand_dots: Option<bool> = .None
+    @std.Json(omit_empty: true) pub infer_dates: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -58,6 +60,7 @@ priv fn schema_lookup(schema: Schema) -> Map<str, u64> fails { Error } {
         if !valid_name(f.name) || names.contains(f.name) { fail .Invalid }
         if !projected(f) && !stored_enabled(schema, f) { fail .Invalid }
         if schema.retain_source && !stored_enabled(schema, f) { fail .Invalid }
+        if json_option_bits(f) != 0 && (!(f.kind is .Json) || !projected(f)) { fail .Invalid }
         if has_text_options(f) {
             if !f.indexed || !(f.kind is .Text) { fail .Invalid }
             if f.index_option is .Some(option) { check_index_option(option)? }
@@ -133,10 +136,18 @@ pub fn date_value(timestamp: str) -> TypedValue fails { Error } {
     .Date(ms)
 }
 
-priv fn schema_ip(text: str) -> str fails { Error } {
+priv fn ip_kind(kind: FieldKind) -> bool { kind is .Ip || kind is .IpMapped }
+
+// Keep the IPv4 suffix in network order. Sharing this prefix with CIDR
+// lets IPv4 masks operate on the original 32 bits, including /0.
+priv fn ipv4_prefix(kind: FieldKind) -> str {
+    if kind is .IpMapped { "600000000000000000000ffff" } else { "4" }
+}
+
+priv fn schema_ip(kind: FieldKind, text: str) -> str fails { Error } {
     let ip = std.sys.IpAddr.parse(text) catch { _ => fail .Invalid }
     match ip {
-        .V4(v) => "4${std.enc.hex_str(v.octets())}",
+        .V4(v) => "${ipv4_prefix(kind)}${std.enc.hex_str(v.octets())}",
         .V6(v) => "6${std.enc.hex_str(v.octets())}",
     }
 }
@@ -152,7 +163,7 @@ priv fn schema_key(f: SchemaField, v: TypedValue) -> SchemaKey fails { Error } {
             check_facet_value(f.kind, s)?
             .Tag(s.clone())
         },
-        .Ip(s) if f.kind is .Ip => .Tag(schema_ip(s)?),
+        .Ip(s) if ip_kind(f.kind) => .Tag(schema_ip(f.kind, s)?),
         .Bytes(b) if f.kind is .Bytes => {
             if projected(f) && b.len() > 32768 { fail .Limit }
             .Tag(if projected(f) { std.enc.hex_str(b) } else { "" })
@@ -192,7 +203,7 @@ priv fn project_typed(schema: Schema, plan: ProjectionPlan, input: TypedDocument
         if !seen.insert(i) && !f.multiple { fail .Invalid }
         if f.kind is .Json {
             let .Json(value) = item.value else { fail .Invalid }
-            validate_json_source_with_budget(value, mut json_budget)?
+            validate_json_object(value, f.expand_dots ?? false, mut json_budget)?
             // The private object keeps unstored JSON replayable.
             if !schema.retain_source { extra.push(item.clone()) }
             continue
@@ -206,7 +217,10 @@ priv fn project_typed(schema: Schema, plan: ProjectionPlan, input: TypedDocument
         }
         let key = schema_key(f, item.value)?
         if !projected(f) {
-            if !schema.retain_source { extra.push(item.clone()) }
+            if !schema.retain_source && f.kind is .IpMapped {
+                let .Tag(encoded) = key else { fail .Invalid }
+                extra.push(TypedField { name: f.name.clone(), value: typed_key_tag(f.kind, encoded)? })
+            } else if !schema.retain_source { extra.push(item.clone()) }
             continue
         }
         match key {
@@ -256,7 +270,7 @@ pub fn typed_range(schema: Schema, name: str, lower: Option<TypedValue>, upper: 
 priv fn schema_range(f: SchemaField, lower: Option<TypedValue>, upper: Option<TypedValue>,
                      include_lower: bool, include_upper: bool) -> Clause fails { Error } {
     if f.kind is .Json { fail .Invalid }
-    let tag = f.kind is .Keyword || facet_component_kind(f.kind) || f.kind is .Bytes || f.kind is .Ip
+    let tag = f.kind is .Keyword || facet_component_kind(f.kind) || f.kind is .Bytes || ip_kind(f.kind)
     let kind = if tag { "tag_range" } else if f.kind is .Text { "text_range" } else { "number_range" }
     let c = Clause { kind, field: f.name.clone(), include_lower, include_upper }
     if lower is .Some(v) {

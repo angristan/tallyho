@@ -116,6 +116,7 @@ priv fn evaluate_tree(query: Query, scored: Vec<bool>, row: u64, hits: Vec<Vec<L
 // count and an accumulated score. Only combine leaves in clause order and
 // with at most one scoring field: otherwise the grouping changes rounding.
 priv fn direct_minimum(query: Query, plan: SearchPlan, rows: u64) -> Option<u64> {
+    if query.tantivy_boolean is .Some(true) { return .None }
     let n = plan.clauses.len()
     if n == 0 || query.nodes.len() != n + 1 || rows > 16_777_216 / n { return .None }
     let root = query.nodes[n]
@@ -259,6 +260,8 @@ priv fn evaluate_nested(seg: Segment, query: Query, plan: SearchPlan,
         remaining -= list.len()
         hits.push(move list)
     }
+    let adjusted = segment_boolean_scores(seg, query, plan, mut json_work)?
+    let scored = if adjusted.is_empty() { plan.score_nodes } else { adjusted }
     let offsets = Vec.filled<u64>(hits.len(), 0)
     let values = Vec.filled<Evaluation>(query.nodes.len(), Evaluation {})
     // NOT and zero-minimum OR can match even when every leaf misses.
@@ -272,7 +275,7 @@ priv fn evaluate_nested(seg: Segment, query: Query, plan: SearchPlan,
                 continue
             }
         }
-        let result = evaluate_tree(query, plan.score_nodes, r, hits, mut offsets, mut values)
+        let result = evaluate_tree(query, scored, r, hits, mut offsets, mut values)
         if rows[r].last_clause == 0 { empty = .Some(result) }
         rows[r].blocked = !result.matched
         rows[r].score = result.score

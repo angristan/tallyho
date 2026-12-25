@@ -102,6 +102,7 @@ priv fn json_query_range(move keys: Vec<str>, kind: FieldKind, text: str, mut at
     } else {
         if kind is .Text { fail .Invalid }
         lower = json_query_bound(text, mut at, kind)?
+        if lower is .Some(.Date(ms)) { return json_date_term(move keys, ms) }
         upper = lower.clone()
     }
     if lower.is_none() && upper.is_none() { fail .Invalid }
@@ -163,6 +164,7 @@ priv fn typed_json_operand(f: SchemaField, text: str, mut at: u64) -> Clause fai
                 "u64" => .U64,
                 "f64" => .F64,
                 "bool" => .Bool,
+                "date" if f.infer_dates is .Some(true) => .Date,
                 _ => fail .Invalid,
             }
             clause.json = .Some(json_query_range(move keys, kind, text, mut at)?)

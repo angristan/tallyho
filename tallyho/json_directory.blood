@@ -68,8 +68,10 @@ priv fn json_row_string(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget)
     JsonString { value: move value, ordinal, extent, tokens: move tokens }
 }
 
-priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget, move path: str) -> JsonGroup fails { Error } {
-    let has_null: bool = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget, move path: str,
+                       allow_dates: bool) -> JsonGroup fails { Error } {
+    let flags = posting_uint(bytes, mut r, if allow_dates { 3u64 } else { 1u64 })?
+    let has_null = (flags & 1) != 0
     let before = budget.values
     if has_null {
         json_row_charge(mut budget.values, 1)?
@@ -85,13 +87,19 @@ priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget, 
     let n = json_row_count(bytes, mut r, budget.values, 4)?
     budget.values -= n
     json_row_charge(mut budget.occurrences, 2 * n)?
-    // An empty group still accounts for at least one container.
-    if before == budget.values { json_row_charge(mut budget.values, 1)? }
     let strings: Vec<JsonString> = Vec.with_capacity(n)
     for _ in 0..n {
         strings.push(json_row_string(bytes, mut r, mut budget)?)
     }
-    JsonGroup { path: move path, has_null, signed: move signed, unsigned: move unsigned,
+    let dates: Vec<i64> = []
+    if (flags & 2) != 0 {
+        dates = json_row_numbers(bytes, mut r, mut budget)?
+        if dates.is_empty() { fail .Corrupt }
+        budget.values -= dates.len()
+    }
+    // An empty group still accounts for at least one container.
+    if before == budget.values { json_row_charge(mut budget.values, 1)? }
+    JsonGroup { path: move path, has_null, dates: move dates, signed: move signed, unsigned: move unsigned,
                 floats: move floats, booleans: move booleans, strings: move strings }
 }
 
@@ -118,7 +126,7 @@ priv fn decode_json_row(bytes: [u8], mut table: JsonPathReader) -> Vec<TypedJson
         let groups: Vec<JsonGroup> = Vec.with_capacity(count)
         for _ in 0..count {
             let path = read_json_path(bytes, mut r, mut table, mut room)?
-            groups.push(json_row_group(bytes, mut r, mut budget, move path)?)
+            groups.push(json_row_group(bytes, mut r, mut budget, move path, table.allow_dates)?)
         }
         fields.push(TypedJsonProjection { name: move name, roots, groups: move groups })
     }
@@ -206,7 +214,8 @@ priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, inde
                   (config.kind == "ngram" && config.prefix_only))
     for i in 0..row.groups.len() {
         let .Some(g) = row.groups.get_view(i) else { fail .Corrupt }
-        let values = json_integer_count(g.signed, g.unsigned)? + g.floats.len() + g.booleans.len() + g.strings.len()
+        let values = json_integer_count(g.signed, g.unsigned)? + g.floats.len() + g.booleans.len()
+        values += g.dates.len() + g.strings.len()
         if g.has_null { values += 1 }
         // Arrays and duplicate markers are lost. Count at least one object
         // for each parent in addition to its scalar occurrences.
@@ -246,6 +255,9 @@ priv fn check_json_groups(fields: Vec<TypedJsonProjection>, schema: Schema, name
            row.roots == 0 || (!f.multiple && row.roots != 1) { fail .Corrupt }
         next = i + 1
         if f.required { required -= 1 }
+        for group in row.groups {
+            if !(f.infer_dates ?? false) && !group.dates.is_empty() { fail .Corrupt }
+        }
         if f.analyzer is .Some(config) {
             check_json_projection(row, config, f.indexed, mut budget)?
         } else {

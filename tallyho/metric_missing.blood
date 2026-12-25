@@ -10,14 +10,22 @@ priv fn validate_metric_mode(level: Level) fails { Error } {
         if limit == 0 { fail .Invalid }
         if limit > 2 * base { fail .Limit }
     }
-    if level.tantivy_metrics.is_some() && level.kind != "extended_stats" &&
-       level.kind != "value_count" && level.kind != "cardinality" && level.kind != "numeric_cardinality" {
-        fail .Invalid
+    if level.tantivy_metrics.is_some() {
+        match level.kind {
+            "extended_stats" | "stats" | "min" | "max" | "avg" | "sum" | "count" | "percentiles" |
+            "value_count" | "cardinality" | "numeric_cardinality" => (),
+            _ => fail .Invalid,
+        }
     }
 }
 
 priv fn emits_zero_count(level: Level) -> bool {
-    level.kind == "value_count" || (level.kind == "cardinality" && level.tantivy_metrics == .Some(true))
+    level.kind == "value_count" || (level.tantivy_metrics == .Some(true) &&
+        (level.kind == "cardinality" || level.kind == "numeric_cardinality" || level.kind == "count" || level.kind == "sum"))
+}
+
+priv fn emits_empty_metric(level: Level) -> bool {
+    level.kind == "value_count" || level.tantivy_metrics == .Some(true)
 }
 
 // Untyped numeric metrics default to signed keys. Untyped terms,

@@ -35,7 +35,7 @@ the source object for replay even when `get` and `get_typed` omit it.
 
 ## Selecting values
 
-Each key is a literal object member name. `["a.b"]`, `["a","b"]` and
+By default each key is a literal object member name. `["a.b"]`, `["a","b"]` and
 `[""]` are distinct paths. Arrays add no path component. Values keep
 source order and duplicates across arrays, repeated keys and multiple
 root objects. Choose one `FieldKind` per read:
@@ -45,6 +45,9 @@ root objects. Choose one `FieldKind` per read:
   Nonnegative integers through `i64.MAX` appear in both.
 - `F64` returns numbers written with a fraction or exponent.
 - `Bool` returns booleans.
+- With [date inference](json-compatibility.md), `Date` returns inferred
+  timestamps as UTC milliseconds. These values leave the `Text` domain.
+  The same schema options can expand dotted keys during indexing.
 
 ## Presence and errors
 
@@ -92,6 +95,7 @@ to distinguish multiple paths on that field.
 | --- | --- |
 | `Text` | `terms` on complete decoded strings, `cardinality`, `value_count` |
 | `Bool` | `terms`, `numeric_cardinality`, `count`, `value_count` |
+| `Date` | Same as `I64`, plus `date_histogram` |
 | `I64`, `U64`, `F64` | Numeric `terms`, `range`, `histogram`, `numeric_cardinality` and [numeric metrics](analytics.md#terminal-metrics) |
 
 Use at least one key. `[""]` selects the empty member name. The root

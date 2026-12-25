@@ -114,8 +114,7 @@ priv fn encode_directory(meta: Metadata, capacity: u64, paths: Map<str, u64>) ->
         let packed: Vec<u8> = []
         for fields in meta.json_rows {
             packed.clear()
-            if meta.path_ids { pack_json_path_row(fields, paths, mut packed)? }
-            else { bind.Pack.pack(fields, mut packed.items) }
+            pack_json_path_row(fields, paths, mut packed)?
             if packed.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
             bind.Pack.pack(packed.len(), mut out.items)
             if out.len() + packed.len() > capacity { fail .Limit }
@@ -327,8 +326,10 @@ priv fn read_directory(bytes: [u8], size: u64, wire: u32, repeated: RepeatedFiel
                         layout.push(move f)
                     }
                     if layout_version(layout) != version { fail .Corrupt }
+                    if layout_json_options(layout) != ((wire & JSON_OPTIONS_FORMAT) != 0) { fail .Corrupt }
                     if layout_text_options(layout) != ((wire & TEXT_OPTIONS_FORMAT) != 0) { fail .Corrupt }
                     if layout_escaped_facets(layout) != ((wire & FACET_FORMAT) != 0) { fail .Corrupt }
+                    if layout_mapped_ip(layout) != ((wire & IP_MAPPED_FORMAT) != 0) { fail .Corrupt }
                 }
             }
             if multi_text { value_order = Vec.with_capacity(rows.len()) }
@@ -398,6 +399,7 @@ priv fn read_directory(bytes: [u8], size: u64, wire: u32, repeated: RepeatedFiel
     let path_ids = (wire & JSON_PATH_FORMAT) != 0
     if version >= JSON_FORMAT {
         let table = if path_ids { read_json_path_table(bytes, mut r)? } else { JsonPathReader {} }
+        table.allow_dates = (wire & JSON_OPTIONS_FORMAT) != 0
         json_rows = Vec.with_capacity(rows.len())
         for _ in 0..rows.len() {
             let length = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?

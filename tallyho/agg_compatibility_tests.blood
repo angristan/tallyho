@@ -1,0 +1,202 @@
+namespace tallyho
+
+test "terms filters are whole-key, exclude wins, and filtering never triggers missing" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["ab", "ab", "abc"]), analytics_doc("b", 2, ["cab"]),
+        Document { id: "c" },
+    ] })?
+    defer close(move index)
+    let request = std.json.decode<Aggregation>(r#"{"levels":[{"kind":"terms","field":"topic","include":"ab.*","exclude":["abc"],"missing":"absent","terms_metadata":true}]}"#)?
+    let rows = aggregate(index, Query {}, std.json.decode<Aggregation>(std.json.encode(request))?)?
+    assert rows.len() == 2 && rows[0].sum_other_doc_count == .Some(0)
+    assert rows[1].path == ["ab"] && rows[1].count == 1
+    request.levels[0].include = .Some(.Values([]))
+    assert aggregate(index, Query {}, request)?.len() == 1
+    for pattern in ["[", "^ab.*", "a$", "(?=a)ab"] {
+        request.levels[0].include = .Some(.Regex(pattern.clone()))
+        assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    }
+}
+
+priv fn dictionary_level() -> Level {
+    Level { kind: "terms", field: "topic", zero_terms: .Some(true), min_doc_count: .Some(0), order: "key_asc" }
+}
+
+test "dictionary terms are opt-in, filter before budgets, and survive empty shards" {
+    let a = in_memory(Batch { documents: [analytics_doc("a", 1, ["ab", "ac", "x"])] })?
+    defer close(move a)
+    let b = in_memory(Batch { documents: [analytics_doc("b", 2, ["ab", "ad"])] })?
+    defer close(move b)
+    let none = Query { allowed_ids: .Some([]) }
+    let request = Aggregation { levels: [dictionary_level()] }
+    request.levels[0].zero_terms = .None
+    assert aggregate(a, none, request)?.is_empty()
+    request.levels[0].zero_terms = .Some(true)
+    request.levels[0].include = .Some(.Regex("a.*"))
+    request.levels[0].exclude = .Some(.Values(["ad"]))
+    request.levels[0].missing = .Some("absent")
+    request.levels[0].min_doc_count = .Some(1)
+    let parts: Vec<ShardAggregation> = [aggregate_shard(a, none, request)?, aggregate_shard(b, Query {}, request)?]
+    assert reduce_aggregations(parts, request)?.len() == 1
+    request.levels[0].min_doc_count = .Some(0)
+    request.max_buckets = 2
+    let rows = reduce_aggregations(parts, request)?
+    assert rows.len() == 2 && rows[0].path == ["ab"] && rows[0].count == 1
+    assert rows[1].path == ["ac"] && rows[1].count == 0
+    request.levels[0].size = 1
+    request.max_buckets = 1
+    assert (try reduce_aggregations(parts, request)) is .Err(.Limit)
+    request.levels[0].exclude = .None
+    assert (try reduce_aggregations(parts, request)) is .Err(.Invalid)
+}
+
+test "a tree unions dictionaries per child independently of parent matches" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory(Batch { documents: [analytics_doc("a", 1, ["x"])] })?)
+    shards.push_linear(in_memory(Batch { documents: [analytics_doc("b", 2, ["y"])] })?)
+    let q = Query { allowed_ids: .Some(["a"]) }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "outer", level: dictionary_level() },
+        AggSpec { name: "inner", parent: .Some(0), level: dictionary_level() },
+    ] }
+    tree.specs[1].level.terms_metadata = .Some(true)
+    let parts: Vec<ShardAggregationTree> = []
+    for index in shards { parts.push(aggregate_tree_shard(index, q, tree)?) }
+    let rows = reduce_aggregation_trees(parts, tree)?
+    assert rows.len() == 8
+    assert rows[2].path == ["outer", "x", "inner", "x"] && rows[2].count == 1
+    assert rows[6].path == ["outer", "y", "inner", "x"] && rows[6].count == 0
+    assert rows[7].path == ["outer", "y", "inner", "y"] && rows[7].count == 0
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree_combined(shards, q, tree)?)
+    tree.specs[0].level.size = 1
+    tree.max_buckets = 5
+    assert reduce_aggregation_trees(parts, tree)?.len() == 4
+    tree.specs[1].level.zero_terms = .None
+    assert (try reduce_aggregation_trees(parts, tree)) is .Err(.Invalid)
+}
+
+test "compatibility metrics distinguish empty, zero and absent including JSON round trips" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 0, ["x"]), Document { id: "b" }] })?
+    defer close(move index)
+    let q = Query { allowed_ids: .Some(["b"]) }
+    for kind in ["sum", "count", "avg", "min", "max", "stats", "extended_stats", "percentiles", "numeric_cardinality"] {
+        let request = Aggregation { levels: [Level { kind: kind.clone(), field: "n" }] }
+        if kind == "percentiles" { request.levels[0].percentiles = [5.0, 50.0] }
+        assert aggregate(index, q, request)?.is_empty()
+        request.levels[0].tantivy_metrics = .Some(true)
+        let rows = aggregate(index, q, request)?
+        assert rows.len() == 1 && rows[0].count == 0 && rows[0].sum == 0.0 && rows[0].min.is_none()
+        let encoded = std.json.encode(rows)
+        if kind == "percentiles" { assert encoded.contains(r#""percentiles":[null,null]"#) }
+        if kind == "extended_stats" {
+            assert encoded.contains(r#""avg":null"#) && encoded.contains(r#""sum_of_squares":null"#)
+        }
+        assert std.json.encode(std.json.decode<Vec<Bucket>>(encoded)?) == encoded
+        assert std.json.encode(reduce_aggregations([], request)?) == encoded
+        let shards: Vec<ShardAggregation> = [aggregate_shard(index, q, request)?, aggregate_shard(index, Query {}, request)?]
+        let merged = reduce_aggregations(shards, request)?
+        assert merged[0].count == 1 && merged[0].empty_metric.is_empty()
+    }
+}
+
+test "empty compatibility sums sort as zero and undefined averages sort last" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", -10, ["a"]), analytics_doc("b", 1, ["b"])] })?
+    defer close(move index)
+    let q = Query { allowed_ids: .Some(["a"]) }
+    let tree = metric_tree("sum")
+    tree.specs[0].level = dictionary_level()
+    tree.specs[0].level.order = ""
+    tree.specs[1].level.tantivy_metrics = .Some(true)
+    let rows = aggregate_tree(index, q, tree)?
+    assert rows[0].path == ["topics", "b"] && rows[1].sum == 0.0 && rows[3].sum == -10.0
+    tree.specs[1].level.kind = "avg"
+    let merged = reduce_aggregation_trees([aggregate_tree_shard(index, q, tree)?], tree)?
+    assert merged[0].path == ["topics", "a"] && merged[1].avg == -10.0 && merged[3].empty_metric == "avg"
+    tree.max_buckets = 3
+    assert (try aggregate_tree(index, q, tree)) is .Err(.Limit)
+}
+
+test "JSON term dictionaries and literal filters work across multi and standalone filters" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":["ab","ab","cut",3]}"#), json_agg_doc("b", r#"{"a.b":["cd",""]}"#),
+        json_agg_doc("c", r#"{"a.b":["cut"]}"#), json_agg_doc("d", "{}"),
+    ] })?
+    defer close(move index)
+    let level = json_agg_level("terms", .Text)
+    level.include = .Some(.Values(["", "ab", "cd", "cut", "missing"]))
+    level.exclude = .Some(.Regex("cu.*"))
+    level.missing = .Some("missing")
+    level.min_doc_count = .Some(0)
+    level.zero_terms = .Some(true)
+    level.order = "key_asc"
+    let q = Query { allowed_ids: .Some(["a", "c", "d"]), limit: 0 }
+    let request = Aggregation { levels: [level.clone()] }
+    let rows = aggregate(index, q, request)?
+    assert rows.len() == 3 && rows[0].path == [""] && rows[0].count == 0
+    assert rows[1].path == ["ab"] && rows[1].count == 1
+    assert rows[2].path == ["cd"] && rows[2].count == 0
+    let tree = json_agg_root(level)
+    let multi = MultiRequest { query: q.clone(), max_buckets: 6, tree: .Some(tree.clone()),
+        aggregations: [NamedAggregation { name: "tags", aggregation: request.clone() }] }
+    let result = multi_collect(index, multi)?
+    assert std.json.encode(result.aggregations[0].buckets) == std.json.encode(rows)
+    assert std.json.encode(result.tree) == std.json.encode(aggregate_tree(index, q, tree)?)
+    multi.max_buckets = 5
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+    let filters = FilterBuckets { filters: [NamedFilter { name: "all", query: Query {} }],
+        nested: .Some(request.clone()), max_buckets: 5 }
+    assert std.json.encode(filter_buckets(index, q, filters)?[0].buckets) == std.json.encode(rows)
+    filters.max_work = 2
+    assert (try filter_buckets(index, q, filters)) is .Err(.Limit)
+}
+
+test "terms validate fields, syntax and memory even with no matches" {
+    let level = dictionary_level()
+    level.numeric_type = "i64"
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Invalid)
+    level.zero_terms = .None
+    level.exclude = .Some(.Regex(".*"))
+    assert (try reduce_aggregation_trees([], json_agg_root(level))) is .Err(.Invalid)
+    level.numeric_type = ""
+    level.exclude = .Some(.Regex(std.text.repeat("x", 257)))
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Limit)
+    level.exclude = .Some(.Values(Vec.filled<str>(1025, "x")))
+    assert (try reduce_aggregation_trees([], json_agg_root(level))) is .Err(.Limit)
+    level.exclude = .Some(.Values([std.text.repeat("x", 65537)]))
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Limit)
+    level.exclude = .Some(.Values([]))
+    for kind in ["top_hits", "multi_terms", "facet", "filter", "avg"] {
+        level.kind = kind.clone()
+        assert (try reduce_aggregation_trees([], json_agg_root(level))) is .Err(.Invalid)
+    }
+    assert (try std.json.decode<Level>(r#"{"kind":"terms","field":"tag","include":[1]}"#)) is .Err(_)
+    let state = new_collector(Aggregation { levels: [dictionary_level()] })
+    state.output = 32
+    assert (try remember_term(mut state, 0, "x")) is .Err(.Limit)
+}
+
+test "unused keys enter ordering before size and never visit child missing substitutes" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 9, ["x"]), analytics_doc("b", 3, ["y"]), analytics_doc("c", 2, ["z"]),
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        dictionary_level(),
+        Level { kind: "stats", field: "n", missing: .Some("11"), tantivy_metrics: .Some(true) },
+    ] }
+    request.levels[0].size = 1
+    request.levels[0].order = "count_asc"
+    request.levels[0].terms_metadata = .Some(true)
+    let query = Query { allowed_ids: .Some(["a"]) }
+    let rows = aggregate(index, query, request)?
+    assert rows.len() == 3 && rows[0].sum_other_doc_count == .Some(1)
+    assert rows[1].path == ["y"] && rows[1].count == 0
+    assert rows[2].path == ["y", "n"] && rows[2].count == 0 && rows[2].empty_metric == "stats"
+    let none = reduce_aggregations([], request)?
+    assert none.len() == 1 && none[0].sum_other_doc_count == .Some(0)
+    request.levels[0].order = "key_desc"
+    assert aggregate(index, query, request)?[1].path == ["z"]
+    request.levels[0].min_doc_count = .None
+    assert aggregate(index, query, request)?[1].path == ["x"]
+}

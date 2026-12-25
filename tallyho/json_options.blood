@@ -1,0 +1,61 @@
+namespace tallyho
+
+// CURRENT and every segment mirror the declaration, including explicit false.
+priv const JSON_OPTIONS_FORMAT: u32 = 0x20000
+
+priv fn json_option_bits(f: SchemaField) -> u64 {
+    (option_bits(f.expand_dots) << 13) | (option_bits(f.infer_dates) << 15)
+}
+
+// A shard with different projection rules may expose different values at
+// the same path. Preserve the existing identity for default declarations.
+priv fn json_declaration(f: SchemaField) -> str {
+    let kind = std.json.encode(f.kind)
+    if f.expand_dots ?? false { kind.push(":dots") }
+    if f.infer_dates ?? false { kind.push(":dates") }
+    move kind
+}
+
+priv fn layout_json_options(layout: Vec<FieldLayout>) -> bool {
+    for f in layout { if (f.flags & 0x1e000) != 0 { return true } }
+    false
+}
+
+priv fn valid_json_flags(flags: u64) -> bool {
+    (flags & 0x1f00) == 256 && ((flags >> 13) & 3) <= 2 && (flags >> 15) <= 2
+}
+
+// Synthesize the same parent markers and consume the same depth and value
+// budget as if the member had been written as nested objects.
+priv fn json_expanded_child(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
+                            key: str, mut depth: u64) -> str fails { Error } {
+    let child = path.clone()
+    let start: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) != '.' { continue }
+        if depth >= JSON_DEPTH { fail .Limit }
+        depth += 1
+        json_charge(mut budget.values, 1)?
+        child = json_child(child, key[start..i])?
+        json_event(mut out, mut budget, child, .Present)?
+        start = i + 1
+    }
+    json_child(child, key[start..key.len()])?
+}
+
+priv fn require_json_dates(schema: Schema, name: str) fails { Error } {
+    for f in schema.fields {
+        if f.name == name && f.kind is .Json && (f.infer_dates ?? false) { return }
+    }
+    fail .Invalid
+}
+
+// Tantivy date terms truncate toward zero at whole seconds. A range retains
+// both endpoints at the precision of the Date column (milliseconds here).
+priv fn json_date_term(move keys: Vec<str>, ms: i64) -> JsonPredicate {
+    let second = (ms / 1000) * 1000
+    let low = if second > 0 { second } else { std.num.max(second, std.i64.MIN + 999) - 999 }
+    let high = if second < 0 { second } else { std.num.min(second, std.i64.MAX - 999) + 999 }
+    .Range { keys: move keys, lower: .Some(.Date(low)), upper: .Some(.Date(high)),
+             include_lower: true, include_upper: true }
+}

@@ -1,0 +1,197 @@
+namespace tallyho
+
+priv fn mapped_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "ip", kind: .IpMapped, multiple: true },
+        SchemaField { name: "legacy", kind: .Ip },
+        SchemaField { name: "hidden", kind: .IpMapped, indexed: false, fast: .Some(true) },
+        SchemaField { name: "stored", kind: .IpMapped, indexed: false, stored: .Some(true) },
+    ] }
+}
+
+test "mapped IPv4 shares one IPv6 key across typed inputs while legacy fields keep both families" {
+    let schema = mapped_schema()
+    let encoded = "600000000000000000000ffffc0000201"
+    for text in ["192.0.2.1", "::ffff:192.0.2.1", "0:0:0:0:0:FFFF:C000:0201", "::ffff:c000:201"] {
+        assert typed_clause(schema, "ip", .Ip(text.clone()))?.text == encoded
+        assert typed_filter(schema, "ip", .Ip(text.clone()))?.text == encoded
+        assert typed_scored_term(schema, "ip", .Ip(text.clone()))?.text == encoded
+    }
+    assert typed_clause(schema, "legacy", .Ip("192.0.2.1"))?.text == "4c0000201"
+    assert typed_clause(schema, "legacy", .Ip("::ffff:192.0.2.1"))?.text == encoded
+    assert typed_clause(schema, "ip", .Ip("::192.0.2.1"))?.text != encoded
+    for bad in ["::ffff:192.0.2.256", "192.0.02.1", "fe80::1%lo", "[::1]", "1::2::3", "192.0.2.1/32"] {
+        assert (try typed_clause(schema, "ip", .Ip(bad.clone()))) is .Err(.Invalid)
+    }
+    assert (try typed_cidr(schema, "ip", "192.0.2.1/33")) is .Err(.Invalid)
+    assert (try typed_clause(schema, "ip", .Keyword("192.0.2.1"))) is .Err(.Invalid)
+    assert (try typed_key_tag(.IpMapped, "4c0000201")) is .Err(.Corrupt)
+    assert (try typed_key_tag(.IpMapped, "600000000000000000000ffffC0000201")) is .Err(.Corrupt)
+}
+
+test "mapped IP parser, source, occurrences, ranges, compact sets and CIDR share the field mapping" {
+    let s = mapped_schema()
+    let a = typed_json_document(s, "a", r#"{"ip":["192.0.2.1","::ffff:c000:201"],"legacy":"192.0.2.1","hidden":"192.0.2.1","stored":"192.0.2.1"}"#)?
+    let docs: Vec<TypedDocument> = [a.clone(),
+        typed_json_document(s, "b", r#"{"ip":"::ffff:192.0.2.2","legacy":"::ffff:192.0.2.1"}"#)?,
+        typed_json_document(s, "c", r#"{"ip":"::1"}"#)?,
+        typed_json_document(s, "d", r#"{"ip":"2001:db8::1"}"#)?,
+        TypedDocument { id: "missing" }]
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: move docs })?
+    defer close(move index)
+    let o = ParseOptions { extended_operators: true, compact_sets: true, score_exact: true }
+    for text in ["ip:192.0.2.1", "ip:::ffff:c000:201", "ip:(::ffff:192.0.2.1)",
+                 "ip:IN [::ffff:c000:201 192.0.2.1]", "ip:[192.0.2.1 TO ::ffff:c000:201]",
+                 "hidden:FAST_RANGE([::ffff:c000:201 TO 192.0.2.1])", r#"ip:CIDR("192.0.2.1/32")"#] {
+        check_count_ids(index, parse_index(index, text, o)?, ["a"])?
+    }
+    check_count_ids(index, parse_typed(s, "ip:(2001:db8::1 OR ::1)", o)?, ["c", "d"])?
+    assert clause_ids(index, typed_clause(s, "legacy", .Ip("192.0.2.1"))?)? == ["a"]
+    assert clause_ids(index, typed_clause(s, "legacy", .Ip("::ffff:c000:201"))?)? == ["b"]
+    for network in ["0.0.0.0/0", "192.0.2.3/30", "::ffff:0:0/96", "::ffff:192.0.2.1/126"] {
+        assert clause_ids(index, typed_cidr(s, "ip", network)?)? == ["a", "b"]
+    }
+    assert clause_ids(index, typed_cidr(s, "ip", "::/0")?)? == ["a", "b", "c", "d"]
+    assert clause_ids(index, typed_range(s, "ip", .Some(.Ip("::")), .Some(.Ip("192.0.2.1")), true, false)?)? == ["c"]
+    let found = get_typed(index, "a")?
+    assert found.fields.len() == 4 && found.fields[3].value is .Ip("::ffff:192.0.2.1")
+    let values = fast_values(index, "a", .Typed("ip"))?
+    assert values.len() == 2 && values[0] is .Ip("::ffff:192.0.2.1") && values[1] is .Ip("::ffff:192.0.2.1")
+    s.retain_source = true
+    let retained = in_memory_typed(TypedBatch { schema: move s, documents: [a.clone()] })?
+    defer close(move retained)
+    assert std.json.encode(get_typed(retained, "a")?) == std.json.encode(a)
+    assert fast_values(retained, "a", .Typed("hidden"))?[0] is .Ip("::ffff:192.0.2.1")
+}
+
+test "mapped IP declaration guards CURRENT and each segment through replacement and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ip-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let s = Schema { fields: [SchemaField { name: "ip", kind: .IpMapped }] }
+        let batch = TypedBatch { schema: s.clone(), documents: [
+            typed_json_document(s, "keep", r#"{"ip":"192.0.2.1"}"#)?,
+            typed_json_document(s, "gone", r#"{"ip":"::ffff:c000:201"}"#)?,
+            typed_json_document(s, "change", r#"{"ip":"::1"}"#)?,
+        ] }
+        assert commit_typed(root, batch)? == 1
+        let wire = IP_MAPPED_FORMAT | CAPABILITY_FORMAT
+        assert manifest_format(manifest(root)?) == wire
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let query = parse_index(pinned, "ip:192.0.2.1", ParseOptions {})?
+        batch.schema.fields[0].kind = .Ip
+        batch.documents = []
+        batch.deletes = ["gone"]
+        assert (try commit_typed(root, batch)) is .Err(.Invalid)
+        batch.schema.fields[0].kind = .IpMapped
+        batch.documents = [typed_json_document(s, "change", r#"{"ip":"::ffff:192.0.2.1"}"#)?]
+        assert commit_typed(root, batch)? == 2
+        assert compact(root)? == 3
+        let current = open_index(root)?
+        defer close(move current)
+        verify(current)?
+        verify(pinned)?
+        assert clause_ids(current, query.clauses[0])? == ["change", "keep"]
+        assert clause_ids(pinned, query.clauses[0])? == ["gone", "keep"]
+        assert current.segments.len() == 1 && directory_format(current.segments[0].meta) == wire
+        assert manifest_format(manifest(root)?) == wire
+        let bytes = std.sys.Fs.read("$root/CURRENT")?
+        let end = check_frame(bytes.view_of(), LIST_MAGIC)?
+        let forged = seal_version(LIST_MAGIC, CAPABILITY_FORMAT, bytes.view_of()[12..end], "", MAX_LIST)?
+        std.sys.Fs.write("$root/CURRENT", forged)?
+        assert (try manifest(root)) is .Err(.Corrupt)
+        let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [], layout: field_layout(current.schema) }
+        let header = encode_metadata(meta, MAX_FILE)?
+        assert (try decode_directory(header.view_of(), 0, CAPABILITY_FORMAT)) is .Err(.Corrupt)
+        assert (try base_format(IP_MAPPED_FORMAT | ANALYSIS_FORMAT)) is .Err(.Unsupported)
+    }
+}
+
+test "mapped composite cursor accepts IPv4 and orders it between low and high IPv6" {
+    let s = mapped_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        typed_json_document(s, "a", r#"{"ip":["192.0.2.1","::ffff:c000:201","::1","2001:db8::1"]}"#)?,
+        typed_json_document(s, "b", r#"{"ip":"::ffff:192.0.2.1"}"#)?,
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "ips", level: Level { kind: "composite", size: 10 },
+            sources: [CompositeSource { kind: "terms", field: "ip" }] },
+    ] }
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 3 && rows[0].path[1] == r#"["ip:::1"]"#
+    assert rows[1].path[1] == r#"["ip:::ffff:192.0.2.1"]"# && rows[1].count == 2
+    tree.specs[0].after = ["ip:192.0.2.1"]
+    let next = reduce_aggregation_trees(shards, tree)?
+    assert next.len() == 1 && next[0].path[1] == r#"["ip:2001:db8::1"]"#
+}
+
+test "mapped IP tuple keys deduplicate per row and reject incompatible shard kinds" {
+    let schema = mapped_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        typed_json_document(schema, "a", r#"{"ip":["192.0.2.1","::ffff:c000:201","::1","2001:db8::1"],"legacy":"192.0.2.1"}"#)?,
+    ] })?
+    defer close(move index)
+    let request = MultiTerms { fields: ["ip", "legacy"] }
+    let pairs = multi_terms(index, Query {}, request)?
+    assert pairs.len() == 3 && pairs[0].key[0] is .Ip("::1")
+    assert pairs[1].key[0] is .Ip("::ffff:192.0.2.1") && pairs[1].key[1] is .Ip("192.0.2.1")
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "pairs", fields: request.fields.clone(), level: Level { kind: "multi_terms", order: "key_asc" } },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 3 && rows[1].count == 1
+    assert rows[1].path[1] == r#"["::ffff:192.0.2.1","192.0.2.1"]"#
+    schema.fields[0].kind = .Ip
+    let other = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move other)
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(index, Query {}, tree)?, aggregate_tree_shard(other, Query {}, tree)?,
+    ]
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "mapped fields reject legacy keys on raw query and directory paths" {
+    let s = mapped_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        typed_json_document(s, "a", r#"{"hidden":"192.0.2.1"}"#)?,
+    ] })?
+    defer close(move index)
+    let stored = StoredFields { stored: "", fields: [TypedField { name: "stored", value: .Ip("192.0.2.1") }] }
+    let forged = Document { id: "a", stored: std.json.encode(stored) }
+    assert (try restore_typed(s, forged)) is .Err(.Corrupt)
+    let wrong = "4c0000201"
+    assert (try count(index, Query { tags: [Field { name: "ip", value: wrong.clone() }] })) is .Err(.Invalid)
+    for c in [
+        Clause { kind: "tag", field: "ip", text: wrong.clone() },
+        Clause { kind: "scored_tag", field: "ip", text: wrong.clone() },
+        Clause { kind: "tag_set", field: "ip", terms: [wrong.clone()] },
+        Clause { kind: "tag_range", field: "ip", upper: .Some(wrong.clone()) },
+        Clause { kind: "fast_tag_range", field: "hidden", lower: .Some(wrong.clone()) },
+    ] {
+        assert (try clause_ids(index, c)) is .Err(.Invalid)
+    }
+    index.segments[0].meta.rows[0].tags[0].value = wrong.clone()
+    assert (try check_schema_rows(index, s)) is .Err(.Corrupt)
+}
+
+test "only mapped declarations require the IP guard, including empty indexes with other extensions" {
+    let schema = Schema { fields: [SchemaField { name: "host", kind: .Ip }] }
+    assert manifest_format(Manifest { schema: .Some(schema.clone()), segments: [] }) == SCHEMA_MANIFEST
+    schema.fields.push(SchemaField { name: "path", kind: .FacetEscaped })
+    schema.fields.push(SchemaField { name: "json", kind: .Json, fast: .Some(true) })
+    for mapped in [false, true] {
+        if mapped { schema.fields[0].kind = .IpMapped }
+        let list = Manifest { schema: .Some(schema.clone()), segments: [] }
+        let wire = FAST_JSON_FORMAT | FACET_FORMAT | (if mapped { IP_MAPPED_FORMAT } else { 0u32 })
+        assert manifest_format(list) == wire
+        let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [], layout: field_layout(list.schema) }
+        assert directory_format(meta) == wire
+        let bytes = encode_metadata(meta, MAX_FILE)?
+        assert same_layout(decode_directory(bytes.view_of(), 0, wire)?.layout, meta.layout)
+        assert (try decode_directory(bytes.view_of(), 0, wire ^ IP_MAPPED_FORMAT)) is .Err(.Corrupt)
+    }
+}

@@ -1,14 +1,14 @@
 namespace tallyho
 
 // JsonProjection is the schemaless helper's scratch state.
-@derive(std.Json, bind.Pack)
+@derive(std.Json)
 priv struct TypedJsonProjection {
     name: str
     roots: u64
     groups: Vec<JsonGroup> = []
 }
 
-@derive(std.Json, bind.Pack)
+@derive(std.Json)
 priv struct JsonGroup {
     path: str
     has_null: bool = false
@@ -16,6 +16,7 @@ priv struct JsonGroup {
     unsigned: Vec<i64> = []
     floats: Vec<i64> = []
     booleans: Vec<i64> = []
+    dates: Vec<i64> = []
     strings: Vec<JsonString> = []
 }
 
@@ -63,7 +64,7 @@ priv fn json_charge(mut remaining: u64, amount: u64) fails { Error } {
 }
 
 @derive(Copy)
-priv enum JsonEventKind { Present, Null, Signed(i64), Unsigned(i64), Float(i64), Boolean(i64), String(u64) }
+priv enum JsonEventKind { Present, Null, Signed(i64), Unsigned(i64), Float(i64), Boolean(i64), Date(i64), String(u64) }
 
 priv struct JsonEvent {
     path: str
@@ -73,6 +74,8 @@ priv struct JsonEvent {
 
 priv struct JsonTraversal {
     collect: bool
+    expand_dots: bool = false
+    infer_dates: bool = false
     events: Vec<JsonEvent> = []
     strings: Vec<JsonString> = []
 }
@@ -130,9 +133,13 @@ priv fn json_traverse(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
         .Object => {
             loop {
                 let .Some(member) = c.next_field()? else { break }
-                let child = json_child(path, member.key_str()?)?
+                let key = member.key_str()?
+                let next = depth + 1
+                let child = if out.expand_dots && key.contains(".") {
+                    json_expanded_child(mut out, mut budget, path, key, mut next)?
+                } else { json_child(path, key)? }
                 json_event(mut out, mut budget, child, .Present)?
-                json_traverse(mut out, mut budget, child, member.value, depth + 1)?
+                json_traverse(mut out, mut budget, child, member.value, next)?
             }
         },
         .Array => {
@@ -145,6 +152,12 @@ priv fn json_traverse(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
             let value = c.as_str()?
             if value.len() > 65536 { fail .Limit }
             if out.collect {
+                if out.infer_dates && value.len() >= 20 {
+                    if (try date_value(value)) is .Ok(.Date(ms)) {
+                        json_event(mut out, mut budget, path, .Date(ms))?
+                        return
+                    }
+                }
                 let ordinal = out.strings.len()
                 json_charge(mut budget.occurrences, 1)?
                 json_charge(mut budget.bytes, 48 + value.len())?
@@ -228,9 +241,13 @@ priv fn json_root(mut out: JsonTraversal, mut budget: JsonBudget, value: str) fa
     } catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
 }
 
-priv fn validate_json_source_with_budget(value: str, mut budget: JsonBudget) fails { Error } {
-    let out = JsonTraversal { collect: false }
+priv fn validate_json_object(value: str, expand: bool, mut budget: JsonBudget) fails { Error } {
+    let out = JsonTraversal { collect: false, expand_dots: expand }
     json_root(mut out, mut budget, value)?
+}
+
+priv fn validate_json_source_with_budget(value: str, mut budget: JsonBudget) fails { Error } {
+    validate_json_object(value, false, mut budget)?
 }
 
 priv fn validate_json_source(value: str) fails { Error } {
@@ -271,11 +288,18 @@ priv fn json_analyze(mut strings: Vec<JsonString>, plan: AnalysisPlan, mut budge
 
 priv fn project_json_groups(name: str, values: Vec<str>, plan: AnalysisPlan, indexed: bool,
                             mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
+    project_json_field(SchemaField { name: name.clone(), kind: .Json, indexed }, values, plan, mut budget)?
+}
+
+priv fn project_json_field(field: SchemaField, values: Vec<str>, plan: AnalysisPlan,
+                           mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
+    let name = field.name
     json_charge(mut budget.bytes, 24)?
     json_charge(mut budget.bytes, name.len())?
-    let out = JsonTraversal { collect: true }
+    let out = JsonTraversal { collect: true, expand_dots: field.expand_dots ?? false,
+                              infer_dates: field.infer_dates ?? false }
     for value in values { json_root(mut out, mut budget, value)? }
-    if indexed { json_analyze(mut out.strings, plan, mut budget)? }
+    if field.indexed { json_analyze(mut out.strings, plan, mut budget)? }
     let JsonTraversal { events, strings, .. } = move out
     events.sort_unstable_by { a, b =>
         if a.path == b.path { std.Ord.cmp(a.order, b.order) } else { std.text.cmp(a.path, b.path) }
@@ -299,6 +323,7 @@ priv fn project_json_groups(name: str, values: Vec<str>, plan: AnalysisPlan, ind
             .Unsigned(n) => groups[i].unsigned.push(n),
             .Float(n) => groups[i].floats.push(n),
             .Boolean(n) => groups[i].booleans.push(n),
+            .Date(n) => groups[i].dates.push(n),
         }
     }
     TypedJsonProjection { name: name.clone(), roots: values.len(), groups: move groups }

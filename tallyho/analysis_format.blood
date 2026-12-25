@@ -25,16 +25,25 @@ priv const SEGMENT_GUARDS: u32 = RECORD_FORMAT | JSON_PATH_FORMAT | FLAT_FORMAT
 // Required by the analyzer declaration itself, even in an empty index.
 priv const GREEDY_FORMAT: u32 = 0x4000
 
+// IpMapped requires a single IPv6 key space in every segment.
+priv const IP_MAPPED_FORMAT: u32 = 0x10000
+
+priv fn layout_mapped_ip(layout: Vec<FieldLayout>) -> bool {
+    for f in layout { if f.kind == "\"IpMapped\"" { return true } }
+    false
+}
+
 priv fn base_format(frame: u32) -> u32 fails { Error } {
     if (frame & GREEDY_FORMAT) != 0 && (frame & FILTER_FORMAT) == 0 { fail .Unsupported }
-    let extensions = SEGMENT_GUARDS | FILTER_FORMAT | TEXT_OPTIONS_FORMAT | FACET_FORMAT | CHAIN_FORMAT | GREEDY_FORMAT
+    let extensions = SEGMENT_GUARDS | FILTER_FORMAT | TEXT_OPTIONS_FORMAT | FACET_FORMAT | CHAIN_FORMAT | GREEDY_FORMAT |
+        IP_MAPPED_FORMAT | JSON_OPTIONS_FORMAT
     let version = frame - (frame & extensions)
     if (frame & FLAT_FORMAT) != 0 && version != FORMAT { fail .Unsupported }
-    if (frame & JSON_PATH_FORMAT) != 0 && version < JSON_FORMAT { fail .Unsupported }
+    if (frame & (JSON_PATH_FORMAT | JSON_OPTIONS_FORMAT)) != 0 && version < JSON_FORMAT { fail .Unsupported }
     if version == 0 || version > FAST_JSON_FORMAT { fail .Unsupported }
     if (frame & RECORD_FORMAT) != 0 && version < FORMAT { fail .Unsupported }
     if (frame & (FILTER_FORMAT | CHAIN_FORMAT)) != 0 && version < ANALYSIS_FORMAT { fail .Unsupported }
-    if (frame & (TEXT_OPTIONS_FORMAT | FACET_FORMAT)) != 0 && version < CAPABILITY_FORMAT { fail .Unsupported }
+    if (frame & (TEXT_OPTIONS_FORMAT | FACET_FORMAT | IP_MAPPED_FORMAT)) != 0 && version < CAPABILITY_FORMAT { fail .Unsupported }
     version
 }
 
@@ -54,8 +63,10 @@ priv fn directory_format(meta: Metadata) -> u32 {
     if filtered_directory(meta) { version |= FILTER_FORMAT }
     if greedy_directory(meta) { version |= GREEDY_FORMAT }
     if extended_directory(meta) { version |= CHAIN_FORMAT }
+    if layout_json_options(meta.layout) { version |= JSON_OPTIONS_FORMAT }
     if layout_text_options(meta.layout) { version |= TEXT_OPTIONS_FORMAT }
     if layout_escaped_facets(meta.layout) { version |= FACET_FORMAT }
+    if layout_mapped_ip(meta.layout) { version |= IP_MAPPED_FORMAT }
     version
 }
 

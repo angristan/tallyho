@@ -1,9 +1,9 @@
 namespace tallyho
 
-/// Match the family and leading bits of an IP network, ignoring host bits.
+/// Match the leading bits of an IP network, ignoring host bits.
 pub fn typed_cidr(schema: Schema, name: str, cidr: str) -> Clause fails { Error } {
     let field = schema_query_field(schema, name)?
-    if !(field.kind is .Ip) { fail .Invalid }
+    if !ip_kind(field.kind) { fail .Invalid }
     let slash: u64 = 0
     while slash < cidr.len() && cidr.byte(slash) != '/' { slash += 1 }
     if slash == 0 || slash + 1 >= cidr.len() { fail .Invalid }
@@ -16,7 +16,7 @@ pub fn typed_cidr(schema: Schema, name: str, cidr: str) -> Clause fails { Error 
     }
     let ip = std.sys.IpAddr.parse(cidr[0..slash]) catch { _ => fail .Invalid }
     match ip {
-        .V4(v) => cidr_range(name, "4", v.octets(), bits)?,
+        .V4(v) => cidr_range(name, ipv4_prefix(field.kind), v.octets(), bits)?,
         .V6(v) => cidr_range(name, "6", v.octets(), bits)?,
     }
 }

@@ -15,6 +15,7 @@ pub fn aggregate_shard(index: Index, query: Query, request: Aggregation) -> Shar
     let agg = aggregation_plan(index.schema, request)?
     let state = new_collector(agg.request)
     let plan = plan_index(index, query, 0)?
+    gather_dictionaries(mut state, agg, index)?
     let fields = Map.new<str, FieldStats>()
     for seg in index.segments {
         let rows = match_rows(seg, query, plan, fields, mut state.json_work)?
@@ -44,6 +45,10 @@ priv fn same_levels(mut state: Collector, a: Aggregation, b: Aggregation) -> boo
     for i in 0..a.levels.len() {
         let .Some(left) = a.levels.get_view(i) else { return false }
         let .Some(right) = b.levels.get_view(i) else { return false }
+        let option_bytes = term_options(left)?
+        if option_bytes > 0 { charge_group(mut state, option_bytes)? }
+        if left.include != right.include || left.exclude != right.exclude ||
+           (left.zero_terms ?? false) != (right.zero_terms ?? false) { return false }
         if !same_json_selector(mut state, left.json, right.json)? { return false }
         let bytes = left.kind.len() + left.field.len() + left.prefix.len() + left.calendar.len() + left.numeric_type.len()
         if left.missing is .Some(key) { bytes += key.len() }
@@ -201,6 +206,7 @@ priv fn reduce_resolved(shards: Vec<ShardAggregation>, request: Aggregation, sou
         // This also bounds both halves of every merged signed sum.
         charge_aggregation(mut state, AGG_WORK - shard.state.work, AGG_BYTES - shard.state.bytes)?
         json_charge(mut state.json_work, JSON_QUERY_WORK - shard.state.json_work)?
+        merge_dictionaries(mut state, shard.state)?
         if shard.state.groups[0].children.is_empty() { continue }
         merge_children(mut state, 0, shard.state.groups, 0, request.levels, 0)?
     }

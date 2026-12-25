@@ -16,7 +16,10 @@ priv fn check_bad_json_level(index: Index, level: Level) fails { Error } {
 test "JSON aggregation validates paths, scalar domains and combinations without matches" {
     let index = in_memory_typed(TypedBatch { schema: json_agg_schema() })?
     defer close(move index)
-    let invalid: Vec<FieldKind> = [.Bytes, .Date, .Ip, .Json, .Facet, .Keyword]
+    let dates = json_agg_level("terms", .Date)
+    assert (try aggregate(index, Query {}, Aggregation { levels: [dates.clone()] })) is .Err(.Invalid)
+    assert (try aggregate_tree(index, Query {}, json_agg_root(dates))) is .Err(.Invalid)
+    let invalid: Vec<FieldKind> = [.Bytes, .Ip, .Json, .Facet, .Keyword]
     for kind in invalid {
         check_bad_json_level(index, json_agg_level("terms", kind))?
     }

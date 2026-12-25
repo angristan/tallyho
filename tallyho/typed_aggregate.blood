@@ -5,6 +5,8 @@ namespace tallyho
 priv struct LevelSource {
     declared: str = ""
     path: str = ""
+    include: TermRule = TermRule {}
+    exclude: TermRule = TermRule {}
     missing_key: Option<i64> = .None
 }
 
@@ -15,9 +17,7 @@ priv struct AggregationPlan {
 
 priv fn aggregation_plan(schema: Option<Schema>, request: Aggregation) -> AggregationPlan fails { Error } {
     if schema is .Some(s) { return typed_levels(s, request)? }
-    let keys = validate_aggregation(request)?
-    let sources: Vec<LevelSource> = []
-    for key in keys { sources.push(LevelSource { missing_key: key }) }
+    let sources = validate_aggregation(request)?
     AggregationPlan { request: request.clone(), sources: move sources }
 }
 
@@ -37,9 +37,8 @@ priv fn typed_levels(schema: Schema, request: Aggregation) -> AggregationPlan fa
         types.push(move number)
         sources.push(move source)
     }
-    let keys = validate_levels(request, types)?
-    for i in 0..keys.len() { sources[i].missing_key = keys[i] }
-    AggregationPlan { request: resolved_request(request, types), sources: move sources }
+    let checked = validate_levels(request, types, move sources)?
+    AggregationPlan { request: resolved_request(request, types), sources: move checked }
 }
 
 priv fn aggregation_json_path(level: Level, selector: JsonFastField) -> str fails { Error } {
@@ -49,8 +48,7 @@ priv fn aggregation_json_path(level: Level, selector: JsonFastField) -> str fail
 priv fn unbound_json_path(field: str, selector: JsonFastField) -> str fails { Error } {
     if selector.field.len() > 1024 { fail .Limit }
     if !field.is_empty() || !valid_name(selector.field) { fail .Invalid }
-    if !(selector.kind is .Text || selector.kind is .Bool || selector.kind is .I64 ||
-         selector.kind is .U64 || selector.kind is .F64) { fail .Invalid }
+    if !(selector.kind is .Text || numeric_kind(selector.kind)) { fail .Invalid }
     json_path(selector.keys)?
 }
 
@@ -62,8 +60,9 @@ priv fn typed_level_source(schema: Schema, names: Map<str, u64>, level: Level)
         let i = names.get(selector.field) catch { _ => fail .Invalid }
         let .Some(field) = schema.fields.get_view(i) else { fail .Invalid }
         if !(field.kind is .Json) || !fast_enabled(field) { fail .Invalid }
+        if selector.kind is .Date && !(field.infer_dates ?? false) { fail .Invalid }
         let number = level_number(selector.kind, level)?
-        return (move number, LevelSource { declared: std.json.encode(field.kind), path: move path })
+        return (move number, LevelSource { declared: json_declaration(field), path: move path })
     }
     let i = names.get(level.field) catch { _ => fail .Invalid }
     let .Some(field) = schema.fields.get_view(i) else { fail .Invalid }
@@ -85,7 +84,7 @@ priv fn level_number(kind: FieldKind, level: Level) -> str fails { Error } {
     let tag = level.kind == "terms" || level.kind == "cardinality" || level.kind == "value_count"
     let number = match kind {
         .Json => fail .Invalid,
-        .Text | .Keyword | .Ip | .Bytes => {
+        .Text | .Keyword | .Ip | .IpMapped | .Bytes => {
             if !tag { fail .Invalid }
             ""
         },
@@ -115,7 +114,7 @@ priv fn level_number(kind: FieldKind, level: Level) -> str fails { Error } {
 
 // Check limits on borrowed levels before copying any ranges or ranks.
 priv fn resolve_levels(request: Aggregation, types: Vec<str>) -> Aggregation fails { Error } {
-    let _ = validate_levels(request, types)?
+    let _ = validate_levels(request, types, [])?
     resolved_request(request, types)
 }
 

@@ -1,0 +1,382 @@
+namespace tallyho
+
+test "Boolean compatibility keeps explicit prohibitions in their own AND run" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+    for text in ["fox AND -blue", "fox NOT blue", "fox OR -blue", "fox OR NOT blue",
+                 "fox AND NOT the", "+fox OR blue", "fox (NOT blue)"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["a", "b"])?
+    }
+    for text in ["fox AND NOT blue", "fox AND (-blue)", "+(NOT fox) blue", "fox AND the^2"] {
+        check_count_ids(index, parse_index(index, text, o)?, [])?
+    }
+    for text in ["-red AND blue OR fox", "+fox AND red OR blue", "fox OR blue AND -fox"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["a", "b", "c"])?
+    }
+    o.conjunction_by_default = true
+    check_count_ids(index, parse_index(index, "fox OR red blue", o)?, ["c"])?
+    check_count_ids(index, parse_index(index, "fox AND red blue", o)?, ["c"])?
+    check_count_ids(index, parse_index(index, "fox red OR blue", o)?, ["a", "b"])?
+    check_count_ids(index, parse_index(index, "fox red blue", o)?, [])?
+}
+
+test "Boolean compatibility repairs excluding roots after analysis" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+    for text in ["", "　 ", "the", "(the)", "+the", "the^1"] {
+        check_count_ids(index, parse_index(index, text, o)?, [])?
+    }
+    for text in ["-fox", "NOT fox", "the -fox", "the AND -fox", "(the -fox)"] {
+        assert (try parse_index(index, text, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, text, o)?
+        assert r.warnings.len() == 1 && r.warnings[0].offset == 0
+        check_count_ids(index, r.query, ["c", "d"])?
+    }
+    for text in ["-the", "the the", "the AND the", "the^2", "NOT NOT fox", "-fox OR -blue"] {
+        assert (try parse_index(index, text, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, text, o)?
+        assert r.warnings.len() == 1
+        check_count_ids(index, r.query, ["a", "b", "c", "d"])?
+    }
+    let empty = parse_index_lenient(index, "the AND NOT fox", o)?
+    assert empty.warnings.len() == 1
+    check_count_ids(index, empty.query, [])?
+    assert search(index, parse_index_lenient(index, "NOT fox^2", o)?.query)?.hits[0].score == 2.0
+    assert search(index, parse_index_lenient(index, "-fox^2", o)?.query)?.hits[0].score == 1.0
+    o.tantivy_boolean = false
+    check_count_ids(index, parse_index(index, "fox AND NOT blue", o)?, ["a", "b"])?
+    check_count_ids(index, parse_index(index, "-fox", o)?, ["c", "d"])?
+    check_count_ids(index, parse_index(index, "", o)?, ["a", "b", "c", "d"])?
+}
+
+test "compatible recovery retains explicit fields under unknown scopes and counts distinct warnings" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true, tantivy_phrase_prefix: true }
+    let valid = parse_index(index, "unknown:(title:the)", o)?
+    check_count_ids(index, valid, ["a"])?
+    let mixed = parse_index_lenient(index, "été OR bad:(x OR title:the)", o)?
+    assert mixed.warnings.len() == 1 && mixed.warnings[0].offset == 14
+    check_count_ids(index, mixed.query, ["a"])?
+    for text in ["bad:x bad:x", "bad:x OR bad:x", "(bad:x) bad:x^1", "bad:x AND bad:x",
+                 "bad:(x bad:x)", "bad:x^2", "\"x\"* \"x\"*", "NOT bad:x NOT bad:x"] {
+        assert (try parse_index(index, text, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, text, o)?
+        assert r.warnings.len() == 2 && r.warnings[0].offset == 0
+        check_count_ids(index, r.query, ["a", "b", "c", "d"])?
+    }
+    let different = parse_index_lenient(index, "bad:(fox AND blue)", o)?
+    assert different.warnings.len() == 3 && different.warnings[1].offset == 5 && different.warnings[2].offset == 13
+    let boosted = parse_index_lenient(index, "bad:x^2 AND fox", o)?
+    assert boosted.warnings.len() == 1
+    check_count_ids(index, boosted.query, [])?
+    assert search(index, parse_index_lenient(index, "(bad:x^2)^3", o)?.query)?.hits[0].score == 6.0
+}
+
+test "compatible signs, missing operands and malformed joins preserve strict and lenient boundaries" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+    for text in ["-", "+", "NOT", "NOT ", "()", "( )", "(())", "bad:"] {
+        assert (try parse_index(index, text, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, text, o)?
+        assert r.warnings.len() == 1
+        check_count_ids(index, r.query, [])?
+    }
+    for text in ["fox AND ()", "fox +", "fox AND -", "fox^oops blue", "fox) blue", "(fox", "\"fox"] {
+        let r = parse_index_lenient(index, text, o)?
+        assert r.warnings.len() == 1
+        check_count_ids(index, r.query, ["a", "b"])?
+    }
+    let doubled = parse_index_lenient(index, "() ()", o)?
+    assert doubled.warnings.len() == 3
+    check_count_ids(index, doubled.query, ["a", "b", "c", "d"])?
+    for text in ["fox AND OR blue", "fox AND AND blue"] {
+        assert (try parse_index(index, text, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, text, o)?
+        assert r.warnings.is_empty()
+        check_count_ids(index, r.query, ["c"])?
+    }
+    check_count_ids(index, parse_index(index, "body: (fox OR blue)", o)?, ["a", "b", "c"])?
+    check_count_ids(index, parse_index_lenient(index, "fox - blue", o)?.query, ["a", "b"])?
+    check_count_ids(index, parse_index_lenient(index, "fox + blue", o)?.query, ["c"])?
+    check_count_ids(index, parse_index_lenient(index, "fox AND NOT -blue", o)?.query, [])?
+    o.conjunction_by_default = true
+    check_count_ids(index, parse_index_lenient(index, "fox AND", o)?.query, [])?
+    check_count_ids(index, parse_index_lenient(index, "fox AND ", o)?.query, ["a", "b"])?
+}
+
+test "compatible typed sets keep scores and failed sets roll back completely" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .I64 }, SchemaField { name: "k", kind: .Keyword }] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "n", value: .I64(5) }] },
+        TypedDocument { id: "b", fields: [TypedField { name: "n", value: .I64(7) }] },
+        TypedDocument { id: "c", fields: [TypedField { name: "k", value: .Keyword("blue") }] },
+    ] })?
+    defer close(move index)
+    for compact in [false, true] {
+        let o = ParseOptions { tantivy_boolean: true, compact_sets: compact, field_boosts: [FieldBoost { field: "n", boost: 2.0 }] }
+        let query = parse_typed(schema, "n:IN [5 7]^3 AND -n:5", o)?
+        let page = search(index, query)?
+        assert page.total == 1 && page.hits[0].id == "b" && page.hits[0].score == 6.0
+        let r = parse_typed_lenient(schema, "k:blue AND n:IN [5 bad 7]", o)?
+        assert r.warnings.len() == 1 && r.warnings[0].offset == 11
+        check_count_ids(index, r.query, ["c"])?
+        let alternative = parse_typed(schema, "n:[5 TO 5] OR k:blue", o)?
+        assert alternative.ranges.is_empty()
+        check_count_ids(index, alternative, ["a", "c"])?
+    }
+}
+
+test "compatible deduplication retains boost boundaries and does not evade parser limits" {
+    let o = ParseOptions { tantivy_boolean: true }
+    assert parse_with_options("fox fox", o)?.clauses.len() == 1
+    assert parse_with_options("fox +fox", o)?.clauses.len() == 2
+    assert parse_with_options("(fox fox)^2", o)?.clauses.len() == 2
+    assert parse_with_options("(fox^2)^3 fox^6", o)?.clauses.len() == 2
+    assert parse_with_options(std.text.repeat("fox ", 256), o)?.clauses.len() == 1
+    assert (try parse_lenient(std.text.repeat("fox ", 257), o)) is .Err(.Limit)
+    assert (try parse_lenient(std.text.repeat(" ", 65537), o)) is .Err(.Limit)
+    assert (try parse_lenient(std.text.repeat("() ", 32), o)) is .Err(.Limit)
+    let nested = std.text.repeat("NOT ", 33)
+    assert (try parse_lenient("${nested}fox", o)) is .Err(.Limit)
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let repeated = parse_index_lenient(index, std.text.repeat("bad:fox ", 1023), o)?
+    assert repeated.warnings.len() == 2
+    assert (try parse_index_lenient(index, std.text.repeat("bad:fox ", 1024), o)) is .Err(.Limit)
+    let warnings = ""
+    for i in 0..31 { warnings.push("bad:x$i ") }
+    assert parse_index_lenient(index, warnings, o)?.warnings.len() == 32
+    warnings.push("bad:last")
+    assert (try parse_index_lenient(index, warnings, o)) is .Err(.Limit)
+}
+
+test "compatible match-all contributes only when needed outside boosted groups" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+    let base = search(index, parse_index(index, "fox", o)?)?
+    for text in ["fox AND *", "* AND fox", "+fox *", "+fox +*", "fox AND * AND -blue",
+                 "* AND (fox AND *)", "+fox * *"] {
+        let q = parse_index(index, text, o)?
+        assert std.json.encode(search(index, q)?) == std.json.encode(base)
+        assert explain(index, q, base.hits[0].id)?.score == base.hits[0].score
+    }
+    for text in ["+* *", "* AND the", "* +*", "* AND *"] {
+        let page = search(index, parse_index(index, text, o)?)?
+        assert page.total == 4 && page.hits[0].score == 1.0
+    }
+    let both = search(index, parse_index(index, "(fox AND *)^2", o)?)?
+    assert both.hits[0].score == (base.hits[0].score + 1.0) * 2.0
+    let cancelled = search(index, parse_index(index, "((fox AND *)^0.5)^2", o)?)?
+    assert std.json.encode(cancelled) == std.json.encode(base)
+    let twice = search(index, parse_index(index, "((fox fox)^0.5)^2", o)?)?
+    assert twice.hits[0].score == base.hits[0].score * 2.0
+    check_count_ids(index, parse_index(index, "(+* NOT red)^2", o)?, ["a", "b", "c", "d"])?
+    let optional = search(index, parse_index(index, "fox +*", o)?)?
+    assert optional.total == 4 && optional.hits[0].score == base.hits[0].score + 1.0
+    o.conjunction_by_default = true
+    check_count_ids(index, parse_index(index, "(+* NOT red)^2", o)?, [])?
+    assert std.json.encode(search(index, parse_index(index, "fox +*", o)?)?) == std.json.encode(base)
+}
+
+test "compatible repeated boosts leave surviving joins and original offsets intact" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    for conjunction in [true, false] {
+        let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true, conjunction_by_default: conjunction }
+        assert (try parse_index(index, "fox^1^2 OR blue", o)) is .Err(.Invalid)
+        let either = parse_index_lenient(index, "fox^1^2 OR blue", o)?
+        assert either.warnings.len() == 2 && either.warnings[0].offset == 5 && either.warnings[1].offset == 5
+        check_count_ids(index, either.query, ["a", "b", "c"])?
+        check_count_ids(index, parse_index_lenient(index, "fox^1^2 AND blue", o)?.query, [])?
+        let repeated = parse_index_lenient(index, "fox^2^3^4 blue", o)?
+        assert repeated.warnings.len() == 4 && repeated.warnings[2].offset == 7
+        let broken = parse_index_lenient(index, "fox^2^x OR blue", o)?
+        assert broken.warnings.len() == 1 && broken.warnings[0].offset == 5
+        assert std.json.encode(broken.query) == std.json.encode(parse_index(index, "fox^2", o)?)
+        let many = std.text.repeat("^2", 18)
+        assert (try parse_index_lenient(index, "fox$many", o)) is .Err(.Limit)
+    }
+}
+
+test "compatible match-all handles filtered groups and mode-specific disjunctions" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+    let base = search(index, parse_index(index, "fox", o)?)?
+    for text in ["fox AND (* *)", "fox AND (* OR the)", "+fox (* AND -the)", "fox AND (* OR -blue)"] {
+        assert std.json.encode(search(index, parse_index(index, text, o)?)?) == std.json.encode(base)
+        assert std.json.encode(search(index, parse_index_lenient(index, text, o)?.query)?) == std.json.encode(base)
+    }
+    let text = "+fox (* OR blue)"
+    assert std.json.encode(search(index, parse_index(index, text, o)?)?) == std.json.encode(base)
+    let r = parse_index_lenient(index, text, o)?
+    assert r.warnings.is_empty()
+    let page = search(index, r.query)?
+    assert page.total == 2 && page.hits[0].score == base.hits[0].score + 1.0
+    assert explain(index, r.query, page.hits[0].id)?.score == page.hits[0].score
+    let repeated = parse_index_lenient(index, "fox^1^2. OR blue", o)?
+    assert repeated.warnings.len() == 3 && repeated.warnings[2].offset == 7
+    check_count_ids(index, repeated.query, ["a", "b", "c"])?
+}
+
+test "compatible recovery bounds malformed Unicode and boost inputs" {
+    let o = ParseOptions { tantivy_boolean: true }
+    let fragments = ["(", ")", "()", ":", "-", "+", "NOT ", "AND ", "OR ", "猫", "　", "!", "^", "^2.", "\"", "\\", "[", "*"]
+    for first in fragments {
+        for second in fragments {
+            for third in fragments {
+                let text = "$first$second$third"
+                let r = parse_lenient(text, o)?
+                check_nodes(r.query)?
+                assert r.warnings.len() <= 32
+                for warning in r.warnings { assert text.is_char_boundary(warning.offset) }
+            }
+        }
+    }
+    let digits = std.text.repeat("0", 321)
+    for text in ["fox^$digits", "fox^2^$digits", "^$digits.", "fox^$digits."] {
+        assert (try parse_lenient(text, o)) is .Err(.Limit)
+    }
+    o.default_fields = ["body", "title"]
+    assert (try parse_lenient(std.text.repeat("fox ", 129), o)) is .Err(.Limit)
+    o.default_fields = ["body", "body"]
+    assert (try parse_lenient("fox", o)) is .Err(.Invalid)
+}
+
+test "Boolean compatibility defaults off for all configured parsers" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let .Some(schema) = index.schema else { fail Error.Invalid }
+    let normal = ParseOptions { default_fields: ["body"] }
+    let off = ParseOptions { default_fields: ["body"], tantivy_boolean: false }
+    for text in ["", "-fox", "fox AND NOT blue", "fox fox", "(fox OR red)^2", "fox AND *"] {
+        assert std.json.encode(parse_with_options(text, normal)?) == std.json.encode(parse_with_options(text, off)?)
+        assert std.json.encode(parse_typed(schema, text, normal)?) == std.json.encode(parse_typed(schema, text, off)?)
+        assert std.json.encode(parse_index(index, text, normal)?) == std.json.encode(parse_index(index, text, off)?)
+    }
+    let flat = parse_index(index, "fox fox", normal)?
+    assert flat.nodes.is_empty() && flat.clauses.len() == 2
+    let single = search(index, parse_index(index, "fox", normal)?)?
+    let both = search(index, parse_index(index, "fox AND *", normal)?)?
+    assert both.hits[0].score == single.hits[0].score + 1.0
+}
+
+priv fn boolean_segments() -> Index fails { Error } {
+    let base = empty()
+    errdefer close(move base)
+    base.segments.push_linear(build_segment(Batch { documents: [search_doc("a", "blue")] }, 1)?)
+    base.segments.push_linear(build_segment(Batch { documents: [
+        search_doc("b", "blue"), search_doc("c", "foo"), search_doc("d", "blue foo")
+    ] }, 2)?)
+    base.generation = 2
+    move base
+}
+
+priv fn check_boolean_page(index: Index, query: Query) -> Page fails { Error } {
+    let original = std.json.encode(query)
+    let page = search(index, query)?
+    assert std.json.encode(page) == std.json.encode(search_exhaustive(index, query)?)
+    assert std.json.encode(page.hits) == std.json.encode(top_k(index, query)?)
+    assert count(index, query)? == page.total
+    for hit in page.hits {
+        let why = explain(index, query, hit.id)?
+        assert why.matched && why.score == hit.score && why.nodes[why.nodes.len() - 1].score == hit.score
+    }
+    assert std.json.encode(query) == original
+    move page
+}
+
+test "compatible wildcard scores follow physical terms in each segment without changing membership" {
+    let index = finish_index(boolean_segments()?)?
+    defer close(move index)
+    assert index.segments.len() == 2
+    let o = ParseOptions { default_fields: ["title"], tantivy_boolean: true }
+    let blue = parse_with_options("blue", o)?
+    let base = explain(index, blue, "a")?.score
+    assert explain(index, blue, "b")?.score == base
+    for text in ["blue AND (* OR foo)", "blue AND (* -foo)", "+blue (* AND -foo)",
+                 "blue AND (* OR (foo AND blue))", "blue AND (* OR \"blue foo\")"] {
+        let q = parse_with_options(text, o)?
+        assert q.tantivy_boolean is .Some(true)
+        let page = check_boolean_page(index, q)?
+        let excluded = text == "blue AND (* -foo)"
+        assert page.total == (if excluded { 2 } else { 3 })
+        let absent = explain(index, q, "a")?
+        let present = explain(index, q, "b")?
+        assert absent.score == base && present.score == base + 1.0
+        for i in 0..q.nodes.len() {
+            let node = q.nodes[i]
+            if node.kind == "leaf" && q.clauses[node.clause].kind == "all" {
+                assert absent.nodes[i].matched && absent.nodes[i].score == 0.0
+                assert present.nodes[i].matched && present.nodes[i].score == 1.0
+            }
+        }
+        assert explain(index, q, "d")?.matched != excluded
+        // Filtering every posting of foo leaves it in the segment dictionary.
+        q.allowed_ids = .Some(["a", "b"])
+        let filtered = check_boolean_page(index, q)?
+        assert filtered.total == 2 && filtered.hits[0].id == "b" && filtered.hits[0].score == base + 1.0
+        let unranked = q.clone()
+        unranked.limit = 0
+        assert search(index, unranked)?.total == 2
+    }
+    let normal = parse_with_options("blue AND (* OR foo)", ParseOptions { default_fields: ["title"] })?
+    assert !std.json.encode(normal).contains("tantivy_boolean")
+    assert explain(index, normal, "a")?.score == base + 1.0
+    let boosted = parse_with_options("(blue AND (* OR foo))^2", o)?
+    assert explain(index, boosted, "a")?.score == (base + 1.0) * 2.0
+}
+
+test "compatible query from any parser can be reused across snapshots and fields" {
+    let schema = Schema { fields: [SchemaField { name: "body", kind: .Text }, SchemaField { name: "title", kind: .Text }] }
+    let batch = TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [text_value("body", "blue"), text_value("title", "foo")] },
+    ] }
+    let before = in_memory_typed(batch)?
+    defer close(move before)
+    batch.documents.push(TypedDocument { id: "b", fields: [text_value("body", "foo")] })
+    let after = in_memory_typed(batch)?
+    defer close(move after)
+    let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+    let text = "blue AND (* OR foo)"
+    let blue = parse_with_options("blue", o)?
+    for q in [parse_with_options(text, o)?, parse_typed(schema, text, o)?, parse_index(before, text, o)?,
+              parse_index(after, text, o)?, parse_index_lenient(before, "+blue (* OR foo)", o)?.query] {
+        assert check_boolean_page(before, q)?.hits[0].score == explain(before, blue, "a")?.score
+        assert check_boolean_page(after, q)?.hits[0].score == explain(after, blue, "a")?.score + 1.0
+    }
+    let fields = parse_with_options("body:blue AND (* OR foo)", ParseOptions { tantivy_boolean: true })?
+    assert check_boolean_page(before, fields)?.hits[0].score > explain(before, blue, "a")?.score + 1.0
+    let phrase = parse_with_options("body:blue AND (* OR \"blue foo\")", ParseOptions { tantivy_boolean: true })?
+    assert check_boolean_page(before, phrase)?.hits[0].score == explain(before, blue, "a")?.score
+    assert check_boolean_page(after, phrase)?.hits[0].score == explain(after, blue, "a")?.score + 1.0
+}
+
+test "compatible wildcard scoring still sees deleted postings until compaction" {
+    let seg = build_segment(Batch { documents: [search_doc("a", "blue"), search_doc("b", "foo")] }, 1)?
+    // In-memory segments carry their resolved live mask.
+    seg.live[1] = false
+    let snapshot = empty()
+    snapshot.generation = 1
+    snapshot.segments.push_linear(move seg)
+    let before = finish_index(move snapshot)?
+    defer close(move before)
+    assert stats(before).documents == 1
+    let after = in_memory(Batch { documents: [search_doc("a", "blue")] })?
+    defer close(move after)
+    let o = ParseOptions { default_fields: ["title"], tantivy_boolean: true }
+    let blue = parse_with_options("blue", o)?
+    for text in ["blue AND (* OR foo)", "blue AND (* -foo)", "blue AND (* OR \"blue foo\")"] {
+        let q = parse_with_options(text, o)?
+        let prior = check_boolean_page(before, q)?
+        let compact = check_boolean_page(after, q)?
+        assert prior.total == 1 && compact.total == 1
+        assert prior.hits[0].score == explain(before, blue, "a")?.score + 1.0
+        assert compact.hits[0].score == explain(after, blue, "a")?.score
+    }
+}

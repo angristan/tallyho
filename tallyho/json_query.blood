@@ -77,6 +77,7 @@ priv fn json_domain(value: TypedValue) -> FieldKind fails { Error } {
         .U64(_) => .U64,
         .F64(_) => .F64,
         .Bool(_) => .Bool,
+        .Date(_) => .Date,
         _ => fail .Invalid,
     }
 }
@@ -105,13 +106,20 @@ priv fn json_bounds(lower: Option<TypedValue>, upper: Option<TypedValue>,
 pub fn typed_json_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
                         upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
     let c = json_field_clause(schema, name, keys, false)?
-    let _ = json_bounds(lower, upper, include_lower, include_upper)?
+    let bounds = json_bounds(lower, upper, include_lower, include_upper)?
+    if bounds.kind is .Date { require_json_dates(schema, name)? }
     c.json = .Some(.Range { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
                             include_lower, include_upper })
     move c
 }
 
 pub fn typed_json_equal(schema: Schema, name: str, keys: Vec<str>, value: TypedValue) -> Clause fails { Error } {
+    if value is .Date(ms) {
+        let c = json_field_clause(schema, name, keys, false)?
+        require_json_dates(schema, name)?
+        c.json = .Some(json_date_term(keys.clone(), ms))
+        return move c
+    }
     let _ = json_domain(value)?
     typed_json_range(schema, name, keys, .Some(value.clone()), .Some(value.clone()), true, true)?
 }
@@ -400,6 +408,7 @@ priv fn json_group_matches(group: JsonGroup, plan: JsonPlan, mut work: u64) -> b
                 .U64 => json_in_range(group.unsigned, bounds, mut work)?,
                 .F64 => json_in_range(group.floats, bounds, mut work)?,
                 .Bool => json_in_range(group.booleans, bounds, mut work)?,
+                .Date => json_in_range(group.dates, bounds, mut work)?,
                 _ => fail .Invalid,
             }
         },

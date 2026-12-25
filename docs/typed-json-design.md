@@ -50,8 +50,8 @@ with `kind: "json"`, the registered field name and a `JsonPredicate` in
 | `typed_json_number(value)` | `meta:["items","price"]@number:12` | Numeric equality across integer and floating-point domains |
 | `typed_json_number_range(lower, upper, include_lower, include_upper)` | `meta:["items","price"]@number:[10 TO 12.5}` | Numeric range with mixed endpoints |
 
-Keys are decoded, case-sensitive strings. `["a.b"]`, `["a","b"]` and
-`[""]` address different members. Among these predicates, only root existence accepts
+Keys are decoded, case-sensitive strings. By default, `["a.b"]`,
+`["a","b"]` and `[""]` address different members. Among these predicates, only root existence accepts
 an empty vector; use `meta:*` in query text. There are no wildcard keys or array
 subscripts. The key list uses JSON escapes (`"\u0061"` means `"a"`);
 `@text` and `@exact` require quoted operands and use query escapes.
@@ -89,10 +89,13 @@ A path may contain all of these types at once:
 - A decimal point or exponent selects finite `@f64`, with binary rounding.
   `12.0` and `12e0` match `@f64:12` and miss `@i64:12`. Both zeros compare
   equal within the domain.
-- `@bool` orders `false` before `true`. Strings stay strings, including
-  `"12"` and date strings.
+- `@bool` orders `false` before `true`. Strings stay strings by default.
+- [JSON compatibility options](json-compatibility.md) enable dotted key
+  expansion and RFC 3339 inference independently. With `infer_dates`,
+  use `@date` or `.Date` for timestamp terms and ranges.
 
-Supply `.I64`, `.U64`, `.F64` or `.Bool` to `typed_json_equal` and `typed_json_range`.
+Supply `.I64`, `.U64`, `.F64`, `.Bool` or an enabled `.Date` to
+`typed_json_equal` and `typed_json_range`.
 Use `Option<TypedValue>` for bounds, with `.None` for an open end.
 Supply at least one bound, use the same domain and put the lower bound
 first. Query syntax also accepts `@u64:>=3`, `@f64:<1e2` and open ends

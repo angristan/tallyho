@@ -1,8 +1,8 @@
 namespace tallyho
 
-priv fn json_directory_bytes(fields: Vec<TypedJsonProjection>) -> Vec<u8> {
+priv fn json_directory_bytes(fields: Vec<TypedJsonProjection>) -> Vec<u8> fails { Error } {
     let bytes: Vec<u8> = []
-    bind.Pack.pack(fields, mut bytes.items)
+    pack_json_path_row(fields, Map.new(), mut bytes)?
     bytes
 }
 
@@ -13,7 +13,7 @@ priv fn json_directory_check(fields: Vec<TypedJsonProjection>) -> u64 fails { Er
         SchemaField { name: "stored", kind: .Json, indexed: false, stored: .Some(true), required: true },
         SchemaField { name: "title", kind: .Text },
     ] }
-    let bytes = json_directory_bytes(fields)
+    let bytes = json_directory_bytes(fields)?
     let rows = decode_json_groups(bytes.view_of())?
     check_json_groups(rows, schema, schema_lookup(schema)?, Analyzer {})?
 }
@@ -21,13 +21,13 @@ priv fn json_directory_check(fields: Vec<TypedJsonProjection>) -> u64 fails { Er
 test "JSON directory Pack round trip and every truncated prefix" {
     let source = "{\"\":{\"é\":[-1,0,18446744073709551615,1.5,true,null,\"red fox\"]},\"a\":\"\"}"
     let row = project_json("meta", [source], analysis_plan(Analyzer {})?)?
-    let bytes = json_directory_bytes([row.clone()])
+    let bytes = json_directory_bytes([row.clone()])?
     let data = bytes.view_of()
     for i in 0..data.len {
         assert (try decode_json_groups(data[0..i])) is .Err(.Corrupt)
     }
     let decoded = decode_json_groups(data)?
-    assert json_directory_bytes(decoded) == bytes
+    assert json_directory_bytes(decoded)? == bytes
     assert json_directory_check(decoded)? == 1
     let extra = bytes.clone()
     extra.push(0)

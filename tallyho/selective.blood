@@ -45,11 +45,17 @@ priv fn stored_fields(schema: Schema, names: Map<str, u64>, doc: Document) -> St
         if !seen.insert(i) && !field.multiple { fail .Corrupt }
         if field.kind is .Json {
             let .Json(source) = item.value else { fail .Corrupt }
-            validate_json_source_with_budget(source, mut budget) catch { _ => fail .Corrupt }
+            validate_json_object(source, field.expand_dots ?? false, mut budget) catch { _ => fail .Corrupt }
             continue
         }
         if projected(field) || !stored_enabled(schema, field) { fail .Corrupt }
-        let _ = schema_key(field, item.value) catch { _ => fail .Corrupt }
+        let key = schema_key(field, item.value) catch { _ => fail .Corrupt }
+        if field.kind is .IpMapped {
+            let .Tag(encoded) = key else { fail .Corrupt }
+            let .Ip(original) = item.value else { fail .Corrupt }
+            let .Ip(canonical) = typed_key_tag(field.kind, encoded)? else { fail .Corrupt }
+            if original != canonical { fail .Corrupt }
+        }
     }
     for i in 0..schema.fields.len() {
         if (!projected(schema.fields[i]) || schema.fields[i].kind is .Json) &&

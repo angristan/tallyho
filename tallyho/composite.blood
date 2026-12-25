@@ -126,7 +126,7 @@ priv fn composite_prefix(kind: FieldKind) -> str {
         .F64 => "f64:",
         .Bool => "bool:",
         .Date => "dt:",
-        .Ip => "ip:",
+        .Ip | .IpMapped => "ip:",
         _ => "str:",
     }
 }
@@ -162,7 +162,7 @@ priv fn composite_part(s: CompositeSource, kind: FieldKind, token: str, unbound:
     if numeric_kind(key_kind) {
         return CompositePart { number: numeric_term_literal(key_kind, value)? }
     }
-    if key_kind is .Ip { return CompositePart { text: schema_ip(value)? } }
+    if ip_kind(key_kind) { return CompositePart { text: schema_ip(key_kind, value)? } }
     CompositePart { text: value.clone() }
 }
 

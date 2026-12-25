@@ -46,7 +46,7 @@ priv fn tuple_part(kind: FieldKind, value: i64, input: MultiInput) -> str fails 
         .U64 => numeric_term_label("u64", value)?,
         .F64 => numeric_term_label("f64", value)?,
         .Bool => numeric_term_label("bool", value)?,
-        .Ip => {
+        .Ip | .IpMapped => {
             let .Ip(address) = typed_key_tag(kind, input.tags.keys_view()[value.to_u64()])? else { fail .Corrupt }
             address.clone()
         },
@@ -138,8 +138,8 @@ priv fn sort_tuples(groups: Vec<Group>, parent: u64, level: Level, plans: Vec<Fa
         for j in 0..plans.len() {
             if plans[j].numeric {
                 key.push(numeric_term_literal(plans[j].kind, parts[j])?)
-            } else if plans[j].kind is .Ip {
-                key.push(tags.ensure_str(schema_ip(parts[j])?, 0).to_i64())
+            } else if ip_kind(plans[j].kind) {
+                key.push(tags.ensure_str(schema_ip(plans[j].kind, parts[j])?, 0).to_i64())
             } else {
                 key.push(tags.ensure_str(parts[j], 0).to_i64())
             }

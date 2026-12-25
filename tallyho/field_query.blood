@@ -112,6 +112,9 @@ priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer
             } else {
                 plan_json_mode(c, defaults, .Request, mut budget.filter_work)?
             }
+            if json.bounds is .Some(bounds) && bounds.kind is .Date && !(field.infer_dates ?? false) {
+                fail .Invalid
+            }
             let bytes = json_plan_bytes(json)
             if bytes > budget.output { fail .Limit }
             budget.output -= bytes

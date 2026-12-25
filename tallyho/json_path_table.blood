@@ -61,19 +61,27 @@ priv fn pack_json_path_row(fields: Vec<TypedJsonProjection>, ids: Map<str, u64>,
         bind.Pack.pack(field.roots, mut out.items)
         bind.Pack.pack(field.groups.len(), mut out.items)
         for group in field.groups {
-            let id = ids.get(group.path) catch { _ => fail .Invalid }
-            bind.Pack.pack(id, mut out.items)
-            bind.Pack.pack(group.has_null, mut out.items)
+            if ids.len() == 0 { bind.Pack.pack(group.path, mut out.items) }
+            else {
+                let id = ids.get(group.path) catch { _ => fail .Invalid }
+                bind.Pack.pack(id, mut out.items)
+            }
+            // The old Boolean flag is unchanged for groups without dates.
+            let flags: u64 = if group.has_null { 1 } else { 0 }
+            if !group.dates.is_empty() { flags |= 2 }
+            bind.Pack.pack(flags, mut out.items)
             bind.Pack.pack(group.signed, mut out.items)
             bind.Pack.pack(group.unsigned, mut out.items)
             bind.Pack.pack(group.floats, mut out.items)
             bind.Pack.pack(group.booleans, mut out.items)
             bind.Pack.pack(group.strings, mut out.items)
+            if !group.dates.is_empty() { bind.Pack.pack(group.dates, mut out.items) }
         }
     }
 }
 
 priv struct JsonPathReader {
+    allow_dates: bool = false
     paths: Vec<str> = []
     next: u64 = 0
     remaining: u64 = BUILDER_SEGMENT_LIMIT

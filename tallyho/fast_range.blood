@@ -10,7 +10,7 @@ priv fn fast_range_operator(field: SchemaField) -> str fails { Error } {
     if !fast_enabled(field) { fail .Invalid }
     match field.kind {
         .I64 | .U64 | .F64 | .Date => "fast_number_range",
-        .Ip => "fast_tag_range",
+        .Ip | .IpMapped => "fast_tag_range",
         _ => fail .Invalid,
     }
 }
@@ -36,6 +36,7 @@ priv fn check_fast_range(schema: Schema, clause: Clause) fails { Error } {
     for field in schema.fields {
         if field.name != clause.field { continue }
         if clause.kind != fast_range_operator(field)? { fail .Invalid }
+        if field.kind is .IpMapped { check_mapped_clause(clause)? }
         if field.kind is .F64 {
             if clause.low is .Some(n) { let _ = typed_key_number(.F64, n) catch { _ => fail .Invalid } }
             if clause.high is .Some(n) { let _ = typed_key_number(.F64, n) catch { _ => fail .Invalid } }

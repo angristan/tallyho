@@ -1,0 +1,352 @@
+namespace tallyho
+
+// Keep signs and explicit joins until analysis. Dropping a stopword before
+// grouping can change both which terms are required and the scope of NOT.
+@derive(Copy, std.Eq)
+priv enum Sign { Implicit, Should, Must, MustNot }
+
+@derive(Copy)
+priv struct SignedPart {
+    sign: Sign
+    id: u64
+}
+
+priv struct BooleanSyntax {
+    // Atoms reference an ordinary parser subtree (a leaf, an expansion
+    // over default fields, or a constant-scored set).
+    atom: Option<u64> = .None
+    spelling: str = ""
+    offset: u64 = 0
+    unknown: bool = false
+    parts: Vec<SignedPart> = []
+    boosts: Vec<f64> = []
+}
+
+priv fn syntax_node(mut p: QueryParser, move item: BooleanSyntax) -> u64 fails { Error } {
+    let i = p.syntax.len()
+    if i >= 1024 { fail .Limit }
+    p.syntax.push(move item)
+    i
+}
+
+priv fn negative_syntax(mut p: QueryParser, id: u64) -> u64 fails { Error } {
+    syntax_node(mut p, BooleanSyntax { parts: [SignedPart { sign: .MustNot, id }] })?
+}
+
+// The compatible grammar requires whitespace after a Boolean operator.
+// At an operand boundary lenient parsing can instead treat it as a word.
+priv fn boolean_keyword(text: str, mut at: u64, word: str) -> bool {
+    let end = at + word.len()
+    if end >= text.len() || !text[at..text.len()].starts_with(word) ||
+       !std.text.is_whitespace(std.text.decode_char(text, end).c) { return false }
+    at = end
+    let _ = query_space(text, mut at)
+    true
+}
+
+priv fn boolean_prefix(text: str, mut at: u64, mut p: QueryParser, depth: u64) -> QueryPrefix fails { Error } {
+    let prefix = QueryPrefix {}
+    prefix.required = query_take(text, mut at, '+')
+    prefix.excluded = !prefix.required && query_take(text, mut at, '-')
+    let spaced = (prefix.required || prefix.excluded) && query_space(text, mut at)
+    if spaced && !p.lenient { fail .Invalid }
+    while !spaced && boolean_keyword(text, mut at, "NOT") {
+        prefix.negations += 1
+        if depth + prefix.negations > 32 { fail .Limit }
+    }
+    prefix
+}
+
+// A discarded operand can still decide where an AND run ends or
+// whether a group consisted entirely of exclusions.
+priv fn removed_boolean(text: str, start: u64, end: u64, mut p: QueryParser, depth: u64)
+    -> QueryPart fails { Error } {
+    let at = start
+    let prefix = boolean_prefix(text, mut at, mut p, depth)?
+    let root = syntax_node(mut p, BooleanSyntax { spelling: text[start..end].clone() })?
+    for _ in 0..prefix.negations { root = negative_syntax(mut p, root)? }
+    QueryPart { root, required: prefix.required, excluded: prefix.excluded }
+}
+
+// Equality precedes field expansion, stemming and the default occurrence.
+// In particular, "fox", fox, body:fox and FOX can score independently.
+priv fn same_syntax(nodes: Vec<BooleanSyntax>, a: SignedPart, b: SignedPart) -> bool {
+    if a.sign != b.sign { return false }
+    let left = nodes[a.id]
+    let right = nodes[b.id]
+    if left.atom.is_some() != right.atom.is_some() || left.unknown != right.unknown ||
+       left.boosts.len() != right.boosts.len() || left.parts.len() != right.parts.len() ||
+       left.spelling != right.spelling { return false }
+    for i in 0..left.boosts.len() {
+        if left.boosts[i] != right.boosts[i] { return false }
+    }
+    for i in 0..left.parts.len() {
+        if !same_syntax(nodes, left.parts[i], right.parts[i]) { return false }
+    }
+    true
+}
+
+// Compare siblings before descending. Tantivy treats a boost as opaque for
+// deduplication. Keep the discarded leaves in the planner's resource budget,
+// but report field and analyzer errors only for surviving syntax.
+priv fn canonical_boolean(mut p: QueryParser) -> Set<u64> fails { Error } {
+    let duplicates: Set<u64> = Set.new()
+    let n = p.syntax.len()
+    if n == 0 { return duplicates }
+    let reachable = Vec.filled<bool>(n, false)
+    let opaque = Vec.filled<bool>(n, false)
+    reachable[n - 1] = true
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !reachable[i] {
+            if p.syntax[i].atom.is_some() { let _ = duplicates.insert(p.syntax[i].offset) }
+            continue
+        }
+        let boosted = opaque[i] || !p.syntax[i].boosts.is_empty()
+        let parts = std.mem.take(mut p.syntax[i].parts)
+        let kept: Vec<SignedPart> = []
+        for part in parts {
+            let duplicate = for prev in kept {
+                if !boosted && same_syntax(p.syntax, prev, part) { break true }
+            } else { false }
+            if duplicate { continue }
+            kept.push(part)
+            reachable[part.id] = true
+            opaque[part.id] = boosted
+        }
+        p.syntax[i].parts = move kept
+    }
+    for j in 0..n {
+        if !reachable[j] { continue }
+        if p.syntax[j].unknown {
+            let offset = p.syntax[j].offset
+            query_warn(mut p, offset, "unknown or unindexed field")?
+        }
+        let boosted = opaque[j] || !p.syntax[j].boosts.is_empty()
+        // Syntax equality uses the original f64 factors. The scoring
+        // wrapper disappears if the rounded f32 is within one epsilon
+        // of 1, including its immediate predecessor. Halfway cases
+        // round to even; the lower boundary rounds away from 1.
+        let epsilon: f64 = 1.0 / 8388608.0
+        let factors = std.mem.take(mut p.syntax[j].boosts)
+        factors.retain { factor =>
+            factor <= 1.0 - epsilon * 0.75 || factor > 1.0 + epsilon * 0.5
+        }
+        p.syntax[j].boosts = move factors
+        // The same pass that deduplicates syntax lifts singleton signs
+        // into an implicit list. Boosted subtrees skip both rewrites.
+        if boosted { continue }
+        for k in 0..p.syntax[j].parts.len() {
+            let part = p.syntax[j].parts[k]
+            if !(part.sign is .Implicit) { continue }
+            let child = p.syntax[part.id]
+            if child.boosts.is_empty() && child.parts.len() == 1 {
+                let single = child.parts[0]
+                p.syntax[j].parts[k] = single
+            }
+        }
+        if !p.lenient { flatten_alternatives(mut p, j) }
+    }
+    p.warnings.sort_by { a, b => a.offset.cmp(b.offset) }
+    duplicates
+}
+
+// Strict parsing flattens nested disjunctions before scoring. Lenient
+// parsing preserves the inner scorer even for well-formed input.
+priv fn flatten_alternatives(mut p: QueryParser, i: u64) {
+    let conjunction = p.options.conjunction_by_default
+    let parts: Vec<SignedPart> = []
+    for part in p.syntax[i].parts {
+        let child = p.syntax[part.id]
+        let flatten = optional_part(part, conjunction) && child.boosts.is_empty() &&
+            !child.parts.is_empty() && (for sub in child.parts {
+                if !optional_part(sub, conjunction) { break false }
+            } else { true })
+        if flatten {
+            for sub in child.parts { parts.push(sub) }
+        } else {
+            parts.push(part)
+        }
+    }
+    p.syntax[i].parts = move parts
+}
+
+@derive(Copy, std.Eq)
+priv enum BooleanJoin { Implicit, And, Or }
+
+priv fn boolean_join(text: str, mut at: u64) -> BooleanJoin {
+    if boolean_keyword(text, mut at, "AND") { return .And }
+    if boolean_keyword(text, mut at, "OR") { return .Or }
+    .Implicit
+}
+
+// A run of explicit ANDs becomes one optional alternative if there are
+// neighbors. Minus binds to the run; NOT is a nested negative-only query.
+priv fn boolean_parts(mut p: QueryParser, items: Vec<QueryPart>, joins: Vec<BooleanJoin>) -> u64 fails { Error } {
+    if items.is_empty() { return syntax_node(mut p, BooleanSyntax {})? }
+    if items.len() == 1 {
+        if items[0].excluded { return negative_syntax(mut p, items[0].root)? }
+        return items[0].root
+    }
+    let parts: Vec<SignedPart> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let end = i + 1
+        while end < items.len() && joins[end] is .And { end += 1 }
+        if end - i > 1 {
+            let group: Vec<SignedPart> = []
+            for j in i..end {
+                let sign: Sign = if items[j].excluded { .MustNot } else { .Must }
+                group.push(SignedPart { sign, id: items[j].root })
+            }
+            let id = syntax_node(mut p, BooleanSyntax { parts: move group })?
+            if end == items.len() && i == 0 { return id }
+            parts.push(SignedPart { sign: .Should, id })
+        } else {
+            let part = items[i]
+            let id = part.root
+            let sign: Sign = .Implicit
+            if part.required || (joins[i] is .And && !part.excluded) {
+                sign = .Must
+            } else if joins[i] is .Or || (end < items.len() && joins[end] is .Or) {
+                sign = .Should
+                if part.excluded { id = negative_syntax(mut p, id)? }
+            } else if part.excluded {
+                sign = .MustNot
+            }
+            parts.push(SignedPart { sign, id })
+        }
+        i = end
+    }
+    syntax_node(mut p, BooleanSyntax { parts: move parts })?
+}
+
+// A boost without a left operand consumes no place in a Boolean group.
+// Keep adjacent joins attached to the nearest surviving operands.
+priv fn skip_stray_boosts(text: str, mut at: u64, mut p: QueryParser, leading: bool) fails { Error } {
+    let first = leading
+    while at < text.len() && text.byte(at) == '^' {
+        let start = at
+        let parsed = try lenient_boost(text, mut at)
+        if parsed is .Err(.Limit) { fail .Limit }
+        if parsed.is_err() {
+            if first { query_warn(mut p, start, "expected a valid operand")? }
+            query_warn(mut p, start, "unparsed end of query")?
+            at = text.len()
+            return
+        }
+        if !first { query_warn(mut p, start, "missing space between operands")? }
+        query_warn(mut p, start, "expected a valid operand")?
+        if at == text.len() || text.byte(at) == ')' || std.text.is_whitespace(std.text.decode_char(text, at).c) { return }
+        if text.byte(at) != '^' {
+            query_warn(mut p, at, "missing space between operands")?
+            return
+        }
+        first = false
+    }
+}
+
+priv fn boolean_group(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> u64 fails { Error } {
+    let items: Vec<QueryPart> = []
+    let joins: Vec<BooleanJoin> = []
+    let start = at
+    let join = boolean_join(text, mut at)
+    if !(join is .Implicit) && at < text.len() && text.byte(at) != ')' {
+        query_warn(mut p, start, "unexpected Boolean operator")?
+    }
+    loop {
+        if at == text.len() || text.byte(at) == ')' {
+            query_warn(mut p, at, "expected a valid operand")?
+            break
+        }
+        if p.lenient && text.byte(at) == '^' {
+            skip_stray_boosts(text, mut at, mut p, true)?
+            let _ = query_space(text, mut at)
+            if at == text.len() || text.byte(at) == ')' { break }
+            let before = at
+            join = boolean_join(text, mut at)
+            if items.is_empty() && !(join is .Implicit) { query_warn(mut p, before, "unexpected Boolean operator")? }
+            continue
+        }
+        let .Some(part) = next_operand(text, mut at, mut p, scope, depth)? else { break }
+        items.push(part)
+        joins.push(join)
+        let _ = query_space(text, mut at)
+        if at == text.len() || text.byte(at) == ')' { break }
+        join = boolean_join(text, mut at)
+    }
+    if depth == 0 && at < text.len() && text.byte(at) == ')' {
+        query_warn(mut p, at, "unexpected closing parenthesis")?
+        at = text.len()
+    }
+    boolean_parts(mut p, items, joins)?
+}
+
+// Keep an unexpected keyword or a repeated sign as part of the text in
+// lenient mode. Numeric literals and typed operators use their own grammar.
+priv fn boolean_literal(text: str, mut at: u64, mut p: QueryParser, field: str, explicit: bool)
+    -> Option<Clause> fails { Error } {
+    let look = at
+    if query_keyword(text, mut look, "AND") || query_keyword(text, mut look, "OR") ||
+       query_keyword(text, mut look, "NOT") {
+        if !p.lenient { fail .Invalid }
+        if !explicit && text[at..text.len()].starts_with("NOT") {
+            query_warn(mut p, at, "parsed NOT as a term")?
+        }
+    }
+    let start = at
+    while at < text.len() && (text.byte(at) == '+' || text.byte(at) == '-' || text.byte(at) == ':') {
+        if text.byte(at) == '-' && !p.lenient { fail .Invalid }
+        if text.byte(at) == ':' { query_warn(mut p, at, "unexpected colon")? }
+        at += 1
+    }
+    if at > start || (at < text.len() && text.byte(at) == '.' &&
+        (at + 1 == text.len() || text.byte(at + 1) == ')' || std.text.is_whitespace(std.text.decode_char(text, at + 1).c))) {
+        while at < text.len() {
+            let c = std.text.decode_char(text, at)
+            let b = text.byte(at)
+            if std.text.is_whitespace(c.c) || b == ')' || b == '^' { break }
+            at += c.len
+        }
+        return .Some(Clause { field: field.clone(), kind: "phrase", text: text[start..at].clone() })
+    }
+    if p.lenient && at < text.len() && text.byte(at) == '"' {
+        let end = at + 1
+        let parsed = try query_quoted(text, mut end)
+        if parsed.is_err() && end == text.len() && !text[at + 1..end].contains("\\") {
+            query_warn(mut p, end, "missing closing quote")?
+            let literal = text[at + 1..end].clone()
+            at = end
+            return .Some(Clause { field: field.clone(), kind: "phrase", text: move literal })
+        }
+    }
+    .None
+}
+
+// Read the longest complete decimal in recovery mode. A trailing dot
+// starts the next operand, even when this is a repeated or orphaned boost.
+priv fn lenient_boost(text: str, mut at: u64) -> f64 fails { Error } {
+    let start = at
+    let attempt = try query_boost(text, mut at)
+    if attempt is .Ok(boost) { return boost }
+    if attempt is .Err(.Limit) { fail .Limit }
+    if at <= start + 2 || text.byte(at - 1) != '.' { fail .Invalid }
+    at -= 1
+    let number = text[start + 1..at]
+    if number.len() > 320 { fail .Limit }
+    let value = std.num.parse_f64(number) catch { _ => fail .Invalid }
+    if !value.is_finite() { fail .Invalid }
+    value
+}
+
+priv fn boolean_boost(text: str, mut at: u64, mut p: QueryParser) -> f64 fails { Error } {
+    if !p.lenient || at == text.len() || text.byte(at) != '^' { return query_boost(text, mut at)? }
+    let start = at
+    let attempt = try lenient_boost(text, mut at)
+    if attempt is .Ok(boost) { return boost }
+    if attempt is .Err(.Limit) { fail .Limit }
+    query_warn(mut p, start, "unparsed end of query")?
+    at = text.len()
+    1.0
+}

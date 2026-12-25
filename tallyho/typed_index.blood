@@ -25,6 +25,7 @@ priv fn same_fields(x: Schema, y: Schema) -> bool {
         let right = y.fields[i]
         if left.name != right.name || left.indexed != right.indexed || left.stored != right.stored || left.fast != right.fast ||
            left.required != right.required || left.multiple != right.multiple ||
+           left.expand_dots != right.expand_dots || left.infer_dates != right.infer_dates ||
            left.index_option != right.index_option || left.fieldnorms != right.fieldnorms ||
            std.json.encode(left.kind) != std.json.encode(right.kind) { return false }
         if left.analyzer is .Some(config) {
@@ -113,9 +114,30 @@ priv fn check_typed_tag(kind: FieldKind, text: str) fails { Error } {
         .Keyword => {},
         .Facet | .FacetEscaped => check_facet_value(kind, text) catch { _ => fail .Corrupt },
         .Bytes => check_hex(text)?,
-        .Ip if (text.len() == 9 && text.starts_with("4")) ||
-               (text.len() == 33 && text.starts_with("6")) => check_hex(text[1..text.len()])?,
+        .Ip if text.len() == 9 && text.starts_with("4") => check_hex(text[1..9])?,
+        .Ip | .IpMapped if text.len() == 33 && text.starts_with("6") => check_hex(text[1..33])?,
         _ => fail .Corrupt,
+    }
+}
+
+// Raw queries take encoded keys. Reject a legacy IPv4 key here: it would
+// silently select the wrong side of an IPv6 range on a mapped field.
+priv fn check_mapped_key(key: str) fails { Error } {
+    check_typed_tag(.IpMapped, key) catch { _ => fail .Invalid }
+}
+
+priv fn check_mapped_clause(c: Clause) fails { Error } {
+    match c.kind {
+        "tag" | "scored_tag" => check_mapped_key(c.text)?,
+        "tag_set" => {
+            if c.terms.len() > 1024 { fail .Limit }
+            for term in c.terms { check_mapped_key(term)? }
+        },
+        "tag_range" | "fast_tag_range" => {
+            if c.lower is .Some(lo) { check_mapped_key(lo)? }
+            if c.upper is .Some(hi) { check_mapped_key(hi)? }
+        },
+        _ => (),
     }
 }
 
@@ -125,7 +147,7 @@ priv fn typed_key_tag(kind: FieldKind, text: str) -> TypedValue fails { Error } 
         .Keyword => .Keyword(text.clone()),
         .Facet | .FacetEscaped => .Facet(text.clone()),
         .Bytes => .Bytes(std.enc.hex_decode_vec(text) catch { _ => fail .Corrupt }),
-        .Ip => {
+        .Ip | .IpMapped => {
             if text.starts_with("4") {
                 let v: [u8; 4] = [0; 4]
                 let _ = std.enc.hex_decode(text[1..9], mut v) catch { _ => fail .Corrupt }

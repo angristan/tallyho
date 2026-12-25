@@ -13,7 +13,7 @@ priv fn stored_enabled(schema: Schema, field: SchemaField) -> bool {
 priv fn has_capabilities(schema: Schema) -> bool {
     for field in schema.fields {
         if field.stored.is_some() || field.fast.is_some() || field.kind is .Json ||
-           field.kind is .FacetEscaped || has_text_options(field) { return true }
+           field.kind is .FacetEscaped || field.kind is .IpMapped || has_text_options(field) { return true }
     }
     false
 }
@@ -31,6 +31,10 @@ priv enum FieldAccess {
 }
 
 priv fn require_access(schema: Schema, name: str, access: FieldAccess) fails { Error } {
+    let _ = access_kind(schema, name, access)?
+}
+
+priv fn access_kind(schema: Schema, name: str, access: FieldAccess) -> FieldKind fails { Error } {
     for f in schema.fields {
         if f.name != name { continue }
         let valid = match access {
@@ -49,7 +53,7 @@ priv fn require_access(schema: Schema, name: str, access: FieldAccess) fails { E
             .StoredText => f.indexed && f.kind is .Text && stored_enabled(schema, f),
         }
         if !valid { fail .Invalid }
-        return
+        return f.kind
     }
     fail .Invalid
 }
@@ -72,7 +76,7 @@ priv fn check_query_access(schema: Schema, query: Query) fails { Error } {
         return
     }
     for tag in query.tags {
-        require_access(schema, tag.name, .TagIndex)?
+        if access_kind(schema, tag.name, .TagIndex)? is .IpMapped { check_mapped_key(tag.value)? }
         if escaped_facet_field(schema, tag.name) { escaped_path(tag.value)? }
     }
     for r in query.ranges { require_access(schema, r.name, .NumberIndex)? }
@@ -95,7 +99,7 @@ priv fn check_query_access(schema: Schema, query: Query) fails { Error } {
             "scored_number" | "number_range" | "number_set" => .NumberIndex,
             _ => .TextIndex,
         }
-        require_access(schema, c.field, access)?
+        if access_kind(schema, c.field, access)? is .IpMapped { check_mapped_clause(c)? }
         if access is .FacetIndex || access is .TagIndex { check_facet_clause(schema, c)? }
     }
 }
@@ -121,7 +125,7 @@ priv fn field_layout(schema: Option<Schema>) -> Vec<FieldLayout> {
         if f.multiple { flags |= 32 }
         if f.required { flags |= 64 }
         if s.retain_source { flags |= 128 }
-        if f.kind is .Json { flags |= 256 }
+        if f.kind is .Json { flags |= 256 | json_option_bits(f) }
         flags |= text_option_bits(f)
         layout.push(FieldLayout { name: f.name.clone(), kind: std.json.encode(f.kind), flags })
     }

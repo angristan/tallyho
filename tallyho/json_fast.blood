@@ -19,7 +19,8 @@ priv fn checked_json_fast_path(schema: Option<Schema>, field: str, keys: Vec<str
     inspect_field(field)?
     let .Some(s) = schema else { fail .Invalid }
     require_access(s, field, .FastJson)?
-    if !(kind is .Text || kind is .I64 || kind is .U64 || kind is .F64 || kind is .Bool) { fail .Invalid }
+    if !(kind is .Text || numeric_kind(kind)) { fail .Invalid }
+    if kind is .Date { require_json_dates(s, field)? }
     if keys.is_empty() { return "" }
     json_path(keys)?
 }
@@ -52,6 +53,7 @@ priv fn json_fast_keys(group: JsonGroup, kind: FieldKind) -> view Vec<i64> from 
         .I64 => group.signed,
         .U64 => group.unsigned,
         .F64 => group.floats,
+        .Date => group.dates,
         _ => group.booleans,
     }
 }

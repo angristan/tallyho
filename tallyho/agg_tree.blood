@@ -70,6 +70,9 @@ priv fn tree_request(level: Level, limit: u64, mut range_bytes: u64) -> Aggregat
         let _ = aggregation_json_path(level, selector)?
         let _ = level_number(selector.kind, level)?
     }
+    let bytes = term_options(level)?
+    if bytes > range_bytes { fail .Limit }
+    range_bytes -= bytes
     for r in level.ranges {
         if r.key.len() > 1024 || r.key.len() > range_bytes { fail .Limit }
         range_bytes -= r.key.len()
@@ -164,8 +167,8 @@ priv fn tree_plan(tree: AggregationTree, schema: Option<Schema>, shards: Vec<Sha
             }
         }
         if spec.level.kind != "top_hits" && tuples.is_empty() && selection.keys.is_empty() {
-            let keys = validate_levels(request, [])?
-            input.missing_key = keys[0]
+            let sources = validate_levels(request, [], [move input])?
+            input = sources.pop() catch { _ => fail .Invalid }
         }
         plan.nodes.push(TreeNode { name: spec.name.clone(), parent: spec.parent, depth, request: move request,
                                    source: move input, tuples: move tuples, composite: move composite, selection: move selection,
@@ -248,6 +251,7 @@ pub fn aggregate_tree_shard(index: Index, query: Query, tree: AggregationTree) -
 
 priv fn collect_tree_index(mut state: Collector, plan: TreePlan, index: Index, query: Query,
                            search: SearchPlan, filters: Vec<TreeFilter>, fields: Map<str, FieldStats>) fails { Error } {
+    gather_tree_dictionaries(mut state, plan, index)?
     for seg in index.segments {
         let matches = tree_filter_rows(seg, filters, mut state.work, mut state.json_work)?
         let rows = match_rows(seg, query, search, fields, mut state.json_work)?
@@ -296,6 +300,7 @@ priv fn emit_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, pare
     for i in siblings {
         let .Some(node) = plan.nodes.get_view(i) else { fail .Invalid }
         let .Some(level) = node.request.levels.get_view(0) else { fail .Invalid }
+        fill_terms(mut state, parent, node.name, i, level)?
         // Allocate a name map only if this level can produce a bucket.
         if !node.selection.keys.is_empty() && (level.min_doc_count ?? 0) == 0 {
             fill_selection(mut state, parent, node)?
@@ -305,7 +310,7 @@ priv fn emit_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, pare
                 emit_terms_metadata(mut state, level, .None, [], path, node.name, mut output)?
                 continue
             }
-            if emits_zero_count(level) {
+            if emits_empty_metric(level) {
                 insert_tree_map(mut state, parent, node.name, value_count_field(level).len())?
             } else if level.kind == "range" && level.min_doc_count == .Some(0) {
                 insert_tree_map(mut state, parent, node.name, level.ranges[0].key.len())?
@@ -320,7 +325,7 @@ priv fn emit_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, pare
             emit_tree_hits(mut state, root, path, node.name, node.hit_offset, !node.docvalue_fields.is_empty(), mut output)?
             continue
         }
-        if node.children.is_empty() && node.tuples.is_empty() && node.selection.keys.is_empty() &&
+        if level.zero_terms != .Some(true) && node.children.is_empty() && node.tuples.is_empty() && node.selection.keys.is_empty() &&
            !(level.terms_metadata ?? false) {
             let start = output.len()
             emit_groups(mut state, node.request.levels, root, [], mut output)?
@@ -398,6 +403,7 @@ pub fn reduce_aggregation_trees(shards: Vec<ShardAggregationTree>, tree: Aggrega
         }
         charge_aggregation(mut state, AGG_WORK - shard.state.work, AGG_BYTES - shard.state.bytes)?
         json_charge(mut state.json_work, JSON_QUERY_WORK - shard.state.json_work)?
+        merge_dictionaries(mut state, shard.state)?
         merge_tree(mut state, plan, plan.roots, 0, shard.state, 0)?
     }
     finish_tree(mut state, plan)?

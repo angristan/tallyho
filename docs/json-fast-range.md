@@ -18,12 +18,13 @@ score once. Supply at least one path component; `["a.b"]` selects a
 literal key and `["a", "b"]` selects a nested key.
 
 - `typed_json_fast_range` (`JsonPredicate.FastRange`) requires endpoints
-  in one domain: `.I64`, `.U64`, finite `.F64` or `.Bool` (`false < true`).
+  in one domain: `.I64`, `.U64`, finite `.F64`, `.Bool` (`false < true`) or
+  `.Date` (Unix milliseconds with [date inference](json-compatibility.md)).
   Integers that fit both integer domains appear in both. A floating-point
   value such as `10.0` only appears in the floating-point domain.
 - `typed_json_fast_number_range` (`JsonPredicate.FastNumberRange`) accepts
   mixed numeric endpoints and compares [numbers](json-number.md) across
-  domains without rounding integers to binary64. It skips Booleans.
+  domains without rounding integers to binary64. It skips Booleans and dates.
 
 The last two arguments include or exclude the lower and upper endpoints,
 respectively. Use `.None` for an open side. Missing both endpoints or

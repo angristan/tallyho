@@ -7,11 +7,12 @@ priv fn json_fast_range_clause(schema: Schema, name: str, keys: Vec<str>) -> Cla
     Clause { field: name.clone(), kind: "json" }
 }
 
-/// Match one fast JSON value in the endpoints' shared numeric or Boolean domain.
+/// Match one fast JSON value in the endpoints' shared numeric, date or Boolean domain.
 pub fn typed_json_fast_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
                              upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
     let c = json_fast_range_clause(schema, name, keys)?
-    let _ = json_bounds(lower, upper, include_lower, include_upper)?
+    let bounds = json_bounds(lower, upper, include_lower, include_upper)?
+    if bounds.kind is .Date { require_json_dates(schema, name)? }
     c.json = .Some(.FastRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
                                 include_lower, include_upper })
     move c

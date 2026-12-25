@@ -43,7 +43,7 @@ priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
         }
         let .Json(source) = item.value else { fail .Corrupt }
         json_charge(mut budget.occurrences, 1)?
-        if !projected(field) { validate_json_source_with_budget(source, mut budget)?; continue }
+        if !projected(field) { validate_json_object(source, field.expand_dots ?? false, mut budget)?; continue }
         groups.push_entry(i, source.clone())
     }
     let out: Vec<TypedJsonProjection> = Vec.with_capacity(groups.len())
@@ -51,13 +51,13 @@ priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
         let .Some(values) = groups.get_view(i) else { continue }
         let name = schema.fields[i].name
         let plan = plans.plans[plan_slot(plans, name)]
-        out.push(project_json_groups(name, values, plan, schema.fields[i].indexed, mut budget)?)
+        out.push(project_json_field(schema.fields[i], values, plan, mut budget)?)
     }
     // The logical projection charges eight bytes per numeric key, but
     // a signed varint can occupy ten. Bound both representations, also
     // when replaying a single row outside the transaction writer.
     packed.clear()
-    bind.Pack.pack(out, mut packed.items)
+    pack_json_path_row(out, Map.new(), mut packed)?
     if !out.is_empty() && packed.len() > BUILDER_DOCUMENT_LIMIT - size { fail .Limit }
     move out
 }
@@ -87,7 +87,7 @@ priv fn replay_json_row(schema: Schema, projection: ProjectionPlan, plans: Analy
     let left: Vec<u8> = []
     let right: Vec<u8> = []
     let _ = json_row(schema, projection.names, plans, doc, size, mut right) catch { _ => fail .Corrupt }
-    bind.Pack.pack(saved, mut left.items)
+    pack_json_path_row(saved, Map.new(), mut left)?
     if left != right { fail .Corrupt }
 }
 

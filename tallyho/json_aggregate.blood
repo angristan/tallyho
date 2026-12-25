@@ -37,7 +37,7 @@ priv fn collect_json_level(mut state: Collector, level: Level, selector: JsonFas
                     charge_group(mut state, item.value.len())?
                     remember_distinct(mut state, metric, item.value, level)?
                 } else {
-                    let .Some(bucket) = tag_bucket(mut state, level, parent, name, item.value)? else { fail .Invalid }
+                    let .Some(bucket) = tag_bucket(mut state, level, source, parent, name, item.value)? else { continue }
                     if enter_bucket(mut state.groups[bucket], visit) && children { state.pending.push(bucket) }
                 }
             }
@@ -50,7 +50,7 @@ priv fn collect_json_level(mut state: Collector, level: Level, selector: JsonFas
             missing_text_metric(mut state, level, selector.field, parent, name)?
             return
         }
-        if missing_term_slot(mut state, parent, name, level)? is .Some(bucket) {
+        if missing_term_slot(mut state, parent, name, level, source)? is .Some(bucket) {
             if enter_bucket(mut state.groups[bucket], visit) && children { state.pending.push(bucket) }
         }
     } else {

@@ -67,8 +67,9 @@ analyzer. Duplicate keys are covered locally only.
 For positive [Tantivy slop](slop.md), the [reference index](../tests/conformance.py)
 uses compatible ordinary text cases. The [local JSON tests](../tallyho/json_positions_tests.blood)
 compare single-string frequencies with Tallyho's ordinary text matcher,
-with and without cached JSON postings. These checks leave direct JSON
-slop parity unverified.
+with and without cached JSON postings. The [JSON compatibility driver](json-compatibility.md#positive-phrase-slop)
+also compares JSON hits with a repeated Tantivy text field. Direct JSON
+slop parity remains unverified.
 By default Tallyho keeps each JSON string separate, even at maximum
 slop and across duplicate keys or repeated roots.
 

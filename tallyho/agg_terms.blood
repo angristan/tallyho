@@ -1,0 +1,187 @@
+namespace tallyho
+
+/// A JSON array of literal strings or a whole-key regex string.
+@derive(std.Eq)
+pub enum TermFilter { Values(Vec<str>), Regex(str) }
+
+impl std.Json for TermFilter {
+    fn to_json(x: TermFilter, mut out: [u8], mut at: u64) {
+        match x {
+            .Values(keys) => std.Json.to_json(keys, mut out, mut at),
+            .Regex(pattern) => std.Json.to_json(pattern, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TermFilter fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TermFilter fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len && bytes[start] == '[' {
+            let keys: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Values(move keys)
+        }
+        let pattern: str = std.Json.from_json_at(bytes, mut at, depth)?
+        .Regex(move pattern)
+    }
+
+    fn absent() -> TermFilter fails { std.json.Bad } {
+        let pattern: str = std.Json.absent()?
+        .Regex(move pattern)
+    }
+}
+
+priv struct TermRule {
+    keys: Vec<str> = []
+    patterns: Vec<regex.Matcher> = []
+    cost: u64 = 0
+}
+
+priv fn filter_size(filter: Option<TermFilter>) -> u64 fails { Error } {
+    let .Some(rule) = filter else { return 0 }
+    if rule is .Regex(pattern) {
+        if pattern.len() > 256 { fail .Limit }
+        return 1 + pattern.len()
+    }
+    let .Values(keys) = rule else { fail .Invalid }
+    if keys.len() > 1024 { fail .Limit }
+    let bytes = keys.len() * 24
+    for key in keys {
+        if key.len() > 65536 { fail .Limit }
+        bytes += key.len()
+        if bytes > 131072 { fail .Limit }
+    }
+    bytes
+}
+
+priv fn term_options(level: Level) -> u64 fails { Error } {
+    if level.kind != "terms" && (level.include.is_some() || level.exclude.is_some() ||
+       level.zero_terms.is_some()) { fail .Invalid }
+    filter_size(level.include)? + filter_size(level.exclude)?
+}
+
+// Tantivy's dictionary automaton rejects zero-width assertions. Do not
+// silently accept query-regex anchors on a terms aggregation.
+priv fn check_term_pattern(pattern: str) fails { Error } {
+    let brackets: u64 = 0
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        i += 1
+        if c == '\\' && i < pattern.len() {
+            let next = pattern.byte(i)
+            if brackets == 0 && (next == 'b' || next == 'B' || next == 'A' || next == 'z') { fail .Invalid }
+            i += 1
+        } else if c == '[' {
+            brackets += 1
+        } else if c == ']' && brackets > 0 {
+            brackets -= 1
+        } else if brackets == 0 {
+            if c == '^' || c == '$' { fail .Invalid }
+            if c == '(' && i + 1 < pattern.len() && pattern.byte(i) == '?' {
+                let next = pattern.byte(i + 1)
+                if next == '=' || next == '!' || next == '<' { fail .Invalid }
+            }
+        }
+    }
+}
+
+priv fn compile_term_rule(filter: Option<TermFilter>) -> TermRule fails { Error } {
+    let .Some(rule) = filter else { return TermRule {} }
+    if rule is .Regex(pattern) {
+        check_term_pattern(pattern)?
+        let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+            regex.Refused { .. } => fail .Invalid,
+        }
+        return TermRule { patterns: [move matcher], cost: 1 + pattern.len() }
+    }
+    let .Values(values) = rule else { fail .Invalid }
+    let keys = values.clone()
+    keys.sort()
+    TermRule { keys: move keys, cost: 1 }
+}
+
+priv fn term_match(mut state: Collector, rule: TermRule, key: str, absent: bool) -> bool fails { Error } {
+    if rule.cost == 0 { return absent }
+    if rule.patterns.get_view(0) is .Some(pattern) {
+        if key.len() > AGG_BYTES { fail .Limit }
+        charge_aggregation(mut state, rule.cost, (1 + key.len()) * rule.cost)?
+        return pattern.matches(key)
+    }
+    charge_group(mut state, key.len())?
+    (try rule.keys.binary_search(key)) is .Ok(_)
+}
+
+priv fn accepts_term(mut state: Collector, source: LevelSource, key: str) -> bool fails { Error } {
+    term_match(mut state, source.include, key, true)? && !term_match(mut state, source.exclude, key, false)?
+}
+
+// A shard must retain its dictionary even if the query or a parent matched
+// nothing. Keep one union per level, separate from the occupied groups.
+priv fn remember_term(mut state: Collector, index: u64, key: str) fails { Error } {
+    while state.dictionaries.len() <= index { state.dictionaries.push(Map.new()) }
+    if state.dictionaries[index].contains(key) { return }
+    // Reserve room for each retained string and map entry across all levels.
+    let bytes = 32 + key.len()
+    if bytes > state.output || state.dictionaries[index].len() >= AGG_BUCKET_LIMIT { fail .Limit }
+    state.output -= bytes
+    state.dictionaries[index].insert(key.clone(), 0)
+}
+
+priv fn dictionary_term(mut state: Collector, i: u64, source: LevelSource, key: str) fails { Error } {
+    charge_group(mut state, key.len())?
+    if accepts_term(mut state, source, key)? { remember_term(mut state, i, key)? }
+}
+
+priv fn gather_terms(mut state: Collector, i: u64, level: Level, source: LevelSource, index: Index) fails { Error } {
+    if level.zero_terms != .Some(true) { return }
+    for seg in index.segments {
+        charge_group(mut state, level.field.len())?
+        if level.json is .Some(selector) {
+            for fields in seg.meta.json_rows {
+                charge_group(mut state, selector.field.len() + source.path.len())?
+                let location = json_fast_lookup(fields, selector.field, source.path, mut state.json_work)?
+                if location is .Group { field, slot } {
+                    for item in fields[field].groups[slot].strings {
+                        json_charge(mut state.json_work, 1 + item.value.len())?
+                        dictionary_term(mut state, i, source, item.value)?
+                    }
+                }
+            }
+        } else if seg.columns.tags.get_view(level.field) is .Some(col) {
+            for key in col.dictionary.keys_view() { dictionary_term(mut state, i, source, key)? }
+        }
+    }
+}
+
+priv fn gather_dictionaries(mut state: Collector, plan: AggregationPlan, index: Index) fails { Error } {
+    for i in 0..plan.request.levels.len() {
+        gather_terms(mut state, i, plan.request.levels[i], plan.sources[i], index)?
+    }
+}
+
+priv fn gather_tree_dictionaries(mut state: Collector, plan: TreePlan, index: Index) fails { Error } {
+    for i in 0..plan.nodes.len() {
+        let .Some(node) = plan.nodes.get_view(i) else { fail .Invalid }
+        gather_terms(mut state, i, node.request.levels[0], node.source, index)?
+    }
+}
+
+priv fn merge_dictionaries(mut state: Collector, shard: Collector) fails { Error } {
+    for i in 0..shard.dictionaries.len() {
+        for key in shard.dictionaries[i].keys_view() {
+            charge_group(mut state, key.len())?
+            remember_term(mut state, i, key)?
+        }
+    }
+}
+
+priv fn fill_terms(mut state: Collector, parent: u64, name: str, i: u64, level: Level) fails { Error } {
+    if level.zero_terms != .Some(true) || level.min_doc_count != .Some(0) || i >= state.dictionaries.len() { return }
+    for j in 0..state.dictionaries[i].len() {
+        let key = state.dictionaries[i].keys_view()[j].clone()
+        charge_group(mut state, key.len())?
+        let _ = bucket_group(mut state, parent, name, key, 0)?
+    }
+}

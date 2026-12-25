@@ -86,7 +86,9 @@ priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
     if !query.nodes.is_empty() {
         let offsets = Vec.filled<u64>(hits.len(), 0)
         let values = Vec.filled<Evaluation>(query.nodes.len(), Evaluation {})
-        result = evaluate_tree(query, plan.score_nodes, row, hits, mut offsets, mut values)
+        let adjusted = segment_boolean_scores(seg, query, plan, mut json_work)?
+        let scored = if adjusted.is_empty() { plan.score_nodes } else { adjusted }
+        result = evaluate_tree(query, scored, row, hits, mut offsets, mut values)
         for i in 0..values.len() {
             let score = values[i].score
             out.nodes.push(NodeScore {

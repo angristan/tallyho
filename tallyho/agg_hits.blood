@@ -32,7 +32,7 @@ priv fn hit_selector(schema: Option<Schema>, name: str, access: FieldAccess) -> 
     let .Some(s) = schema else { return "raw" }
     require_access(s, name, access)?
     for f in s.fields {
-        if f.name == name { return std.json.encode(f.kind) }
+        if f.name == name { return json_declaration(f) }
     }
     fail .Invalid
 }
@@ -41,6 +41,10 @@ priv fn hit_projections(index: Index, node: TreeNode, mut kinds: Vec<str>) -> Ve
     let level = node.request.levels[0]
     if level.kind == "top_hits" { kinds.push(hit_selector(index.schema, level.field, .FastNumber)?) }
     for key in node.hit_sort {
+        if key.json is .Some(selector) {
+            kinds.push(hit_selector(index.schema, selector.field, .FastJson)?)
+            continue
+        }
         if key.field.is_empty() { continue }
         let access: FieldAccess = if key.kind == "number" { .FastNumber } else { .FastTag }
         kinds.push(hit_selector(index.schema, key.field, access)?)

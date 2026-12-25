@@ -25,7 +25,7 @@ priv fn typed_literal(kind: FieldKind, value: str) -> TypedValue fails { Error }
             if value.contains("T") || value.contains("t") { return date_value(value)? }
             .Date(std.num.parse_i64(value) catch { _ => fail .Invalid })
         },
-        .Ip => .Ip(value.clone()),
+        .Ip | .IpMapped => .Ip(value.clone()),
         .Bytes => .Bytes(std.enc.hex_decode_vec(value) catch { _ => fail .Invalid }),
         .Json => fail .Invalid,
     }
@@ -103,7 +103,7 @@ priv fn scoped_literal(text: str, at: u64, kind: FieldKind) -> bool {
     if at == text.len() { return false }
     if text.byte(at) == '>' || text.byte(at) == '<' { return true }
     if kind is .Date { return text.byte(at) >= '0' && text.byte(at) <= '9' }
-    if !(kind is .Ip) { return false }
+    if !ip_kind(kind) { return false }
     let end = at
     while end < text.len() {
         let c = std.text.decode_char(text, end)
@@ -146,7 +146,7 @@ priv fn typed_input(schema: Schema, text: str, options: ParseOptions, lenient: b
     // Implicit fuzziness applies only to plain terms that survive analysis.
     if mode is .Parsing { settings.fuzzy_fields.clear() }
     let input = parse_input(text, QueryParser { options: move settings, lenient, typed: move typed })?
-    if mode is .Request { check_prefixes(mut input, schema, lenient)? }
+    if mode is .Request { finish_syntax(mut input, schema, options, lenient)? }
     move input
 }
 
@@ -183,7 +183,7 @@ priv fn typed_configured_operand(text: str, mut at: u64, mut p: QueryParser, fie
     if p.typed.schema.fields[i].kind is .Json || !query_keyword(text, mut look, "IN") || !query_take(text, mut look, '[') {
         let clause = typed_operand_mode(p.typed.schema.fields[i], text, mut at, p.options.keyword_operators,
                                         p.options.score_exact)?
-        clause.boost = query_boost(text, mut at)?
+        if !p.options.tantivy_boolean { clause.boost = query_boost(text, mut at)? }
         if required { clause.occur = "must" }
         if excluded { clause.occur = "not" }
         return configured_leaf(mut p, move clause)?
@@ -211,12 +211,13 @@ priv fn typed_configured_operand(text: str, mut at: u64, mut p: QueryParser, fie
         if !spaced { fail .Invalid }
     }
     if compact {
-        set.boost = query_boost(text, mut at)?
+        if !p.options.tantivy_boolean { set.boost = query_boost(text, mut at)? }
         if required { set.occur = "must" }
         if excluded { set.occur = "not" }
         return configured_leaf(mut p, move set)?
     }
-    let score = configured_boost(p.options, field, query_boost(text, mut at)?)?
+    let boost = if p.options.tantivy_boolean { 1.0 } else { query_boost(text, mut at)? }
+    let score = configured_boost(p.options, field, boost)?
     p.nested = true
     let ids: Vec<u64> = []
     for clause in move clauses { ids.push(query_leaf(mut p, move clause)?) }

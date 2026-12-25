@@ -31,12 +31,13 @@ priv fn text_option_bits(field: SchemaField) -> u64 {
 }
 
 priv fn layout_text_options(layout: Vec<FieldLayout>) -> bool {
-    for f in layout { if f.flags >> 9 != 0 { return true } }
+    for f in layout { if (f.flags & 0x1e00) != 0 { return true } }
     false
 }
 
 priv fn valid_layout_flags(f: FieldLayout) -> bool {
     if f.flags <= 511 { return true }
+    if f.kind == "\"Json\"" { return valid_json_flags(f.flags) }
     f.kind == "\"Text\"" && (f.flags & 272) == 16 && (f.flags >> 11) <= 2
 }
 

@@ -1,0 +1,339 @@
+namespace tallyho
+
+// A group may contain a positive term and still require an empty scorer.
+// Distinguish that case from a wildcard when combining siblings.
+@derive(Copy)
+priv enum BooleanScorer { Empty, All, Other }
+
+// An empty (removed) clause is distinct from a negative-only subquery.
+// The latter is a real operand: when required it cannot match any row.
+@derive(Copy)
+priv struct BooleanState {
+    present: bool = false
+    positive: bool = false
+    scorer: BooleanScorer = .Empty
+}
+
+priv struct BooleanPlan {
+    syntax: Vec<BooleanSyntax>
+    atoms: Vec<Node>
+    clauses: Vec<Clause>
+    keep: Vec<bool>
+    states: Vec<BooleanState> = []
+    conjunction: bool
+    none: Option<u64> = .None
+    query: Query = Query {}
+}
+
+priv fn boolean_states(mut plan: BooleanPlan) fails { Error } {
+    let viable: Vec<bool> = []
+    for node in plan.atoms {
+        if node.kind == "leaf" {
+            viable.push(plan.keep[node.clause])
+        } else {
+            let any = for id in node.children { if viable[id] { break true } } else { false }
+            viable.push(any)
+        }
+    }
+    plan.states = Vec.filled<BooleanState>(plan.syntax.len(), BooleanState {})
+    let root = plan.syntax.len() - 1
+    let _ = boolean_state(mut plan, root, viable, 1.0)?
+}
+
+// Group boosts flow down to each scorer. Even when nested boosts cancel,
+// their syntax still prevents deduplication and flattening.
+priv fn boolean_state(mut plan: BooleanPlan, id: u64, viable: Vec<bool>, inherited: f64)
+    -> BooleanState fails { Error } {
+    let effective = inherited * syntax_boost(plan.syntax[id])
+    if !effective.is_finite() { fail .Invalid }
+    let state = BooleanState { present: !plan.syntax[id].boosts.is_empty() }
+    if plan.syntax[id].atom is .Some(atom) && viable[atom] {
+        state.present = true
+        state.positive = true
+        let node = plan.atoms[atom]
+        state.scorer = if effective == 1.0 && node.kind == "leaf" && plan.clauses[node.clause].kind == "all" {
+            .All
+        } else { .Other }
+    }
+    let blocked = false
+    let exclusion = false
+    let operands: u64 = 0
+    for j in 0..plan.syntax[id].parts.len() {
+        let part = plan.syntax[id].parts[j]
+        let child = boolean_state(mut plan, part.id, viable, effective)?
+        if !child.present { continue }
+        state.present = true
+        operands += 1
+        if part.sign is .MustNot {
+            if child.scorer is .All { blocked = true }
+            if child.scorer is .Other { exclusion = true }
+            continue
+        }
+        state.positive = state.positive || child.positive
+        if child.scorer is .Empty {
+            if required_part(part, plan.conjunction) { blocked = true }
+        } else if !(state.scorer is .Other) {
+            state.scorer = child.scorer
+        }
+    }
+    if blocked { state.scorer = .Empty }
+    // A single prohibited operand yields an empty scorer. With multiple
+    // operands Tantivy may wrap the empty union in an exclusion scorer.
+    if !blocked && exclusion && (state.scorer is .All || (!state.positive && operands > 1)) {
+        state.scorer = .Other
+    }
+    plan.states[id] = state
+    state
+}
+
+priv fn lowered_node(mut q: Query, move node: Node) -> u64 fails { Error } {
+    if q.nodes.len() >= 1024 { fail .Limit }
+    let id = q.nodes.len()
+    q.nodes.push(move node)
+    id
+}
+
+priv fn lowered_clause(mut q: Query, move c: Clause) -> u64 fails { Error } {
+    if q.clauses.len() >= 256 { fail .Limit }
+    let clause = q.clauses.len()
+    q.clauses.push(move c)
+    lowered_node(mut q, Node { kind: "leaf", clause })?
+}
+
+priv fn lowered_none(mut plan: BooleanPlan) -> u64 fails { Error } {
+    if plan.none is .Some(clause) {
+        return lowered_node(mut plan.query, Node { kind: "leaf", clause })?
+    }
+    plan.none = .Some(plan.query.clauses.len())
+    lowered_clause(mut plan.query, Clause { kind: "none" })?
+}
+
+priv fn lower_atom(mut plan: BooleanPlan, id: u64) -> Option<u64> fails { Error } {
+    let node = plan.atoms[id].clone()
+    if node.kind == "leaf" {
+        if !plan.keep[node.clause] { return .None }
+        let clause = plan.clauses[node.clause].clone()
+        return .Some(lowered_clause(mut plan.query, move clause)?)
+    }
+    let children: Vec<u64> = []
+    for child in node.children {
+        if lower_atom(mut plan, child)? is .Some(i) { children.push(i) }
+    }
+    if children.is_empty() { return .None }
+    node.children = move children
+    .Some(lowered_node(mut plan.query, move node)?)
+}
+
+priv fn required_part(part: SignedPart, conjunction: bool) -> bool {
+    part.sign is .Must || (part.sign is .Implicit && conjunction)
+}
+
+priv fn optional_part(part: SignedPart, conjunction: bool) -> bool {
+    !(part.sign is .MustNot) && !required_part(part, conjunction)
+}
+
+priv fn syntax_boost(item: BooleanSyntax) -> f64 {
+    let boost: f64 = 1.0
+    for factor in item.boosts { boost *= factor }
+    boost
+}
+
+// A required non-wildcard makes every direct match-all redundant. Otherwise
+// retain one wildcard, preferring a required one to preserve membership.
+priv fn wildcard_anchor(plan: BooleanPlan, id: u64) -> Option<u64> {
+    let anchor: Option<u64> = .None
+    for part in plan.syntax[id].parts {
+        if !plan.states[part.id].present || part.sign is .MustNot { continue }
+        if required_part(part, plan.conjunction) {
+            if !(plan.states[part.id].scorer is .All) { return .None }
+            anchor = .Some(part.id)
+        } else if anchor.is_none() && (plan.states[part.id].scorer is .All) {
+            anchor = .Some(part.id)
+        }
+    }
+    anchor
+}
+
+priv fn lower_boolean(mut plan: BooleanPlan, id: u64, recover: bool) -> u64 fails { Error } {
+    let negative = !plan.states[id].positive && !recover
+    if negative && !(plan.states[id].scorer is .Other) { return lowered_none(mut plan)? }
+    let boost = syntax_boost(plan.syntax[id])
+    let anchor = wildcard_anchor(plan, id)
+    let required: Vec<u64> = []
+    let optional: Vec<u64> = []
+    let must = false
+    if plan.syntax[id].atom is .Some(atom) && plan.states[id].positive {
+        let .Some(child) = lower_atom(mut plan, atom)? else { fail .Invalid }
+        required.push(child)
+    }
+    for j in 0..plan.syntax[id].parts.len() {
+        let part = plan.syntax[id].parts[j]
+        if !plan.states[part.id].present { continue }
+        if !(part.sign is .MustNot) && anchor != .Some(part.id) && (plan.states[part.id].scorer is .All) {
+            continue
+        }
+        let child = lower_boolean(mut plan, part.id, false)?
+        if part.sign is .MustNot {
+            required.push(lowered_node(mut plan.query, Node { kind: "not", children: [child] })?)
+        } else if required_part(part, plan.conjunction) {
+            required.push(child)
+            must = true
+        } else {
+            optional.push(child)
+        }
+    }
+    if negative { optional.push(lowered_none(mut plan)?) }
+    if recover { optional.push(lowered_clause(mut plan.query, Clause { kind: "all" })?) }
+    if !optional.is_empty() {
+        if !must && optional.len() == 1 {
+            required.push(optional[0])
+        } else {
+            let minimum: u64 = if must { 0 } else { 1 }
+            required.push(lowered_node(mut plan.query, Node { kind: "or", children: move optional, minimum })?)
+        }
+    }
+    if required.is_empty() { return lowered_none(mut plan)? }
+    let root = if required.len() == 1 { required[0] } else {
+        let tantivy_optional: Option<bool> = if !must { .Some(true) } else { .None }
+        lowered_node(mut plan.query, Node { kind: "and", children: move required, tantivy_optional })?
+    }
+    plan.query.nodes[root].boost *= boost
+    if !plan.query.nodes[root].boost.is_finite() { fail .Invalid }
+    root
+}
+
+priv fn finish_boolean(mut result: LenientQuery, move syntax: Vec<BooleanSyntax>, move atoms: Vec<Node>,
+                       move keep: Vec<bool>, options: ParseOptions, lenient: bool) fails { Error } {
+    if syntax.is_empty() {
+        result.query = Query { clauses: [Clause { kind: "none" }] }
+        return
+    }
+    let root = syntax.len() - 1
+    let plan = BooleanPlan { syntax: move syntax, atoms: move atoms, keep: move keep,
+        clauses: std.mem.take(mut result.query.clauses), conjunction: options.conjunction_by_default }
+    boolean_states(mut plan)?
+    let top = plan.syntax[root]
+    let recover = !plan.states[root].positive && (!top.boosts.is_empty() || !top.parts.is_empty())
+    if recover {
+        if !lenient { fail .Invalid }
+        if result.warnings.len() >= 32 { fail .Limit }
+        result.warnings.push(ParseWarning { offset: 0, message: "only excluding terms given" })
+        result.warnings.sort_by { a, b => a.offset.cmp(b.offset) }
+    }
+    let _ = lower_boolean(mut plan, root, recover)?
+    if plan.query.nodes.len() > 1 {
+        for c in plan.query.clauses {
+            if c.kind == "all" { plan.query.tantivy_boolean = .Some(true); break }
+        }
+    }
+    if plan.query.tantivy_boolean.is_none() {
+        for node in mut plan.query.nodes { node.tantivy_optional = .None }
+    }
+    check_nodes(plan.query)?
+    result.query = plan.query
+}
+
+// A nested wildcard can become redundant only on a particular segment.
+// Track its scoring leaf so we can silence it without changing matches,
+// replacing the query tree, or affecting another segment's score.
+@derive(Copy)
+priv enum SegmentScorer { Empty, All(u64), Other }
+
+priv fn segment_term_present(seg: Segment, clause: SearchClause, mut work: u64) -> bool fails { Error } {
+    for k in 0..part_count(clause) {
+        let part = clause_part(clause, k)
+        if part.json is .Some(json) && part.lexical {
+            let present = for word in json.words {
+                if json_term_df(seg, part.field, json.path, word, true, mut work)? == 0 { break false }
+            } else { true }
+            if present { return true }
+            continue
+        }
+        if part.kind != "term" || part.words.is_empty() { return true }
+        // Check the physical dictionary, including filtered and deleted rows.
+        // For a phrase, all words must exist within one field. Their positions
+        // affect hits, not whether the segment can construct a scorer.
+        for first in lookup_terms(seg, part.field, part.words[0], "term")? {
+            let field = term_field(seg, first)
+            let present = for i in 1..part.words.len() {
+                if lookup_terms(seg, field, part.words[i], "term")?.is_empty() { break false }
+            } else { true }
+            if present { return true }
+        }
+    }
+    false
+}
+
+// The parser represents optional siblings of a required operand as an
+// OR with minimum zero, and exclusions as NOT children of an AND.
+priv fn segment_boolean_group(query: Query, node: Node, states: Vec<SegmentScorer>,
+                              mut active: Vec<bool>) -> SegmentScorer {
+    let conjunction = node.kind == "and"
+    let optional = node.kind == "or" && node.minimum == 0
+    let wildcard: Option<u64> = .None
+    let required = false
+    let other = false
+    let excluded = false
+    for id in node.children {
+        let child = query.nodes[id]
+        if conjunction && child.kind == "not" {
+            let prohibited = states[child.children[0]]
+            if prohibited is .All(_) { return .Empty }
+            if prohibited is .Other { excluded = true }
+            continue
+        }
+        // With only optional positives and exclusions, an empty union
+        // still gets wrapped by a nonempty exclusion. A missing required
+        // operand, on the other hand, short-circuits the whole group.
+        let must = conjunction && !(node.tantivy_optional is .Some(true)) &&
+                   !(child.kind == "or" && child.minimum == 0)
+        match states[id] {
+            .Empty => { if must { return .Empty } },
+            .All(leaf) => {
+                if optional || wildcard.is_some() { active[leaf] = false }
+                else { wildcard = .Some(leaf) }
+            },
+            .Other => {
+                other = true
+                if must { required = true }
+            },
+        }
+    }
+    if wildcard is .Some(leaf) {
+        if required { active[leaf] = false }
+        if !other && !excluded { return .All(leaf) }
+    }
+    if other || excluded { .Other } else { .Empty }
+}
+
+priv fn segment_boolean_scores(seg: Segment, query: Query, plan: SearchPlan, mut work: u64)
+    -> Vec<bool> fails { Error } {
+    let n = query.nodes.len()
+    if !(query.tantivy_boolean is .Some(true)) || plan.k == 0 || n == 0 { return [] }
+    let active = plan.score_nodes.clone()
+    let boosts = Vec.filled<f64>(n, 1.0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let node = query.nodes[i]
+        let factor = boosts[i] * node.boost
+        boosts[i] = factor
+        for child in node.children { boosts[child] = factor }
+    }
+    let states: Vec<SegmentScorer> = Vec.with_capacity(n)
+    for j in 0..n {
+        let node = query.nodes[j]
+        let state: SegmentScorer = .Other
+        if node.kind == "leaf" {
+            let c = plan.clauses[node.clause]
+            // A prohibition disables ranking in the plan, but its original
+            // boost still determines whether it produces an all-doc scorer.
+            if c.kind == "all" && boosts[j] * query.clauses[node.clause].boost == 1.0 { state = .All(j) }
+            else if c.kind == "none" || !segment_term_present(seg, c, mut work)? { state = .Empty }
+        } else if node.kind == "and" || (node.kind == "or" && node.minimum <= 1) {
+            state = segment_boolean_group(query, node, states, mut active)
+        }
+        states.push(state)
+    }
+    move active
+}

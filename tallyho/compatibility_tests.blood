@@ -1,0 +1,161 @@
+namespace tallyho
+
+test "mixed IP and JSON options guard a typed index across publication and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mixed-guards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_options_schema()
+        schema.fields.push(SchemaField { name: "ip", kind: .IpMapped })
+        let first = typed_json_document(schema, "a",
+            r#"{"ip":"192.0.2.1","meta":{"event.when":"1970-01-01T00:00:00.250Z","event.kind":"alpha"}}"#)?
+        let batch = TypedBatch { schema: schema.clone(), documents: [first.clone()] }
+        assert commit_typed(root, batch)? == 1
+        let wire = FAST_JSON_FORMAT | IP_MAPPED_FORMAT | JSON_OPTIONS_FORMAT
+        assert manifest_format(manifest(root)?) == wire
+        for name in ["CURRENT", "seg-1.th"] {
+            let path = "$root/$name"
+            let raw = std.sys.Fs.read(path)?
+            let bytes = raw.view_of()
+            let magic = if name == "CURRENT" { LIST_MAGIC } else { SEG_MAGIC }
+            let start = check_frame(bytes, magic)?
+            assert std.bytes.load_u32_le(bytes, 4) == wire
+            for bit in [IP_MAPPED_FORMAT, JSON_OPTIONS_FORMAT] {
+                let forged = seal_version(magic, wire ^ bit, bytes[12..start], bytes[start..bytes.len - 4], MAX_FILE)?
+                std.sys.Fs.write(path, forged)?
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+                std.sys.Fs.write(path, raw)?
+            }
+        }
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let options = ParseOptions { tantivy_boolean: true, score_exact: true }
+        let q = parse_index(pinned, r#"ip:::ffff:c000:201 AND meta:["event","when"]@date:[250 TO 250]"#, options)?
+        batch.documents = [
+            typed_json_document(schema, "b",
+                r#"{"ip":"::ffff:192.0.2.1","meta":{"event":{"when":"1970-01-01T00:00:00.251Z","kind":"beta"}}}"#)?,
+            typed_json_document(schema, "c",
+                r#"{"ip":"192.0.2.2","meta":{"event.when":"1970-01-01T00:00:00.250Z","event.kind":"gamma"}}"#)?,
+        ]
+        assert commit_typed(root, batch)? == 2
+        let selector = JsonFastField { field: "meta", keys: ["event", "kind"], kind: .Text }
+        let keys = Level { kind: "terms", json: .Some(move selector), order: "key_asc", include: .Some(.Regex(".*a")),
+            exclude: .Some(.Values(["gamma"])), min_doc_count: .Some(0), zero_terms: .Some(true) }
+        let request = Aggregation { levels: [move keys] }
+        for g in [2u64, 3] {
+            if g == 3 { assert compact(root)? == g }
+            let current = open_index(root)?
+            defer close(move current)
+            verify(current)?
+            assert current.generation == g && (manifest_format(manifest(root)?) & wire) == wire
+            for seg in current.segments { assert (directory_format(seg.meta) & wire) == wire }
+            assert std.json.encode(get_typed(current, "a")?) == std.json.encode(first)
+            check_count_ids(current, q, ["a"])?
+            let ips = search(current, parse_index(current, "ip:192.0.2.1", options)?)?
+            assert ips.total == 2 && ips.hits[0].id == "a" && ips.hits[1].id == "b"
+            let rows = aggregate(current, q, request)?
+            assert rows.len() == 2 && rows[0].path == ["alpha"] && rows[0].count == 1
+            assert rows[1].path == ["beta"] && rows[1].count == 0
+            assert fast_json(current, "b", "meta", ["event", "when"], .Date)?.values[0] is .Date(251)
+        }
+        assert aggregate(pinned, q, request)?.len() == 1
+        verify(pinned)?
+    }
+}
+
+test "compatible wildcard scores read physical terms in mapped and general segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mixed-wildcard")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..4096u64 {
+            let words = if i == 0 { "blue foo" } else { "blue" }
+            batch.documents.push(competitive_doc("id${10000 + i}", words))
+        }
+        assert commit(root, batch)? == 1
+        assert commit(root, Batch { documents: [competitive_doc("id14096", "blue")] })? == 2
+        let before = open_index(root)?
+        defer close(move before)
+        assert before.segments[0].flat.count == 0 && before.segments[1].flat.count == 4096
+        let o = ParseOptions { default_fields: ["body"], tantivy_boolean: true }
+        let blue = parse_with_options("blue", o)?
+        let base = explain(before, blue, "id10001")?.score
+        let q = parse_with_options("blue AND (* OR foo)", o)?
+        q.allowed_ids = .Some(["id10001", "id14096"])
+        let page = check_boolean_page(before, q)?
+        assert page.total == 2 && page.hits[0].id == "id10001"
+        assert page.hits[0].score == base + 1.0 && page.hits[1].score == base
+        assert compact(root)? == 3
+        let after = open_index(root)?
+        defer close(move after)
+        verify(after)?
+        assert after.segments.len() == 1 && after.segments[0].flat.count == 4097
+        let merged = check_boolean_page(after, q)?
+        assert merged.total == 2 && merged.hits[0].score == base + 1.0 && merged.hits[1].score == base + 1.0
+        assert explain(before, q, "id14096")?.score == base
+    }
+}
+
+test "selective JSON replay accepts expanded keys at the path byte limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-expanded-keys")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_options_schema()
+        schema.retain_source = false
+        schema.fields[0].stored = .Some(true)
+        let left = std.text.repeat("a", 255)
+        let right = std.text.repeat("b", 256)
+        let key = "$left.$right"
+        let source = "{\"$key\":\"blue\"}"
+        assert json_path([left.clone(), right.clone()])?.len() == JSON_PATH_BYTES
+        assert (try validate_json_source(source)) is .Err(.Limit)
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [json_query_doc("a", source)] })? == 1
+        for g in [1u64, 2] {
+            if g == 2 { assert compact(root)? == g }
+            let index = open_index(root)?
+            defer close(move index)
+            verify(index)?
+            assert get_typed(index, "a")?.fields[0].value is .Json(s) && s == source
+            assert fast_json(index, "a", "meta", [left.clone(), right.clone()], .Text)?.values[0] is .Text("blue")
+        }
+    }
+}
+
+test "wildcard scoring sees physical JSON path terms and phrases until compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-wildcard-json")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_options_schema()
+        schema.fields.push(SchemaField { name: "body", kind: .Text })
+        let a = typed_json_document(schema, "a", r#"{"body":"blue","meta":{"x":"red","y":"foo"}}"#)?
+        let b = typed_json_document(schema, "b", r#"{"body":"blue","meta":{"x":"red","y":"foo"}}"#)?
+        let other = typed_json_document(schema, "c", r#"{"body":"green","meta":{"x":"foo"}}"#)?
+        let batch = TypedBatch { schema: schema.clone(), documents: [move a] }
+        assert commit_typed(root, batch)? == 1
+        batch.documents = [move b, move other]
+        assert commit_typed(root, batch)? == 2
+        batch.documents.clear()
+        batch.deletes = ["c"]
+        assert commit_typed(root, batch)? == 3
+        let before = open_index(root)?
+        defer close(move before)
+        assert compact(root)? == 4
+        let after = open_index(root)?
+        defer close(move after)
+        let o = ParseOptions { tantivy_boolean: true }
+        let blue = parse_index(before, "body:blue", o)?
+        let base = explain(before, blue, "b")?.score
+        for text in [r#"body:blue AND (* OR meta:["x"]@scored_term:"foo")"#,
+                     r#"body:blue AND (* OR meta:["x"]@scored_phrase:"foo red")"#] {
+            let q = parse_index(before, text, o)?
+            let found = check_boolean_page(before, q)?
+            assert found.total == 2 && found.hits[0].id == "b"
+            assert found.hits[0].score == base + 1.0 && found.hits[1].score == base
+            let merged = check_boolean_page(after, q)?
+            assert merged.total == 2 && merged.hits[0].score == base && merged.hits[1].score == base
+        }
+    }
+}

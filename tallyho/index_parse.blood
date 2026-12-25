@@ -13,7 +13,7 @@ pub fn parse_index_lenient(index: Index, text: str, options: ParseOptions) -> Le
 priv fn index_input(index: Index, text: str, options: ParseOptions, lenient: bool)
     -> LenientQuery fails { Error } {
     let .Some(schema) = index.schema else { fail .Invalid }
-    let ParsedInput { result, requirements, offsets, prefixes } = typed_input(schema, text, options, lenient, .Parsing)?
+    let ParsedInput { result, requirements, offsets, prefixes, syntax, atoms, duplicates } = typed_input(schema, text, options, lenient, .Parsing)?
     // Plan the entire input once. Even a discarded operand spends field
     // and byte budgets, and an invalid sibling cannot hide behind it.
     let budget = VariantBudget { mode: .Parsing }
@@ -24,7 +24,7 @@ priv fn index_input(index: Index, text: str, options: ParseOptions, lenient: boo
         keep[i] = part.words.len() >= 2 || !part.variants.is_empty()
     }
     for i in prefixes { result.query.clauses[i].kind = "phrase_prefix" }
-    analysis_warnings(schema, plan, offsets, keep, lenient, mut result)?
+    analysis_warnings(schema, plan, offsets, keep, duplicates, lenient, mut result)?
     let dropped = false
     for i in 0..result.query.clauses.len() {
         let c = result.query.clauses[i]
@@ -48,13 +48,15 @@ priv fn index_input(index: Index, text: str, options: ParseOptions, lenient: boo
             if fuzzy_kind(result.query.clauses[i].kind) && plan.clauses[i].words[0].is_empty() { fail .Invalid }
         }
     }
-    if dropped { prune_parsed(mut result.query, mut keep, requirements)? }
+    if options.tantivy_boolean {
+        finish_boolean(mut result, move syntax, move atoms, move keep, options, lenient)?
+    } else if dropped { prune_parsed(mut result.query, mut keep, requirements)? }
     move result
 }
 
 // All leaves for a default-field expansion share their source offset.
 // Ignore unavailable fields when at least one alternative can run.
-priv fn analysis_warnings(schema: Schema, plan: SearchPlan, offsets: Vec<u64>, keep: Vec<bool>, lenient: bool,
+priv fn analysis_warnings(schema: Schema, plan: SearchPlan, offsets: Vec<u64>, keep: Vec<bool>, duplicates: Set<u64>, lenient: bool,
                           mut result: LenientQuery) fails { Error } {
     let first: u64 = 0
     let added = false
@@ -65,7 +67,7 @@ priv fn analysis_warnings(schema: Schema, plan: SearchPlan, offsets: Vec<u64>, k
             let c = plan.clauses[i]
             if keep[i] && c.nonpositional.is_empty() && (!c.words.is_empty() || !c.variants.is_empty()) { break true }
         } else { false }
-        if !viable {
+        if !viable && !duplicates.contains(offsets[first]) {
             for i in first..end {
                 if !keep[i] && plan.clauses[i].nonpositional.is_empty() {
                     if !lenient { fail .Invalid }

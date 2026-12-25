@@ -7,8 +7,54 @@ priv struct BucketWire {
     @std.Json(flatten: true) pub bucket: Bucket
 }
 
+// Keep the public numeric fields usable by existing callers. Only empty
+// compatibility metrics need a nullable average and nullable percentile slots.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct EmptyMetricWire {
+    path: Vec<str>
+    count: u64
+    empty_metric: str
+    sum: f64 = 0.0
+    min: Option<i64> = .None
+    max: Option<i64> = .None
+    avg: Option<f64> = .None
+    sum_of_squares: Option<f64> = .None
+    variance: Option<f64> = .None
+    variance_population: Option<f64> = .None
+    variance_sampling: Option<f64> = .None
+    std_deviation: Option<f64> = .None
+    std_deviation_population: Option<f64> = .None
+    std_deviation_sampling: Option<f64> = .None
+    std_deviation_bounds: Option<StdDeviationBounds> = .None
+    percentiles: Vec<Option<f64>> = []
+}
+
+priv fn decode_bucket(bytes: [u8], mut at: u64, depth: u64) -> Bucket fails { std.json.Bad } {
+    let start = at
+    let wire: BucketWire = std.Json.from_json_at(bytes, mut at, depth) catch {
+        err => {
+            at = start
+            let row: EmptyMetricWire = std.Json.from_json_at(bytes, mut at, depth) catch { _ => fail err }
+            if row.count != 0 || row.sum != 0.0 || row.avg.is_some() || row.min.is_some() || row.max.is_some() ||
+               row.sum_of_squares.is_some() || row.variance.is_some() || row.variance_population.is_some() ||
+               row.variance_sampling.is_some() || row.std_deviation.is_some() || row.std_deviation_population.is_some() ||
+               row.std_deviation_sampling.is_some() || row.std_deviation_bounds.is_some() { fail err }
+            for value in row.percentiles { if value.is_some() { fail err } }
+            return Bucket { path: move row.path, count: 0, empty_metric: move row.empty_metric,
+                            empty_percentiles: move row.percentiles }
+        },
+    }
+    move wire.bucket
+}
+
 impl std.Json for Bucket {
     fn to_json(x: Bucket, mut out: [u8], mut at: u64) {
+        if x.count == 0 && !x.empty_metric.is_empty() {
+            std.Json.to_json(EmptyMetricWire { path: x.path.clone(), count: 0,
+                empty_metric: x.empty_metric.clone(), percentiles: x.empty_percentiles.clone() }, mut out, mut at)
+            return
+        }
         std.Json.to_json(BucketWire { bucket: x.clone() }, mut out, mut at)
         // A finite sum of squares identifies extended stats. Only compatibility
         // singletons have no variance. Replace the final brace in both the
@@ -21,13 +67,11 @@ impl std.Json for Bucket {
     }
 
     fn from_json(bytes: [u8], mut at: u64) -> Bucket fails { std.json.Bad } {
-        let wire: BucketWire = std.Json.from_json(bytes, mut at)?
-        move wire.bucket
+        decode_bucket(bytes, mut at, 0)?
     }
 
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Bucket fails { std.json.Bad } {
-        let wire: BucketWire = std.Json.from_json_at(bytes, mut at, depth)?
-        move wire.bucket
+        decode_bucket(bytes, mut at, depth)?
     }
 
     fn absent() -> Bucket fails { std.json.Bad } {
