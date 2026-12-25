@@ -1,0 +1,309 @@
+namespace measure
+
+@derive(std.Json)
+priv struct RecallRanking {
+    id: str
+    lexical: Vec<tallyho.Hit>
+    vector: Vec<tallyho.Hit> = []
+    hybrid: Vec<str> = []
+    weighted: Vec<str> = []
+    first: Vec<str> = []
+    // With a custom timestamp tie-break, RRF uses a second lexical ordering.
+    @std.Json(omit_empty: true) by_id: Vec<tallyho.Hit> = []
+    projected: bool = false
+    lexical_ns: u64
+    vector_ns: u64 = 0
+    hybrid_ns: u64 = 0
+    weighted_ns: u64 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct RecallQuality {
+    hit1: u64 = 0
+    hit5: u64 = 0
+    mrr5: f64 = 0.0
+    ndcg10: f64 = 0.0
+    recall100: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct RecallReport {
+    input_sha256: str = ""
+    model: str
+    dimensions: u64
+    storage: tallyho.EmbeddingStorage
+    fitted: u64
+    ef: u64
+    documents: u64
+    positives: u64 = 0
+    index_bytes: u64 = 0
+    graph_bytes: u64 = 0
+    commit_ns: u64 = 0
+    open_ns: u64 = 0
+    graph_ns: u64 = 0
+    lexical: RecallQuality = RecallQuality {}
+    vector: RecallQuality = RecallQuality {}
+    hybrid: RecallQuality = RecallQuality {}
+    weighted: RecallQuality = RecallQuality {}
+    first: RecallQuality = RecallQuality {}
+    @std.Json(omit_empty: true) routed: Option<RecallQuality> = .None
+    queries: Vec<RecallRanking> = []
+}
+
+priv fn recall_ids(hits: Vec<tallyho.Hit>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for h in hits { ids.push(h.id.clone()) }
+    move ids
+}
+
+// A simple alternative for known-item lookups: protect the first keyword
+// result, then fill from cosine and finally unused lexical hits.
+priv fn recall_first(lexical: Vec<tallyho.Hit>, vector: Vec<tallyho.Hit>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let seen = Set.new<str>()
+    if !lexical.is_empty() {
+        ids.push(lexical[0].id.clone())
+        let _ = seen.insert_str_view(lexical[0].id)
+    }
+    for h in vector {
+        if ids.len() == 100 { break }
+        if seen.insert_str_view(h.id) { ids.push(h.id.clone()) }
+    }
+    for h in lexical {
+        if ids.len() == 100 { break }
+        if seen.insert_str_view(h.id) { ids.push(h.id.clone()) }
+    }
+    move ids
+}
+
+// Application replay experiment only: one ASCII token with both letters and
+// digits, such as a ticket number. The rule never sees a topic label.
+priv fn recall_identifier(text: str) -> bool {
+    let letter = false
+    let digit = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { digit = true }
+        else if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { letter = true }
+        else { return false }
+    }
+    letter && digit
+}
+
+priv struct RecallProbe {
+    row: RecallRanking
+    query: tallyho.Query
+    vector: Option<tallyho.Embedding>
+}
+
+priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace, topic: RecallTopic)
+    -> RecallProbe fails { tallyho.Error } {
+    let query = recall_query(data, topic)?
+    let start = std.perf.now_ns()
+    let hits = tallyho.top_k(index, query)?
+    let row = RecallRanking { id: topic.id.clone(), lexical: move hits, lexical_ns: std.perf.now_ns() - start }
+    if !query.tie_break.is_empty() {
+        query.tie_break = ""
+        row.by_id = tallyho.top_k(index, query)?
+    }
+    let vector = recall_embedding(space, data.dimensions, topic.text, topic.vector)?
+    row.projected = vector.is_some()
+    if !row.projected {
+        row.hybrid = if row.by_id.is_empty() { recall_ids(row.lexical) } else { recall_ids(row.by_id) }
+        row.weighted = row.hybrid.clone()
+    }
+    RecallProbe { row: move row, query: move query, vector: move vector }
+}
+
+priv fn recall_knn(q: tallyho.Query, embedding: tallyho.Embedding) -> tallyho.KnnQuery {
+    tallyho.KnnQuery { embedding: embedding.clone(), k: 100, tags: q.tags.clone(),
+                       ranges: q.ranges.clone(), allowed_ids: q.allowed_ids.clone() }
+}
+
+priv fn recall_hybrid(q: tallyho.Query, embedding: tallyho.Embedding, weighted: bool) -> tallyho.HybridQuery {
+    let request = tallyho.HybridQuery { lexical: q.clone(), embedding: embedding.clone(), k: 100, window: 100 }
+    if weighted {
+        request.rank_constant = 1
+        request.vector_weight = 2.0
+    }
+    move request
+}
+
+priv fn recall_fused(mut row: RecallRanking, page: tallyho.HybridPage, weighted: bool, elapsed: u64) {
+    if weighted {
+        row.weighted_ns = elapsed
+        for hit in page.hits { row.weighted.push(hit.id.clone()) }
+    } else {
+        row.hybrid_ns = elapsed
+        for hit in page.hits { row.hybrid.push(hit.id.clone()) }
+    }
+}
+
+priv fn measure_exact(index: tallyho.Index, mut probe: RecallProbe) fails { tallyho.Error } {
+    let .Some(e) = probe.vector else { return }
+    let vector = recall_knn(probe.query, e)
+    let start = std.perf.now_ns()
+    let page = tallyho.knn(index, vector)?
+    probe.row.vector_ns = std.perf.now_ns() - start
+    probe.row.vector = move page.hits
+    for weighted in [false, true] {
+        let query = recall_hybrid(probe.query, e, weighted)
+        let before = std.perf.now_ns()
+        let result = tallyho.hybrid_search(index, query)?
+        recall_fused(mut probe.row, result, weighted, std.perf.now_ns() - before)
+    }
+}
+
+priv fn measure_graph(reader: tallyho.Ann, ef: u64, mut probe: RecallProbe) fails { tallyho.Error } {
+    let .Some(e) = probe.vector else { return }
+    let search = tallyho.AnnSearch { ef, rerank: true }
+    let vector = recall_knn(probe.query, e)
+    let start = std.perf.now_ns()
+    let page = tallyho.ann_knn(reader, vector, search)?
+    probe.row.vector_ns = std.perf.now_ns() - start
+    probe.row.vector = move page.hits
+    for weighted in [false, true] {
+        let query = recall_hybrid(probe.query, e, weighted)
+        let before = std.perf.now_ns()
+        let result = tallyho.ann_hybrid(reader, query, search)?
+        recall_fused(mut probe.row, result, weighted, std.perf.now_ns() - before)
+    }
+}
+
+priv fn recall_add(mut quality: RecallQuality, truth: Reference, results: Vec<str>, ids: Set<str>) fails { tallyho.Error } {
+    let hits: Vec<tallyho.Hit> = []
+    for id in results { hits.push(tallyho.Hit { id: id.clone(), score: 0.0 }) }
+    let ranking = assess(truth, hits, ids)?
+    for i in 0..std.num.min<u64>(5, ranking.hits.len()) {
+        if ranking.hits[i].grade > 0 {
+            if i == 0 { quality.hit1 += 1 }
+            quality.hit5 += 1
+            quality.mrr5 += 1.0 / (i + 1).to_f64()
+            break
+        }
+    }
+    quality.ndcg10 += ranking.metrics.ndcg10
+    quality.recall100 += ranking.metrics.recall100
+}
+
+priv fn recall_mean(mut quality: RecallQuality, positives: u64) {
+    if positives == 0 { return }
+    quality.ndcg10 /= positives.to_f64()
+    quality.mrr5 /= positives.to_f64()
+    quality.recall100 /= positives.to_f64()
+}
+
+priv fn recall_record(mut report: RecallReport, topic: RecallTopic, move row: RecallRanking, ids: Set<str>)
+    fails { tallyho.Error } {
+    row.first = recall_first(row.lexical, row.vector)
+    // No-answer topics keep their rankings but have no ideal DCG.
+    if !topic.judgments.is_empty() {
+        let truth = reference(topic.judgments, ids)?
+        report.positives += 1
+        recall_add(mut report.lexical, truth, recall_ids(row.lexical), ids)?
+        recall_add(mut report.vector, truth, recall_ids(row.vector), ids)?
+        recall_add(mut report.hybrid, truth, row.hybrid, ids)?
+        recall_add(mut report.weighted, truth, row.weighted, ids)?
+        recall_add(mut report.first, truth, row.first, ids)?
+        if topic.lexical.is_some() {
+            let routed = report.routed ?? RecallQuality {}
+            if row.vector.is_empty() || recall_identifier(topic.text) {
+                recall_add(mut routed, truth, row.first, ids)?
+            } else {
+                recall_add(mut routed, truth, recall_ids(row.vector), ids)?
+            }
+            report.routed = .Some(routed)
+        }
+    }
+    report.queries.push(move row)
+}
+
+priv fn recall_study(data: RecallData, options: RecallOptions)
+    -> RecallReport needs { std.sys.Env, std.sys.Fs } fails { tallyho.Error } {
+    if data.documents.is_empty() || data.queries.is_empty() { fail .Invalid }
+    if data.documents.len() > 10000 || data.queries.len() > 512 { fail .Limit }
+    // An empty scope omits the filter entirely. Never silently search across scopes.
+    let unscoped = data.documents[0].scope.is_empty()
+    let scopes = Map.new<str, str>()
+    for doc in data.documents {
+        if doc.scope.is_empty() != unscoped { fail .Invalid }
+        scopes.insert(doc.id.clone(), doc.scope.clone())
+    }
+    let topics = Set.new<str>()
+    for q in data.queries {
+        if q.id.is_empty() || q.id.len() > 128 || q.text.len() > 4096 || !topics.insert_str_view(q.id) { fail .Invalid }
+        if q.scope.is_empty() != unscoped { fail .Invalid }
+        for j in q.judgments {
+            if scopes.get_cloned(j.id) != .Some(q.scope.clone()) { fail .Invalid }
+        }
+    }
+    let temp = std.r#test.TempDir.with_prefix("tallyho-recall") catch { _ => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "index") catch { _ => fail .Io }
+    let space = recall_space(data, options)?
+    let ids = Set.new<str>()
+    let batch = recall_batch(data, space, options.storage, mut ids)?
+    let report = RecallReport { model: space.model.clone(), dimensions: space.dimensions, storage: options.storage,
+                                fitted: space.fitted, ef: options.ef, documents: ids.len() }
+    if !data.batch.documents.is_empty() { report.routed = .Some(RecallQuality {}) }
+    let before = std.perf.now_ns()
+    let _ = tallyho.commit_typed(root, batch)?
+    report.commit_ns = std.perf.now_ns() - before
+    let start = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    report.open_ns = std.perf.now_ns() - start
+    if options.ef == 0 {
+        defer tallyho.close(move index)
+        tallyho.verify(index)?
+        report.index_bytes = segment_size(root, tallyho.stats(index).segments)? + file_size("$root/CURRENT")?
+        for topic in data.queries {
+            let probe = recall_probe(index, data, space, topic)?
+            measure_exact(index, mut probe)?
+            recall_record(mut report, topic, move probe.row, ids)?
+        }
+    } else {
+        let begin = std.perf.now_ns()
+        let reader = tallyho.build_ann(move index, tallyho.HnswOptions {
+            field: "dense", model: space.model.clone(), dimensions: space.dimensions, quantized: true
+        })?
+        defer tallyho.close_ann(move reader)
+        report.graph_ns = std.perf.now_ns() - begin
+        tallyho.verify(tallyho.ann_index(reader))?
+        report.index_bytes = segment_size(root, tallyho.stats(tallyho.ann_index(reader)).segments)? + file_size("$root/CURRENT")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann") catch { _ => fail .Io }
+        tallyho.save_ann(path, reader)?
+        report.graph_bytes = file_size(path)?
+        for topic in data.queries {
+            let probe = recall_probe(tallyho.ann_index(reader), data, space, topic)?
+            measure_graph(reader, options.ef, mut probe)?
+            recall_record(mut report, topic, move probe.row, ids)?
+        }
+    }
+    let n = report.positives
+    recall_mean(mut report.lexical, n)
+    recall_mean(mut report.vector, n)
+    recall_mean(mut report.hybrid, n)
+    recall_mean(mut report.weighted, n)
+    recall_mean(mut report.first, n)
+    if report.routed is .Some(routed) {
+        let quality = routed
+        recall_mean(mut quality, n)
+        report.routed = .Some(quality)
+    }
+    move report
+}
+
+priv fn recall(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let options = recall_options(args) catch {
+        e => { std.sys.Stdio.eprintln("recall options: ${benchmark_error(e)}"); return 2 }
+    }
+    let (data, digest) = recall_input() catch {
+        e => { std.sys.Stdio.eprintln("recall input: ${benchmark_error(e)}"); return 1 }
+    }
+    let report = recall_study(data, options) catch {
+        e => { std.sys.Stdio.eprintln("recall: ${benchmark_error(e)}"); return 1 }
+    }
+    report.input_sha256 = move digest
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

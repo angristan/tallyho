@@ -1,0 +1,324 @@
+"""Recompute native --recall scores, check filters and evaluate abstention. Stdlib only."""
+
+import argparse
+import collections
+import hashlib
+import heapq
+import json
+import math
+from pathlib import Path
+import re
+import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ir import check_scores, metrics, require
+
+MODES = ("lexical", "vector", "hybrid", "weighted", "first")
+
+
+def quality(samples, mode):
+    scores = []
+    for _, truth, orders, _ in samples:
+        if not truth:
+            continue
+        grades = [truth.get(key, 0) for key in orders[mode]]
+        rank = next((i for i, g in enumerate(grades[:5], 1) if g), 0)
+        scores.append(dict(hit1=int(rank == 1), hit5=int(rank != 0), mrr5=1 / rank if rank else 0,
+                           **metrics(grades, truth)))
+    return {k: (sum(s[k] for s in scores) if k.startswith("hit") else
+                math.fsum(s[k] for s in scores) / len(scores) if scores else 0)
+            for k in ("hit1", "hit5", "mrr5", "ndcg10", "recall100")}
+
+
+def gate(samples, mode):
+    """Only the score and gap rules fit a cutoff, using development errors.
+
+    A tied correct result must abstain. A larger test error must not
+    change the cutoff, and a wrong answer differs from a wrong source.
+
+    >>> def example(split, truth, score):
+    ...     hits = [{"id": "a", "score": score}, {"id": "b", "score": 0.0}]
+    ...     return {"split": split}, truth, {}, hits
+    >>> dev = [example("dev", {}, 0.5), example("dev", {"a": 1}, 0.95)]
+    >>> test = [example("test", t, x) for t, x in [({"a": 1}, 0.5), ({"a": 1}, 0.6), ({"b": 1}, 0.9), ({}, 0.8)]]
+    >>> gate(dev + test, "score")
+    {'strictly_above': 0.5, 'returned': 3, 'correct': 1, 'wrong_target': 1, 'unanswered_false_positives': 1}
+    >>> gate(dev + test, "gap") == gate(dev + test, "score")
+    True
+    >>> gate(dev[1:] + test, "score") is None
+    True
+    """
+    margin = mode == "gap"
+
+    def classify(sample):
+        _, truth, orders, hits = sample
+        if not hits or margin and len(hits) < 2:
+            return None, False
+        if mode == "agreement" and orders["lexical"][:1] != orders["vector"][:1]:
+            return None, False
+        score = hits[0]["score"]
+        if margin:
+            score -= hits[1]["score"]
+        return score, bool(truth.get(hits[0]["id"], 0))
+
+    floor = None
+    if mode in ("score", "gap"):
+        errors = []
+        for sample in samples:
+            if sample[0]["split"] == "dev":
+                score, ok = classify(sample)
+                if score is not None and not ok:
+                    errors.append(score)
+        if not errors:
+            return None
+        floor = max(errors)
+    accepted = []
+    for sample in samples:
+        if sample[0]["split"] == "test":
+            score, ok = classify(sample)
+            if score is not None and (floor is None or score > floor):
+                accepted.append((bool(sample[1]), ok))
+    return dict(strictly_above=floor, returned=len(accepted), correct=sum(ok for _, ok in accepted),
+                wrong_target=sum(pos and not ok for pos, ok in accepted),
+                unanswered_false_positives=sum(not pos for pos, _ in accepted))
+
+
+def eligible(q, doc, app):
+    if doc.get("scope", "") != q.get("scope", ""):
+        return False
+    lexical = q.get("lexical") or {}
+    allowed = lexical.get("allowed_ids")
+    if allowed is not None and doc["id"] not in allowed:
+        return False
+    if app:
+        tags = {(x["name"], x["value"]) for x in app.get("tags", [])}
+        numbers = {x["name"]: x["value"] for x in app.get("numbers", [])}
+        return all((f["name"], f["value"]) in tags for f in lexical.get("tags", [])) and all(
+            f["name"] in numbers and f["low"] <= numbers[f["name"]] <= f["high"] for f in lexical.get("ranges", []))
+    return True
+
+
+def check_row(row, query, docs, app):
+    context = f"query {query['id']}"
+    require(row["id"] == query["id"], context + ": missing or reordered topic")
+    labels = query["judgments"]
+    truth = {j["id"]: j["grade"] for j in labels}
+    require(len(truth) == len(labels) and all(type(g) is int and 0 <= g <= 255 for g in truth.values())
+            and (not truth or max(truth.values())), context + ": invalid labels")
+    lexical = [h["id"] for h in row["lexical"]]
+    v = [h["id"] for h in row["vector"]]
+    tie = [h["id"] for h in row.get("by_id", row["lexical"])]
+    orders = dict(lexical=lexical, by_id=tie, vector=v, hybrid=row["hybrid"], weighted=row["weighted"], first=row["first"])
+    for mode, ids in dict(orders, judgments=list(truth)).items():
+        require(len(set(ids)) == len(ids) and (mode == "judgments" or len(ids) <= 100), context + ": duplicates/size")
+        require(all(k in docs and eligible(query, docs[k], app.get(k)) for k in ids), context + ": scope violation")
+    for kind in ("lexical", "vector"):
+        scores = [h["score"] for h in row[kind]]
+        require(all(math.isfinite(x) and (kind != "vector" or -1 <= x <= 1) for x in scores)
+                and scores == sorted(scores, reverse=True), context + ": bad score order")
+    require(v == [h["id"] for h in sorted(row["vector"], key=lambda h: (-h["score"], h["id"]))],
+            context + ": vector ties")
+    # Different winners at rank 100 must tie on score and be ordered correctly
+    # in the union, even if neither window contains every document in that tie.
+    pool = {h["id"]: h["score"] for h in row["lexical"]}
+    stamp = (query.get("lexical") or {}).get("tie_break", "")
+    require(not stamp or not lexical or "by_id" in row, context + ": missing ID tie control")
+    for h in row.get("by_id", []):
+        require(pool.setdefault(h["id"], h["score"]) == h["score"], context + ": changed tie score")
+    require(len(lexical) == len(tie) and (len(lexical) == 100 or len(pool) == len(lexical))
+            and tie == sorted(pool, key=lambda k: (-pool[k], k))[:100], context + ": ID tie order")
+    if stamp:
+        def recency(k):
+            number = next((f["value"] for f in app[k].get("numbers", []) if f["name"] == stamp), None)
+            return -pool[k], number is None, -(number or 0), k
+
+        require(lexical == sorted(pool, key=recency)[:100], context + ": application tie order")
+    else:
+        require(lexical == tie, context + ": unexpected tie change")
+    for mode, constant, weight in (("hybrid", 60, 1), ("weighted", 1, 2)):
+        scores = collections.Counter()
+        for branch, w in ((tie, 1), (v, weight)):
+            for rank, key in enumerate(branch, 1):
+                scores[key] += w / (constant + rank)
+        require(orders[mode] == sorted(scores, key=lambda k: (-scores[k], k))[:100], context + ": " + mode)
+    require(orders["first"] == list(dict.fromkeys(lexical[:1] + v + lexical))[:100], context + ": first keyword")
+    if query.get("lexical") is not None:
+        code = re.fullmatch(r"(?=.*[0-9])(?=.*[a-zA-Z])[a-zA-Z0-9]+", query["text"])
+        orders["routed"] = orders["first"] if code or not v else v
+    return query, truth, orders, row["vector"]
+
+
+def percentiles(values):
+    ordered = sorted(values)
+    require(all(type(x) is int and x >= 0 for x in ordered), "bad timing")
+    return dict(samples=len(ordered), **{f"p{p}_us": ordered[math.ceil(p * len(ordered) / 100) - 1] / 1000
+                                         for p in (50, 95) if ordered})
+
+
+def verify(data, report):
+    docs = {d["id"]: d for d in data["documents"]}
+    app = {d["id"]: d for d in data.get("batch", {}).get("documents", [])}
+    require(report["documents"] == len(docs) == len(data["documents"]), "document count")
+    require(len({q["id"] for q in data["queries"]}) == len(data["queries"]), "duplicate query")
+    if report["dimensions"] and not report["fitted"]:
+        require(report["model"] == f"{data['model']}/d{report['dimensions']}"
+                and report["dimensions"] <= data["dimensions"], "model mismatch")
+    rows = report["queries"]
+    samples = [check_row(r, q, docs, app) for r, q in zip(rows, data["queries"], strict=True)]
+    for r in rows:
+        if not report["fitted"]:
+            require(r["projected"] == bool(report["dimensions"]), "wrong projection status")
+        if not r["projected"]:
+            require(not r["vector"] and all(r[m + "_ns"] == 0 for m in MODES[1:-1]), "unexpected vector work")
+    require(report["positives"] == sum(bool(s[1]) for s in samples), "positive count")
+    modes = MODES + ("routed",) if app else MODES
+    for mode in modes:
+        check_scores(report[mode], quality(samples, mode), mode)
+    result = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted", "index_bytes", "graph_bytes")}
+    result["unprojectable"] = sum(not r["projected"] for r in rows) if report["dimensions"] else None
+    result["timings"] = {k: percentiles(r[k + "_ns"] for r in rows if k == "lexical" or r["projected"])
+                         for k in MODES[:-1]}
+    test = [s for s in samples if s[0].get("split", "test") == "test"]
+    result["quality"] = {m: quality(test, m) for m in modes}
+    if any((s[0].get("lexical") or {}).get("tie_break") for s in test):
+        result["quality"]["by_id"] = quality(test, "by_id")
+        result["different_ties"] = sum(s[2]["lexical"] != s[2]["by_id"] for s in test)
+    if len(test) < len(samples):
+        require(all(s[0].get("split") in ("dev", "test") for s in samples), "unknown split")
+        if report["dimensions"]:
+            result["automatic"] = {mode: gate(samples, mode) for mode in ("always", "agreement", "score", "gap")}
+    if any("group" in s[0] for s in test):
+        groups = {}
+        for group in sorted({s[0]["group"] for s in test if s[1] and "group" in s[0]}):
+            subset = [s for s in test if s[1] and s[0].get("group") == group]
+            groups[group] = dict(count=len(subset))
+            for mode in modes:
+                q = quality(subset, mode)
+                second = sum(any(truth.get(key, 0) for key in orders[mode][:2]) for _, truth, orders, _ in subset)
+                groups[group][mode] = [q["hit1"], second, q["hit5"]]
+        result["groups"] = groups
+    return result
+
+
+def overlap(exact, approximate):
+    """Compare graph hits with exhaustive search of the same stored coordinates."""
+    counts = {}
+    for k in (10, 100):
+        hits = total = 0
+        for expected, actual in zip(exact, approximate, strict=True):
+            reference = set(expected[:k])
+            total += len(reference)
+            hits += len(reference.intersection(actual[:k]))
+        counts[f"top{k}"] = dict(matches=hits, possible=total)
+    return counts
+
+
+def audit_cosine(data, report, counts):
+    """Check exact rankings and reranked scores from the supplied binary32 values."""
+    width = report["dimensions"]
+
+    def decode(row, stored):
+        raw = bytes.fromhex(row["vector"])
+        require(len(raw) == 4 * data["dimensions"], "bad vector length")
+        values = struct.unpack_from(f"<{width}f", raw)
+        norm = math.hypot(*values)
+        require(0 < norm < math.inf, "invalid vector prefix")
+        if stored and report["storage"] == "I8":
+            peak = max(map(abs, values))
+            # Round ties away from zero. The query stays at full precision.
+            values = tuple(math.copysign(math.floor(abs(x) / peak * 127 + 0.5), x) / 127 * peak for x in values)
+            norm = math.hypot(*values)
+        return values, norm
+
+    docs = {d["id"]: decode(d, True) for d in data["documents"]}
+    app = {d["id"]: d for d in data.get("batch", {}).get("documents", [])}
+    for query, row in zip(data["queries"], report["queries"], strict=True):
+        terms, norm = decode(query, False)
+
+        def score(key):
+            values, length = docs[key]
+            return min(1.0, max(-1.0, math.sumprod(terms, values) / (norm * length)))
+
+        hits = row["vector"]
+        if report["ef"]:
+            # Graphs can miss neighbors. Verify the scores of actual candidates.
+            scores = {h["id"]: score(h["id"]) for h in hits}
+            counts["graph_rows"] += 1
+        else:
+            scores = {d["id"]: score(d["id"]) for d in data["documents"] if eligible(query, d, app.get(d["id"]))}
+            counts["exhaustive"] += len(scores)
+            expected = heapq.nsmallest(100, scores, key=lambda k: (-scores[k], k))
+            found = [h["id"] for h in hits]
+            if expected == found:
+                counts["identical"] += 1
+            else:
+                require(len(found) == len(expected) and all(abs(scores[x] - scores[y]) < 1e-12
+                        for x, y in zip(expected, found)), f"query {query['id']}: wrong cosine ranking")
+                counts["near_ties"] += 1
+        for hit in hits:
+            diff = abs(scores[hit["id"]] - hit["score"])
+            require(diff < 1e-12, f"query {query['id']}: wrong cosine")
+            counts["max_diff"] = max(counts["max_diff"], diff)
+        counts["hit_scores"] += len(hits)
+
+
+def summarize(path, reports, check_cosine=False):
+    raw = path.read_bytes()
+    data = json.loads(raw)
+    summary = dict(documents=len(data["documents"]), queries=len(data["queries"]), runs=[],
+                   input_sha256=hashlib.sha256(raw).hexdigest())
+    del raw
+    test = [q for q in data["queries"] if q.get("split", "test") == "test"]
+    summary.update(test_positives=sum(bool(t["judgments"]) for t in test),
+                   test_negatives=sum(not t["judgments"] for t in test))
+    if "startup_ns" in data:
+        summary["encoder"] = dict(startup_ms=data["startup_ns"] / 1e6, documents_s=data["documents_ns"] / 1e9,
+                                  **percentiles(t["encode_ns"] for t in data["queries"]))
+        del data["startup_ns"], data["documents_ns"]
+        for row in data["queries"]:
+            del row["encode_ns"]
+
+    def digest(obj):
+        canonical = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    fixture = data.copy()
+    if data.get("dimensions"):
+        summary["vectors_sha256"] = digest(data)
+        del fixture["model"], fixture["dimensions"]
+        for key in ("documents", "queries"):
+            fixture[key] = [{k: v for k, v in row.items() if k != "vector"} for row in data[key]]
+    summary["fixture_sha256"] = digest(fixture)
+    if check_cosine:
+        summary["audit"] = dict(identical=0, near_ties=0, exhaustive=0, graph_rows=0, hit_scores=0, max_diff=0.0)
+    baseline = None
+    exact, graphs = {}, []
+    for report_path in reports:
+        report = json.loads(report_path.read_bytes())
+        require(report["input_sha256"] == summary["input_sha256"], f"{report_path}: mismatched input bytes")
+        baseline = baseline or [r["lexical"] for r in report["queries"]]
+        require(baseline == [r["lexical"] for r in report["queries"]], "lexical scores changed")
+        run = verify(data, report)
+        if check_cosine and report["dimensions"] and not report["fitted"]:
+            audit_cosine(data, report, summary["audit"])
+        summary["runs"].append(run)
+        key = report["model"], report["dimensions"], report["storage"]
+        orders = [[h["id"] for h in q["vector"]] for q in report["queries"]]
+        if report["ef"]:
+            graphs.append((key, run, orders))
+        else:
+            require(exact.setdefault(key, orders) == orders, "non-repeatable exact vector ranking")
+    for key, run, orders in graphs:
+        if key in exact:
+            run["overlap"] = overlap(exact[key], orders)
+    return summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-cosine", action="store_true", help="recompute pretrained scores (Python 3.12+)")
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("reports", type=Path, nargs="+")
+    args = parser.parse_args()
+    print(json.dumps(summarize(args.fixture, args.reports, args.check_cosine), indent=2, allow_nan=False))

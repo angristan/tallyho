@@ -1,0 +1,210 @@
+namespace measure
+
+priv const COMPACT_DIM: u64 = 256
+priv const COMPACT_BATCH: u64 = 10000
+
+@derive(std.Json)
+priv struct CompactProbe {
+    sample: u64
+    ns: u64
+    ids: Vec<str>
+    vs_f64: u64 = 0
+    vs_i8: u64 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct CompactOverlap {
+    matches: u64 = 0
+    worst: u64 = ANN_K
+    recall_at_k: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct CompactSearch {
+    ef: u64 = 0
+    rerank: bool = false
+    probes: Vec<CompactProbe> = []
+    vs_f64: CompactOverlap = CompactOverlap {}
+    vs_i8: CompactOverlap = CompactOverlap {}
+    total_ns: u64 = 0
+    p50_ns: u64 = 0
+    p95_ns: u64 = 0
+    p99_ns: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CompactIndex {
+    documents: u64
+    segments: u64
+    index_bytes: u64
+    build_ns: u64
+    open_ns: u64
+    exact: CompactSearch = CompactSearch {}
+}
+
+@derive(std.Json)
+priv struct CompactGraph {
+    options: tallyho.HnswOptions
+    documents: u64
+    changes: tallyho.AnnChanges
+    open_ns: u64
+    build_ns: u64
+    graph_bytes: u64 = 0
+    sidecar_bytes: u64 = 0
+    searches: Vec<CompactSearch> = []
+}
+
+@derive(std.Json)
+priv struct CompactReport {
+    distribution: str = "clustered"
+    dimensions: u64 = COMPACT_DIM
+    batch_size: u64 = COMPACT_BATCH
+    k: u64 = ANN_K
+    documents: u64
+    queries: u64
+    f64: CompactIndex
+    i8: CompactIndex
+    ann: CompactGraph
+}
+
+priv fn compact_probe(i: u64, hits: Vec<tallyho.Hit>, ns: u64) -> CompactProbe fails { tallyho.Error } {
+    let seen = Set.new<str>()
+    for hit in hits { if !seen.insert_str_view(hit.id) { fail .Corrupt } }
+    if hits.len() != ANN_K { fail .Corrupt }
+    CompactProbe { sample: 199999 + i, ns, ids: recall_ids(hits) }
+}
+
+priv fn compact_overlap(ids: Vec<str>, reference: Vec<str>, mut summary: CompactOverlap) -> u64 {
+    let count: u64 = 0
+    for id in ids {
+        for winner in reference { if id == winner { count += 1; break } }
+    }
+    summary.matches += count
+    summary.worst = std.num.min(summary.worst, count)
+    count
+}
+
+// An empty reference denotes the run itself. Keep probe order when sorting timings.
+priv fn compact_summary(mut run: CompactSearch, full: Vec<CompactProbe>, compacted: Vec<CompactProbe>) {
+    let times: Vec<u64> = []
+    for i in 0..run.probes.len() {
+        let ids = run.probes[i].ids
+        let a = compact_overlap(ids, if full.is_empty() { ids } else { full[i].ids }, mut run.vs_f64)
+        let b = compact_overlap(ids, if compacted.is_empty() { ids } else { compacted[i].ids }, mut run.vs_i8)
+        run.probes[i].vs_f64 = a
+        run.probes[i].vs_i8 = b
+        times.push(run.probes[i].ns)
+        run.total_ns += run.probes[i].ns
+    }
+    let possible = (times.len() * ANN_K).to_f64()
+    run.vs_f64.recall_at_k = run.vs_f64.matches.to_f64() / possible
+    run.vs_i8.recall_at_k = run.vs_i8.matches.to_f64() / possible
+    times.sort()
+    run.p50_ns = nearest_rank(times, 50)
+    run.p95_ns = nearest_rank(times, 95)
+    run.p99_ns = nearest_rank(times, 99)
+}
+
+priv fn compact_query(i: u64) -> tallyho.KnnQuery {
+    tallyho.KnnQuery { embedding: ann_vector(199999 + i, true, COMPACT_DIM), k: ANN_K }
+}
+
+priv fn compact_exact(root: str, n: u64, q: u64, storage: tallyho.EmbeddingStorage)
+    -> CompactIndex needs { std.sys.Fs } fails { tallyho.Error } {
+    // Include generation and encoding in build time; keep only one batch live.
+    let start = std.perf.now_ns()
+    for b in 0..((n + COMPACT_BATCH - 1) / COMPACT_BATCH) {
+        let batch = tallyho.TypedBatch { schema: ann_schema() }
+        for i in (b * COMPACT_BATCH)..std.num.min(n, (b + 1) * COMPACT_BATCH) {
+            let doc = tallyho.TypedDocument { id: fixture_id(i), fields: [] }
+            tallyho.add_embedding_as(batch.schema, mut doc, ann_vector(i, true, COMPACT_DIM), storage)?
+            doc.fields.push(tallyho.TypedField { name: "group", value: .Keyword("g${i % 7}") })
+            batch.documents.push(move doc)
+        }
+        let _ = tallyho.commit_typed(root, batch)?
+    }
+    let built = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let opened = std.perf.now_ns()
+    let stats = tallyho.stats(index)
+    if stats.documents != n { fail .Corrupt }
+    let result = CompactIndex { documents: stats.documents, segments: stats.segments,
+        index_bytes: segment_size(root, stats.segments)? + file_size("$root/CURRENT")?,
+        build_ns: built - start, open_ns: opened - built }
+    for i in 0..=q {
+        let query = compact_query(i)
+        let begin = std.perf.now_ns()
+        let page = tallyho.knn(index, query)?
+        let elapsed = std.perf.now_ns() - begin
+        if i > 0 { result.exact.probes.push(compact_probe(i, page.hits, elapsed)?) }
+    }
+    move result
+}
+
+priv fn compact_graph(root: str, path: str, full: CompactIndex, compacted: CompactIndex)
+    -> CompactGraph needs { std.sys.Fs } fails { tallyho.Error } {
+    let options = tallyho.HnswOptions { field: "dense", model: "synthetic/v1", dimensions: COMPACT_DIM,
+        neighbors: 12, ef_construction: 80, quantized: true }
+    let start = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    let opened = std.perf.now_ns()
+    let reader = tallyho.build_ann(move index, options)?
+    defer tallyho.close_ann(move reader)
+    let elapsed = std.perf.now_ns() - opened
+    let count = tallyho.ann_count(reader)
+    let changes = tallyho.ann_changes(reader)
+    if count != compacted.documents || changes.upserts != count || changes.deletes != 0 ||
+       changes.unchanged != 0 || !tallyho.ann_options(reader).quantized { fail .Corrupt }
+    let graph = CompactGraph { options: move options, documents: count, changes,
+        open_ns: opened - start, build_ns: elapsed }
+    for ef in [100u64, 200, 500, 1000] {
+        let run = CompactSearch { ef, rerank: true }
+        let search = tallyho.AnnSearch { ef, rerank: true }
+        for i in 0..=full.exact.probes.len() {
+            let query = compact_query(i)
+            let begin = std.perf.now_ns()
+            let page = tallyho.ann_knn(reader, query, search)?
+            let ns = std.perf.now_ns() - begin
+            if i > 0 { run.probes.push(compact_probe(i, page.hits, ns)?) }
+        }
+        compact_summary(mut run, full.exact.probes, compacted.exact.probes)
+        graph.searches.push(move run)
+    }
+    tallyho.save_ann(path, reader)?
+    graph.sidecar_bytes = file_size(path)?
+    let overhead = ann_overhead(count)
+    if graph.sidecar_bytes <= overhead { fail .Corrupt }
+    graph.graph_bytes = graph.sidecar_bytes - overhead
+    move graph
+}
+
+priv fn compact_study(n: u64, q: u64) -> CompactReport needs { std.sys.Env, std.sys.Fs } fails { tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-compact") catch { _ => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "i8") catch { _ => fail .Io }
+    let path = std.r#test.TempDir.join(temp, "graph.ann") catch { _ => fail .Io }
+    let full = {
+        let dir = std.r#test.TempDir.with_prefix("tallyho-full") catch { _ => fail .Io }
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let index = std.r#test.TempDir.join(dir, "f64") catch { _ => fail .Io }
+        compact_exact(index, n, q, .F64)?
+    }
+    let compacted = compact_exact(root, n, q, .I8)?
+    compact_summary(mut full.exact, [], compacted.exact.probes)
+    compact_summary(mut compacted.exact, full.exact.probes, [])
+    let graph = compact_graph(root, path, full, compacted)?
+    CompactReport { documents: n, queries: q, f64: move full, i8: move compacted, ann: move graph }
+}
+
+pub fn compact(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 2 { return 2 }
+    let n = if args.is_empty() { 10000u64 } else { (try std.num.parse_u64(args[0])).ok() ?? 0 }
+    let q = if args.len() < 2 { 32u64 } else { (try std.num.parse_u64(args[1])).ok() ?? 0 }
+    if n < 100 || n > 100000 || q == 0 || q > 256 { return 2 }
+    let report = compact_study(n, q) catch {
+        e => { std.sys.Stdio.eprintln("compact: ${benchmark_error(e)}"); return 1 }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

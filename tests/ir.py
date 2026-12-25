@@ -181,12 +181,17 @@ def main():
     parser.add_argument("archive", type=Path)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--bench", type=Path, help="run a native benchmark executable")
+    action.add_argument("--export", type=Path, help="write the verified input for a separate evaluator")
     action.add_argument("--verify", type=Path, help="check a saved JSON report")
     parser.add_argument("--save", type=Path, help="save a new full report from --bench")
     args = parser.parse_args()
     if args.save and not args.bench:
         parser.error("--save requires --bench")
     data, ids, truth = collection(args.dataset, args.archive)
+    if args.export:
+        with args.export.open("x", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, separators=(",", ":"))
+        return
     if args.bench:
         batch = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
         start = time.monotonic()

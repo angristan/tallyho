@@ -52,7 +52,7 @@ priv fn ann_draw(mut state: u64) -> f64 {
     state.to_f64() / 1073741824.0 - 1.0
 }
 
-priv fn ann_vector(i: u64, clustered: bool) -> tallyho.Embedding {
+priv fn ann_vector(i: u64, clustered: bool, dimensions: u64 = ANN_DIM) -> tallyho.Embedding {
     // Fifth powers permute nonzero residues here. Document and held-out
     // ranges therefore cannot start the same noise stream.
     let x = i + 1
@@ -60,19 +60,23 @@ priv fn ann_vector(i: u64, clustered: bool) -> tallyho.Embedding {
     let seed = (square * square % 2147483647) * x % 2147483647
     let cluster = std.hash.crc32("class:$i") % 64
     let center = std.hash.crc32("center:$cluster").to_u64() % 2147483646 + 1
-    let values = Vec.with_capacity<f64>(ANN_DIM)
-    for _ in 0..ANN_DIM {
+    let values = Vec.with_capacity<f64>(dimensions)
+    for _ in 0..dimensions {
         let noise = ann_draw(mut seed)
         values.push(if clustered { ann_draw(mut center) + 1.2 * noise } else { noise })
     }
     tallyho.Embedding { field: "dense", model: "synthetic/v1", values: move values }
 }
 
-priv fn ann_batch(n: u64, phase: str, clustered: bool) -> tallyho.TypedBatch fails { tallyho.Error } {
-    let batch = tallyho.TypedBatch { schema: tallyho.Schema { fields: [
+priv fn ann_schema() -> tallyho.Schema {
+    tallyho.Schema { fields: [
         tallyho.SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
         tallyho.SchemaField { name: "group", kind: .Keyword }
-    ] } }
+    ] }
+}
+
+priv fn ann_batch(n: u64, phase: str, clustered: bool) -> tallyho.TypedBatch fails { tallyho.Error } {
+    let batch = tallyho.TypedBatch { schema: ann_schema() }
     let count = if phase == "build" { n } else { n / 20 }
     for j in 0..count {
         if phase == "delete" {

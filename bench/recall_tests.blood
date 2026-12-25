@@ -1,0 +1,100 @@
+namespace measure
+
+priv fn recall_sample() -> RecallData {
+    RecallData { model: "test", dimensions: 2, documents: [
+        RecallDocument { id: "lexical", title: "train", body: "", scope: "a", vector: "000000000000803f" },
+        RecallDocument { id: "semantic", title: "rail", body: "", scope: "a", vector: "0000803f00000000" },
+        RecallDocument { id: "private", title: "train", body: "", scope: "b", vector: "0000803f00000000" }
+    ], queries: [
+        RecallTopic { id: "1", text: "train", scope: "a", judgments: [Judgment { id: "semantic", grade: 1 }],
+                      vector: "0000803f00000000" },
+        RecallTopic { id: "2", text: "storm", scope: "a", judgments: [], vector: "000000000000803f" }
+    ] }
+}
+
+test "recall replay checks both branches, keeps negatives and separates no-answer judgments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = recall_sample()
+        for ef in [0u64, 100] {
+            let report = recall_study(data, RecallOptions { dimensions: 2, storage: .I8, ef })?
+            assert report.queries.len() == 2 && report.positives == 1
+            assert report.documents == 3 && report.index_bytes > 0 && (report.graph_bytes > 0) == (ef > 0)
+            let row = report.queries[0]
+            assert recall_ids(row.lexical) == ["lexical"]
+            assert recall_ids(row.vector) == ["semantic", "lexical"]
+            assert row.first == ["lexical", "semantic"] && row.hybrid == row.first
+            assert row.weighted == row.first
+            assert report.lexical.hit1 == 0 && report.vector.hit1 == 1
+            assert report.first.hit5 == 1 && report.first.mrr5 == 0.5
+            assert report.queries[1].lexical.is_empty() && report.queries[1].vector.len() == 2
+        }
+        let plain = recall_study(data, recall_options(["lexical"])?)?
+        assert plain.queries[0].hybrid == ["lexical"] && plain.vector.hit5 == 0
+        let lsa = recall_study(data, recall_options(["lsa"])?)?
+        assert lsa.fitted == 3 && lsa.queries[1].vector.is_empty() && !lsa.queries[1].projected
+    }
+}
+
+test "recall replay rejects duplicate queries, unscoped lookups and cross-project labels" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = recall_sample()
+        data.queries[1].id = "1"
+        assert (try recall_study(data, RecallOptions {})) is .Err(.Invalid)
+        data.queries[1].id = "2"
+        data.queries[1].scope = ""
+        assert (try recall_study(data, RecallOptions {})) is .Err(.Invalid)
+        data.queries[1].scope = "a"
+        data.queries[0].judgments[0].id = "private"
+        assert (try recall_study(data, RecallOptions {})) is .Err(.Invalid)
+        data.documents[2].scope = ""
+        assert (try recall_study(data, RecallOptions {})) is .Err(.Invalid)
+    }
+}
+
+test "recall vector prefixes require the original frame and validate every coordinate" {
+    let data = recall_sample()
+    let options = recall_options(["1", "F32", "200"])?
+    let space = recall_space(data, options)?
+    let .Some(e) = recall_embedding(space, 2, "", "0000803f00000000")? else { fail tallyho.Error.Invalid }
+    assert e.model == "test/d1" && e.values.len() == 1 && e.values[0] == 1.0
+    for bad in ["0000803f", "0000803f0000807f", "0000803f0000000x"] {
+        assert (try recall_embedding(space, 2, "", bad)) is .Err(.Invalid)
+    }
+    assert (try recall_options(["3", "Q4"])) is .Err(.Invalid)
+    assert (try recall_options(["3", "F32", "99"])) is .Err(.Invalid)
+    assert (try recall_space(data, recall_options(["3", "F32"])?)) is .Err(.Invalid)
+    data.documents[1].id = "lexical"
+    let ids = Set.new<str>()
+    assert (try recall_batch(data, space, .F32, mut ids)) is .Err(.Invalid)
+}
+
+test "protected first hit removes overlaps and fills short semantic lists" {
+    let a = tallyho.Hit { id: "a", score: 1.0 }
+    let b = tallyho.Hit { id: "b", score: 0.5 }
+    let c = tallyho.Hit { id: "c", score: 0.2 }
+    assert recall_first([a.clone(), move b], [c.clone(), a.clone()]) == ["a", "c", "b"]
+    assert recall_first([], [move c]) == ["c"]
+    assert recall_first([move a], []) == ["a"]
+}
+
+test "only standalone alphanumeric identifiers protect the first keyword hit" {
+    for text in ["PAY4827", "t1", "3rd"] { assert recall_identifier(text) }
+    for text in ["", "42", "abcdef", "DB9013 page", "EX-51", "ça2"] { assert !recall_identifier(text) }
+}
+
+test "a custom replay with no answerable queries still reports the route" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = RecallData {
+            documents: [RecallDocument { id: "doc", title: "train", body: "train" }],
+            batch: tallyho.Batch { documents: [tallyho.Document { id: "doc", text: [
+                tallyho.Field { name: "title", value: "train" }, tallyho.Field { name: "body", value: "train" }
+            ] }] },
+            queries: [RecallTopic { id: "q", text: "rail", judgments: [], lexical: .Some(tallyho.Query {
+                clauses: [tallyho.Clause { field: "title", text: "rail" }]
+            }) }]
+        }
+        let report = recall_study(data, RecallOptions {})?
+        let .Some(route) = report.routed else { fail tallyho.Error.Invalid }
+        assert report.positives == 0 && route.hit1 == 0 && route.mrr5 == 0.0 && report.queries.len() == 1
+    }
+}

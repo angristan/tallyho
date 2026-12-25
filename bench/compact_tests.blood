@@ -1,0 +1,40 @@
+namespace measure
+
+test "compact rejects invalid sizes and extra arguments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        for n in ["99", "100001", "bad"] { assert compact([n.clone()]) == 2 }
+        for q in ["0", "257", "bad"] { assert compact(["100", q.clone()]) == 2 }
+        assert compact(["100", "1", "extra"]) == 2
+    }
+}
+
+test "compact overlap counts unordered matches and keeps the worst probe" {
+    let summary = CompactOverlap {}
+    assert compact_overlap(["b", "a"], ["a", "b"], mut summary) == 2
+    assert compact_overlap(["a", "c"], ["b", "d"], mut summary) == 0
+    assert compact_overlap(["c", "a"], ["b", "a"], mut summary) == 1
+    assert summary.matches == 3 && summary.worst == 0
+}
+
+test "compact measures both formats and four reranked searches on identical probes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let report = compact_study(100, 2)?
+        assert report.dimensions == 256 && report.f64.index_bytes > report.i8.index_bytes
+        assert report.f64.documents == 100 && report.i8.documents == 100
+        assert report.f64.exact.vs_i8.matches == report.i8.exact.vs_f64.matches
+        assert report.f64.exact.vs_f64.matches == 20 && report.i8.exact.vs_i8.worst == 10
+        assert report.ann.documents == 100 && report.ann.changes.upserts == 100
+        assert report.ann.sidecar_bytes > report.ann.graph_bytes && report.ann.graph_bytes > 0
+        assert report.ann.searches.len() == 4
+        let settings = [100u64, 200, 500, 1000]
+        for i in 0..4 {
+            let run = report.ann.searches[i]
+            assert run.ef == settings[i] && run.rerank && run.probes.len() == 2
+            assert run.vs_i8.matches == 20 && run.vs_i8.worst == 10
+            assert run.vs_f64.matches == report.i8.exact.vs_f64.matches
+            for j in 0..2 {
+                assert run.probes[j].sample == 200000 + j && run.probes[j].ids == report.i8.exact.probes[j].ids
+            }
+        }
+    }
+}

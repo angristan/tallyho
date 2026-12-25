@@ -1,0 +1,167 @@
+namespace measure
+
+// The encoder is outside Tallyho. Keep its output next to each input rather
+// than joining two arrays by position after truncation or filtering.
+@derive(std.Json)
+priv struct RecallDocument {
+    id: str
+    title: str
+    body: str
+    scope: str = ""
+    vector: str = ""
+}
+
+@derive(std.Json)
+priv struct RecallTopic {
+    id: str
+    text: str
+    scope: str = ""
+    judgments: Vec<Judgment>
+    lexical: Option<tallyho.Query> = .None
+    vector: str = ""
+}
+
+@derive(std.Json)
+priv struct RecallData {
+    documents: Vec<RecallDocument>
+    queries: Vec<RecallTopic>
+    model: str = ""
+    dimensions: u64 = 0
+    // A caller can replay an application-specific analyzer, schema and query.
+    batch: tallyho.Batch = tallyho.Batch {}
+}
+
+@derive(Copy)
+priv struct RecallOptions {
+    dimensions: u64 = 0
+    storage: tallyho.EmbeddingStorage = .F64
+    ef: u64 = 0
+    lsa: bool = false
+}
+
+priv struct RecallSpace {
+    model: str
+    dimensions: u64
+    fitted: u64 = 0
+    local: Option<tallyho.TextModel> = .None
+}
+
+priv fn recall_options(args: Vec<str>) -> RecallOptions fails { tallyho.Error } {
+    if args.len() == 1 && args[0] == "lsa" { return RecallOptions { lsa: true } }
+    if args.len() == 1 && args[0] == "lexical" { return RecallOptions {} }
+    if args.len() != 2 && args.len() != 3 { fail .Invalid }
+    let storage: tallyho.EmbeddingStorage = match args[1] {
+        "F64" => .F64, "F32" => .F32, "I8" => .I8, _ => fail .Invalid
+    }
+    let ef = if args.len() == 3 { positive(args[2], 10000)? } else { 0u64 }
+    if ef > 0 && ef < 100 { fail .Invalid }
+    RecallOptions { storage, dimensions: positive(args[0], 4096)?, ef }
+}
+
+priv fn recall_text(doc: RecallDocument) -> str { "${doc.title}\n${doc.body}" }
+
+priv fn recall_space(data: RecallData, options: RecallOptions) -> RecallSpace fails { tallyho.Error } {
+    if options.lsa {
+        // Fit a document-only, regularly spaced sample under LSA's token budget.
+        let fitted = std.num.min<u64>(2048, data.documents.len())
+        let examples: Vec<str> = []
+        for i in 0..fitted { examples.push(recall_text(data.documents[i * data.documents.len() / fitted])) }
+        let model = tallyho.train_text_model(examples, tallyho.LsaOptions { analyzer: data.batch.analyzer.clone() })?
+        let info = tallyho.model_info(model)
+        return RecallSpace { model: move info.model, dimensions: info.dimensions, fitted, local: .Some(move model) }
+    }
+    if options.dimensions == 0 { return RecallSpace { model: "", dimensions: 0 } }
+    if data.model.trim().is_empty() || data.model.len() > 256 ||
+       data.dimensions < options.dimensions || data.dimensions > 4096 { fail .Invalid }
+    RecallSpace { model: "${data.model}/d${options.dimensions}", dimensions: options.dimensions }
+}
+
+priv fn recall_embedding(space: RecallSpace, width: u64, text: str, vector: str)
+    -> Option<tallyho.Embedding> fails { tallyho.Error } {
+    if space.local is .Some(model) { return tallyho.embed_text(model, "dense", text)? }
+    if space.dimensions == 0 { return .None }
+    if vector.len() != width * 8 { fail .Invalid }
+    let bytes = std.enc.hex_decode_vec(vector) catch { _ => fail .Invalid }
+    let numbers = Vec.with_capacity<f64>(space.dimensions)
+    // Keep an identical prefix on both sides. Cosine normalizes it at scoring time.
+    for i in 0..width {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), i * 4)).to_f64()
+        if !v.is_finite() { fail .Invalid }
+        if i < space.dimensions { numbers.push(v) }
+    }
+    .Some(tallyho.Embedding { field: "dense", model: space.model.clone(), values: move numbers })
+}
+
+priv fn recall_schema(data: RecallData, dense: bool) -> tallyho.Schema {
+    let schema = tallyho.Schema { fields: [] }
+    if data.batch.documents.is_empty() {
+        schema.fields.push(tallyho.SchemaField { name: "body", kind: .Text })
+        schema.fields.push(tallyho.SchemaField { name: "scope", kind: .Keyword })
+    } else {
+        let row = data.batch.documents[0]
+        for f in row.text { schema.fields.push(tallyho.SchemaField { name: f.name.clone(), kind: .Text }) }
+        for f in row.tags { schema.fields.push(tallyho.SchemaField { name: f.name.clone(), kind: .Keyword }) }
+        for f in row.numbers { schema.fields.push(tallyho.SchemaField { name: f.name.clone(), kind: .I64 }) }
+    }
+    if dense {
+        schema.fields.push(tallyho.SchemaField {
+            name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true)
+        })
+    }
+    move schema
+}
+
+priv fn recall_batch(data: RecallData, space: RecallSpace, storage: tallyho.EmbeddingStorage,
+                     mut ids: Set<str>) -> tallyho.TypedBatch fails { tallyho.Error } {
+    let batch = tallyho.TypedBatch { schema: recall_schema(data, space.dimensions > 0), analyzer: data.batch.analyzer.clone() }
+    let custom = !data.batch.documents.is_empty()
+    if custom && data.batch.documents.len() != data.documents.len() || !data.batch.deletes.is_empty() { fail .Invalid }
+    for i in 0..data.documents.len() {
+        let d = data.documents[i]
+        if d.id.is_empty() || d.id.len() > 128 || !ids.insert_str_view(d.id) { fail .Invalid }
+        let doc = tallyho.TypedDocument { id: d.id.clone() }
+        let text = recall_text(d)
+        if custom {
+            let item = data.batch.documents[i]
+            if !d.scope.is_empty() || item.id != d.id || item.text.len() != 2 ||
+               item.text[0].value != d.title || item.text[1].value != d.body { fail .Invalid }
+            for f in item.text { doc.fields.push(tallyho.TypedField { name: f.name.clone(), value: .Text(f.value.clone()) }) }
+            for f in item.tags { doc.fields.push(tallyho.TypedField { name: f.name.clone(), value: .Keyword(f.value.clone()) }) }
+            for f in item.numbers { doc.fields.push(tallyho.TypedField { name: f.name.clone(), value: .I64(f.value) }) }
+        } else {
+            doc.fields.push(tallyho.TypedField { name: "body", value: .Text(text.clone()) })
+            if !d.scope.is_empty() { doc.fields.push(tallyho.TypedField { name: "scope", value: .Keyword(d.scope.clone()) }) }
+        }
+        if recall_embedding(space, data.dimensions, text, d.vector)? is .Some(value) {
+            tallyho.add_embedding_as(batch.schema, mut doc, value, storage)?
+        }
+        batch.documents.push(move doc)
+    }
+    move batch
+}
+
+priv fn recall_query(data: RecallData, topic: RecallTopic) -> tallyho.Query fails { tallyho.Error } {
+    if topic.lexical is .Some(lexical) {
+        if data.batch.documents.is_empty() || !topic.scope.is_empty() { fail .Invalid }
+        let q = lexical.clone()
+        q.limit = 100
+        return move q
+    }
+    if !data.batch.documents.is_empty() { fail .Invalid }
+    let q = tallyho.Query { limit: 100 }
+    let terms = tallyho.analyze(topic.text, data.batch.analyzer)?
+    if terms.is_empty() || terms.len() > 256 { fail .Invalid }
+    for term in terms { q.clauses.push(tallyho.Clause { field: "body", kind: "raw_term", text: term.clone() }) }
+    if !topic.scope.is_empty() { q.tags.push(tallyho.Field { name: "scope", value: topic.scope.clone() }) }
+    move q
+}
+
+priv fn recall_input() -> (RecallData, str) needs { std.sys.Stdio } fails { tallyho.Error } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
+        if buf.len() > 96 * 1024 * 1024 { fail .Limit }
+    }
+    let raw = buf.to_str() catch { _ => fail tallyho.Error.Invalid }
+    let data = std.json.decode<RecallData>(raw) catch { _ => fail tallyho.Error.Invalid }
+    (move data, std.enc.hex_str(std.crypto.sha256(raw)))
+}
