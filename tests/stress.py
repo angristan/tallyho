@@ -1,0 +1,370 @@
+"""Opt-in native CLI stress and process-crash checks. See docs/stress.md."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+from threading import Barrier
+from time import monotonic_ns
+
+
+TIMEOUT = 60
+WRITERS = 3
+BATCHES = 8
+COMMIT = "commit-with-payload"
+
+
+def run(root, command, data=None, *args, gate=None, corrupt=False):
+    # Feed through a file so the launch barrier never waits on a pipe buffer.
+    with tempfile.TemporaryFile() as source:
+        if data is not None:
+            source.write(json.dumps(data).encode())
+            source.seek(0)
+        with subprocess.Popen([TH, command, root, *args], stdin=source,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                if gate:
+                    gate.wait(TIMEOUT)
+                out, err = child.communicate(timeout=TIMEOUT)
+            except BaseException:
+                child.kill()
+                raise
+    if corrupt:
+        assert (child.returncode, out, err.strip()) == (1, b"", b"th: corrupt index"), (
+            command, child.returncode, out[:200], err[:200])
+        return
+    assert child.returncode == 0, (command, child.returncode, err[:500])
+    if command == "search-after":
+        return [json.loads(line) for line in out.splitlines()]
+    return json.loads(out)
+
+
+def shipment(key, revision, lane):
+    status = ("delayed", "delivered", "scheduled")[(revision + lane) % 3]
+    place = ("Lyon", "Nantes", "Orléans", "Bordeaux")[lane % 4]
+    text = f"Dispatch {key} revision {revision} {status} at {place} sorting depot {lane}"
+    return dict(id=key, text=[dict(name="body", value=text)],
+                tags=[dict(name="city", value=place), dict(name="state", value=status)],
+                numbers=[dict(name="revision", value=revision)],
+                stored=f"Route {lane}: scan {revision} for shipment {key}")
+
+
+def batch(docs, payload, deletes=()):
+    return dict(batch=dict(documents=docs, deletes=deletes), payload=payload)
+
+
+def apply(live, request):
+    for key in request["batch"]["deletes"]:
+        live.pop(key, None)
+    for doc in request["batch"]["documents"]:
+        live[doc["id"]] = doc
+
+
+def read_text(root, gate=None):
+    query = dict(clauses=[dict(field="body", text="dispatch")], limit=4096)
+    page = run(root, "search-highlighted", dict(query=query, fields=[
+        dict(field="body", mode="snippet", width=256)]), gate=gate)
+    rows = {h["hit"]["id"]: h["highlights"][0]["snippet"]["text"] for h in page["hits"]}
+    assert len(rows) == len(page["hits"]) == page["total"], page["generation"]
+    return page["generation"], rows
+
+
+def read_delayed(root, gate=None):
+    pages = run(root, "search-after", dict(clauses=[dict(field="body", text="delayed")],
+                                           limit=61), gate=gate)
+    first = pages[0]
+    ids = set()
+    for page in pages:
+        assert page["generation"] == first["generation"] and page["total"] == first["total"]
+        for hit in page["hits"]:
+            assert hit["id"] not in ids, (first["generation"], hit["id"])
+            ids.add(hit["id"])
+    assert len(ids) == first["total"]
+    return first["generation"], ids
+
+
+def check_rows(generation, rows, live):
+    if isinstance(rows, set):
+        expected = {key for key, doc in live.items() if doc["tags"][1]["value"] == "delayed"}
+        assert rows == expected, (generation, "delayed", sorted(rows ^ expected)[:5])
+    else:
+        assert rows.keys() == live.keys(), (generation, sorted(rows.keys() ^ live.keys())[:5])
+        for key, doc in live.items():
+            text = doc["text"][0]["value"]
+            assert rows[key] == text, (generation, key, rows[key], text)
+
+
+def verify(root, generation, live, payload):
+    stats = run(root, "verify")
+    assert (stats["generation"], stats["documents"]) == (generation, len(live)), stats
+    assert run(root, "payload") == payload, generation
+    for reader in (read_text, read_delayed):
+        seen, rows = reader(root)
+        assert seen == generation, (seen, generation)
+        check_rows(seen, rows, live)
+
+
+def changes(writer, seq):
+    # Four rotating groups per writer, a moving marker and one contended ID.
+    prefix = f"route-{writer}"
+    docs = [shipment(f"{prefix}-{seq % 4}-{i}", seq, i) for i in range(24)]
+    docs += [shipment(f"{prefix}-scan-{seq}", seq, writer),
+             shipment("hub", seq, writer)]
+    return batch(docs, f"{writer}:{seq}", [f"{prefix}-scan-{seq - 1}"])
+
+
+def wave(pool, root, start, base, live):
+    # Hold the real lease until every worker has launched its first th process.
+    roles = (*range(WRITERS), "compact", read_text, read_delayed)
+    gate = Barrier(len(roles) + 1)
+
+    def worker(role):
+        events = []
+        for i in range(1 if role == "compact" else BATCHES):
+            first = gate if i == 0 else None
+            before = monotonic_ns()
+            if role in (read_text, read_delayed):
+                gen, value = role(root, first)
+            elif role == "compact":
+                gen, value = run(root, "compact", gate=first)["generation"], None
+            else:
+                value = changes(role, start + i)
+                gen = run(root, COMMIT, value, gate=first)["generation"]
+            events.append((before, monotonic_ns(), gen, role, value))
+        return events
+
+    with (root / "LOCK").open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        jobs = [pool.submit(worker, role) for role in roles]
+        gate.wait(TIMEOUT)
+    events = [event for job in jobs for event in job.result()]
+
+    # Response order need not match publication order. A completed operation
+    # still bounds every invocation that began strictly after its response.
+    writes = {}
+    reads = {}
+    for before, _, gen, role, value in events:
+        floor = max([base] + [g for _, end, g, _, _ in events if end < before])
+        if role in (read_text, read_delayed):
+            assert gen >= floor, (role.__name__, gen, floor)
+            reads.setdefault(gen, []).append(value)
+        else:
+            assert gen > floor and gen not in writes, (role, gen, floor)
+            writes[gen] = value
+
+    # This bounded live set and all batches fit in one segment each.
+    last = base + WRITERS * BATCHES + 1
+    assert sorted(writes) == list(range(base + 1, last + 1)), sorted(writes)
+    for gen in range(base, last + 1):
+        if request := writes.get(gen):
+            apply(live, request)
+            payload = request["payload"]
+        for rows in reads.pop(gen, []):
+            check_rows(gen, rows, live)
+    assert not reads, list(reads)
+    verify(root, last, live, payload)
+    return last, payload
+
+
+def compete(root, rounds):
+    seed = batch([shipment(f"parcel-{i}", 0, i) for i in range(768)], "seed")
+    live = {}
+    apply(live, seed)
+    gen = run(root, COMMIT, seed)["generation"]
+    assert gen == 1
+    with ThreadPoolExecutor(max_workers=WRITERS + 3) as pool:
+        for i in range(rounds):
+            gen, payload = wave(pool, root, i * BATCHES + 1, gen, live)
+            if (i + 1) % 10 == 0:
+                print(f"Completed {i + 1} rounds through generation {gen}", flush=True)
+    assert run(root, "compact") == dict(generation=gen + 1)
+    verify(root, gen + 1, live, payload)
+    assert run(root, "get", None, "hub") == live["hub"]
+    assert set(root.glob("seg-*.th")) == {root / f"seg-{gen + 1}.th"}
+    assert not list(root.glob(".txn-*"))
+    print(f"Passed: {WRITERS} writers, {rounds * WRITERS * BATCHES} batches, "
+          f"{rounds * 2 * BATCHES} concurrent reads, {rounds + 1} compactions, "
+          f"{len(live)} live shipments, generation {gen + 1}", flush=True)
+
+
+# Linux ptrace requests. Trace only a child which opts in before exec.
+TRACEME, SYSCALL = 0, 24
+ptrace = ctypes.CDLL(None, use_errno=True).ptrace
+
+
+def crash(root, command, request, reached):
+    """Stop at each syscall boundary until the filesystem shows the target."""
+    def expired(*_):
+        raise TimeoutError(f"{command}: missed crash point in {root.name}")
+
+    with tempfile.TemporaryFile() as source:
+        if request:
+            source.write(json.dumps(request).encode())
+            source.seek(0)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.dup2(source.fileno(), 0)
+                if ptrace(TRACEME, 0, 0, 0) != 0:
+                    os.write(2, b"Child tracing denied; check ptrace permissions\n")
+                    os._exit(125)
+                os.execv(TH, [TH, command, root])
+            finally:
+                os._exit(126)
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.alarm(TIMEOUT)
+        try:
+            while True:
+                _, status = os.waitpid(pid, 0)
+                assert os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGTRAP, (
+                    root.name, "unexpected child status before crash point", status)
+                if reached():
+                    os.kill(pid, signal.SIGKILL)
+                    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL
+                    return
+                if ptrace(SYSCALL, pid, 0, 0) != 0:
+                    raise OSError(ctypes.get_errno(), "ptrace syscall")
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+            # Never signal a reaped PID, even if a timeout interrupted waitpid.
+            try:
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if not child or os.WIFSTOPPED(status):
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+
+def interrupt_compaction(root, live):
+    # Force exactly one competing commit between staging and installation.
+    # The compactor must discard its old segment 3 and rebuild from the winner.
+    winner = batch([shipment("retained", 3, 5), shipment("added", 3, 6)], "winner")
+    current = root / "CURRENT"
+    published = None
+
+    def replaced():
+        nonlocal published
+        if published is None:
+            if (root / ".txn-0" / "seg-3.th").exists():
+                assert run(root, COMMIT, winner) == dict(generation=3)
+                published = current.read_bytes()
+            return False
+        return current.read_bytes() != published
+
+    crash(root, "compact", None, replaced)
+    apply(live, winner)
+
+
+def interruptions(tmp):
+    # Force a two-segment transaction with synthetic scan histories >16 MiB.
+    docs = [shipment(f"load-{i}", 2, i) for i in range(68)]
+    for doc in docs:
+        doc["stored"] *= (256 * 1024 // len(doc["stored"])) + 1
+    split = batch(docs, "new", ["obsolete"])
+    for point in ("staged", "partial", "published", "compact", "direct"):
+        root = tmp / point
+        live = {}
+        for i, key in enumerate(("obsolete", "retained"), 1):
+            seed = batch([shipment(key, i, i)], "old")
+            assert run(root, COMMIT, seed) == dict(generation=i)
+            apply(live, seed)
+        current = root / "CURRENT"
+        before = current.read_bytes()
+        segment = root / "seg-3.th"
+        stage = root / ".txn-0"
+        gen, payload, removed = 2, "old", []
+        if point == "staged":
+            crash(root, COMMIT, split, lambda: (stage / segment.name).exists())
+        elif point == "partial":
+            crash(root, COMMIT, split, segment.exists)
+            assert (stage / "seg-4.th").exists() and not (root / "seg-4.th").exists()
+            removed = [3]
+        elif point == "direct":
+            crash(root, COMMIT, batch([shipment("pending", 3, 0)], "new"), segment.exists)
+            removed = [3]
+        elif point == "published":
+            crash(root, COMMIT, split, lambda: current.read_bytes() != before)
+            gen, payload = 4, "new"
+            apply(live, split)
+            for doc in (docs[0], docs[-1]):
+                assert run(root, "get", None, doc["id"]) == doc, doc["id"]
+        else:
+            interrupt_compaction(root, live)
+            gen, payload, removed = 4, "winner", [1, 2, 3]
+        if gen == 2:
+            assert current.read_bytes() == before
+        staged = {p: p.read_bytes() for p in stage.glob("seg-*.th")}
+        verify(root, gen, live, payload)
+        manifest = current.read_bytes()
+        assert run(root, "gc") == dict(generation=gen, removed=removed, skipped=[],
+                                       failed=[], synced=True), point
+        assert current.read_bytes() == manifest
+        assert all(p.read_bytes() == data for p, data in staged.items())
+        assert all(not (root / f"seg-{i}.th").exists() for i in removed)
+        follow = batch([shipment("recovered", 5, 1)], "next")
+        assert run(root, COMMIT, follow) == dict(generation=gen + 1)
+        apply(live, follow)
+        verify(root, gen + 1, live, "next")
+        print(f"Passed: SIGKILL {point}, recovered generation {gen}, GC removed {removed}", flush=True)
+
+
+def corruption(root):
+    seed = batch([shipment(f"parcel-{i}", 1, i) for i in range(256)], "clean")
+    live = {}
+    apply(live, seed)
+    assert run(root, COMMIT, seed) == dict(generation=1)
+    current = root / "CURRENT"
+    segment = root / "seg-1.th"
+    # Retain a genuine orphan: a failed GC must leave it untouched.
+    orphan = root / "seg-2.th"
+    crash(root, COMMIT, batch([shipment("pending", 2, 1)], "new"), orphan.exists)
+    saved = {p: p.read_bytes() for p in (current, segment, orphan)}
+    raw = saved[segment]
+    data = 12 + struct.unpack_from("<I", raw, 8)[0]
+    stored, fst = struct.unpack_from("<II", raw, 20)
+    assert data < data + stored < len(raw) - 4 - fst < len(raw) - 4
+    for path, offset in ((current, -1), (segment, 12), (segment, data),
+                         (segment, data + stored), (segment, -5)):
+        damaged = bytearray(saved[path])
+        damaged[offset] ^= 1
+        path.write_bytes(damaged)
+        for command in ("verify", "gc"):
+            run(root, command, corrupt=True)
+        if path == segment and offset == data + stored:
+            run(root, "get", None, "parcel-0", corrupt=True)
+        for p, original in saved.items():
+            assert p.read_bytes() == (damaged if p == path else original), (path, offset, p)
+        path.write_bytes(saved[path])
+        verify(root, 1, live, "clean")
+    assert run(root, "gc") == dict(generation=1, removed=[2], skipped=[], failed=[], synced=True)
+    verify(root, 1, live, "clean")
+    print("Passed: manifest, directory, postings, stored record and transducer corruption", flush=True)
+
+
+if __name__ == "__main__":
+    if not __debug__ or sys.platform != "linux":
+        raise SystemExit("Requires Linux and Python assertions enabled")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("th", type=Path)
+    parser.add_argument("--rounds", default=10, type=int)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    TH = args.th.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="tallyho-stress-") as directory:
+        tmp = Path(directory)
+        # Complete all fork/trace work before starting Python threads.
+        interruptions(tmp)
+        corruption(tmp / "damage")
+        compete(tmp / "competition", args.rounds)

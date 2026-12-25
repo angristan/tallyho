@@ -1,0 +1,89 @@
+# Stress publication and recovery with `th`
+
+Run this opt-in check against a native release build on Linux. It uses
+synthetic shipments in a new private temporary directory. The only required
+argument is the executable. It never accepts an existing index.
+
+```sh
+app=$(nix-build --no-out-link default.nix)
+python=$(nix-build --no-out-link -E '(import ./pkgs.nix).python3')
+"$python/bin/python3" -ISB tests/stress.py "$app/bin/th" --rounds 2
+```
+
+For a sustained run with an existing build:
+
+```sh
+python3 -ISB tests/stress.py ./th --rounds 500
+```
+
+Use Python 3.14 with assertions enabled. The harness uses the standard
+library and runs separately from the Nix build and regular integration
+checks. Set `TMPDIR` to exercise a particular local filesystem with
+advisory locks, atomic rename, directory sync and Unix unlink semantics.
+The crash tests require permission to trace a child that requests tracing
+at launch. A blocked trace or missed crash point fails the run.
+
+## Concurrent publication
+
+The default is 10 rounds on the same index. Each round starts six native
+processes behind an exclusive `LOCK` lease held by the harness. Once all
+have launched, the harness releases the lease. Three independent writers
+each submit eight checkpointed batches. Two readers each open eight
+snapshots, and a compactor rewrites the index. Each worker starts its
+next command as soon as its previous one finishes. The OS chooses the
+interleaving. The 500-round example runs 12,000 batches, 8,000 concurrent
+reader commands and 501 compactions including the final rewrite. It
+should end at generation 12,502: one seed, 25 publications per round
+and one final compaction.
+
+The seed contains 768 shipments. Writers replace rotating groups of 24,
+update the same hub, add a scan and delete the previous scan. This keeps
+the live set bounded at 1,060 documents. All batches and rewrites fit
+in one segment. The harness requires contiguous generations and replays
+the receipts in generation order. It also checks real-time ordering: an
+operation must see at least the generation of any operation that finished
+before it started, and a new publication must advance it.
+
+- `search-highlighted` returns the full shipment text from each hit's
+  stored record. IDs, counts and revisions must match the replay at the
+  page's own generation.
+- `search-after` pages through delayed shipments. All pages must agree
+  on generation and total, with every expected ID present exactly once.
+- After each round the harness reopens the index, checks `verify`, both
+  searches and the last writer's checkpoint. The final compaction must
+  leave one segment and no staging directories.
+
+## Interrupted publication and damage
+
+Before launching any threads, the harness runs a separate child for each
+crash. Linux `ptrace` stops that child at syscall boundaries. The parent
+checks the filesystem while the child is stopped and sends `SIGKILL` at
+the first matching boundary. No sleep interval selects the outcome.
+
+| Observed boundary on a generation 2 index | Expected result after reopening |
+| --- | --- |
+| First split segment in `.txn-0` | Generation 2; GC leaves the staged file alone |
+| First segment installed, second still staged | Generation 2; GC removes only segment 3 |
+| Both segments published by replacing `CURRENT` | Generation 4, including the delete and new checkpoint |
+| Compaction retries after a competing commit, then replaces `CURRENT` before retiring inputs | Generation 4, including the competitor's changes; GC removes segments 1, 2 and 3 |
+| Direct commit installs its segment before replacing `CURRENT` | Generation 2; GC removes segment 3 |
+
+The split batch exceeds the [16 MiB chunk target](transactions.md)
+with 68 synthetic scan histories. During compaction the harness pauses
+the child after staging segment 3, commits a replacement and an insertion
+as generation 3, then resumes the compactor. It must rebuild from the
+winning generation. Each case checks the recovered contents,
+checkpoint and [collection report](garbage-collection.md), then commits
+another batch and verifies the reopened index again.
+
+A separate fixture retains an unpublished segment while one bit at a time
+is flipped in the manifest checksum, segment directory, postings, stored
+records and term transducer. Both `verify` and `gc` must report corruption
+without changing the damaged files or removing the orphan. The harness
+restores the original bytes and rechecks the index between cases.
+
+A nonzero exit indicates failure. Each command and launch barrier has
+a 60-second timeout. The harness removes its temporary indexes on normal
+exit and on assertion failures. These checks cover process death with
+the kernel still running. They cannot establish power-loss durability,
+storage hardware behavior or coverage of every possible interleaving.
