@@ -235,28 +235,37 @@ priv fn append_configured(root: str, batch: Batch, checkpoint: Option<str>, budg
     }
     loop {
         let list = staging_base(root, batch.analyzer, schema)?
-        let generation = last_id(list)
-        if generation == std.u64.MAX { fail .Limit }
-        preflight_manifest(list, 0, generation + 1, checkpoint)?
-        let path = staging_dir(root)?
-        defer discard_stage(path)
-        let out = Chunks { path: path.clone(), create: true, last: generation, budget, base: move list,
-                           batch: Batch { analyzer: batch.analyzer.clone() } }
-        let count = sizes.len() + batch.deletes.len()
-        let start: u64 = 0
-        let used: u64 = 0
-        for i in 0..count {
-            let size = if i < sizes.len() { sizes[i] } else { builder_json_size(batch.deletes[i - sizes.len()]) }
-            if needs_chunk_flush(used, size, budget) {
-                out.last = stage_range(out.path, batch, sizes, plans, start, i, out.last, schema, budget, mut out.guards)?
-                start = i
-                used = 0
-            }
-            used += size
-        }
-        out.last = stage_range(out.path, batch, sizes, plans, start, count, out.last, schema, budget, mut out.guards)?
-        if install_chunks(root, out, 0, checkpoint)? is .Some(id) { return id }
+        if stage_batch(root, batch, sizes, plans, checkpoint, budget, schema, move list, false)? is .Some(id) { return id }
     }
+}
+
+// Only a complete replacement can omit tombstones. Even a delete-only
+// replacement writes an empty segment to advance the generation.
+priv fn stage_batch(root: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlans, checkpoint: Option<str>,
+                    budget: u64, schema: Option<Schema>, move list: Manifest, replace_all: bool)
+    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let generation = last_id(list)
+    if generation == std.u64.MAX { fail .Limit }
+    let replace = if replace_all { list.segments.len() } else { 0 }
+    preflight_manifest(list, replace, generation + 1, checkpoint)?
+    let path = staging_dir(root)?
+    defer discard_stage(path)
+    let out = Chunks { path: path.clone(), create: true, last: generation, budget, base: move list,
+                       batch: Batch { analyzer: batch.analyzer.clone() } }
+    let count = sizes.len() + (if replace_all { 0 } else { batch.deletes.len() })
+    let start: u64 = 0
+    let used: u64 = 0
+    for i in 0..count {
+        let size = if i < sizes.len() { sizes[i] } else { builder_json_size(batch.deletes[i - sizes.len()]) }
+        if needs_chunk_flush(used, size, budget) {
+            out.last = stage_range(out.path, batch, sizes, plans, start, i, out.last, schema, budget, mut out.guards)?
+            start = i
+            used = 0
+        }
+        used += size
+    }
+    out.last = stage_range(out.path, batch, sizes, plans, start, count, out.last, schema, budget, mut out.guards)?
+    install_chunks(root, out, replace, checkpoint)?
 }
 
 priv fn append_segments(root: str, batch: Batch, checkpoint: Option<str>) -> u64 needs { std.sys.Fs } fails { Error } {

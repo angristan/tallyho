@@ -46,8 +46,12 @@ priv fn builder_valid_fields(doc: Document, repeated: RepeatedFields) -> bool {
 }
 
 priv fn builder_validate(batch: Batch, schema: Option<Schema>) -> Vec<u64> fails { Error } {
-    let repeated = repeated_fields(schema)
     let ids: Set<str> = Set.new()
+    validate_batch_ids(batch, schema, mut ids)?
+}
+
+priv fn validate_batch_ids(batch: Batch, schema: Option<Schema>, mut ids: Set<str>) -> Vec<u64> fails { Error } {
+    let repeated = repeated_fields(schema)
     for id in batch.deletes {
         if id.is_empty() || !ids.insert_str_view(id) { fail .Invalid }
     }

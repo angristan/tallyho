@@ -1,0 +1,106 @@
+namespace tallyho
+
+test "a rebuild must cover every live ID including the last mapped suffix" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-rebuild")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let all = mapped_fixture(1025)
+        assert commit_rebuild(root, all, "first")? == 1
+        let pinned = open_projected(root, ["topic"])?
+        defer close(move pinned)
+        assert pinned.segments[0].meta.mapped_table && generated_ids(pinned.segments[0])
+
+        // Same cardinality, but one live key would be lost by a replacement.
+        let partial = Batch { documents: all.documents.slice(0, 1024), deletes: ["absent"] }
+        assert commit_rebuild(root, partial, "partial")? == 2
+        let both = open_index(root)?
+        defer close(move both)
+        assert stats(both).segments == 2 && stats(both).documents == 1025
+        assert get(both, "record:海:11024")?.id == "record:海:11024"
+        assert payload(both) == "partial"
+
+        partial.deletes.push("record:海:11024")
+        assert commit_rebuild(root, partial, "done")? == 3
+        assert !std.sys.Fs.exists("$root/seg-1.th")? && !std.sys.Fs.exists("$root/seg-2.th")?
+        assert payload(pinned) == "first" && get(pinned, "record:海:11024")?.id == "record:海:11024"
+        assert reload_if_changed(root, mut pinned)?
+        assert stats(pinned).segments == 1 && stats(pinned).documents == 1024
+        assert pinned.segments[0].meta.mapped_table && pinned.segments[0].meta.deletes.is_empty()
+        assert (try get(pinned, "record:海:11024")) is .Err(.Missing)
+        assert reload_if_changed(root, mut both)? && payload(both) == "done"
+        verify(both)?
+    }
+}
+
+test "a competing append invalidates a staged rebuild even if all previous IDs were covered" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-rebuild-race")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let first = Batch { documents: [search_doc("gone", "obsolete"), search_doc("same", "before")] }
+        assert commit_with_payload(root, first, "first")? == 1
+        let scan = Batch { documents: [search_doc("same", "after"), search_doc("new", "after")], deletes: ["gone"] }
+        let ids = Set.new<str>()
+        let sizes = validate_batch_ids(scan, .None, mut ids)?
+        let plans = compile_analysis(scan.analyzer, [])?
+        let (base, covered) = rebuild_base(root, scan.analyzer, ids)?
+        assert covered
+        assert commit_with_payload(root, Batch { documents: [search_doc("keep", "winner")] }, "winner")? == 2
+        assert stage_batch(root, scan, sizes, plans, .Some("scan"), 1, .None, move base, covered)? is .None
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/seg-3.th")?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "winner" && get(reader, "same")?.text[0].value == "before"
+        assert commit_rebuild(root, scan, "scan")? == 3
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 3 && stats(reader).segments == 3 && payload(reader) == "scan"
+        assert get(reader, "keep")?.text[0].value == "winner"
+        assert get(reader, "same")?.text[0].value == "after" && (try get(reader, "gone")) is .Err(.Missing)
+        let deletes = Batch { deletes: ["keep", "same", "new"] }
+        assert commit_rebuild(root, deletes, "")? == 4
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 0 && stats(reader).segments == 1 && payload(reader).is_empty()
+        assert reader.segments[0].meta.deletes.is_empty()
+        verify(reader)?
+    }
+}
+
+test "failed rebuilds leave published bytes intact and split retries retire exactly the old files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-rebuild-fail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [search_doc("a", "after"), search_doc("b", "after")] }
+        assert commit_with_payload(root, Batch { documents: [search_doc("a", "before")] }, "old")? == 1
+        let before = std.sys.Fs.read("$root/CURRENT")?
+        let duplicate = Batch { documents: batch.documents.clone(), deletes: ["a"] }
+        assert (try commit_rebuild(root, duplicate, "bad")) is .Err(.Invalid)
+        assert (try commit_rebuild(root, batch, std.text.repeat("\"", MAX_LIST / 2))) is .Err(.Limit)
+        let other = Batch { analyzer: Analyzer { language: "fr" } }
+        assert (try commit_rebuild(root, other, "wrong")) is .Err(.Invalid)
+        let ids = Set.new<str>()
+        let sizes = validate_batch_ids(batch, .None, mut ids)?
+        let plans = compile_analysis(batch.analyzer, [])?
+        let (base, covered) = rebuild_base(root, batch.analyzer, ids)?
+        assert covered
+        std.sys.Fs.make_dir_all("$root/seg-3.th")?
+        assert (try stage_batch(root, batch, sizes, plans, .Some("new"), 1, .None, base.clone(), covered)) is .Err(.Io)
+        assert std.sys.Fs.read("$root/CURRENT")? == before && !std.sys.Fs.exists("$root/.txn-0")?
+        let old = open_index(root)?
+        defer close(move old)
+        assert get(old, "a")?.text[0].value == "before"
+        std.sys.Fs.remove("$root/seg-3.th")?
+        assert stage_batch(root, batch, sizes, plans, .Some("new"), 1, .None, move base, covered)? is .Some(3)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && stats(reader).segments == 2 && payload(reader) == "new"
+        assert !std.sys.Fs.exists("$root/seg-1.th")? && get(old, "a")?.text[0].value == "before"
+        verify(reader)?
+        let typed = std.r#test.TempDir.join(temp, "typed")?
+        let input = TypedBatch { schema: Schema { fields: [SchemaField { name: "title", kind: .Text }] } }
+        assert commit_typed(typed, input)? == 1
+        assert (try commit_rebuild(typed, batch, "wrong")) is .Err(.Invalid)
+        assert committed_generation(typed)? == 1
+    }
+}

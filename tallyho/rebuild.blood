@@ -1,0 +1,44 @@
+namespace tallyho
+
+// Pin exactly the manifest whose files we might retire. A projected
+// snapshot needs only live IDs, including generated and mapped suffixes.
+priv fn rebuild_base(root: str, analyzer: Analyzer, ids: Set<str>)
+    -> (Manifest, bool) needs { std.sys.Fs } fails { Error } {
+    let pinned = {
+        let lock = lease(root, .Exclusive)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let (list, _) = write_base(root, analyzer, .None, true)?
+        if list.schema.is_some() || !same_analysis(list.analyzer, analyzer) { fail .Invalid }
+        if list.segments.is_empty() { return (move list, true) }
+        pin_manifest(root, lock, move list)?
+    }
+    let base = pinned.list.clone()
+    let previous = finish_index(snapshot_projected(move pinned, .Some([]))?)?
+    defer close(move previous)
+    if ids.len() < previous.count { return (move base, false) }
+    for seg in previous.segments {
+        for i in 0..row_count(seg) {
+            if row_live(seg, i) && !ids.contains(row_id(seg, i)) { return (move base, false) }
+        }
+    }
+    (move base, true)
+}
+
+/// Commit an untyped rescan with the same logical effect as commit_with_payload.
+/// Retire the prior segments only if the batch replaces or deletes every live
+/// ID. Recheck coverage if another writer publishes while staging.
+pub fn commit_rebuild(root: str, batch: Batch, checkpoint: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    if checkpoint.len() > MAX_LIST / 2 { fail .Limit }
+    if root.is_empty() { fail .Invalid }
+    ensure_root(root)?
+    let plans = compile_analysis(batch.analyzer, [])?
+    let ids = Set.new<str>()
+    let sizes = validate_batch_ids(batch, .None, mut ids)?
+    let payload: Option<str> = .Some(checkpoint.clone())
+    loop {
+        let (base, covered) = rebuild_base(root, batch.analyzer, ids)?
+        if stage_batch(root, batch, sizes, plans, payload, CHUNK_BYTES, .None, move base, covered)? is .Some(id) {
+            return id
+        }
+    }
+}
