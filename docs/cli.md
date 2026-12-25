@@ -15,6 +15,10 @@ For semantic search, use [external vectors](hybrid.md) with
 `commit-vectors`, `knn` and `hybrid`, or [train a local encoder](lsa.md)
 with `train-model`, `model-info`, `encode-text`, `commit-text` and
 `search-text`. A model path is separate from the index directory.
+`commit-vectors` defaults to bit-preserving `F64` and accepts
+[compact coordinates](hybrid.md#coordinate-precision) via `storage`.
+`min_cosine` is an inclusive bound on vector evidence, including in
+[hybrid queries](hybrid.md#ranking-and-filters).
 For [approximate search](ann.md#try-the-cli), use `build-ann`, `sync-ann`,
 `ann-knn` and `ann-hybrid` with a separate `.ann` file. For text input,
 use [`suggest` or `typo-search`](suggestions.md) for short queries and

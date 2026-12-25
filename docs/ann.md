@@ -57,16 +57,24 @@ unchanged vectors.
 `AnnSearch.ef` defaults to 100. It sets both the graph search breadth and
 the number of candidates requested. Choose `k <= ef <= 10000` for `ann_knn`
 or `k <= window <= ef <= 10000` for hybrid with an enabled vector branch.
-`rerank` defaults to true: Tallyho recomputes exact cosine from the original
-coordinates for eligible candidates, then selects the best scores with
-ascending ID as the tie-break. Set it to false to use graph scores, which
+`rerank` defaults to true: Tallyho recomputes exact cosine from the
+[stored coordinates](hybrid.md#coordinate-precision) for eligible candidates,
+then selects the best scores with ascending ID as the tie-break.
+Set it to false to use graph scores, which
 may reflect quantization. Both modes check the live document and model.
+
+Set `query.min_cosine` to require an inclusive minimum on the score
+used for ranking. With reranking this is the recomputed cosine; with
+`rerank: false` it is the graph score. The threshold does not affect
+traversal. It can remove vector evidence from a hybrid hit while
+leaving its lexical contribution intact.
 
 The graph can visit documents outside the filters. Before ranking, the
 adapter resolves each returned ID in the pinned snapshot and applies tags,
 inclusive ranges and `allowed_ids`. `AnnPage.candidates` counts eligible
-candidates before trimming to `k`. Selective filters can leave fewer than
-`k` hits even when more matches exist. Increase `ef` for recall or use
+candidates meeting the minimum before trimming to `k`. Selective filters
+can leave fewer than `k` hits even when more matches exist. Increase
+`ef` for recall or use
 `knn` for exhaustive results and a total. Reranking cannot recover omitted
 neighbors. Use separate graphs for security boundaries that require
 independent traversal, timing or recall.

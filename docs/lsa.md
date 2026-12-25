@@ -98,7 +98,9 @@ blood test tallyho/semantic_tests.blood --engine native --release
   `lexical` query for filters or to keep literal input out of the parser.
   Put shared restrictions in `lexical.tags`, `lexical.ranges` or
   `lexical.allowed_ids`. A lexical clause restricts only that branch.
-  Set `lexical_weight: 0` for vector-only retrieval. Cosine search visits
+  Set `lexical_weight: 0` for vector-only retrieval. `min_cosine` filters
+  vector matches before fusion. The bound is validated even for a query
+  with no usable projection. Cosine search visits
   every eligible live document; `k` and `window` bound the retained hits.
 
 In Blood, call `train_text_model(documents, options)`, then

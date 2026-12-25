@@ -22,7 +22,7 @@ indexing configuration and any embedding model so you can rebuild.
 | Compaction | The live documents and checkpoint survive. The generation, physical row addresses, segment boundaries, dictionary entries and serialized bytes can change. Scores that depend on physical statistics or segment-local wildcard simplification can change too. |
 | Blood callers | The public functions from the candidate remain available. Recompile callers with the matching [pinned compiler and standard library](../pkgs.nix). Update exhaustive matches on `FieldKind` for `.IpMapped`; its values still use `TypedValue.Ip`. There is no stable binary ABI. |
 | JSON CLI | Existing requests retain their defaults when new options are omitted. See the `tantivy_metrics` exception below. Use named fields, tolerate additional response fields and check command status. Pin the version for exact output schemas, parsed query trees, error text or score comparisons. |
-| Models and vectors | Embedding frames `THV` v1 and learned models `THL` v1 have independent versions. Preserve the exact encoder and model ID. Loading an unknown learned model version returns `Unsupported`. The index does not contain the learned model file. |
+| Models and vectors | Readers accept embedding frames `THV` v1–3 and learned models `THL` v1. The default writer still emits `THV` v1. Preserve the exact encoder and model ID. Loading an unknown learned model version returns `Unsupported`. The index does not contain the learned model file. |
 
 During development, future versions may require changes to callers or a
 rebuild. Private types, serialized internal state, benchmark output and
@@ -53,6 +53,15 @@ documents when moving from another engine such as Tantivy.
   `Bytes` fields. Earlier readers may see those bytes without understanding
   their meaning. Do not let a writer unaware of the embedding replace a
   document that needs one. [Learned models](lsa.md) are separate files.
+  Readers limited to `THV` v1 can open a typed index containing newer
+  frames because `Bytes` is opaque. Their embedding decoder rejects
+  `F32` (v2) and `I8` (v3) with `Unsupported`. Generic `verify` cannot
+  establish embedding compatibility. In a cross-version check, the CLI
+  at `1a79b8c` ignored both `storage: "I8"` and `min_cosine`: it wrote
+  a v1 frame and returned a negative cosine despite a positive minimum.
+  Upgrade the writer and query clients before using either option.
+  Keep full-precision sources if you may need to rebuild. A graph
+  cache cannot restore lost precision.
 - The [HNSW graph](hnsw.md) (`THG` v1) and [snapshot cache](ann.md)
   (`THA` v1) are independent of segment versions. Rebuild the cache
   from the typed index if the cache cannot be loaded. A read-only

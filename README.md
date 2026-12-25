@@ -135,7 +135,10 @@ for a persistent example, failure handling and limits.
   corpus or supply your own [dense embeddings](docs/hybrid.md). Search
   by exact cosine similarity, use a [full or quantized HNSW graph](docs/ann.md)
   for approximate neighbors, or combine vector and lexical ranks.
-  Compare [recall, latency and reader memory](docs/ann-benchmark.md).
+  Choose [F64, F32 or scaled I8 storage](docs/hybrid.md#coordinate-precision)
+  independently of the graph. Compare [pretrained embeddings, lexical
+  and hybrid search](docs/benchmarks/recall.md) and
+  [ANN recall, latency and reader memory](docs/ann-benchmark.md).
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
   and [facets](docs/facet-collector.md).

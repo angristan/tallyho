@@ -1,5 +1,16 @@
 # Measure ANN recall, latency and storage
 
+For the [256-dimensional storage comparison](benchmarks/recall.md#storage-at-100000-vectors),
+use `./bench-th --compact 100000 100`. The optional arguments are the
+document count (100–100,000, default 10,000) and query count (1–256,
+default 32). This workload uses the clustered generator below, independent
+F64 and I8 indexes and batches of up to 10,000. Build time includes
+generation and encoding. It discards one warmup, then replays identical
+probes for each exact scan and four reranked searches of a quantized
+graph on the I8 index. `vs_f64` measures the combined loss; `vs_i8`
+isolates graph misses. `worst` is the minimum overlap count on a single
+top-ten page. `ann.sidecar_bytes` includes `ann.graph_bytes`.
+
 See [measured recall, latency and memory](benchmarks/ann.md) on 10,000
 and 100,000 vectors. To repeat the native Blood workload, start with the
 [benchmark toolchain and local packages](benchmark.md#prepare-the-workspace).

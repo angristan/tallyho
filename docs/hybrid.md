@@ -9,6 +9,8 @@ To learn a projection from local examples, see [Train a local text encoder](lsa.
 For approximate retrieval on the same typed index, see
 [HNSW with optional exact reranking](ann.md) and the
 [recall and memory comparison](ann-benchmark.md).
+For measured quality and storage costs, see the
+[pretrained retrieval study](benchmarks/recall.md).
 
 ## Try the CLI
 
@@ -90,8 +92,51 @@ Call `article` with the result of encoding the document and `find` with the
 result of encoding the query. Replace `example/v1` in both with a stable model
 identifier. To use vectors alone, call `knn(index, KnnQuery { embedding, k: 10 })`.
 `embedding_field(embedding)` constructs a `TypedField` directly;
-`decode_embedding(field)` recovers the original `Embedding` from `get_typed`.
+`decode_embedding(field)` returns the stored coordinates as `Vec<f64>` in
+an `Embedding`, including any rounding applied on write.
 `add_embedding` also checks the schema declaration and rejects duplicates.
+
+## Coordinate precision
+
+The existing helpers and `commit-vectors` default to `F64`. For a smaller
+index, use a top-level `"storage":"F32"` or `"storage":"I8"` on
+`commit-vectors`. This applies to every item in `embeddings` for that
+commit. Raw `Bytes` in `fields` pass through unchanged. In Blood, select
+precision separately for each vector:
+
+```blood
+tallyho.add_embedding_as(schema, mut doc, embedding, .I8)?
+```
+
+`embedding_field_as(embedding, .F32)` constructs the corresponding field
+without a schema check. All three formats can coexist in one field and
+index. Keep the same model ID when the encoder, preprocessing and output
+dimensions are the same. Change it when, for example, truncating a
+768-dimensional embedding to 512 dimensions.
+
+| Storage | THV version | Coordinate bytes for d dimensions | Value on read |
+| --- | ---: | ---: | --- |
+| `F64` | 1 | `8d` | The original binary64 bits, including signed zero |
+| `F32` | 2 | `4d` | Rounded to binary32, then widened to binary64 |
+| `I8` | 3 | `8 + d` | Signed bytes with a binary64 scale per vector |
+
+`F32` is lossless for inputs already in binary32. It rejects a vector if
+conversion would produce an infinity or round every coordinate to zero.
+An individual small value can round to signed zero. `I8` stores the
+maximum absolute coordinate `s` and encodes each value as
+`round((value / s) * 127)` with halfway cases rounded away from zero.
+The reader reconstructs `(code / 127) * s`. Values use two's complement;
+`-128` is reserved. The scale must be finite and positive, and at least
+one code must have magnitude 127. For subnormal scales, the reader also
+checks that the reconstructed values encode back to the same bytes.
+
+Rounding is permanent. Exact scans and ANN reranking use the decoded
+coordinates. A quantized HNSW graph is a separate choice: for instance,
+you can keep binary32 coordinates for reranking while searching a byte
+graph. Compaction preserves the original frame. To recover discarded
+precision, reindex from the source embeddings or re-encode the text.
+[Upgrade all vector readers](compatibility.md#optional-behavior) before
+writing compact frames.
 
 ## Storage and validation
 
@@ -103,15 +148,18 @@ identifier. To use vectors alone, call `knn(index, KnnQuery { embedding, k: 10 }
   with `fast: false`. Each eligible record must then be read and decoded.
   `retain_source: true` preserves the full typed input including field order.
   Both approaches preserve `TypedDocument.stored` for the application.
-- The frame starts with `THV` and version byte `1`, then length-prefixed UTF-8
-  field and model names, a dimension count, and little-endian binary64 values.
-  Lengths and counts use unsigned `bind` varints. No manifest or segment
-  format changes are needed. Source, embeddings and deletes share a generation.
+- The frame starts with `THV` and a version byte, then length-prefixed UTF-8
+  field and model names, a dimension count and the coordinates described
+  above. Version 3 puts the scale immediately before the codes. Floats
+  use little-endian byte order. Lengths and counts use unsigned `bind`
+  varints. The table excludes this header and the cost of representing
+  projected bytes as hex. The manifest and segment formats stay the same.
+  Source, embeddings and deletes share a generation.
   An open reader stays pinned across commits and compaction until reloaded.
 - Names are limited to 1,024 bytes each. A model ID must contain a non-space
   character. Supply 1–16,384 finite coordinates and a nonzero norm. The
-  stored values preserve the original bits. Cosine scales both inputs before
-  squaring and clamps rounding error to `[-1,1]`.
+  cosine calculation scales both inputs before squaring and clamps rounding
+  error to `[-1,1]`.
 - The schema describes `Bytes`; it carries no model or dimension registry.
   Missing vectors and other model IDs are skipped. A dimension mismatch
   for the selected field and model on any eligible row fails the query with
@@ -128,7 +176,25 @@ and `allowed_ids` using `Query` semantics. For example, `"tags":[{"name":"lang",
 both an indexed language tag and a year in the inclusive range. An empty
 `allowed_ids` admits no rows. Filtering and live-row checks precede decoding.
 The exact scan visits all eligible rows and retains at most `k` winners.
-`Page.total` counts all eligible embeddings in the requested space.
+`Page.total` counts all eligible embeddings meeting the minimum cosine,
+including those outside the top `k`.
+
+Use `min_cosine` to discard weak vector matches. The lower bound is
+inclusive and must be finite in `[-1, 1]`. Omitting it accepts the entire
+range. For example, on the demo above, this returns only `b`:
+
+```sh
+./th knn demo <<'JSON'
+{"embedding":{"field":"dense","model":"example/v1","values":[1,0]},"min_cosine":0.9}
+JSON
+```
+
+The option applies to `knn`, `hybrid` and `search-text`, and inside
+`query` for `ann-knn` and `ann-hybrid`. In a hybrid search it removes
+only vector evidence. The demo's `a` can still match `kitten` and
+receive a lexical contribution. A cosine score measures similarity;
+calibrate any decision to return an answer on representative queries
+including cases with no answer.
 
 `HybridQuery` takes `embedding` and a `lexical` query. Put shared `tags`,
 `ranges` and `allowed_ids` **inside `lexical`**. Both branches apply them
@@ -143,6 +209,7 @@ with `window` and rejects nonzero offset, explicit sort and tie-break fields.
 | `window` | 100 | Candidates per branch, maximum 10,000 |
 | `rank_constant` | 60 | Integer from 1 through 1,000,000 |
 | `lexical_weight`, `vector_weight` | 1 each | Finite nonnegative weights; at least one must be positive |
+| `min_cosine` | absent | Minimum vector score before fusion; a lexical match remains eligible |
 
 Each enabled branch contributes `weight / (rank_constant + rank)` for an ID
 in its window, starting at rank 1. Zero weight disables that branch; both
