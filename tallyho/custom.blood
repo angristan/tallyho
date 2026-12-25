@@ -1,26 +1,33 @@
 namespace tallyho
 
-// Even an empty page needs scores: the callback can reject matches by score.
-// Keep pagination out of the scoring plan and apply it only to accepted hits.
-priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -> u64 fails { Error, E } {
-    let scoring = query.clone()
-    scoring.offset = 0
-    scoring.limit = 1
-    let plan = plan_index(index, scoring, index.count)?
+priv fn scan_scored_rows(index: Index, scoring: Query, plan: SearchPlan, visit: (Address, f64) -> bool fails E)
+    -> u64 fails { Error, E } {
     let json_work = JSON_QUERY_WORK
     let fields = ranking_stats(index, plan, mut json_work)?
     let total: u64 = 0
-    for seg in index.segments {
+    for s in 0..index.segments.len() {
+        let seg = index.segments[s]
         let rows = match_rows(seg, scoring, plan, fields, mut json_work)?
         for i in 0..rows.len() {
             if rows[i].blocked { continue }
             let score = checked_score(seg, i, scoring, plan, rows[i].score)?
-            let item = ranked_row(seg, i, scoring, score)
             total += 1
-            if !visit(item)? { return total }
+            if !visit(Address { segment: s, row: i }, score)? { return total }
         }
     }
     total
+}
+
+priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -> u64 fails { Error, E } {
+    // Even an empty page needs scores: the callback can reject matches by score.
+    // Keep pagination out of the scoring plan and apply it only to accepted hits.
+    let scoring = query.clone()
+    scoring.offset = 0
+    scoring.limit = 1
+    let plan = plan_index(index, scoring, index.count)?
+    scan_scored_rows(index, scoring, plan) { at, score =>
+        visit(ranked_row(index.segments[at.segment], at.row, query, score))?
+    }?
 }
 
 /// Visit each live match in snapshot order with its stable ID and score after decay and field weighting.

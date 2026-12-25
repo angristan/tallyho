@@ -1,0 +1,200 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct PassageScore { ordinal: u64, score: f64 }
+
+priv struct PassageWinner {
+    source: str
+    best: PassageScore
+    second: Option<PassageScore> = .None
+}
+
+// Exact scans keep at most two windows, independent of the corpus size.
+priv struct SourceWindow {
+    limit: u64
+    second_match: bool
+    pruned: bool = false
+    replay: bool = false
+    slots: Map<str, u64> = Map.new()
+    winners: Vec<PassageWinner> = []
+}
+
+priv fn trim_passages(mut window: SourceWindow) {
+    window.winners.sort_by { a, b =>
+        if a.best.score > b.best.score { .Less } else if a.best.score < b.best.score { .Greater }
+        else { a.source.cmp(b.source) }
+    }
+    if window.winners.len() > window.limit { window.winners.truncate(window.limit) }
+}
+
+priv fn reset_slots(mut window: SourceWindow) {
+    window.slots.clear()
+    for i in 0..window.winners.len() { let _ = window.slots.ensure_str(window.winners[i].source, i) }
+}
+
+priv fn better_passage(a: PassageScore, b: PassageScore) -> bool {
+    a.score > b.score || (a.score == b.score && a.ordinal < b.ordinal)
+}
+
+priv fn improve_passage(mut winner: PassageWinner, current: PassageScore, second_match: bool) {
+    let best = winner.best
+    if current.ordinal == best.ordinal { return }
+    if better_passage(current, best) {
+        if second_match { winner.second = .Some(best) }
+        winner.best = current
+    } else if second_match {
+        if winner.second is .Some(other) && !better_passage(current, other) { return }
+        winner.second = .Some(current)
+    }
+}
+
+priv fn offer_passage(mut window: SourceWindow, row: Row, score: f64) fails { Error } {
+    let source = passage_tag(row, "source")?
+    if source.is_empty() || source.len() > 1024 { fail .Corrupt }
+    let slot = if window.replay {
+        let .Some(kept) = window.slots.lookup(source) else { return }
+        kept
+    } else { window.slots.ensure_str(source, 0) }
+    let current = PassageScore { ordinal: passage_ordinal(row)?, score }
+    if slot < window.winners.len() {
+        let second = window.second_match
+        improve_passage(mut window.winners[slot], current, second)
+        return
+    }
+    window.winners.push(PassageWinner { source: source.to_owned(), best: current })
+    if window.winners.len() < 2 * window.limit { return }
+    // Discarded maxima can never beat the retained cutoff. A later,
+    // stronger passage from a discarded source may still enter normally.
+    trim_passages(mut window)
+    reset_slots(mut window)
+    window.pruned = true
+}
+
+// A source that reentered after pruning may have lost its runner-up.
+// Only an explicit second-match request can need one more scoring pass.
+priv fn complete_window(mut window: SourceWindow) -> bool {
+    if window.replay { return true }
+    trim_passages(mut window)
+    if !window.second_match || !window.pruned { return true }
+    reset_slots(mut window)
+    window.replay = true
+    false
+}
+
+priv fn lexical_passages(index: Index, lexical: Query, plan: SearchPlan, limit: u64, second_match: bool)
+    -> Vec<PassageWinner> fails { Error } {
+    let window = SourceWindow { limit, second_match }
+    loop {
+        let _ = scan_scored_rows(index, lexical, plan) { at, score =>
+            offer_passage(mut window, index.segments[at.segment].meta.rows[at.row], score)?
+            true
+        }?
+        if complete_window(mut window) { break }
+    }
+    move window.winners
+}
+
+// A graph may find only one passage from a winning source. Refine the
+// shortlisted sources against all their live, eligible stored vectors.
+// This also recovers a runner-up lost to pruning in an exact scan.
+priv fn refine_sources(index: Index, scope: str, embedding: Embedding, scoring: VectorScoring,
+                       filter: Query, plan: SearchPlan, needed: u64, mut window: SourceWindow) fails { Error } {
+    let targets = Map.new<str, u64>()
+    for i in 0..std.num.min(needed, window.winners.len()) {
+        let _ = targets.ensure_str(window.winners[i].source, i)
+    }
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let second = window.second_match
+    visit_passage_sources(index, scope, targets) { at, slot =>
+        let seg = index.segments[at.segment]
+        if allowed(seg, at.row, filter, plan) {
+            let item = row_embedding(seg, at.row, schema, scoring.projection, embedding.field, scoring.column)?
+            if item is .Some(e) && e.value.model == embedding.model {
+                let score = cosine_score(scoring.query, scoring.norm, e)?
+                if score >= scoring.minimum {
+                    let current = PassageScore { ordinal: passage_ordinal(seg.meta.rows[at.row])?, score }
+                    improve_passage(mut window.winners[slot], current, second)
+                }
+            }
+        }
+    }?
+    trim_passages(mut window)
+}
+
+priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearch,
+                        request: PassageQuery, filter: Query, plan: SearchPlan, needed: u64)
+    -> (Vec<PassageWinner>, bool) fails { Error } {
+    let .Some(embedding) = request.embedding else { fail .Invalid }
+    let scoring = match reader {
+        .Some(graph) => {
+            if !search.rerank { fail .Invalid }
+            ann_scoring(graph, embedding, request.min_cosine, request.k, search)?
+        },
+        .None => exact_scoring(index, embedding, request.min_cosine)?
+    }
+    let limit = request.window
+    let second_match = request.second_match
+    let window = SourceWindow { limit, second_match }
+    if reader is .Some(graph) {
+        let (_, found) = scan_ann(graph, embedding, scoring, search, filter, plan) { row, score =>
+            offer_passage(mut window, row, score)?
+        }?
+        // The graph budgets passages. If filters or a long conversation
+        // exhausted the pool, refill with a full scan on this same snapshot.
+        let partial = found < ann_count(graph)
+        if !partial || window.winners.len() >= needed {
+            trim_passages(mut window)
+            if partial || (second_match && window.pruned) {
+                refine_sources(index, request.scope, embedding, scoring, filter, plan, needed, mut window)?
+            }
+            return (move window.winners, false)
+        }
+        window = SourceWindow { limit, second_match }
+    }
+    let _ = scan_cosines(index, embedding, scoring, filter, plan) { row, score =>
+        offer_passage(mut window, row, score)?
+    }?
+    trim_passages(mut window)
+    if second_match && window.pruned {
+        refine_sources(index, request.scope, embedding, scoring, filter, plan, needed, mut window)?
+    }
+    (move window.winners, reader.is_some())
+}
+
+priv struct PassageCandidate {
+    source: str
+    score: f64 = 0.0
+    ordinal: u64 = 0
+    second: Option<PassageScore> = .None
+    lexical: Option<PassageEvidence> = .None
+    vector: Option<PassageEvidence> = .None
+}
+
+priv fn merge_passages(mut hits: Vec<PassageCandidate>, mut slots: Map<str, u64>, branch: Vec<PassageWinner>,
+                        lexical: bool, fusion: Fusion) fails { Error } {
+    let weight = if lexical { fusion.lexical_weight } else { fusion.vector_weight }
+    let both = fusion.lexical_weight > 0.0 && fusion.vector_weight > 0.0
+    for i in 0..branch.len() {
+        let winner = branch[i]
+        let best = winner.best
+        let slot = slots.ensure_str(winner.source, 0)
+        if slot == hits.len() { hits.push(PassageCandidate { source: winner.source.clone() }) }
+        let contribution = if both { weight / (fusion.rank_constant + i + 1).to_f64() } else { best.score }
+        if both && contribution == 0.0 { fail .Invalid }
+        let evidence = PassageEvidence { ordinal: best.ordinal, rank: i + 1, score: best.score, contribution }
+        // Keep both matches from the stronger branch. A vector wins ties.
+        let other = if lexical { hits[slot].vector } else { hits[slot].lexical }
+        let select = match other {
+            .Some(e) => contribution > e.contribution || (!lexical && contribution == e.contribution),
+            .None => true,
+        }
+        if select {
+            hits[slot].ordinal = best.ordinal
+            hits[slot].second = winner.second
+        }
+        if lexical { hits[slot].lexical = .Some(evidence) }
+        else { hits[slot].vector = .Some(evidence) }
+        hits[slot].score += contribution
+        if !hits[slot].score.is_finite() { fail .Invalid }
+    }
+}

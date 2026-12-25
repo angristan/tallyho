@@ -1,0 +1,298 @@
+namespace tallyho
+
+@derive(std.Json)
+priv struct PassageSpace { model: str, dimensions: u64 }
+
+// Remember the width of every model in the same manifest as the rows.
+// A partial refresh cannot silently make another conversation unsearchable.
+@derive(std.Json)
+priv struct PassageCatalog { version: u64, spaces: Vec<PassageSpace> = [] }
+
+priv fn passage_catalog(payload: str) -> PassageCatalog fails { Error } {
+    let catalog = std.json.decode<PassageCatalog>(payload) catch { _ => fail .Corrupt }
+    if catalog.version != 1 { fail .Unsupported }
+    if catalog.spaces.len() > 1024 { fail .Corrupt }
+    let seen = Set.new<str>()
+    for space in catalog.spaces {
+        if space.model.len() > 1024 || space.model.trim().is_empty() || !seen.insert_str_view(space.model) ||
+           space.dimensions == 0 || space.dimensions > EMBEDDING_DIMENSIONS { fail .Corrupt }
+    }
+    move catalog
+}
+
+priv fn passage_model(catalog: PassageCatalog, model: str, dimensions: u64) -> bool fails { Error } {
+    for space in catalog.spaces {
+        if space.model != model { continue }
+        if space.dimensions != dimensions { fail .Invalid }
+        return true
+    }
+    false
+}
+
+priv fn passage_checkpoint(writer: Writer, batch: PassageBatch) -> str fails { Error } {
+    let catalog = if last_id(writer.base) == 0 { PassageCatalog { version: 1 } }
+        else { passage_catalog(writer.base.payload)? }
+    if batch.dimensions != 0 && !batch.sources.is_empty() && !passage_model(catalog, batch.model, batch.dimensions)? {
+        if catalog.spaces.len() >= 1024 { fail .Limit }
+        catalog.spaces.push(PassageSpace { model: batch.model.clone(), dimensions: batch.dimensions })
+    }
+    let payload = std.json.encode(catalog)
+    if payload.len() > MAX_LIST / 2 { fail .Limit }
+    move payload
+}
+
+/// A plan owns just the pending changes and their writer base. It holds
+/// neither a filesystem lease nor a mapped reader during model inference.
+pub struct PassageUpdate {
+    priv writer: Writer
+    priv scope: str
+    priv model: str
+    priv dimensions: u64
+    priv storage: EmbeddingStorage
+    priv checkpoint: str
+    priv plan: PassagePlan
+    priv parts: Vec<str> = []
+    priv pending_bytes: u64 = 0
+    priv receipt: PassageReceipt = PassageReceipt {}
+}
+
+/// Encode exactly these texts in order, with the batch's model and preprocessing.
+pub fn passage_plan(update: PassageUpdate) -> view PassagePlan { update.plan }
+
+priv fn passage_targets(batch: PassageBatch) -> (Map<str, u64>, Option<TypedField>) fails { Error } {
+    check_passage_key(batch.scope)?
+    check_passage_options(batch.options)?
+    if batch.sources.is_empty() && batch.deletes.is_empty() { fail .Invalid }
+    if batch.sources.len() + batch.deletes.len() > WRITER_IDS || batch.dimensions > EMBEDDING_DIMENSIONS ||
+       batch.model.len() > 1024 || builder_json_size(batch) > WRITER_BYTES { fail .Limit }
+    let sample: Option<TypedField> = .None
+    if batch.dimensions == 0 {
+        if !batch.model.is_empty() { fail .Invalid }
+    } else {
+        if batch.model.trim().is_empty() { fail .Invalid }
+        // Check the projected frame size before asking for any inference.
+        let probe = Embedding { field: "dense", model: batch.model.clone(), values: Vec.filled<f64>(batch.dimensions, 1.0) }
+        let field = embedding_field_as(probe, batch.storage)?
+        let .Bytes(bytes) = field.value else { fail .Invalid }
+        if bytes.len() > 32768 { fail .Limit }
+        sample = .Some(move field)
+    }
+    let targets = Map.new<str, u64>()
+    for source in batch.sources {
+        check_passage_key(source.id)?
+        let slot = targets.len()
+        if targets.ensure_str(source.id, slot) != slot { fail .Invalid }
+    }
+    for id in batch.deletes {
+        check_passage_key(id)?
+        let slot = targets.len()
+        if targets.ensure_str(id, slot) != slot { fail .Invalid }
+    }
+    (move targets, move sample)
+}
+
+// A single pass finds even tails beyond a missing ordinal. Never derive
+// the set of old IDs from the new chunk count or from a different reader.
+priv fn previous_passages(base: Index, scope: str, targets: Map<str, u64>) -> Vec<Vec<Address>> fails { Error } {
+    let rows: Vec<Vec<Address>> = []
+    for _i in 0..targets.len() { rows.push([]) }
+    let count: u64 = 0
+    visit_passage_sources(base, scope, targets) { at, slot =>
+        let row = base.segments[at.segment].meta.rows[at.row]
+        check_passage_row(row, scope, targets.keys_view()[slot], passage_ordinal(row)?)?
+        if count == WRITER_IDS { fail Error.Limit }
+        rows[slot].push(at)
+        count += 1
+    }?
+    move rows
+}
+
+priv fn prior_vector(row: Row, batch: PassageBatch) -> bool fails { Error } {
+    for tag in row.tags {
+        if tag.name != "dense" { continue }
+        if batch.dimensions == 0 { return false }
+        let bytes = std.enc.hex_decode_vec(tag.value) catch { _ => fail .Corrupt }
+        let old = read_embedding("dense", bytes.view_of())?
+        if old.value.model != batch.model { return false }
+        if old.value.values.len() != batch.dimensions { fail .Corrupt }
+        return bytes[3] == embedding_version(batch.storage)
+    }
+    batch.dimensions == 0
+}
+
+priv fn prepare_source(mut update: PassageUpdate, base: Index, batch: PassageBatch, source: PassageSource,
+                       old: Vec<Address>, sample: Option<TypedField>, mut remaining: u64) fails { Error } {
+    let chunks = split_passages(source.messages, batch.options)?
+    if chunks.len() > remaining { fail .Limit }
+    remaining -= chunks.len()
+    let unchanged = Vec.filled<bool>(chunks.len(), false)
+    let reuse = Map.new<str, Address>()
+    let cache = RecordCache {}
+    let cached_segment = std.u64.MAX
+    let bytes = WRITER_BYTES
+    for at in old {
+        let seg = base.segments[at.segment]
+        let row = seg.meta.rows[at.row]
+        let ordinal = passage_ordinal(row)?
+        if ordinal >= chunks.len() {
+            delete_id(mut update.writer, row.id)?
+            update.receipt.deletes += 1
+        }
+        if !prior_vector(row, batch)? { continue }
+        // A block slot is local to one segment. An earlier partial edit
+        // can leave this conversation spread across several generations.
+        if cached_segment != at.segment {
+            cache = RecordCache {}
+            cached_segment = at.segment
+        }
+        let prior = read_passage(seg, at.row, mut cache)?
+        if prior.text.len() > bytes { fail .Limit }
+        bytes -= prior.text.len()
+        if ordinal < chunks.len() && chunks[ordinal].text == prior.text &&
+           std.json.encode(chunks[ordinal].parts) == std.json.encode(prior.parts) {
+            unchanged[ordinal] = true
+        }
+        // Reuse is local to this source. Inserting a turn may shift every
+        // subsequent ordinal without changing any of those encoder inputs.
+        if batch.dimensions != 0 { let _ = reuse.ensure_str(prior.text, at) }
+    }
+    for chunk in chunks {
+        if unchanged[chunk.ordinal] {
+            update.receipt.unchanged += 1
+            if batch.dimensions != 0 { update.receipt.reused += 1 }
+            continue
+        }
+        let input = PassageInput { source: source.id.clone(), ordinal: chunk.ordinal, text: chunk.text.clone() }
+        let parts = std.json.encode(chunk.parts)
+        let doc = passage_document(batch.scope, input, parts)
+        if batch.dimensions != 0 {
+            let .Some(at) = reuse.lookup(chunk.text) else {
+                // Project the exact citation payload and a same-width frame.
+                // Hex encoding makes the charge independent of coordinates.
+                let .Some(field) = sample else { fail .Invalid }
+                let .Some(schema) = update.writer.base.schema else { fail .Invalid }
+                doc.fields.push(field.clone())
+                let projected = project_typed(schema, update.writer.projection, doc)?
+                let size = writer_document_size(update.writer, projected)?
+                if size > WRITER_BYTES - update.pending_bytes { fail .Limit }
+                update.pending_bytes += size
+                update.plan.inputs.push(move input)
+                update.parts.push(move parts)
+                continue
+            }
+            let row = base.segments[at.segment].meta.rows[at.row]
+            let data = std.enc.hex_decode_vec(passage_tag(row, "dense")?) catch { _ => fail .Corrupt }
+            doc.fields.push(TypedField { name: "dense", value: .Bytes(move data) })
+            update.receipt.reused += 1
+        }
+        upsert_typed(mut update.writer, doc)?
+        update.receipt.upserts += 1
+    }
+}
+
+/// Pin one generation, compare exact encoder inputs and stage all deletions.
+/// None means a competing publication won the race; plan again from scratch.
+pub fn plan_passages(root: str, batch: PassageBatch) -> Option<PassageUpdate> needs { std.sys.Fs } fails { Error } {
+    let (targets, sample) = passage_targets(batch)?
+    let writer = open_typed_writer(root, batch.analyzer, passage_schema())?
+    let raw = writer_snapshot(writer, false) catch { WriterStale { .. } => return .None, _ => ? }
+    let base = finish_index(move raw)?
+    defer close(move base)
+    .Some(stage_passages(move writer, base, batch, targets, sample)?)
+}
+
+/// Reuse an open reader's maps for repeated source checks. Always check
+/// CURRENT, even inside the reader's normal refresh interval. Publication
+/// leaves the reader on the generation that was used for planning.
+pub fn plan_passages_with_reader(mut reader: AutoReader, batch: PassageBatch)
+    -> Option<PassageUpdate> needs { std.sys.Fs } fails { Error } {
+    let (targets, sample) = passage_targets(batch)?
+    let now = std.perf.now_ns()
+    let _ = reload_if_changed(reader.root, mut reader.current)?
+    reader.checked_ns = now
+    let writer = open_typed_writer(reader.root, batch.analyzer, passage_schema())?
+    if !snapshot_current(reader.current, writer.base)? { return .None }
+    .Some(stage_passages(move writer, reader.current, batch, targets, sample)?)
+}
+
+priv fn stage_passages(move writer: Writer, base: Index, batch: PassageBatch,
+                       targets: Map<str, u64>, sample: Option<TypedField>) -> PassageUpdate fails { Error } {
+    let checkpoint = passage_checkpoint(writer, batch)?
+    let update = PassageUpdate {
+        writer: move writer, scope: batch.scope.clone(), model: batch.model.clone(),
+        dimensions: batch.dimensions, storage: batch.storage, checkpoint: move checkpoint,
+        plan: PassagePlan { generation: base.generation }
+    }
+    let rows = previous_passages(base, batch.scope, targets)?
+    let remaining = WRITER_IDS
+    for i in 0..batch.sources.len() {
+        prepare_source(mut update, base, batch, batch.sources[i], rows[i], sample, mut remaining)?
+    }
+    for i in batch.sources.len()..rows.len() {
+        for at in rows[i] {
+            delete_id(mut update.writer, base.segments[at.segment].meta.rows[at.row].id)?
+            update.receipt.deletes += 1
+        }
+    }
+    if update.plan.inputs.len() > WRITER_IDS - update.writer.changes.len() ||
+       update.pending_bytes > WRITER_BYTES - update.writer.used { fail .Limit }
+    if !update.plan.inputs.is_empty() || writer_dirty(update.writer) || base.generation == 0 {
+        // A passage record cannot exceed the writer's default chunk target.
+        // Fragmentation or encoded segment limits can still cause extra splits
+        // at publication; reject the known lower bound before inference.
+        let last = passage_last_minimum(base.generation, update.writer.used + update.pending_bytes)?
+        preflight_manifest(update.writer.base, 0, last, .Some(update.checkpoint.clone()))?
+        preflight_passage_analysis(update)?
+    }
+    move update
+}
+
+priv fn passage_last_minimum(generation: u64, bytes: u64) -> u64 fails { Error } {
+    let segments = if bytes == 0 { 1u64 } else { (bytes - 1) / CHUNK_BYTES + 1 }
+    if generation > std.u64.MAX - segments { fail .Limit }
+    generation + segments
+}
+
+// Configured tokenizers and filters impose their own per-value limits.
+// Check every changed body, including rewrites that reuse a stored vector.
+priv fn preflight_passage_analysis(update: PassageUpdate) fails { Error } {
+    if !configured_analysis(update.writer.base.analyzer) { return }
+    let plan = analysis_plan(update.writer.base.analyzer)?
+    for input in update.plan.inputs {
+        let stream = analysis_stream(plan)
+        let _ = analyze_value(input.text, plan, mut stream)?
+    }
+    for change in update.writer.changes.values_view() {
+        let .Some(doc) = change.document else { continue }
+        for field in doc.text {
+            let stream = analysis_stream(plan)
+            let _ = analyze_value(field.value, plan, mut stream)?
+        }
+    }
+}
+
+/// Publish the whole batch or none of it. A stale plan returns None even
+/// when it needed no new vectors and would not have written any rows.
+pub fn publish_passages(move update: PassageUpdate, vectors: Vec<Vec<f64>>)
+    -> Option<PassageReceipt> needs { std.sys.Fs } fails { Error } {
+    if vectors.len() != update.plan.inputs.len() { fail .Invalid }
+    for i in 0..vectors.len() {
+        if vectors[i].len() != update.dimensions { fail .Invalid }
+        let doc = passage_document(update.scope, update.plan.inputs[i], update.parts[i])
+        let embedding = Embedding { field: "dense", model: update.model.clone(), values: vectors[i].clone() }
+        doc.fields.push(embedding_field_as(embedding, update.storage)?)
+        upsert_typed(mut update.writer, doc)?
+    }
+    let receipt = update.receipt
+    receipt.encoded = vectors.len()
+    receipt.upserts += vectors.len()
+    if !writer_dirty(update.writer) && update.plan.generation != 0 {
+        let fresh = reload_writer_base(update.writer)?
+        if !writer_base_current(update.writer, fresh)? { return .None }
+        receipt.generation = update.plan.generation
+    } else {
+        let .Some(generation) = commit_checkpoint(mut update.writer, update.checkpoint)? else { return .None }
+        receipt.generation = generation
+    }
+    .Some(receipt)
+}

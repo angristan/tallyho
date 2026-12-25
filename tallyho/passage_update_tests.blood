@@ -1,0 +1,306 @@
+namespace tallyho
+
+priv fn passage_source(id: str, turns: Vec<str>) -> PassageSource {
+    let source = PassageSource { id: id.clone(), messages: [] }
+    for i in 0..turns.len() {
+        source.messages.push(PassageMessage { id: "m$i", role: "user", text: turns[i].clone() })
+    }
+    move source
+}
+
+priv fn example_passages() -> PassageBatch {
+    PassageBatch { scope: "shop", model: "test/v1", dimensions: 2, sources: [
+        passage_source("a", ["first", "middle", "last"]), passage_source("b", ["other"])
+    ] }
+}
+
+priv fn example_update(root: str, batch: PassageBatch) -> PassageUpdate needs { std.sys.Fs } fails { Error } {
+    let .Some(update) = plan_passages(root, batch)? else { fail .Invalid }
+    move update
+}
+
+priv fn example_publish(move update: PassageUpdate, vectors: Vec<Vec<f64>>)
+    -> PassageReceipt needs { std.sys.Fs } fails { Error } {
+    let .Some(receipt) = publish_passages(move update, vectors)? else { fail .Invalid }
+    receipt
+}
+
+priv fn example_index(root: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let update = example_update(root, example_passages())?
+    let inputs = passage_plan(update).inputs
+    assert inputs.len() == 4 && inputs[0].text == "first" && inputs[3].source == "b"
+    let receipt = example_publish(move update, [[0.0, 1.0], [1.0, 0.0], [0.6, 0.8], [0.8, 0.6]])?
+    assert receipt.upserts == 4 && receipt.encoded == 4 && receipt.reused == 0
+    receipt.generation
+}
+
+test "passage updates reuse shifted text, retain citations and remove old tails atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-update")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let generation = example_index(root)?
+        let prior = open_index(root)?
+        defer close(move prior)
+        let batch = example_passages()
+        let plan = example_update(root, batch)?
+        assert passage_plan(plan).inputs.is_empty()
+        let receipt = example_publish(move plan, [])?
+        assert receipt.generation == generation && receipt.reused == 4 && receipt.unchanged == 4
+        batch.sources = [passage_source("a", ["middle", "new"])]
+        batch.deletes = ["b"]
+        let changed = example_update(root, batch)?
+        assert passage_plan(changed).inputs.len() == 1 && passage_plan(changed).inputs[0].text == "new"
+        let done = example_publish(move changed, [[0.0, -1.0]])?
+        assert done.generation > generation && done.encoded == 1 && done.reused == 1 && done.deletes == 2
+        let now = open_index(root)?
+        defer close(move now)
+        assert count(now, Query {})? == 2 && count(prior, Query {})? == 4
+        let q = KnnQuery { embedding: Embedding { field: "dense", model: "test/v1", values: [1.0, 0.0] } }
+        assert knn(prior, q)?.hits[0].id == passage_id("shop", "a", 1)
+        let ranked = knn(now, q)?
+        assert ranked.total == 2 && ranked.hits[0].id == passage_id("shop", "a", 0) && ranked.hits[0].score == 1.0
+        let doc = get_typed(now, ranked.hits[0].id)?
+        let parts = std.json.decode<Vec<PassagePart>>(doc.stored)?
+        assert parts.len() == 1 && parts[0].message_id == "m0"
+    }
+}
+
+test "a retained reader finds a live tail beyond a gap after merging scopes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-gap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let other = example_passages()
+        other.scope = "second"
+        let _ = example_publish(example_update(root, other)?, Vec.filled(4, [1.0f64, 0.0]))?
+        // Simulate an interrupted external migration with a missing ordinal.
+        let writer = open_typed_writer(root, Analyzer {}, passage_schema())?
+        delete_id(mut writer, passage_id("shop", "a", 1))?
+        assert commit_writer(mut writer)?.is_some()
+        let _ = compact(root)?
+        let reader = open_auto_reader(root, 0)?
+        defer close_auto_reader(move reader)
+        let batch = example_passages()
+        batch.sources.truncate(1)
+        batch.sources[0].messages.truncate(1)
+        let .Some(edit) = plan_passages_with_reader(mut reader, batch)? else { fail Error.Invalid }
+        let receipt = example_publish(move edit, [])?
+        assert receipt.unchanged == 1 && receipt.deletes == 1 && receipt.encoded == 0
+        let now = request_index(mut reader)?
+        assert stats(now).documents == 6
+        assert locate_id(now, passage_id("shop", "a", 2)).is_none()
+        assert locate_id(now, passage_id("second", "a", 2)).is_some()
+    }
+}
+
+test "stale passage publication including clean plan never overwrites a newer source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let batch = example_passages()
+        let clean = example_update(root, batch)?
+        batch.sources[0].messages[1].text = "changed"
+        let stale = example_update(root, batch)?
+        let _ = example_publish(example_update(root, PassageBatch { scope: "shop", deletes: ["a"] })?, [])?
+        assert publish_passages(move stale, [[1.0, 0.0]])?.is_none()
+        assert publish_passages(move clean, [])?.is_none()
+        let index = open_index(root)?
+        defer close(move index)
+        assert count(index, Query {})? == 1
+        assert count(index, Query { clauses: [Clause { text: "changed" }] })? == 0
+    }
+}
+
+test "passage updates invalidate changed embedding spaces, preserve metadata-only edits and validate coordinates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-spaces")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let generation = example_index(root)?
+        let batch = example_passages()
+        batch.dimensions = 3
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.dimensions = 2
+        batch.sources[0].messages[0].id = "original:4"
+        batch.sources[0].messages[0].role = "system"
+        let metadata = example_publish(example_update(root, batch)?, [])?
+        assert metadata.generation > generation && metadata.encoded == 0 && metadata.reused == 4
+        assert metadata.unchanged == 3 && metadata.upserts == 1
+        batch.sources = [passage_source("b", ["other"])]
+        batch.storage = .I8
+        let changed = example_update(root, batch)?
+        assert passage_plan(changed).inputs.len() == 1
+        assert (try publish_passages(move changed, [])) is .Err(.Invalid)
+        let invalid: Vec<Vec<f64>> = [[1.0], [0.0, 0.0], [1.0, std.f64.from_bits(0x7ff0000000000000)]]
+        for vector in invalid {
+            let plan = example_update(root, batch)?
+            assert (try publish_passages(move plan, [vector.clone()])) is .Err(.Invalid)
+        }
+        let stored = example_publish(example_update(root, batch)?, [[0.5, 0.125]])?
+        assert stored.encoded == 1 && stored.generation == metadata.generation + 1
+        batch.sources[0].messages[0].id = "different"
+        let reused = example_publish(example_update(root, batch)?, [])?
+        assert reused.reused == 1 && reused.upserts == 1
+        batch.model = "revised"
+        let revised = example_publish(example_update(root, batch)?, [[1.0, 0.0]])?
+        assert revised.reused == 0 && revised.encoded == 1
+        let lexical = PassageBatch { scope: "shop", sources: batch.sources.clone() }
+        let removed = example_publish(example_update(root, lexical)?, [])?
+        assert removed.encoded == 0 && removed.upserts == 1
+        let live = open_index(root)?
+        defer close(move live)
+        assert count(live, Query {})? == 4
+        let only = Embedding { field: "dense", model: "revised", values: [1.0, 0.0] }
+        assert knn(live, KnnQuery { embedding: move only })?.total == 0
+        assert passage_plan(example_update(root, batch)?).inputs.len() == 1
+    }
+}
+
+test "passage plans reject ambiguous targets and invalid options before publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-invalid")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        assert (try plan_passages(root, PassageBatch { scope: "x" })) is .Err(.Invalid)
+        let batch = example_passages()
+        batch.deletes = ["b"]
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.deletes = ["c", "c"]
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.deletes = []
+        batch.sources[1].id = "a"
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.sources[1].id = "\u{2003}"
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.sources[1].id = "b"
+        batch.scope = std.text.repeat("x", 1025)
+        assert (try plan_passages(root, batch)) is .Err(.Limit)
+        batch.scope = "room"
+        batch.dimensions = 4096
+        assert (try plan_passages(root, batch)) is .Err(.Limit)
+        batch.dimensions = 0
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.dimensions = 2
+        batch.model = ""
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        batch.model = "test/v1"
+        batch.options.max_messages = 0
+        assert (try plan_passages(root, batch)) is .Err(.Invalid)
+        assert (try manifest(root)) is .Err(.Missing)
+    }
+}
+
+test "passage planning reuses current reader maps and ignores a stale refresh interval" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-reader")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let generation = example_index(root)?
+        let reader = open_auto_reader(root, std.u64.MAX)?
+        defer close_auto_reader(move reader)
+        let batch = example_passages()
+        let .Some(clean) = plan_passages_with_reader(mut reader, batch)? else { fail Error.Invalid }
+        assert passage_plan(clean).inputs.is_empty() && passage_plan(clean).generation == generation
+        batch.sources[0].messages[0].text = "change"
+        let changed = example_publish(example_update(root, batch)?, [[1.0, 0.1]])?
+        assert (publish_passages(move clean, [])?).is_none()
+        assert current_index(reader).generation == generation
+        let .Some(noop) = plan_passages_with_reader(mut reader, batch)? else { fail Error.Invalid }
+        assert current_index(reader).generation == changed.generation
+        assert example_publish(move noop, [])?.unchanged == 4
+        batch.sources[0].messages.truncate(1)
+        let .Some(edit) = plan_passages_with_reader(mut reader, batch)? else { fail Error.Invalid }
+        let done = example_publish(move edit, [])?
+        assert done.deletes == 2 && done.unchanged == 2
+        assert current_index(reader).generation == changed.generation
+        let _ = compact(root)?
+        let .Some(after) = plan_passages_with_reader(mut reader, batch)? else { fail Error.Invalid }
+        assert current_index(reader).generation > done.generation
+        assert example_publish(move after, [])?.unchanged == 2
+    }
+}
+
+test "passage planning checks tokenizer and minimum segment limits before inference" {
+    assert passage_last_minimum(0, 0)? == 1
+    assert passage_last_minimum(17, CHUNK_BYTES)? == 18
+    assert passage_last_minimum(17, CHUNK_BYTES + 1)? == 19
+    assert (try passage_last_minimum(std.u64.MAX - 1, CHUNK_BYTES + 1)) is .Err(.Limit)
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-analyzer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = example_passages()
+        batch.analyzer.tokenizer = .Some(Tokenizer { kind: "regex", pattern: "x+" })
+        batch.options.max_bytes = 9000
+        batch.sources[0].messages[0].text = std.text.repeat("x", 8193)
+        assert (try plan_passages(root, batch)) is .Err(.Limit)
+        batch.model = ""
+        batch.dimensions = 0
+        assert (try plan_passages(root, batch)) is .Err(.Limit)
+        assert (try manifest(root)) is .Err(.Missing)
+        batch.options.max_bytes = 8192
+        assert example_publish(example_update(root, batch)?, [])?.upserts == 5
+    }
+}
+
+test "planning charges the projected dense frames before requesting any inference" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-width")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = PassageBatch { scope: "s", model: "wide", dimensions: 3072,
+            sources: [passage_source("x", Vec.filled(2000, "x"))] }
+        assert (try plan_passages(root, batch)) is .Err(.Limit)
+        assert (try manifest(root)) is .Err(.Missing)
+        batch.storage = .I8
+        let plan = example_update(root, batch)?
+        assert passage_plan(plan).inputs.len() == 2000
+    }
+}
+
+test "compaction and ANN sync keep passage generation and source provenance consistent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let options = HnswOptions { field: "dense", model: "test/v1", dimensions: 2 }
+        let graph = build_ann(open_index(root)?, options)?
+        defer close_ann(move graph)
+        let sidecar = std.r#test.TempDir.join(temp, "passages.ann")?
+        save_ann(sidecar, graph)?
+        let batch = example_passages()
+        batch.sources[0].messages[1].text = "replacement"
+        batch.sources[0].messages[1].id = "r1"
+        batch.sources[0].messages.truncate(2)
+        let changed = example_publish(example_update(root, batch)?, [[-1.0, 0.0]])?
+        assert changed.encoded == 1 && changed.upserts == 1 && changed.deletes == 1
+        let q = example_question()
+        let old = ann_passages(graph, q, AnnSearch {})?
+        assert old.hits[0].passage.text == "middle" && old.hits[0].after.len() == 1
+        let saved = load_ann(sidecar)?
+        let fresh = sync_ann(open_index(root)?, move saved)?
+        defer close_ann(move fresh)
+        let delta = ann_changes(fresh)
+        assert delta.upserts == 1 && delta.deletes == 1 && delta.unchanged == 2
+        let current = ann_passages(fresh, q, AnnSearch {})?
+        assert current.hits[0].source == "b" && current.hits[1].passage.text == "first"
+        assert current.hits[1].after[0].parts[0].message_id == "r1"
+        let identical = example_publish(example_update(root, batch)?, [])?
+        assert identical.unchanged == 3 && identical.generation == changed.generation
+        save_ann(sidecar, fresh)?
+        let compacted = compact(root)?
+        let synced = load_ann(sidecar)?
+        let clean = sync_ann(open_index(root)?, move synced)?
+        defer close_ann(move clean)
+        verify(ann_index(clean))?
+        assert ann_changes(clean).unchanged == 3
+        let after = ann_passages(clean, q, AnnSearch {})?
+        assert after.generation == compacted && std.json.encode(after.hits) == std.json.encode(current.hits)
+        assert example_publish(example_update(root, batch)?, [])?.generation == compacted
+    }
+}

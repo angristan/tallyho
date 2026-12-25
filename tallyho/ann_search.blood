@@ -21,42 +21,47 @@ priv fn check_ann_query(reader: Ann, embedding: Embedding) -> f64 fails { Error 
     embedding_scale(embedding)?
 }
 
+priv fn ann_scoring(reader: Ann, embedding: Embedding, cutoff: Option<f64>, k: u64, search: AnnSearch)
+    -> VectorScoring fails { Error } {
+    if k > VECTOR_WINDOW || search.ef > VECTOR_WINDOW { fail .Limit }
+    if k == 0 || search.ef < k { fail .Invalid }
+    let minimum = cosine_floor(cutoff)?
+    vector_scoring(reader.index, embedding, minimum, check_ann_query(reader, embedding)?, search.rerank)?
+}
+
 pub fn ann_knn(reader: Ann, request: KnnQuery, search: AnnSearch) -> AnnPage fails { Error } {
-    if request.k > VECTOR_WINDOW || search.ef > VECTOR_WINDOW { fail .Limit }
-    if request.k == 0 || search.ef < request.k { fail .Invalid }
-    let minimum = cosine_floor(request.min_cosine)?
-    let scale = check_ann_query(reader, request.embedding)?
-    let .Some(schema) = reader.index.schema else { fail .Invalid }
-    let column = embedding_column(schema, request.embedding.field)?
-    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let scoring = ann_scoring(reader, request.embedding, request.min_cosine, request.k, search)?
     let filter = Query { tags: request.tags.clone(), ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
     let plan = plan_index(reader.index, filter, 0)?
-    let query: Vec<f64> = []
-    let norm = 0.0
-    if search.rerank {
-        for value in request.embedding.values {
-            let x = value / scale
-            query.push(x)
-            norm += x * x
-        }
-    }
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let budget = HitBudget {}
+    let (candidates, _) = scan_ann(reader, request.embedding, scoring, search, filter, plan) { row, score =>
+        keep_ranked(mut heap, request.k, row.id, score, .None, .None, mut budget)?
+    }?
+    AnnPage { generation: reader.index.generation, candidates, hits: page_hits(move heap, 0) }
+}
+
+// Report both eligible rows and graph candidates before filtering.
+priv fn scan_ann(reader: Ann, embedding: Embedding, scoring: VectorScoring, search: AnnSearch,
+                 filter: Query, plan: SearchPlan, visit: (Row, f64) -> () fails E)
+    -> (u64, u64) fails { Error, E } {
+    let .Some(schema) = reader.index.schema else { fail .Invalid }
     let candidates: u64 = 0
-    let found = hnsw_candidates(reader.cache.graph, request.embedding, search.ef, search.ef)?
+    let found = hnsw_candidates(reader.cache.graph, embedding, search.ef, search.ef)?
     for hit in found {
         let id = reader.cache.graph.nodes[hit.slot].id
         let .Some(at) = locate_id(reader.index, id) else { continue }
         let seg = reader.index.segments[at.segment]
         if !allowed(seg, at.row, filter, plan) { continue }
-        let .Some(item) = row_embedding(seg, at.row, schema, projection, request.embedding.field, column)? else { continue }
-        if item.value.model != request.embedding.model { continue }
-        let score = if search.rerank { cosine_score(query, norm, item)? } else { hit.score }
-        if score < minimum { continue }
-        keep_ranked(mut heap, request.k, id, score, .None, .None, mut budget)?
+        let .Some(item) = row_embedding(seg, at.row, schema, scoring.projection, embedding.field, scoring.column)?
+            else { continue }
+        if item.value.model != embedding.model { continue }
+        let score = if search.rerank { cosine_score(scoring.query, scoring.norm, item)? } else { hit.score }
+        if score < scoring.minimum { continue }
+        visit(seg.meta.rows[at.row], score)?
         candidates += 1
     }
-    AnnPage { generation: reader.index.generation, candidates, hits: page_hits(move heap, 0) }
+    (candidates, found.len())
 }
 
 pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> HybridPage fails { Error } {

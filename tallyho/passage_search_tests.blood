@@ -1,0 +1,337 @@
+namespace tallyho
+
+priv fn example_question() -> PassageQuery {
+    PassageQuery { scope: "shop", k: 2, window: 2,
+        embedding: .Some(Embedding { field: "dense", model: "test/v1", values: [1.0, 0.0] }) }
+}
+
+test "passage cosine returns original citations, bounded adjacent context and one hit per source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-context")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let generation = example_index(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let request = example_question()
+        let page = search_passages(index, request)?
+        assert page.generation == generation && page.candidates == 2 && page.hits.len() == 2
+        let hit = page.hits[0]
+        assert hit.score == 1.0 && hit.source == "a" && hit.passage.text == "middle"
+        assert hit.before.len() == 1 && hit.before[0].text == "first"
+        assert hit.after.len() == 1 && hit.after[0].text == "last"
+        assert page.hits[1].source == "b" && page.hits[1].before.is_empty()
+        assert hit.passage.parts.len() == 1 && hit.passage.parts[0].message_id == "m1"
+        request.lexical.allowed_ids = .Some([hit.id.clone()])
+        let filtered = search_passages(index, request)?
+        assert filtered.hits.len() == 1 && filtered.hits[0].before.is_empty() && filtered.hits[0].after.is_empty()
+        request.lexical.allowed_ids = .None
+        request.lexical.ranges = [Range { name: "ordinal", low: 0, high: 1 }]
+        assert search_passages(index, request)?.hits[0].after.is_empty()
+        request.context = 0
+        assert search_passages(index, request)?.hits[0].before.is_empty()
+    }
+}
+
+test "passage hybrid reports separate source ranks and both contributing ordinals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-fused")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        q.lexical.clauses = [Clause { field: "body", text: "last" }]
+        let page = search_passages(index, q)?
+        assert page.hits.len() == 2 && page.hits[0].source == "a"
+        let .Some(v) = page.hits[0].vector else { fail Error.Invalid }
+        let .Some(l) = page.hits[0].lexical else { fail Error.Invalid }
+        assert l.ordinal == 2 && v.ordinal == 1 && l.rank == 1 && v.rank == 1
+        assert v.contribution == 1.0 / 61.0 && page.hits[0].score == 2.0 / 61.0
+        assert page.hits[0].passage.text == "middle"
+        assert page.hits[0].second_match.is_none()
+        q.second_match = true
+        let both = search_passages(index, q)?
+        let .Some(second) = both.hits[0].second_match else { fail Error.Invalid }
+        assert second.passage.text == "last" && (second.score - 0.6).abs() < 1e-14
+        assert second.id == passage_id("shop", "a", 2) && both.hits[0].score == page.hits[0].score
+        q.lexical_weight = 2.0
+        let sparse = search_passages(index, q)?
+        assert sparse.hits[0].passage.text == "last" && sparse.hits[0].second_match.is_none()
+        q.min_cosine = .Some(1.0)
+        q.lexical.clauses = [Clause { text: "other" }]
+        let limited = search_passages(index, q)?
+        assert limited.hits.len() == 2 && limited.hits[0].source == "b" && limited.hits[0].vector.is_none()
+        q.embedding = .None
+        q.min_cosine = .None
+        let lexical = search_passages(index, q)?
+        assert lexical.hits.len() == 1 && lexical.hits[0].source == "b" && lexical.hits[0].vector.is_none()
+    }
+}
+
+test "grouped ANN gives exact refill when one source consumes the entire candidate pool" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-graph")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = example_passages()
+        let _ = example_publish(example_update(root, batch)?, [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])?
+        let reader = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move reader)
+        let q = example_question()
+        let exact = search_passages(ann_index(reader), q)?
+        assert exact.hits.len() == 2 && exact.hits[0].passage.ordinal == 0 && exact.hits[1].source == "b"
+        let page = ann_passages(reader, q, AnnSearch { ef: 2 })?
+        assert page.exact_fallback && std.json.encode(page.hits) == std.json.encode(exact.hits)
+        assert std.json.encode(ann_passages(reader, q, AnnSearch {})?) == std.json.encode(exact)
+    }
+}
+
+test "ANN respects scope, ID masks, ranges and evidence scores before grouping and exact refill" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-graph-scope")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let foreign = example_passages()
+        foreign.scope = "other"
+        let _ = example_publish(example_update(root, foreign)?, Vec.filled(4, [1.0f64, 0.0]))?
+        let graph = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move graph)
+        let q = example_question()
+        q.second_match = true
+        q.lexical.allowed_ids = .Some([passage_id("shop", "a", 0), passage_id("shop", "a", 2),
+                                     passage_id("other", "a", 0), passage_id("shop", "b", 0)])
+        q.lexical.ranges = [Range { name: "ordinal", low: 0, high: 1 }]
+        let exact = search_passages(ann_index(graph), q)?
+        assert exact.hits.len() == 2 && exact.hits[0].source == "b" && exact.hits[1].passage.text == "first"
+        assert exact.hits[1].after.is_empty() && exact.hits[1].second_match.is_none()
+        let refill = ann_passages(graph, q, AnnSearch { ef: 2 })?
+        assert refill.exact_fallback && std.json.encode(refill.hits) == std.json.encode(exact.hits)
+        q.lexical.ranges = []
+        let all = ann_passages(graph, q, AnnSearch {})?
+        let .Some(second) = all.hits[1].second_match else { fail Error.Invalid }
+        assert all.hits[1].passage.text == "last" && second.passage.text == "first"
+        assert all.hits[1].before.is_empty()
+        assert std.json.encode(all) == std.json.encode(search_passages(ann_index(graph), q)?)
+        q.min_cosine = .Some(0.1)
+        assert ann_passages(graph, q, AnnSearch {})?.hits[1].second_match.is_none()
+        assert (try ann_passages(graph, q, AnnSearch { rerank: false })) is .Err(.Invalid)
+    }
+}
+
+test "scopes and source IDs with delimiters are independent even after partial deletion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-scopes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = PassageBatch { scope: "a:b", sources: [passage_source("c", ["red", "match", "blue"])] }
+        let _ = example_publish(example_update(root, batch)?, [])?
+        let other = PassageBatch { scope: "a", sources: [
+            passage_source("b:c", ["match", "hidden"]), passage_source("c", ["hidden", "match"])
+        ] }
+        let _ = example_publish(example_update(root, other)?, [])?
+        let q = PassageQuery { scope: "a:b", lexical: Query { clauses: [Clause { text: "match" }] } }
+        let prior = open_index(root)?
+        defer close(move prior)
+        let page = search_passages(prior, q)?
+        assert page.scope == "a:b" && page.candidates == 1 && page.hits[0].source == "c"
+        assert page.hits[0].before[0].text == "red" && page.hits[0].after[0].text == "blue"
+        q.lexical.tags = [Field { name: "scope", value: "a" }]
+        assert search_passages(prior, q)?.hits.is_empty()
+        q.lexical.tags = []
+        let _ = example_publish(example_update(root, PassageBatch { scope: "a:b", deletes: ["c"] })?, [])?
+        let now = open_index(root)?
+        defer close(move now)
+        assert search_passages(now, q)?.hits.is_empty() && count(now, Query {})? == 4
+        q.scope = "a"
+        let both = search_passages(now, q)?
+        assert both.candidates == 2 && both.hits[0].source == "b:c" && both.hits[1].source == "c"
+        assert both.hits[0].id != page.hits[0].id
+    }
+}
+
+test "passage context stays in order and stops at the first denied ID on either side" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-context-gaps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = PassageBatch { scope: "s", sources: [
+            passage_source("a", ["one", "two", "three", "needle", "five", "six", "seven"])
+        ] }
+        let _ = example_publish(example_update(root, batch)?, [])?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = PassageQuery { scope: "s", context: 8, lexical: Query { clauses: [Clause { text: "needle" }] } }
+        let page = search_passages(index, q)?
+        let full = page.hits[0]
+        assert full.before.len() == 3 && full.before[0].text == "one" && full.before[2].text == "three"
+        assert full.after.len() == 3 && full.after[0].text == "five" && full.after[2].text == "seven"
+        q.lexical.allowed_ids = .Some([passage_id("s", "a", 0), passage_id("s", "a", 2),
+                                       full.id.clone(), passage_id("s", "a", 5)])
+        let restricted = search_passages(index, q)?
+        assert restricted.hits[0].before.len() == 1 && restricted.hits[0].before[0].text == "three"
+        assert restricted.hits[0].after.is_empty()
+    }
+}
+
+priv fn check_passage_windows(index: Index, mut q: PassageQuery, ranked: Vec<Hit>) fails { Error } {
+    let seen = Set.new<str>()
+    let ids: Vec<str> = []
+    let seconds = Map.new<str, str>()
+    for h in ranked {
+        let .Some(at) = locate_id(index, h.id) else { fail Error.Invalid }
+        let source = passage_tag(index.segments[at.segment].meta.rows[at.row], "source")?
+        if seen.insert_str_view(source) { ids.push(h.id.clone()) }
+        else { let _ = seconds.ensure_str(source, h.id.clone()) }
+    }
+    assert ids.len() == 87
+    for width in [1u64, 2, 5, 10, 35, 87, 100] {
+        q.k = width
+        q.window = width
+        let page = search_passages(index, q)?
+        assert page.candidates == std.num.min(width, 87)
+        for i in 0..page.hits.len() { assert page.hits[i].id == ids[i] }
+        q.second_match = true
+        let paired = search_passages(index, q)?
+        for i in 0..paired.hits.len() {
+            let hit = paired.hits[i]
+            assert hit.id == ids[i] && hit.score == page.hits[i].score
+            if seconds.get_view(hit.source) is .Some(expected) {
+                let .Some(other) = hit.second_match else { fail Error.Invalid }
+                assert other.id == expected
+            } else { assert hit.second_match.is_none() }
+        }
+        q.second_match = false
+    }
+}
+
+test "grouped windows agree with exhaustive document rankings after several pruning passes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-window")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = PassageBatch { scope: "shop", model: "test/v1", dimensions: 2 }
+        let vectors: Vec<Vec<f64>> = []
+        for i in 0..87 {
+            let id = "${1000 + i}"
+            let turns: Vec<str> = []
+            for j in 0..(i % 7 + 1) {
+                let x = ((i * 13 + j * 7) % 29).to_f64() - 13.0
+                turns.push(std.text.repeat("match ", 1 + (13 * i + j) % 5))
+                vectors.push([x, 0.5])
+            }
+            batch.sources.push(passage_source(id, turns))
+        }
+        let _ = example_publish(example_update(root, batch)?, vectors)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        let .Some(e) = q.embedding else { fail Error.Invalid }
+        let dense = knn(index, KnnQuery { embedding: e.clone(), k: 1000 })?
+        let query = Query { clauses: [Clause { text: "match" }], limit: 1000 }
+        let sparse = search(index, query)?
+        check_passage_windows(index, mut q, dense.hits)?
+        q.embedding = .None
+        q.lexical = move query
+        check_passage_windows(index, mut q, sparse.hits)?
+    }
+}
+
+test "passage page budget counts escaped source IDs and all JSON framing" {
+    let page = PassagePage { generation: 1, scope: "x\n", candidates: 2, exact_fallback: false }
+    let source = std.text.repeat("\u{0001}", 900)
+    let hit = PassageHit {
+        id: passage_id(page.scope, source, 0), source: move source, score: 0.9,
+        lexical: .None, vector: .None, passage: PassageChunk { ordinal: 0, text: "ok", parts: [] }
+    }
+    let budget = PASSAGE_BYTES - builder_json_size(page)
+    append_passage_hit(mut page, hit.clone(), mut budget)?
+    assert PASSAGE_BYTES - budget == std.json.encode(page).len()
+    assert PASSAGE_BYTES - budget > 10000
+    budget = builder_json_size(hit)
+    assert (try append_passage_hit(mut page, hit.clone(), mut budget)) is .Err(.Limit)
+    assert page.hits.len() == 1
+    budget += 1
+    append_passage_hit(mut page, move hit, mut budget)?
+    assert page.hits.len() == 2 && budget == 0
+}
+
+test "passage search rejects invalid scope, ranking controls and embedding metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-invalid-query")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert (try search_passages(index, PassageQuery { scope: "shop" })) is .Err(.Invalid)
+        let q = example_question()
+        q.k = 3
+        assert (try search_passages(index, q)) is .Err(.Invalid)
+        q.k = 2
+        q.context = 9
+        assert (try search_passages(index, q)) is .Err(.Limit)
+        q.context = 1
+        q.lexical.allowed_ids = .Some(Vec.filled(100_001, "x"))
+        assert (try search_passages(index, q)) is .Err(.Limit)
+        q.lexical.allowed_ids = .Some(Vec.filled(4096, std.text.repeat("\n", 2048)))
+        assert (try search_passages(index, q)) is .Err(.Limit)
+        q.lexical.allowed_ids = .None
+        q.scope = " "
+        assert (try search_passages(index, q)) is .Err(.Invalid)
+        q.scope = "shop"
+        q.embedding = .Some(Embedding { field: "dense", model: "test/v1", values: [1.0] })
+        assert (try search_passages(index, q)) is .Err(.Invalid)
+        q.embedding = .Some(Embedding { field: "dense", model: "another", values: [1.0] })
+        assert search_passages(index, q)?.hits.is_empty()
+        q.lexical.sort = "ordinal"
+        assert (try search_passages(index, q)) is .Err(.Invalid)
+        q.lexical.sort = ""
+        q.vector_weight = 0.0
+        assert (try search_passages(index, q)) is .Err(.Invalid)
+    }
+}
+
+test "grouped pruning restores the second match from a discarded generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-passage-reentry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = PassageBatch { scope: "shop", model: "test/v1", dimensions: 2,
+            sources: [passage_source("a", ["match match match", "old"])] }
+        let _ = example_publish(example_update(root, batch)?, [[1.0, 0.0], [-1.0, 0.0]])?
+        batch.sources = [passage_source("b", ["match match"])]
+        let _ = example_publish(example_update(root, batch)?, [[0.8, 0.6]])?
+        batch.sources = [passage_source("a", ["match match match", "match"])]
+        let _ = example_publish(example_update(root, batch)?, [[0.6, 0.8]])?
+        // The newest segment offers a:1, b displaces it, then a:0 wins.
+        let reader = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move reader)
+        let q = example_question()
+        q.k = 1
+        q.window = 1
+        q.context = 0
+        q.second_match = true
+        for lexical in [false, true] {
+            if lexical {
+                q.embedding = .None
+                q.lexical.clauses = [Clause { text: "match" }]
+            }
+            let exact = search_passages(ann_index(reader), q)?
+            assert exact.hits[0].source == "a" && exact.hits[0].passage.ordinal == 0
+            let .Some(other) = exact.hits[0].second_match else { fail Error.Invalid }
+            assert other.passage.ordinal == 1 && other.passage.text == "match"
+            if !lexical {
+                // ef=1 can discover only the primary; the other is local to the shortlist.
+                let page = ann_passages(reader, q, AnnSearch { ef: 1 })?
+                assert !page.exact_fallback && std.json.encode(page.hits) == std.json.encode(exact.hits)
+                q.lexical.allowed_ids = .Some([exact.hits[0].id.clone()])
+                let masked = ann_passages(reader, q, AnnSearch { ef: 1 })?
+                assert !masked.exact_fallback && masked.hits[0].second_match.is_none()
+                q.lexical.allowed_ids = .None
+            }
+        }
+    }
+}

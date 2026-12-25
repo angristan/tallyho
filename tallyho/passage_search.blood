@@ -1,0 +1,185 @@
+namespace tallyho
+
+/// Rank conversations by their best eligible exchange in each branch.
+/// Tags, ranges and passage ID masks restrict both branches and context.
+@derive(std.Json)
+pub struct PassageQuery {
+    pub scope: str
+    pub lexical: Query = Query {}
+    pub embedding: Option<Embedding> = .None
+    pub min_cosine: Option<f64> = .None
+    pub k: u64 = 10
+    pub window: u64 = 100
+    pub context: u64 = 1
+    /// Also return the next best eligible passage in the winning branch.
+    pub second_match: bool = false
+    pub rank_constant: u64 = 60
+    pub lexical_weight: f64 = 1.0
+    pub vector_weight: f64 = 1.0
+}
+
+@derive(Copy, std.Json)
+pub struct PassageEvidence {
+    pub ordinal: u64
+    pub rank: u64
+    pub score: f64
+    pub contribution: f64
+}
+
+@derive(std.Json)
+pub struct PassageAlternative {
+    pub id: str
+    /// Raw branch score. This match contributes nothing to the source rank.
+    pub score: f64
+    pub passage: PassageChunk
+}
+
+@derive(std.Json)
+pub struct PassageHit {
+    pub id: str
+    pub source: str
+    pub score: f64
+    pub lexical: Option<PassageEvidence>
+    pub vector: Option<PassageEvidence>
+    pub passage: PassageChunk
+    @std.Json(omit_empty: true) pub second_match: Option<PassageAlternative> = .None
+    pub before: Vec<PassageChunk> = []
+    pub after: Vec<PassageChunk> = []
+}
+
+@derive(std.Json)
+pub struct PassagePage {
+    pub generation: u64
+    pub scope: str
+    /// Unique conversations in the union of the two source windows.
+    pub candidates: u64
+    pub exact_fallback: bool
+    pub hits: Vec<PassageHit> = []
+}
+
+priv fn passage_fusion(index: Index, request: PassageQuery) -> Fusion fails { Error } {
+    check_passage_key(request.scope)?
+    if request.context > 8 { fail .Limit }
+    if request.lexical.allowed_ids is .Some(ids) && ids.len() > 100_000 { fail .Limit }
+    if builder_json_size(request.lexical) > PASSAGE_BYTES { fail .Limit }
+    let .Some(schema) = index.schema else { fail .Invalid }
+    if !same_fields(schema, passage_schema()) { fail .Invalid }
+    let catalog = passage_catalog(index.payload)?
+    let lexical = request.lexical
+    let fusion = Fusion {
+        k: request.k, window: request.window, rank_constant: request.rank_constant,
+        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
+    }
+    check_fusion(lexical, fusion)?
+    if request.embedding is .Some(e) {
+        if e.field != "dense" { fail .Invalid }
+        // Active vectors are checked when preparing the shared scoring state.
+        if fusion.vector_weight == 0.0 { let _ = embedding_scale(e)? }
+        let _ = passage_model(catalog, e.model, e.values.len())?
+    } else {
+        if request.min_cosine.is_some() { fail .Invalid }
+        fusion.vector_weight = 0.0
+    }
+    if lexical.nodes.is_empty() && lexical.clauses.is_empty() { fusion.lexical_weight = 0.0 }
+    if fusion.lexical_weight == 0.0 && fusion.vector_weight == 0.0 { fail .Invalid }
+    fusion
+}
+
+priv fn passage_at(index: Index, request: PassageQuery, source: str, ordinal: u64,
+                   filter: Query, plan: SearchPlan) -> Option<PassageChunk> fails { Error } {
+    let id = passage_id(request.scope, source, ordinal)
+    let .Some(at) = locate_id(index, id) else { return .None }
+    let seg = index.segments[at.segment]
+    if !allowed(seg, at.row, filter, plan) { return .None }
+    check_passage_row(seg.meta.rows[at.row], request.scope, source, ordinal)?
+    let cache = RecordCache {}
+    .Some(read_passage(seg, at.row, mut cache)?)
+}
+
+// Charge the empty page once and each complete hit before retaining it.
+// Includes escaped IDs, scores, evidence, context and array separators.
+priv fn append_passage_hit(mut page: PassagePage, move hit: PassageHit, mut budget: u64) fails { Error } {
+    let size = builder_json_size(hit) + if page.hits.is_empty() { 0 } else { 1 }
+    if size > budget { fail .Limit }
+    budget -= size
+    page.hits.push(move hit)
+}
+
+priv fn passage_hits(index: Index, request: PassageQuery, filter: Query, plan: SearchPlan, move candidates: Vec<PassageCandidate>,
+                     fallback: bool) -> PassagePage fails { Error } {
+    candidates.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.source.cmp(b.source) }
+    }
+    let page = PassagePage { generation: index.generation, scope: request.scope.clone(),
+                             candidates: candidates.len(), exact_fallback: fallback }
+    let budget = PASSAGE_BYTES - builder_json_size(page)
+    for candidate in move candidates {
+        if page.hits.len() == request.k { break }
+        let ordinal = candidate.ordinal
+        let .Some(passage) = passage_at(index, request, candidate.source, ordinal, filter, plan)?
+            else { fail .Corrupt }
+        let id = passage_id(request.scope, candidate.source, ordinal)
+        let hit = PassageHit {
+            id: move id, source: move candidate.source, score: candidate.score,
+            lexical: candidate.lexical, vector: candidate.vector, passage: move passage
+        }
+        if candidate.second is .Some(second) {
+            let .Some(other) = passage_at(index, request, hit.source, second.ordinal, filter, plan)?
+                else { fail .Corrupt }
+            hit.second_match = .Some(PassageAlternative {
+                id: passage_id(request.scope, hit.source, second.ordinal), score: second.score, passage: move other
+            })
+        }
+        // Never skip over a denied or absent neighbor to expose a later one.
+        for distance in 1..=request.context {
+            if distance > ordinal { break }
+            let .Some(earlier) = passage_at(index, request, hit.source, ordinal - distance, filter, plan)?
+                else { break }
+            hit.before.push(move earlier)
+        }
+        hit.before.reverse()
+        for distance in 1..=request.context {
+            if ordinal + distance >= PASSAGE_COUNT { break }
+            let .Some(later) = passage_at(index, request, hit.source, ordinal + distance, filter, plan)?
+                else { break }
+            hit.after.push(move later)
+        }
+        append_passage_hit(mut page, move hit, mut budget)?
+    }
+    move page
+}
+
+priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: PassageQuery,
+                        search: AnnSearch) -> PassagePage fails { Error } {
+    let fusion = passage_fusion(index, request)?
+    // One scoped query and one ID membership set for both branches, any
+    // secondary scoring pass, the fallback scan and context lookups.
+    let lexical = request.lexical.clone()
+    lexical.tags.push(Field { name: "scope", value: request.scope.clone() })
+    lexical.limit = 1
+    let plan = plan_index(index, lexical, if fusion.lexical_weight > 0.0 { index.count } else { 0 })?
+    let hits: Vec<PassageCandidate> = []
+    let slots = Map.new<str, u64>()
+    let fallback = false
+    if fusion.vector_weight > 0.0 {
+        let needed = if fusion.lexical_weight > 0.0 { request.window } else { request.k }
+        let (winners, exact) = vector_passages(index, reader, search, request, lexical, plan, needed)?
+        fallback = exact
+        merge_passages(mut hits, mut slots, winners, false, fusion)?
+    }
+    if fusion.lexical_weight > 0.0 {
+        let winners = lexical_passages(index, lexical, plan, request.window, request.second_match)?
+        merge_passages(mut hits, mut slots, winners, true, fusion)?
+    }
+    passage_hits(index, request, lexical, plan, move hits, fallback)?
+}
+
+/// Exact ranking, followed by context lookup on the same immutable snapshot.
+pub fn search_passages(index: Index, request: PassageQuery) -> PassagePage fails { Error } {
+    ranked_passages(index, .None, request, AnnSearch {})?
+}
+
+/// Search the graph, group candidates and rescore the shortlisted sources.
+pub fn ann_passages(reader: Ann, request: PassageQuery, search: AnnSearch) -> PassagePage fails { Error } {
+    ranked_passages(reader.index, .Some(reader), request, search)?
+}

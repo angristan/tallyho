@@ -33,6 +33,7 @@ def check_text():
                "query-typed", "parse-typed", "train-model", "encode-text", "model-info",
                "commit-text", "search-text", "commit-vectors", "knn", "hybrid",
                "build-ann", "sync-ann", "ann-knn", "ann-hybrid", "suggest", "typo-search", "spelling-search",
+               "split-passages", "plan-passages", "commit-passages", "search-passages", "ann-passages",
                "fast-values", "fast-field-values", "terms-with-prefix", "fast-stats",
                "top-hits", "search-sorted", "numeric-buckets",
                "fast-json", "fast-json-stats", "visit-fast-json", "typed-fast-range", "import-json",
@@ -648,6 +649,71 @@ def check_ann_and_suggestions(root):
             generation=2, vectors=1, changes=changes)
 
 
+def check_passages(root):
+    index, graph = root + "/passages", root + "/passages.ann"
+    messages = [dict(id="m1", role="user", text="café"), dict(id="m2", role="assistant", text="tea")]
+    chunks = value("split-passages", messages=messages)
+    assert chunks == [dict(ordinal=0, text="café\ntea", parts=[
+        dict(message_id="m1", role="user", start=0, end=5),
+        dict(message_id="m2", role="assistant", start=0, end=3)])]
+    assert [c["text"] for c in value("split-passages", messages=messages, options=dict(max_messages=1))] == ["café", "tea"]
+
+    batch = dict(scope="chat", model="v1", dimensions=2, sources=[
+        dict(id="a", messages=messages), dict(id="b", messages=[dict(id="m3", role="user", text="coffee")])])
+    plan = value("plan-passages", index, **batch)
+    assert plan["generation"] == 0
+    assert sorted(plan["inputs"], key=lambda p: p["source"]) == [
+        dict(source="a", ordinal=0, text=chunks[0]["text"]), dict(source="b", ordinal=0, text="coffee")]
+    vectors = [dict(p, values=[1, 0] if p["source"] == "a" else [0, 1]) for p in plan["inputs"]]
+    bad = [vectors[:1], vectors + vectors[:1], vectors[::-1]]
+    for change in (dict(source="wrong"), dict(ordinal=1), dict(text=vectors[0]["text"] + " ")):
+        bad.append([dict(vectors[0], **change), vectors[1]])
+    for bindings in bad:
+        invoke("commit-passages", index, data=dict(batch=batch, vectors=bindings), reject=True)
+    receipt = value("commit-passages", index, batch=batch, expected_generation=0, vectors=vectors)
+    assert (receipt["generation"], receipt["encoded"], receipt["upserts"]) == (1, 2, 2)
+    assert value("plan-passages", index, **batch)["inputs"] == []
+    invoke("commit-passages", index, data=dict(batch=batch, expected_generation=0), reject=True)
+
+    lexical = dict(scope="chat", lexical=dict(clauses=[dict(field="body", text="tea")]))
+    hit, = value("search-passages", index, **lexical)["hits"]
+    assert hit["source"] == "a" and hit["passage"] == chunks[0]
+    space = dict(field="dense", model="v1")
+    query = dict(scope="chat", embedding=dict(space, values=[0, 1]), k=1, window=2)
+    assert value("search-passages", index, **query)["hits"][0]["source"] == "b"
+    value("build-ann", index, graph, **space, dimensions=2)
+    with open(graph, "rb") as f:
+        original = f.read()
+
+    edit = dict(batch, deletes=["b"], sources=[dict(id="a", messages=[dict(messages[0], text="juice")])])
+    change, = value("plan-passages", index, **edit)["inputs"]
+    assert change == dict(source="a", ordinal=0, text="juice")
+    receipt = value("commit-passages", index, batch=edit, vectors=[dict(change, values=[0, 1])])
+    assert receipt["generation"] == 2 and receipt["deletes"] >= 1
+    assert value("search-passages", index, **lexical)["hits"] == []
+    page = value("ann-passages", index, graph, query=query)
+    assert page["generation"] == 2
+    hit, = page["hits"]
+    assert hit["source"] == "a" and hit["passage"]["text"] == "juice"
+    assert "second_match" not in hit
+    pair = dict(batch, sources=[dict(id="a", messages=[dict(messages[0], text="juice"),
+                                                       dict(id="m4", role="user", text="lemon")])])
+    delta, = value("plan-passages", index, **pair)["inputs"]
+    assert delta == dict(source="a", ordinal=1, text="lemon")
+    receipt = value("commit-passages", index, batch=pair, vectors=[dict(delta, values=[1, 0])],
+                    expected_generation=2)
+    assert receipt["encoded"] == receipt["reused"] == 1
+    both = dict(query, second_match=True, context=0)
+    page = value("ann-passages", index, graph, query=both, search=dict(ef=1))
+    assert not page["exact_fallback"] and page == value("search-passages", index, **both)
+    hit, = page["hits"]
+    assert hit["passage"]["text"] == "juice" and not hit["after"]
+    assert hit["second_match"]["passage"]["text"] == "lemon"
+    assert hit["second_match"]["score"] == 0
+    with open(graph, "rb") as f:
+        assert f.read() == original
+
+
 def check_semantic(root):
     model, index = root + "/topics.thl", root + "/topics"
     training = [item + " pedals road commute" for item in ("bike", "bicycle", "cycling", "cyclist")]
@@ -689,6 +755,7 @@ def check_semantic(root):
 with TemporaryDirectory() as root:
     check_vector_frames(root)
     check_ann_and_suggestions(root)
+    check_passages(root)
     check_semantic(root)
     check_append(root)
     check_text()

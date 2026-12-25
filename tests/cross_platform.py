@@ -241,6 +241,44 @@ def vectors(writer, reader, index):
     compare(page(writer, reader, "ann-knn", index, graph, query=cutoff)["hits"], nearest["hits"])
 
 
+def passages(writer, reader, index):
+    def batch(text):
+        return dict(scope="chat", model="v1", dimensions=2, storage="I8", options=dict(max_bytes=7),
+                    sources=[dict(id="a", messages=[dict(id="m", role="user", text=text)])])
+
+    text = "café海🌏"
+    initial = batch(text)
+    plan = writer("plan-passages", index, **initial)
+    vectors = [dict(p, values=[.75, -.25] if p["ordinal"] else [0, 1]) for p in plan["inputs"]]
+    writer("commit-passages", index, batch=initial, vectors=vectors)
+    graph = index.with_suffix(".ann")
+    writer("build-ann", index, graph, field="dense", model="v1", dimensions=2, quantized=True)
+    query = dict(scope="chat", embedding=dict(field="dense", model="v1", values=[1, 0]),
+                 k=1, window=1, second_match=True)
+    assert reader("search-passages", index, **dict(query, scope="other"))["hits"] == []
+
+    def check(ordinal, start):
+        result = page(writer, reader, "search-passages", index, **query)
+        hit, = result["hits"]
+        assert result["candidates"] == 1 and hit["source"] == "a"
+        assert hit["vector"]["score"] > .9
+        assert hit["passage"] == dict(ordinal=ordinal, text="海🌏", parts=[
+            dict(message_id="m", role="user", start=start, end=start + 7)])
+        before, = hit["before"]
+        assert before["ordinal"] == ordinal - 1 and before["text"] == "café"
+        assert hit["second_match"]["passage"] == before
+        compare(result, page(writer, reader, "ann-passages", index, graph, query=query, search=dict(ef=1)))
+
+    check(1, 5)
+    edit = batch("orange!" + text)
+    change, = page(writer, reader, "plan-passages", index, **edit)["inputs"]
+    assert change == dict(source="a", ordinal=0, text="orange!")
+    receipt = reader("commit-passages", index, batch=edit, vectors=[dict(change, values=[-1, 0])])
+    assert (receipt["encoded"], receipt["reused"]) == (1, 2)
+    reader("compact", index)
+    check(2, 12)
+
+
 def main():
     if not __debug__:
         raise SystemExit("Run without -O to enable assertions")
@@ -253,7 +291,7 @@ def main():
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
     for writer, reader in [(host, target), (target, host)]:
         with TemporaryDirectory(prefix="th-cross-") as root:
-            for check in (flat, columns, typed, extensions, learned, vectors):
+            for check in (flat, columns, typed, extensions, learned, vectors, passages):
                 check(writer, reader, Path(root) / check.__name__)
     print("Cross-platform CLI checks passed in both directions")
 

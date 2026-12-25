@@ -1,0 +1,154 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct PassageMessage {
+    pub id: str
+    pub text: str
+    pub role: str = ""
+}
+
+@derive(std.Json)
+pub struct PassagePart {
+    pub message_id: str
+    pub role: str
+    /// Half-open UTF-8 byte range in the original message.
+    pub start: u64
+    pub end: u64
+}
+
+@derive(std.Json)
+pub struct PassageChunk {
+    pub ordinal: u64
+    pub text: str
+    pub parts: Vec<PassagePart>
+}
+
+@derive(Copy, std.Json)
+pub struct PassageOptions {
+    pub max_bytes: u64 = 1536
+    pub max_messages: u64 = 8
+}
+
+priv const PASSAGE_BYTES: u64 = 16_777_216
+priv const PASSAGE_COUNT: u64 = 65_536
+
+@derive(Copy)
+priv struct PassagePrefix { head: u64, depth: u64 }
+
+// Partition equal prefixes by their next byte. Each index belongs to one
+// linked list at a time; even adversarial IDs cost one visit per byte.
+priv fn unique_passage_ids(messages: Vec<PassageMessage>) fails { Error } {
+    let n = messages.len()
+    let links: Vec<u64> = []
+    for i in 0..n { links.push(i + 1) }
+    let heads = Vec.filled<u64>(256, n)
+    let used: Vec<u64> = []
+    let pending: Vec<PassagePrefix> = [PassagePrefix { head: 0, depth: 0 }]
+    while !pending.is_empty() {
+        let group = pending.pop() catch { _ => fail .Invalid }
+        let i = group.head
+        let depth = group.depth
+        let ended = false
+        while i < n {
+            let next = links[i]
+            if messages[i].id.len() == depth {
+                if ended { fail .Invalid }
+                ended = true
+            } else {
+                let b = messages[i].id.byte(depth).to_u64()
+                if heads[b] == n { used.push(b) }
+                links[i] = heads[b]
+                heads[b] = i
+            }
+            i = next
+        }
+        for b in used {
+            let head = heads[b]
+            if links[head] != n { pending.push(PassagePrefix { head, depth: depth + 1 }) }
+            heads[b] = n
+        }
+        used.clear()
+    }
+}
+
+priv fn validate_passage_messages(messages: Vec<PassageMessage>) fails { Error } {
+    if messages.is_empty() { fail .Invalid }
+    if messages.len() > PASSAGE_COUNT { fail .Limit }
+    let remaining = PASSAGE_BYTES
+    for message in messages {
+        check_passage_key(message.id)?
+        if message.role.len() > 256 { fail .Limit }
+        if message.text.is_empty() { fail .Invalid }
+        let metadata = message.id.len() + message.role.len()
+        if metadata > remaining || message.text.len() > remaining - metadata { fail .Limit }
+        remaining -= metadata + message.text.len()
+    }
+    unique_passage_ids(messages)?
+}
+
+// Only consider breaks in the latter half, so successive scans stay linear.
+// Include the breaking character itself; no trimming between adjacent pieces.
+priv fn passage_piece_end(text: str, start: u64, width: u64) -> u64 {
+    if text.len() - start <= width { return text.len() }
+    let limit = text.floor_char_boundary(start + width)
+    let middle = start + (width + 1) / 2
+    let at = limit
+    let space = limit
+    let found_space = false
+    while at >= middle {
+        let prev = text.floor_char_boundary(at - 1)
+        let scalar = text[prev..at]
+        match scalar {
+            "\n" | "\r" | "\u{0085}" | "\u{2028}" | "\u{2029}" |
+            "." | "!" | "?" | "…" | "。" | "！" | "？" | "؟" | "।" => return at,
+            _ => (),
+        }
+        if !found_space && std.text.is_whitespace(std.text.decode_char(text, prev).c) {
+            found_space = true
+            space = at
+        }
+        at = prev
+    }
+    space
+}
+
+priv fn check_passage_options(options: PassageOptions) fails { Error } {
+    if options.max_bytes < 4 || options.max_bytes > 65_536 ||
+       options.max_messages == 0 || options.max_messages > 64 { fail .Invalid }
+}
+
+/// Start a new exchange at each exact "user" role. Only oversized messages
+/// split; their last piece can share a chunk with subsequent replies.
+pub fn split_passages(messages: Vec<PassageMessage>, options: PassageOptions)
+    -> Vec<PassageChunk> fails { Error } {
+    check_passage_options(options)?
+    validate_passage_messages(messages)?
+    let chunks: Vec<PassageChunk> = []
+    // Charge ID and role bytes again for every emitted copy.
+    let remaining = PASSAGE_BYTES
+    for message in messages {
+        let metadata = message.id.len() + message.role.len()
+        let start: u64 = 0
+        while start < message.text.len() {
+            if metadata > remaining { fail .Limit }
+            remaining -= metadata
+            let end = passage_piece_end(message.text, start, options.max_bytes)
+            let n = chunks.len()
+            if n == 0 || start > 0 || message.role == "user" ||
+               message.text.len() + 1 + chunks[n - 1].text.len() > options.max_bytes ||
+               chunks[n - 1].parts.len() == options.max_messages {
+                if n == PASSAGE_COUNT { fail .Limit }
+                chunks.push(PassageChunk { ordinal: n, text: "", parts: [] })
+            } else {
+                chunks[n - 1].text.push("\n")
+            }
+            let last = chunks.len() - 1
+            chunks[last].text.push(message.text[start..end])
+            chunks[last].parts.push(PassagePart {
+                message_id: message.id.clone(), role: message.role.clone(), start, end,
+            })
+            start = end
+        }
+    }
+    chunks
+}

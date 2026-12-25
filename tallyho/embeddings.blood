@@ -115,6 +115,37 @@ priv fn row_embedding(seg: Segment, row: u64, schema: Schema, projection: Projec
     .None
 }
 
+// Validate the vector and its field before building potentially large ID
+// filters. Keep the same normalized query for reranking, refill and refinement.
+priv struct VectorScoring {
+    minimum: f64
+    column: bool
+    projection: ProjectionPlan = ProjectionPlan {}
+    query: Vec<f64> = []
+    norm: f64 = 0.0
+}
+
+priv fn vector_scoring(index: Index, embedding: Embedding, minimum: f64, scale: f64, rerank: bool)
+    -> VectorScoring fails { Error } {
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let column = embedding_column(schema, embedding.field)?
+    let scoring = VectorScoring { minimum, column }
+    if !column { scoring.projection = projection_plan(schema)? }
+    if !rerank { return move scoring }
+    scoring.query.reserve(embedding.values.len())
+    for value in embedding.values {
+        let x = value / scale
+        scoring.query.push(x)
+        scoring.norm += x * x
+    }
+    move scoring
+}
+
+priv fn exact_scoring(index: Index, embedding: Embedding, cutoff: Option<f64>) -> VectorScoring fails { Error } {
+    let minimum = cosine_floor(cutoff)?
+    vector_scoring(index, embedding, minimum, embedding_scale(embedding)?, true)?
+}
+
 priv fn cosine_score(query: Vec<f64>, norm: f64, candidate: DecodedEmbedding) -> f64 fails { Error } {
     if candidate.value.values.len() != query.len() { fail .Invalid }
     let dot = 0.0
@@ -138,33 +169,34 @@ priv fn cosine_floor(minimum: Option<f64>) -> f64 fails { Error } {
 pub fn knn(index: Index, request: KnnQuery) -> Page fails { Error } {
     if request.k == 0 { fail .Invalid }
     if request.k > VECTOR_WINDOW { fail .Limit }
-    let minimum = cosine_floor(request.min_cosine)?
-    let scale = embedding_scale(request.embedding)?
-    let .Some(schema) = index.schema else { fail .Invalid }
-    let column = embedding_column(schema, request.embedding.field)?
-    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let scoring = exact_scoring(index, request.embedding, request.min_cosine)?
     let filter = Query { tags: request.tags.clone(), ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
     let plan = plan_index(index, filter, 0)?
-    let query: Vec<f64> = Vec.with_capacity(request.embedding.values.len())
-    let norm = 0.0
-    for value in request.embedding.values {
-        let x = value / scale
-        query.push(x)
-        norm += x * x
-    }
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let budget = HitBudget {}
+    let total = scan_cosines(index, request.embedding, scoring, filter, plan) { row, score =>
+        keep_ranked(mut heap, request.k, row.id, score, .None, .None, mut budget)?
+    }?
+    Page { generation: index.generation, total, hits: page_hits(move heap, 0) }
+}
+
+// Grouped collectors need every eligible score before the top-k cut.
+priv fn scan_cosines(index: Index, embedding: Embedding, scoring: VectorScoring, filter: Query, plan: SearchPlan,
+                     visit: (Row, f64) -> () fails E)
+    -> u64 fails { Error, E } {
+    let .Some(schema) = index.schema else { fail .Invalid }
     let total: u64 = 0
     for seg in index.segments {
         for row in 0..seg.meta.rows.len() {
             if !allowed(seg, row, filter, plan) { continue }
-            let .Some(candidate) = row_embedding(seg, row, schema, projection, request.embedding.field, column)? else { continue }
-            if candidate.value.model != request.embedding.model { continue }
-            let score = cosine_score(query, norm, candidate)?
-            if score < minimum { continue }
-            keep_ranked(mut heap, request.k, seg.meta.rows[row].id, score, .None, .None, mut budget)?
+            let .Some(candidate) = row_embedding(seg, row, schema, scoring.projection, embedding.field, scoring.column)?
+                else { continue }
+            if candidate.value.model != embedding.model { continue }
+            let score = cosine_score(scoring.query, scoring.norm, candidate)?
+            if score < scoring.minimum { continue }
+            visit(seg.meta.rows[row], score)?
             total += 1
         }
     }
-    Page { generation: index.generation, total, hits: page_hits(move heap, 0) }
+    total
 }

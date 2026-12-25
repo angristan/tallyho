@@ -4,6 +4,19 @@ priv fn ann_example() -> HnswOptions {
     HnswOptions { field: "dense", model: "example/v1", dimensions: 2 }
 }
 
+test "vector window and embedding checks precede filter planning" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?, ann_example())?
+    defer close_ann(move reader)
+    let q = KnnQuery { embedding: sample_embedding(0.0, 0.0), tags: Vec.filled(1025, Field { name: "lang", value: "en" }) }
+    assert (try knn(ann_index(reader), q)) is .Err(.Invalid)
+    assert (try ann_knn(reader, q, AnnSearch {})) is .Err(.Invalid)
+    q.embedding = sample_embedding(1.0, 0.0)
+    assert (try knn(ann_index(reader), q)) is .Err(.Limit)
+    assert (try ann_knn(reader, q, AnnSearch {})) is .Err(.Limit)
+    q.min_cosine = .Some(1.1)
+    assert (try ann_knn(reader, q, AnnSearch { ef: 10001 })) is .Err(.Limit)
+}
+
 test "ANN rechecks shared filters before ranking and weighted fusion" {
     let docs: Vec<TypedDocument> = [
         vector_doc("a", "kitten", 1.0, 0.0)?, vector_doc("b", "kitten", 1.0, 0.0)?,

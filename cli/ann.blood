@@ -9,6 +9,9 @@ priv struct AnnRequest { query: tallyho.KnnQuery, search: tallyho.AnnSearch = ta
 @derive(std.Json)
 priv struct AnnHybridRequest { query: tallyho.HybridQuery, search: tallyho.AnnSearch = tallyho.AnnSearch {} }
 
+@derive(std.Json)
+priv struct AnnPassageRequest { query: tallyho.PassageQuery, search: tallyho.AnnSearch = tallyho.AnnSearch {} }
+
 // Every invocation pins the authoritative snapshot. Only explicit build
 // and sync commands replace a sidecar, never a read-only query.
 priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
@@ -28,6 +31,10 @@ priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio,
     if op == "ann-hybrid" {
         let input = request<AnnHybridRequest>()?
         return std.json.encode(tallyho.ann_hybrid(reader, input.query, input.search)?)
+    }
+    if op == "ann-passages" {
+        let input = request<AnnPassageRequest>()?
+        return std.json.encode(tallyho.ann_passages(reader, input.query, input.search)?)
     }
     tallyho.save_ann(path, reader)?
     std.json.encode(AnnReceipt { generation: tallyho.stats(tallyho.ann_index(reader)).generation,

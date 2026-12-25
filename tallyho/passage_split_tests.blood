@@ -1,0 +1,137 @@
+namespace tallyho
+
+priv fn check_passage_parts(messages: Vec<PassageMessage>, options: PassageOptions,
+                            chunks: Vec<PassageChunk>) {
+    let i: u64 = 0
+    let at: u64 = 0
+    let ordinal: u64 = 0
+    for chunk in chunks {
+        assert chunk.ordinal == ordinal
+        ordinal += 1
+        assert !chunk.parts.is_empty() && chunk.parts.len() <= options.max_messages
+        assert chunk.text.len() <= options.max_bytes
+        let text = ""
+        for part in chunk.parts {
+            assert i < messages.len()
+            assert part.message_id == messages[i].id && part.role == messages[i].role
+            assert part.start == at && part.end > at && part.end <= messages[i].text.len()
+            assert messages[i].text.is_char_boundary(part.end)
+            if !text.is_empty() { text.push("\n") }
+            text.push(messages[i].text[at..part.end])
+            at = part.end
+            if at == messages[i].text.len() {
+                i += 1
+                at = 0
+            }
+        }
+        assert text == chunk.text
+    }
+    assert i == messages.len() && at == 0
+}
+
+test "passage exchanges preserve exact roles, IDs and reply order" {
+    let options = std.json.decode<PassageOptions>("{}")?
+    assert options.max_bytes == 1536 && options.max_messages == 8
+    let messages: Vec<PassageMessage> = [
+        PassageMessage { id: "a", text: "intro" },
+        PassageMessage { id: "ab", text: "ask", role: "user" },
+        PassageMessage { id: " ab ", text: "answer\n", role: "assistant" },
+        PassageMessage { id: "abc", text: "more", role: "User" },
+        PassageMessage { id: "é", text: "again", role: "user" },
+        PassageMessage { id: "é2", text: "last", role: "user" },
+    ]
+    let chunks = split_passages(messages, options)?
+    check_passage_parts(messages, options, chunks)
+    assert chunks.len() == 4 && chunks[1].text == "ask\nanswer\n\nmore"
+    assert chunks[2].text == "again" && chunks[3].text == "last"
+    assert std.json.encode(chunks) == std.json.encode(split_passages(messages, options)?)
+}
+
+test "passage packing counts separators and keeps fitting messages whole" {
+    let messages: Vec<PassageMessage> = [
+        PassageMessage { id: "1", text: "hi" },
+        PassageMessage { id: "2", text: "123456" },
+        PassageMessage { id: "3", text: "x" },
+        PassageMessage { id: "4", text: "123456789" },
+        PassageMessage { id: "5", text: "reply" },
+    ]
+    let options = PassageOptions { max_bytes: 8 }
+    let chunks = split_passages(messages, options)?
+    check_passage_parts(messages, options, chunks)
+    assert chunks.len() == 4 && chunks[1].text == "123456\nx"
+    assert chunks[2].text == "12345678" && chunks[3].text == "9\nreply"
+    let limited = split_passages(messages, PassageOptions { max_messages: 2 })?
+    assert limited.len() == 3 && limited[1].text == "x\n123456789"
+}
+
+test "passage breaks prefer late sentences and lines over Unicode spaces and scalars" {
+    let options = PassageOptions { max_bytes: 12 }
+    for example in [
+        Field { name: "Hello。a b long", value: "Hello。" },
+        Field { name: "abcde\r\nx y long", value: "abcde\r\n" },
+        Field { name: "a.bcd\u{2003}abcdef", value: "a.bcd\u{2003}" },
+        Field { name: "123456789🐈é", value: "123456789" },
+    ] {
+        let messages: Vec<PassageMessage> = [PassageMessage { id: "a", text: example.name.clone() }]
+        let chunks = split_passages(messages, options)?
+        check_passage_parts(messages, options, chunks)
+        assert chunks[0].text == example.value
+    }
+}
+
+test "passage byte reconstruction includes whitespace and long unbroken runs" {
+    let messages: Vec<PassageMessage> = [
+        PassageMessage { id: "a", text: std.text.repeat("🐈éa中", 1000), role: "user" },
+        PassageMessage { id: "b", text: std.text.repeat(" \t\n\u{2003}", 300) },
+        PassageMessage { id: "c", text: std.text.repeat("x", 131073) },
+    ]
+    for width in [4u64, 5, 37, 65536] {
+        let options = PassageOptions { max_bytes: width, max_messages: 64 }
+        check_passage_parts(messages, options, split_passages(messages, options)?)
+    }
+}
+
+test "passage validation rejects empty input, blank and duplicate IDs and invalid options" {
+    let options = PassageOptions {}
+    let msg = PassageMessage { id: "a", text: " " }
+    assert (try split_passages([], options)) is .Err(.Invalid)
+    for id in ["", " \t\u{2003}", "a"] {
+        assert (try split_passages([msg.clone(), PassageMessage { id: id.clone(), text: "b" }], options)) is .Err(.Invalid)
+    }
+    for bad in [PassageOptions { max_bytes: 3 }, PassageOptions { max_bytes: 65537 },
+                PassageOptions { max_messages: 0 }, PassageOptions { max_messages: 65 }] {
+        assert (try split_passages([msg.clone()], bad)) is .Err(.Invalid)
+    }
+    msg.text = ""
+    assert (try split_passages([msg.clone()], options)) is .Err(.Invalid)
+}
+
+test "passage limits include input metadata and repeated output metadata" {
+    let options = PassageOptions {}
+    let msg = PassageMessage { id: std.text.repeat("é", 512), role: std.text.repeat("x", 256), text: "x" }
+    assert split_passages([msg.clone()], options)?.len() == 1
+    msg.id.push("a")
+    assert (try split_passages([msg.clone()], options)) is .Err(.Limit)
+    msg.id = "a"
+    msg.role.push("x")
+    assert (try split_passages([msg.clone()], options)) is .Err(.Limit)
+    msg.role = ""
+    msg.text = std.text.repeat("a", 16_777_215)
+    assert split_passages([msg.clone()], PassageOptions { max_bytes: 65536 })?.len() == 256
+    msg.role = "x"
+    assert (try split_passages([msg.clone()], options)) is .Err(.Limit)
+    msg.role = ""
+    msg.id = std.text.repeat("x", 1024)
+    msg.text = std.text.repeat("a", 65537)
+    assert (try split_passages([msg.clone()], PassageOptions { max_bytes: 4 })) is .Err(.Limit)
+}
+
+test "passage message and chunk counts are independently bounded" {
+    let msg = PassageMessage { id: "a", text: "x" }
+    assert (try split_passages(Vec.filled(65537, msg.clone()), PassageOptions {})) is .Err(.Limit)
+    let options = PassageOptions { max_bytes: 4 }
+    msg.text = std.text.repeat("🐈", 65536)
+    assert split_passages([msg.clone()], options)?.len() == 65536
+    msg.text.push("!")
+    assert (try split_passages([msg.clone()], options)) is .Err(.Limit)
+}

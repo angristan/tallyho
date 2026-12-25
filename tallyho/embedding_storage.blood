@@ -11,9 +11,13 @@ priv fn embedding_code(value: f64, scale: f64) -> u8 {
     if q < 0.0 { (256.0 + q).to_u8() } else { q.to_u8() }
 }
 
+priv fn embedding_version(storage: EmbeddingStorage) -> u8 {
+    match storage { .F64 => 1, .F32 => 2, .I8 => 3 }
+}
+
 pub fn embedding_field_as(embedding: Embedding, storage: EmbeddingStorage) -> TypedField fails { Error } {
     let scale = embedding_scale(embedding)?
-    let version: u8 = match storage { .F64 => 1, .F32 => 2, .I8 => 3 }
+    let version = embedding_version(storage)
     let bytes: Vec<u8> = [84, 72, 86, version]
     bind.Pack.pack(embedding.field, mut bytes.items)
     bind.Pack.pack(embedding.model, mut bytes.items)

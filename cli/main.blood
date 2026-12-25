@@ -49,7 +49,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
     let op = args[0].replace("_", "-")
     let arity: u64 = match op {
         "help" | "--help" | "-h" | "typed-document" | "typed-clause" | "typed-range" | "typed-fast-range" | "typed-filter" => 1,
-        "encode-facet" | "decode-facet" => 1,
+        "encode-facet" | "decode-facet" | "split-passages" => 1,
         "tokenize" | "with-stopwords" | "analyze-tokens" | "split-compounds" | "shingles" |
         "parse" | "parse-lenient" | "parse-typed" | "parse-typed-lenient" => 1,
         "get" | "get-typed" | "query" | "query-typed" | "query-index" | "explain" | "similar" => 3,
@@ -58,7 +58,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
         "filter-buckets" | "missing-bucket" | "multi-terms" | "multi-collect" |
         "collect-facets" | "facet-filter" | "best-passage" | "similar-text" => 2,
         "commit-vectors" | "knn" | "hybrid" | "suggest" | "typo-search" | "spelling-search" => 2,
-        "header" | "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" => 3,
+        "plan-passages" | "commit-passages" | "search-passages" => 2,
+        "header" | "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" | "ann-passages" => 3,
         "train-model" | "encode-text" | "model-info" => 2,
         "commit-text" | "search-text" => 3,
         "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
@@ -75,7 +76,16 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
     match op {
         "help" | "--help" | "-h" => line(help())?,
         "append" => append(args[1])?,
-        "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" => line(ann_command(op, args[1], args[2])?)?,
+        "split-passages" => {
+            let item = request<SplitRequest>()?
+            line(std.json.encode(tallyho.split_passages(item.messages, item.options)?))?
+        },
+        "plan-passages" => {
+            let .Some(update) = tallyho.plan_passages(args[1], request<tallyho.PassageBatch>()?)? else { fail StaleAppend {} }
+            line(std.json.encode(tallyho.passage_plan(update)))?
+        },
+        "commit-passages" => commit_passages(args[1])?,
+        "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" | "ann-passages" => line(ann_command(op, args[1], args[2])?)?,
         "encode-facet" => line(std.json.encode(tallyho.encode_facet_components(request<Vec<str>>()?)?))?,
         "decode-facet" => line(std.json.encode(tallyho.decode_facet_components(request<str>()?)?))?,
         "tokenize" | "with-stopwords" | "analyze-tokens" | "split-compounds" | "shingles" |
@@ -126,6 +136,7 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
     let index = tallyho.open_index(root)?
     defer tallyho.close(move index)
     match op {
+        "search-passages" => std.json.encode(tallyho.search_passages(index, request<tallyho.PassageQuery>()?)?),
         "search-text" => std.json.encode(tallyho.search_text(index, tallyho.load_text_model(args[2])?, request<tallyho.TextSearch>()?)?),
         "knn" => std.json.encode(tallyho.knn(index, request<tallyho.KnnQuery>()?)?),
         "suggest" => std.json.encode(tallyho.suggest(index, request<tallyho.SuggestQuery>()?)?),

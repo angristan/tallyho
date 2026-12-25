@@ -1,0 +1,160 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct PassageSource {
+    pub id: str
+    pub messages: Vec<PassageMessage>
+}
+
+/// Each source replaces its entire prior conversation in this scope.
+/// The empty model with zero dimensions writes lexical-only passages.
+@derive(std.Json)
+pub struct PassageBatch {
+    pub scope: str
+    pub sources: Vec<PassageSource> = []
+    pub deletes: Vec<str> = []
+    pub options: PassageOptions = PassageOptions {}
+    pub analyzer: Analyzer = Analyzer {}
+    pub model: str = ""
+    pub dimensions: u64 = 0
+    pub storage: EmbeddingStorage = .F64
+}
+
+@derive(std.Json)
+pub struct PassageInput {
+    pub source: str
+    pub ordinal: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct PassagePlan {
+    pub generation: u64
+    pub inputs: Vec<PassageInput> = []
+}
+
+@derive(Copy, std.Json)
+pub struct PassageReceipt {
+    pub generation: u64 = 0
+    pub encoded: u64 = 0
+    pub reused: u64 = 0
+    pub unchanged: u64 = 0
+    pub upserts: u64 = 0
+    pub deletes: u64 = 0
+}
+
+// A dedicated typed index keeps BM25, filters, vectors and citations on
+// the same live rows. Scope and source are separate, exact keyword keys.
+priv fn passage_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "scope", kind: .Keyword, required: true },
+        SchemaField { name: "source", kind: .Keyword, required: true },
+        SchemaField { name: "ordinal", kind: .I64, required: true },
+        SchemaField { name: "body", kind: .Text, required: true },
+        SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
+    ] }
+}
+
+priv fn check_passage_key(key: str) fails { Error } {
+    if key.len() > 1024 { fail .Limit }
+    for c in key.chars() { if !std.text.is_whitespace(c) { return } }
+    fail .Invalid
+}
+
+// Length prefixes make ':' and even embedded NUL unambiguous. The final
+// fixed-width component keeps lexical ID order chronological within a source.
+priv fn passage_id(scope: str, source: str, ordinal: u64) -> str {
+    "p1:${scope.len()}:$scope:${source.len()}:$source:${100000 + ordinal}"
+}
+
+priv fn passage_document(scope: str, input: PassageInput, parts: str) -> TypedDocument {
+    TypedDocument { id: passage_id(scope, input.source, input.ordinal), stored: parts.clone(), fields: [
+        TypedField { name: "scope", value: .Keyword(scope.clone()) },
+        TypedField { name: "source", value: .Keyword(input.source.clone()) },
+        TypedField { name: "ordinal", value: .I64(input.ordinal.to_i64()) },
+        TypedField { name: "body", value: .Text(input.text.clone()) },
+    ] }
+}
+
+priv fn passage_tag(row: Row, name: str) -> view str from { row } fails { Error } {
+    for tag in row.tags { if tag.name == name { return tag.value } }
+    fail .Corrupt
+}
+
+priv fn passage_ordinal(row: Row) -> u64 fails { Error } {
+    if row.numbers.len() != 1 || row.numbers[0].name != "ordinal" ||
+       row.numbers[0].value < 0 || row.numbers[0].value >= 65536 { fail .Corrupt }
+    row.numbers[0].value.to_u64()
+}
+
+priv fn check_passage_row(row: Row, scope: str, source: str, ordinal: u64) fails { Error } {
+    if passage_tag(row, "scope")? != scope || passage_tag(row, "source")? != source ||
+       passage_ordinal(row)? != ordinal || row.id != passage_id(scope, source, ordinal) { fail .Corrupt }
+}
+
+// Text is stored once in body. Parts describe its exact reconstruction:
+// one unowned newline between adjacent original message slices.
+priv fn read_passage(seg: Segment, row: u64, mut cache: RecordCache) -> PassageChunk fails { Error } {
+    let doc = cached_document(seg, row, mut cache)?
+    if doc.text.len() != 1 || doc.text[0].name != "body" || doc.text[0].value.len() > 65536 { fail .Corrupt }
+    let extra = std.json.decode<StoredFields>(doc.stored) catch { _ => fail .Corrupt }
+    if !extra.fields.is_empty() || std.json.encode(extra) != doc.stored { fail .Corrupt }
+    let parts = std.json.decode<Vec<PassagePart>>(extra.stored) catch { _ => fail .Corrupt }
+    if parts.is_empty() || parts.len() > 64 || std.json.encode(parts) != extra.stored { fail .Corrupt }
+    let text = doc.text[0].value
+    let at: u64 = 0
+    let seen = Set.new<str>()
+    for part in parts {
+        check_passage_key(part.message_id) catch { _ => fail .Corrupt }
+        if !seen.insert_str_view(part.message_id) || part.role.len() > 256 || part.start >= part.end ||
+           part.end > PASSAGE_BYTES || (at != 0 && part.start != 0) { fail .Corrupt }
+        if at != 0 {
+            if at == text.len() || text.byte(at) != '\n' { fail .Corrupt }
+            at += 1
+        }
+        let length = part.end - part.start
+        if length > text.len() - at || !text.is_char_boundary(at + length) { fail .Corrupt }
+        at += length
+    }
+    if at != text.len() { fail .Corrupt }
+    PassageChunk { ordinal: passage_ordinal(seg.meta.rows[row])?, text: text.clone(), parts: move parts }
+}
+
+// Every passage has exactly one scope and one source. Translate the small
+// set of requested keys into local dictionary codes once per segment.
+// Scan the two integer columns, without decoding other sources' vectors.
+priv fn visit_passage_sources(index: Index, scope: str, targets: Map<str, u64>,
+                              visit: (Address, u64) -> () fails E) fails { Error, E } {
+    for s in 0..index.segments.len() {
+        let seg = index.segments[s]
+        if !seg.has_live { continue }
+        let .Some(scopes) = seg.columns.tags.get_view("scope") else { fail .Corrupt }
+        let .Some(sources) = seg.columns.tags.get_view("source") else { fail .Corrupt }
+        if scopes.ordinals.len() != seg.meta.rows.len() || sources.ordinals.len() != seg.meta.rows.len() {
+            fail .Corrupt
+        }
+        let .Some(code) = scopes.dictionary.index_of_str_opt(scope) else { continue }
+        let keys = sources.dictionary.keys_view()
+        let slots = Vec.filled<u64>(keys.len(), targets.len())
+        let any = false
+        if targets.len() < keys.len() {
+            for i in 0..targets.len() {
+                let .Some(local) = sources.dictionary.index_of_str_opt(targets.keys_view()[i]) else { continue }
+                slots[local] = targets.values_view()[i]
+                any = true
+            }
+        } else {
+            for i in 0..keys.len() {
+                let .Some(slot) = targets.lookup(keys[i]) else { continue }
+                slots[i] = slot
+                any = true
+            }
+        }
+        if !any { continue }
+        for i in 0..sources.ordinals.len() {
+            let slot = slots[sources.ordinals[i].to_u64()]
+            if slot == targets.len() || scopes.ordinals[i].to_u64() != code || !row_live(seg, i) { continue }
+            visit(Address { segment: s, row: i }, slot)?
+        }
+    }
+}
