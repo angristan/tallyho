@@ -1,0 +1,92 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct HybridQuery {
+    pub lexical: Query
+    pub embedding: Embedding
+    pub k: u64 = 10
+    pub window: u64 = 100
+    pub rank_constant: u64 = 60
+    pub lexical_weight: f64 = 1.0
+    pub vector_weight: f64 = 1.0
+}
+
+@derive(Copy, std.Json)
+pub struct RankEvidence {
+    pub rank: u64
+    pub score: f64
+    pub contribution: f64
+}
+
+@derive(std.Json)
+pub struct HybridHit {
+    pub id: str
+    pub score: f64 = 0.0
+    pub lexical: Option<RankEvidence> = .None
+    pub vector: Option<RankEvidence> = .None
+}
+
+@derive(std.Json)
+pub struct HybridPage {
+    pub generation: u64
+    /// Unique IDs in the union of the two rank windows, before trimming.
+    pub candidates: u64
+    pub hits: Vec<HybridHit>
+}
+
+priv fn fuse_hits(mut hits: Vec<HybridHit>, mut slots: Map<str, u64>, source: Vec<Hit>,
+                  lexical: bool, weight: f64, constant: u64) fails { Error } {
+    for i in 0..source.len() {
+        let hit = source[i]
+        let slot = slots.ensure_str(hit.id, 0)
+        if slot == hits.len() { hits.push(HybridHit { id: hit.id.clone() }) }
+        let contribution = weight / (constant + i + 1).to_f64()
+        if contribution == 0.0 { fail .Invalid }
+        let evidence = RankEvidence { rank: i + 1, score: hit.score, contribution }
+        if lexical { hits[slot].lexical = .Some(evidence) }
+        else { hits[slot].vector = .Some(evidence) }
+        hits[slot].score += contribution
+        if !hits[slot].score.is_finite() { fail .Invalid }
+    }
+}
+
+/// Weighted reciprocal rank fusion. Tags, ranges and allowed IDs restrict
+/// both branches before ranking. Clauses and nodes affect lexical hits only.
+pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { Error } {
+    if request.window > VECTOR_WINDOW || request.rank_constant > 1_000_000 { fail .Limit }
+    if request.k == 0 || request.k > request.window || request.rank_constant == 0 ||
+       !request.lexical_weight.is_finite() || request.lexical_weight < 0.0 ||
+       !request.vector_weight.is_finite() || request.vector_weight < 0.0 ||
+       (request.lexical_weight == 0.0 && request.vector_weight == 0.0) { fail .Invalid }
+    let lexical = request.lexical
+    if lexical.offset != 0 || !lexical.sort.is_empty() || !lexical.tie_break.is_empty() { fail .Invalid }
+    let hits: Vec<HybridHit> = []
+    let slots = Map.new<str, u64>()
+    if request.vector_weight > 0.0 {
+        let page = knn(index, KnnQuery {
+            embedding: request.embedding.clone(), k: request.window,
+            tags: lexical.tags.clone(), ranges: lexical.ranges.clone(), allowed_ids: lexical.allowed_ids.clone()
+        })?
+        fuse_hits(mut hits, mut slots, page.hits, false, request.vector_weight, request.rank_constant)?
+    } else {
+        let _ = embedding_scale(request.embedding)?
+        let .Some(schema) = index.schema else { fail .Invalid }
+        let _ = embedding_column(schema, request.embedding.field)?
+    }
+    if request.lexical_weight > 0.0 {
+        let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+        let budget = HitBudget {}
+        let _ = scan_ranked(index, lexical) { item =>
+            keep_hit(mut heap, item, request.window, mut budget)?
+            true
+        }?
+        let ranked = page_hits(move heap, 0)
+        fuse_hits(mut hits, mut slots, ranked, true, request.lexical_weight, request.rank_constant)?
+    } else { let _ = plan_index(index, lexical, 0)? }
+    hits.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) }
+    }
+    let candidates = hits.len()
+    if candidates > request.k { hits.truncate(request.k) }
+    HybridPage { generation: index.generation, candidates, hits: move hits }
+}

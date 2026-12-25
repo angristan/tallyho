@@ -1,0 +1,210 @@
+namespace tallyho
+
+priv fn vector_schema(column: bool, retain: bool) -> Schema {
+    Schema { retain_source: retain, fields: [
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "lang", kind: .Keyword },
+        SchemaField { name: "year", kind: .I64 },
+        SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(column) },
+        SchemaField { name: "other", kind: .Bytes, indexed: false, stored: .Some(true) },
+    ] }
+}
+
+priv fn sample_embedding(x: f64, y: f64) -> Embedding {
+    Embedding { field: "dense", model: "example/v1", values: [x, y] }
+}
+
+priv fn vector_doc(id: str, text: str, x: f64, y: f64) -> TypedDocument fails { Error } {
+    let doc = TypedDocument { id: id.clone(), stored: "source:$id", fields: [
+        TypedField { name: "body", value: .Text(text.clone()) },
+        TypedField { name: "lang", value: .Keyword("en") },
+        TypedField { name: "year", value: .I64(2025) },
+    ] }
+    if x != 0.0 || y != 0.0 { doc.fields.push(embedding_field(sample_embedding(x, y))?) }
+    move doc
+}
+
+test "dense frame binds field and model, preserves bits and rejects malformed data" {
+    let e = sample_embedding(-0.0, std.f64.from_bits(1))
+    e.model = "encode/α"
+    let field = embedding_field(e)?
+    let copy = decode_embedding(field)?
+    assert copy.model == e.model && copy.field == e.field && copy.values.len() == 2
+    assert copy.values[0].to_bits() == e.values[0].to_bits() && copy.values[1].to_bits() == 1
+    field.name = "other"
+    assert (try decode_embedding(field)) is .Err(.Corrupt)
+    let .Bytes(bytes) = field.value else { fail Error.Invalid }
+    let raw = bytes.clone()
+    let n = raw.len()
+    for i in 0..n { assert (try read_embedding("dense", raw.view_of()[0..i])) is .Err(.Corrupt) }
+    raw.push(0)
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Corrupt)
+    raw.truncate(n)
+    raw[3] = 2
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Unsupported)
+    raw[3] = 1
+    raw[n - 1] = 127
+    raw[n - 2] = 248
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Corrupt)
+    raw[0] = 0
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Corrupt)
+}
+
+test "embedding validation rejects empty zero nonfinite and excessive dimensions" {
+    let e = sample_embedding(0.0, -0.0)
+    assert (try embedding_field(e)) is .Err(.Invalid)
+    e.values = []
+    assert (try embedding_field(e)) is .Err(.Invalid)
+    for bits in [0x7ff8_0000_0000_0000u64, 0x7ff0_0000_0000_0000u64, 0xfff0_0000_0000_0000u64] {
+        e.values = [1.0, std.f64.from_bits(bits)]
+        assert (try embedding_field(e)) is .Err(.Invalid)
+    }
+    e.values = Vec.filled<f64>(16385, 1.0)
+    assert (try embedding_field(e)) is .Err(.Limit)
+    e.values = [1.0]
+    e.model = "  "
+    assert (try embedding_field(e)) is .Err(.Invalid)
+    e.model = "v1"
+    e.field = "not-valid"
+    assert (try embedding_field(e)) is .Err(.Invalid)
+    let schema = vector_schema(true, false)
+    let doc = TypedDocument { id: "doc" }
+    e.field = "dense"
+    e.values = Vec.filled<f64>(4096, 1.0)
+    assert (try add_embedding(schema, mut doc, e)) is .Err(.Limit)
+    e.values = [1.0]
+    add_embedding(schema, mut doc, e)?
+    assert (try add_embedding(schema, mut doc, e)) is .Err(.Invalid)
+    assert doc.fields.len() == 1
+    e.field = "body"
+    assert (try add_embedding(schema, mut doc, e)) is .Err(.Invalid)
+    let fresh = TypedDocument { id: "another" }
+    schema.fields[3].multiple = true
+    assert (try add_embedding(schema, mut fresh, sample_embedding(1.0, 0.0))) is .Err(.Invalid)
+}
+
+test "exact cosine handles extremes, negatives, stable ties and missing or unrelated embeddings" {
+    let large = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    let tiny = std.f64.from_bits(1)
+    for column in [false, true] {
+        let docs: Vec<TypedDocument> = [
+            vector_doc("z", "z", large, 0.0)?, vector_doc("a", "a", tiny, 0.0)?,
+            vector_doc("b", "b", 3.0, 4.0)?, vector_doc("c", "c", 0.0, 1.0)?,
+            vector_doc("d", "d", -1.0, 0.0)?, vector_doc("e", "e", 0.0, 0.0)?,
+        ]
+        let alternate = sample_embedding(1.0, 0.0)
+        alternate.model = "example/v2"
+        alternate.values = [1.0]
+        docs[5].fields.push(embedding_field(alternate)?)
+        alternate.field = "other"
+        docs[4].fields.push(embedding_field(alternate)?)
+        let index = in_memory_typed(TypedBatch { schema: vector_schema(column, false), documents: move docs })?
+        defer close(move index)
+        let q = KnnQuery { embedding: sample_embedding(large, 0.0), k: 1 }
+        let best = knn(index, q)?
+        assert best.total == 5 && best.hits.len() == 1 && best.hits[0].id == "a"
+        q.k = 10
+        let hits = knn(index, q)?.hits
+        assert hits.len() == 5 && hits[0].score == 1.0 && hits[1].id == "z"
+        assert hits[2].id == "b" && (hits[2].score - 0.6).abs() < 1e-12
+        assert hits[3].score == 0.0 && hits[4].score == -1.0
+        q.embedding = alternate.clone()
+        assert knn(index, q)?.hits[0].id == "d"
+        q.embedding.field = "dense"
+        assert knn(index, q)?.hits[0].id == "e"
+        q.embedding.model = "example/v1"
+        assert (try knn(index, q)) is .Err(.Invalid)
+        q.embedding = sample_embedding(0.0, 0.0)
+        assert (try knn(index, q)) is .Err(.Invalid)
+        q.embedding = sample_embedding(1.0, 0.0)
+        q.k = 0
+        assert (try knn(index, q)) is .Err(.Invalid)
+        q.k = 10001
+        assert (try knn(index, q)) is .Err(.Limit)
+    }
+}
+
+test "dense search filters before decoding and fails on eligible invalid bytes" {
+    let bad = vector_doc("bad", "noise", 0.0, 0.0)?
+    bad.fields.push(TypedField { name: "dense", value: .Bytes([0]) })
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(false, true),
+        documents: [move bad, vector_doc("ok", "text", 1.0, 2.0)?] })?
+    defer close(move index)
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+    assert (try knn(index, q)) is .Err(.Corrupt)
+    q.allowed_ids = .Some(["ok"])
+    assert knn(index, q)?.total == 1
+    q.allowed_ids = .Some([])
+    assert knn(index, q)?.total == 0
+    q.tags = [Field { name: "year", value: "2025" }]
+    assert (try knn(index, q)) is .Err(.Invalid)
+}
+
+test "persistent vectors follow replacements deletion compaction and pinned snapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-vectors")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for column in [true, false] {
+            let root = std.r#test.TempDir.join(temp, if column { "fast" } else { "stored" })?
+            let schema = vector_schema(column, true)
+            let first = TypedBatch { schema: schema.clone(), documents: [
+                vector_doc("a", "first", 1.0, 0.0)?, vector_doc("b", "second", 0.0, 1.0)?,
+                vector_doc("c", "third", -1.0, 0.0)?, vector_doc("d", "fourth", 1.0, 1.0)?,
+            ] }
+            assert commit_typed(root, first)? == 1
+            let reader = open_index(root)?
+            defer close(move reader)
+            let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+            let changes = TypedBatch { schema: schema.clone(), documents: [
+                vector_doc("b", "updated", 1.0, 0.0)?, vector_doc("d", "removed", 0.0, 0.0)?
+            ], deletes: ["a"] }
+            assert commit_typed(root, changes)? == 2
+            let current = open_index(root)?
+            defer close(move current)
+            let page = knn(current, q)?
+            assert page.generation == 2 && page.total == 2 && page.hits[0].id == "b" && page.hits[0].score == 1.0
+            assert compact(root)? == 3
+            let after = open_index(root)?
+            defer close(move after)
+            verify(after)?
+            assert std.json.encode(knn(after, q)?.hits) == std.json.encode(page.hits)
+            assert std.json.encode(get_typed(after, "b")?) == std.json.encode(changes.documents[0])
+            assert std.json.encode(get_typed(after, "c")?) == std.json.encode(first.documents[2])
+            let old = knn(reader, q)?
+            assert old.generation == 1 && old.total == 4 && old.hits[0].id == "a"
+            assert reload_if_changed(root, mut reader)?
+            assert knn(reader, q)?.generation == 3 && knn(reader, q)?.total == 2
+        }
+    }
+}
+
+test "bounded cosine heap matches a full sort across dimensions and k" {
+    let docs: Vec<TypedDocument> = []
+    let expected: Vec<Hit> = []
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+    q.embedding.values = [1.0, 2.0, -3.0]
+    for i in 1..129 {
+        let x = i.to_f64()
+        let y = (i % 7).to_f64() + 0.125
+        let z = (i % 13).to_f64() + 0.3125
+        let vector = sample_embedding(x, y)
+        vector.values.push(z)
+        docs.push(TypedDocument { id: "doc$i", fields: [embedding_field(vector)?] })
+        let score = (x + 2.0 * y - 3.0 * z) / std.f64.sqrt(14.0 * (x * x + y * y + z * z))
+        expected.push(Hit { id: "doc$i", score })
+    }
+    expected.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) }
+    }
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: move docs })?
+    defer close(move index)
+    for k in [1u64, 4, 17, 100, 128, 10000] {
+        q.k = k
+        let actual = knn(index, q)?
+        assert actual.total == 128 && actual.hits.len() == std.num.min(k, 128)
+        for i in 0..actual.hits.len() {
+            assert actual.hits[i].id == expected[i].id
+            assert (actual.hits[i].score - expected[i].score).abs() < 1e-14
+        }
+    }
+}

@@ -1,0 +1,38 @@
+namespace th
+
+@derive(std.Json)
+priv struct VectorDocument {
+    id: str
+    fields: Vec<tallyho.TypedField> = []
+    stored: str = ""
+    embeddings: Vec<tallyho.Embedding> = []
+}
+
+@derive(std.Json)
+priv struct VectorBatch {
+    schema: tallyho.Schema
+    analyzer: tallyho.Analyzer = tallyho.Analyzer {}
+    documents: Vec<VectorDocument> = []
+    deletes: Vec<str> = []
+}
+
+priv fn commit_vectors(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let input = request<VectorBatch>()?
+    let batch = tallyho.TypedBatch {
+        schema: move input.schema, analyzer: move input.analyzer, deletes: move input.deletes
+    }
+    tallyho.validate_schema(batch.schema)?
+    let dimensions = Map.new<str, u64>()
+    for item in move input.documents {
+        let doc = tallyho.TypedDocument { id: move item.id, fields: move item.fields, stored: move item.stored }
+        for embedding in item.embeddings {
+            tallyho.add_embedding(batch.schema, mut doc, embedding)?
+            // Valid field names cannot contain the separator.
+            let key = "${embedding.field}:${embedding.model}"
+            let slot = dimensions.ensure_str(key, embedding.values.len())
+            if dimensions.values_view()[slot] != embedding.values.len() { fail tallyho.Error.Invalid }
+        }
+        batch.documents.push(move doc)
+    }
+    std.json.encode(Receipt { generation: tallyho.commit_typed(root, batch)? })
+}

@@ -1,0 +1,163 @@
+namespace tallyho
+
+/// A model identifier must distinguish revisions and preprocessing conventions.
+@derive(std.Json)
+pub struct Embedding {
+    pub field: str
+    pub model: str
+    pub values: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct KnnQuery {
+    pub embedding: Embedding
+    pub k: u64 = 10
+    pub tags: Vec<Field> = []
+    pub ranges: Vec<Range> = []
+    pub allowed_ids: Option<Vec<str>> = .None
+}
+
+priv const EMBEDDING_DIMENSIONS: u64 = 16384
+priv const VECTOR_WINDOW: u64 = 10000
+
+// Scale before squaring to handle extreme finite and subnormal values.
+priv fn embedding_scale(e: Embedding) -> f64 fails { Error } {
+    if e.field.len() > 1024 || e.model.len() > 1024 || e.values.len() > EMBEDDING_DIMENSIONS { fail .Limit }
+    if !valid_name(e.field) || e.model.trim().is_empty() { fail .Invalid }
+    let scale = 0.0
+    for value in e.values {
+        if !value.is_finite() { fail .Invalid }
+        scale = std.num.max(scale, value.abs())
+    }
+    if scale == 0.0 { fail .Invalid }
+    scale
+}
+
+/// Bind the field name inside the frame so a copied blob cannot be relabeled.
+pub fn embedding_field(embedding: Embedding) -> TypedField fails { Error } {
+    let _ = embedding_scale(embedding)?
+    let bytes: Vec<u8> = [84, 72, 86, 1]
+    bind.Pack.pack(embedding.field, mut bytes.items)
+    bind.Pack.pack(embedding.model, mut bytes.items)
+    bind.Pack.pack(embedding.values.len(), mut bytes.items)
+    for value in embedding.values { bytes.push_u64_le(value.to_bits()) }
+    TypedField { name: embedding.field.clone(), value: .Bytes(move bytes) }
+}
+
+priv struct DecodedEmbedding {
+    value: Embedding
+    scale: f64
+}
+
+priv fn read_embedding(name: str, bytes: [u8]) -> DecodedEmbedding fails { Error } {
+    if bytes.len < 4 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 86 { fail .Corrupt }
+    if bytes[3] != 1 { fail .Unsupported }
+    let r = bind.reader_with_budget(4, 2048, 0)
+    let field = json_row_text(bytes, mut r, 1024)?
+    if field != name { fail .Corrupt }
+    let model = json_row_text(bytes, mut r, 1024)?
+    let n = posting_uint(bytes, mut r, EMBEDDING_DIMENSIONS)?
+    if bytes.len - r.at != n * 8 { fail .Corrupt }
+    let values: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { values.push(std.f64.from_bits(std.bytes.load_u64_le(bytes, r.at + i * 8))) }
+    let e = Embedding { field: move field, model: move model, values: move values }
+    let scale = embedding_scale(e) catch { _ => fail .Corrupt }
+    DecodedEmbedding { value: move e, scale }
+}
+
+pub fn decode_embedding(field: TypedField) -> Embedding fails { Error } {
+    let .Bytes(bytes) = field.value else { fail .Invalid }
+    let decoded = read_embedding(field.name, bytes.view_of())?
+    move decoded.value
+}
+
+/// Validate the declaration and projected Bytes size before insertion.
+pub fn add_embedding(schema: Schema, mut doc: TypedDocument, embedding: Embedding) fails { Error } {
+    let column = embedding_column(schema, embedding.field)?
+    for item in doc.fields { if item.name == embedding.field { fail .Invalid } }
+    let field = embedding_field(embedding)?
+    if column && field.value is .Bytes(bytes) && bytes.len() > 32768 { fail .Limit }
+    doc.fields.push(move field)
+}
+
+priv fn embedding_column(schema: Schema, name: str) -> bool fails { Error } {
+    for f in schema.fields {
+        if f.name != name { continue }
+        if !(f.kind is .Bytes) || f.multiple || !stored_enabled(schema, f) { fail .Invalid }
+        return projected(f)
+    }
+    fail .Invalid
+}
+
+priv fn row_embedding(seg: Segment, row: u64, schema: Schema, projection: ProjectionPlan,
+                      name: str, column: bool) -> Option<DecodedEmbedding> fails { Error } {
+    if column {
+        for tag in seg.meta.rows[row].tags {
+            if tag.name == name {
+                let bytes = std.enc.hex_decode_vec(tag.value) catch { _ => fail .Corrupt }
+                return .Some(read_embedding(name, bytes.view_of())?)
+            }
+        }
+        return .None
+    }
+    let doc = stored_document(seg, row)?
+    let fields = if schema.retain_source {
+        let input = retained_source(schema, projection, doc)?
+        move input.fields
+    } else {
+        let extra = stored_fields(schema, projection.names, doc)?
+        move extra.fields
+    }
+    for field in fields {
+        if field.name != name { continue }
+        let .Bytes(bytes) = field.value else { fail .Corrupt }
+        return .Some(read_embedding(name, bytes.view_of())?)
+    }
+    .None
+}
+
+priv fn cosine_score(query: Vec<f64>, norm: f64, candidate: DecodedEmbedding) -> f64 fails { Error } {
+    if candidate.value.values.len() != query.len() { fail .Invalid }
+    let dot = 0.0
+    let squared = 0.0
+    for i in 0..query.len() {
+        let x = candidate.value.values[i] / candidate.scale
+        dot += query[i] * x
+        squared += x * x
+    }
+    std.num.max(-1.0, std.num.min(1.0, dot / std.f64.sqrt(norm * squared)))
+}
+
+/// Exact cosine ranking of eligible live documents in this snapshot.
+/// Page.total counts matching embeddings, including those outside the heap.
+pub fn knn(index: Index, request: KnnQuery) -> Page fails { Error } {
+    if request.k == 0 { fail .Invalid }
+    if request.k > VECTOR_WINDOW { fail .Limit }
+    let scale = embedding_scale(request.embedding)?
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let column = embedding_column(schema, request.embedding.field)?
+    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let filter = Query { tags: request.tags.clone(), ranges: request.ranges.clone(), allowed_ids: request.allowed_ids.clone() }
+    let plan = plan_index(index, filter, 0)?
+    let query: Vec<f64> = Vec.with_capacity(request.embedding.values.len())
+    let norm = 0.0
+    for value in request.embedding.values {
+        let x = value / scale
+        query.push(x)
+        norm += x * x
+    }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let budget = HitBudget {}
+    let total: u64 = 0
+    for seg in index.segments {
+        for row in 0..seg.meta.rows.len() {
+            if !allowed(seg, row, filter, plan) { continue }
+            let .Some(candidate) = row_embedding(seg, row, schema, projection, request.embedding.field, column)? else { continue }
+            if candidate.value.model != request.embedding.model { continue }
+            let score = cosine_score(query, norm, candidate)?
+            keep_ranked(mut heap, request.k, seg.meta.rows[row].id, score, .None, .None, mut budget)?
+            total += 1
+        }
+    }
+    Page { generation: index.generation, total, hits: page_hits(move heap, 0) }
+}

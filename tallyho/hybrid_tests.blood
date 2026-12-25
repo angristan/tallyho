@@ -1,0 +1,106 @@
+namespace tallyho
+
+priv fn fusion_query() -> HybridQuery {
+    HybridQuery {
+        lexical: Query { clauses: [Clause { field: "body", text: "kitten" }] },
+        embedding: sample_embedding(1.0, 0.0), k: 3, window: 3, rank_constant: 10
+    }
+}
+
+test "weighted RRF ranks the union and reports raw scores, one-based ranks and contributions" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("lexical", "kitten kitten", 0.0, 0.0)?,
+        vector_doc("both", "kitten sleeps", 0.8, 0.6)?,
+        vector_doc("semantic", "young cat", 1.0, 0.0)?,
+        vector_doc("unrelated", "train", 0.0, 0.0)?,
+    ] })?
+    defer close(move index)
+    let request = fusion_query()
+    request.lexical.limit = 1
+    let lexical = search(index, request.lexical)?
+    assert lexical.total == 2 && lexical.hits[0].id == "lexical"
+    let page = hybrid_search(index, request)?
+    assert page.generation == stats(index).generation && page.candidates == 3 && page.hits.len() == 3
+    let first = page.hits[0]
+    assert first.id == "both" && first.score == 2.0 / 12.0
+    assert first.vector is .Some(v) && v.rank == 2 && v.score == 0.8 && v.contribution == 1.0 / 12.0
+    assert first.lexical is .Some(l) && l.rank == 2 && l.score > 0.0 && l.contribution == 1.0 / 12.0
+    let second = page.hits[1]
+    assert second.id == "lexical" && second.vector.is_none()
+    assert second.lexical is .Some(l) && l.rank == 1 && l.score == lexical.hits[0].score
+    assert page.hits[2].id == "semantic" && page.hits[2].lexical.is_none()
+    request.k = 1
+    request.window = 1
+    let tied = hybrid_search(index, request)?
+    assert tied.candidates == 2 && tied.hits.len() == 1 && tied.hits[0].id == "lexical"
+    request.vector_weight = 2.0
+    let semantic = hybrid_search(index, request)?
+    assert semantic.hits[0].id == "semantic" && semantic.hits[0].score == 2.0 / 11.0
+    request.window = 3
+    request.k = 3
+    request.vector_weight = 0.0
+    let text = hybrid_search(index, request)?
+    assert text.candidates == 2 && text.hits[0].id == "lexical" && text.hits[1].vector.is_none()
+    request.vector_weight = 1.0
+    request.lexical_weight = 0.0
+    let vector = hybrid_search(index, request)?
+    assert vector.candidates == 2 && vector.hits[0].id == "semantic" && vector.hits[1].lexical.is_none()
+}
+
+test "hybrid applies common ID tag and numeric filters before both rank windows" {
+    let docs: Vec<TypedDocument> = [
+        vector_doc("a", "kitten kitten", 1.0, 0.0)?,
+        vector_doc("b", "kitten kitten", 1.0, 0.0)?,
+        vector_doc("c", "kitten kitten", 1.0, 0.0)?,
+        vector_doc("d", "sleeping kitten", 0.0, 1.0)?,
+    ]
+    docs[0].fields[1].value = .Keyword("de")
+    docs[1].fields[2].value = .I64(1999)
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(false, false), documents: move docs })?
+    defer close(move index)
+    let request = fusion_query()
+    request.lexical.tags = [Field { name: "lang", value: "en" }]
+    request.lexical.ranges = [Range { name: "year", low: 2025, high: 2025 }]
+    request.lexical.allowed_ids = .Some(["a", "b", "d"])
+    request.k = 1
+    request.window = 1
+    let page = hybrid_search(index, request)?
+    assert page.candidates == 1 && page.hits[0].id == "d" && page.hits[0].score == 2.0 / 11.0
+    request.lexical.allowed_ids = .Some([])
+    assert hybrid_search(index, request)?.hits.is_empty()
+    request.lexical.allowed_ids = .None
+    request.lexical.clauses[0].text = "absent"
+    let related = hybrid_search(index, request)?
+    assert related.hits[0].id == "c" && related.hits[0].lexical.is_none()
+}
+
+test "hybrid validates weights windows and lexical ranking even on empty results" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, true),
+        documents: [vector_doc("a", "cat", 1.0, 0.0)?] })?
+    defer close(move index)
+    let request = fusion_query()
+    request.lexical.allowed_ids = .Some([])
+    request.k = 0
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.k = 4
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.window = 10001
+    assert (try hybrid_search(index, request)) is .Err(.Limit)
+    request.window = 10
+    request.rank_constant = 0
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.rank_constant = 60
+    request.lexical_weight = -1.0
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.lexical_weight = 0.0
+    request.vector_weight = 0.0
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.vector_weight = std.f64.from_bits(0x7ff8_0000_0000_0000)
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.vector_weight = 1.0
+    request.lexical.offset = 1
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+    request.lexical.offset = 0
+    request.lexical.sort = "year"
+    assert (try hybrid_search(index, request)) is .Err(.Invalid)
+}
