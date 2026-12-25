@@ -1,0 +1,42 @@
+namespace tallyho
+
+priv fn numeric_term_kind(number: str) -> FieldKind fails { Error } {
+    match number {
+        "i64" => .I64,
+        "u64" => .U64,
+        "f64" => .F64,
+        "bool" => .Bool,
+        _ => fail .Invalid,
+    }
+}
+
+// Use the same literal parser and sortable key as an indexed field.
+priv fn numeric_term_literal(kind: FieldKind, text: str) -> i64 fails { Error } {
+    let field = SchemaField { name: "", kind }
+    let .Numeric(key) = schema_key(field, typed_literal(kind, text)?)? else { fail .Invalid }
+    key
+}
+
+priv fn numeric_term_label(number: str, value: i64) -> str fails { Error } {
+    match number {
+        "u64" => "${agg_unsigned(value)}",
+        "f64" => {
+            if value.unsigned_abs() >= 0x7ff0_0000_0000_0000 { fail .Invalid }
+            std.json.encode(agg_float(value))
+        },
+        "bool" => match value {
+            0 => "false",
+            1 => "true",
+            _ => fail .Invalid,
+        },
+        _ => "$value",
+    }
+}
+
+priv fn numeric_term_slot(mut state: Collector, level: Level, parent: u64, name: str,
+                          value: i64, visit: u64, children: bool) fails { Error } {
+    let key = numeric_term_label(level.numeric_type, value)?
+    charge_group(mut state, key.len())?
+    let slot = bucket_group(mut state, parent, name, key, value)?
+    if enter_bucket(mut state.groups[slot], visit) && children { state.pending.push(slot) }
+}

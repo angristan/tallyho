@@ -1,0 +1,143 @@
+namespace tallyho
+
+// Match the exact pinned manifest. A newer generation is a normal race;
+// a changed checkpoint or segment list at the same generation is corruption.
+priv fn writer_base_current(writer: Writer, list: Manifest) -> bool fails { Error } {
+    let base = last_id(writer.base)
+    let current = last_id(list)
+    if current > base { return false }
+    if current < base || list.guards != writer.base.guards ||
+       list.segments != writer.base.segments || list.payload != writer.base.payload {
+        fail .Corrupt
+    }
+    if !same_analysis(writer.base.analyzer, list.analyzer) || !same_schema(writer.base.schema, list.schema) {
+        fail .Invalid
+    }
+    true
+}
+
+// Use the same chunk target and fallback as commit, without writing a stage.
+priv fn pending_chunk(mut index: Index, batch: Batch, target: u64) fails { Error } {
+    let seg = build_configured_segment(batch, 1, index.schema, .Some(target)) catch {
+        e => {
+            let n = batch.documents.len()
+            if !(e is .Limit) || n < 2 { fail e }
+            pending_chunk(mut index, batch_part(batch, 0, n / 2), target)?
+            pending_chunk(mut index, batch_part(batch, n / 2, n), target)?
+            return
+        }
+    }
+    seg.directory = []
+    index.segments.push_linear(move seg)
+}
+
+priv fn pending_segments(writer: Writer, mut index: Index) fails { Error } {
+    let batch = Batch { analyzer: writer.base.analyzer.clone() }
+    let target = writer.limits.target_segment_bytes
+    let used: u64 = 0
+    for change in writer.changes.values_view() {
+        let .Some(doc) = change.document else { continue }
+        if needs_chunk_flush(used, change.size, target) {
+            pending_chunk(mut index, batch, target)?
+            batch.documents.clear()
+            used = 0
+        }
+        used += change.size
+        batch.documents.push(doc.clone())
+    }
+    if used > 0 { pending_chunk(mut index, batch, target)? }
+}
+
+// Put pending rows first so resolve_live hides every older version of
+// each upsert, including replacements that no longer match the query.
+priv fn delete_view(writer: Writer, move base: Index) -> Index fails { Error } {
+    errdefer close(move base)
+    let index = empty()
+    errdefer close(move index)
+    index.analyzer = writer.base.analyzer.clone()
+    index.schema = writer.base.schema.clone()
+    pending_segments(writer, mut index)?
+    let Index { segments, .. } = move base
+    for seg in move segments { index.segments.push_linear(move seg) }
+    move index
+}
+
+priv fn stage_query(mut writer: Writer, query: Query, move base: Index) -> u64 fails { Error } {
+    let raw = delete_view(writer, move base)?
+    let index = finish_index(move raw)?
+    defer close(move index)
+    let group = WriterOverlay { changes: Map.new(), ids: writer.changes.len(), used: writer.used }
+    let failure: Option<Error> = .None
+    let _ = visit_ids(index, query) { id =>
+        if writer.changes.get_view(id) is .Some(old) && old.document.is_none() { return true }
+        let size = builder_json_size(id)
+        if (try stage_change(writer, mut group, id.clone(), Change { size })) is .Err(e) {
+            failure = .Some(e)
+            return false
+        }
+        true
+    }?
+    if failure is .Some(e) { fail e }
+    let total = group.changes.len()
+    install_overlay(mut writer, move group)
+    total
+}
+
+priv struct WriterStale {}
+
+// Pin exactly the writer's base under a shared lease. Resolve visibility
+// after releasing it: ordered deletes first have to prepend pending rows.
+priv fn writer_snapshot(writer: Writer, omit_rows: bool) -> Index needs { std.sys.Fs } fails { Error, WriterStale } {
+    let pinned = {
+        let st = std.sys.Fs.lstat(directory_name(writer.root)) catch {
+            e => {
+                if e.kind is .NotFound { fail Error.Missing }
+                fail Error.Io
+            }
+        }
+        if !(st.kind is .Dir) { fail Error.Invalid }
+        let lock = lease(writer.root, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let initial = last_id(writer.base) == 0
+        let (list, _) = write_base(writer.root, writer.base.analyzer, writer.base.schema, initial)?
+        if !writer_base_current(writer, list)? { fail WriterStale {} }
+        if omit_rows { list.segments.clear() }
+        pin_manifest(writer.root, move list)?
+    }
+    snapshot(move pinned)?
+}
+
+/// Delete visible matches at this point in the writer's operation order.
+/// None means stale. Errors and stale results leave the entire buffer intact.
+pub fn delete_query_pending(mut writer: Writer, query: Query) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let base = writer_snapshot(writer, writer.reset) catch { WriterStale { .. } => return .None, _ => ? }
+    .Some(stage_query(mut writer, query, move base)?)
+}
+
+/// A group of ordinary edits or one query evaluated after preceding edits.
+pub enum OrderedOperation {
+    Changes(Vec<WriterOperation>),
+    DeleteQuery(Query),
+}
+
+/// Atomically buffer a sequence. Sum the matches at each query step, even
+/// when later steps reinsert an ID or reset the writer. Only queries check
+/// for staleness. A stale query discards all steps and returns None.
+pub fn apply_ordered(mut writer: Writer, operations: Vec<OrderedOperation>)
+    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if operations.is_empty() { return .Some(0) }
+    let next = writer.clone()
+    let total: u64 = 0
+    for operation in operations {
+        match operation {
+            .Changes(edits) => apply_operations(mut next, edits)?,
+            .DeleteQuery(query) => {
+                let .Some(count) = delete_query_pending(mut next, query)? else { return .None }
+                if count > std.u64.MAX - total { fail .Limit }
+                total += count
+            },
+        }
+    }
+    writer = move next
+    .Some(total)
+}

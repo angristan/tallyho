@@ -24,6 +24,10 @@ priv fn json_query_key(text: str, mut at: u64) -> str fails { Error } {
 
 priv fn json_query_keys(text: str, mut at: u64) -> Vec<str> fails { Error } {
     if !query_take(text, mut at, '[') { fail .Invalid }
+    json_key_list(text, mut at)?
+}
+
+priv fn json_key_list(text: str, mut at: u64) -> Vec<str> fails { Error } {
     let keys: Vec<str> = []
     let remaining = JSON_PATH_BYTES
     loop {
@@ -42,7 +46,23 @@ priv fn json_query_keys(text: str, mut at: u64) -> Vec<str> fails { Error } {
     move keys
 }
 
+priv fn json_number_literal(value: str) -> TypedValue fails { Error } {
+    if value.len() > 256 { fail .Limit }
+    let c = std.json.Cursor.new(value)
+    try {
+        if !(c.kind()? is .Number) || c.raw()?.len != value.len() { fail Error.Invalid }
+        if value.contains(".") || value.contains("e") || value.contains("E") { return .F64(c.as_f64()?) }
+        if value.starts_with("-") { return .I64(c.as_i64()?) }
+        return .U64(c.as_u64()?)
+    } catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
+}
+
 priv fn json_query_bound(text: str, mut at: u64, kind: FieldKind) -> Option<TypedValue> fails { Error } {
+    if kind is .Json {
+        if query_take(text, mut at, '*') { return .None }
+        return .Some(json_number_literal(typed_spelling(text, mut at, false)?)?)
+    }
+    if kind is .Text { return typed_bound_value(text, mut at, kind)? }
     let start = at
     let result = try typed_bound_value(text, mut at, kind)
     let quotes: u64 = if start < text.len() && text.byte(start) == '"' { 2 } else { 0 }
@@ -80,12 +100,21 @@ priv fn json_query_range(move keys: Vec<str>, kind: FieldKind, text: str, mut at
         include_upper = query_take(text, mut at, ']')
         if !include_upper && !query_take(text, mut at, '}') { fail .Invalid }
     } else {
+        if kind is .Text { fail .Invalid }
         lower = json_query_bound(text, mut at, kind)?
         upper = lower.clone()
     }
     if lower.is_none() && upper.is_none() { fail .Invalid }
+    if kind is .Json {
+        let _ = json_number_bounds(lower, upper)?
+        return .NumberRange { keys: move keys, lower: move lower, upper: move upper, include_lower, include_upper }
+    }
     // Apply the same finiteness and ordering checks as ordinary typed ranges.
-    let _ = schema_range(SchemaField { name: "", kind }, lower, upper, include_lower, include_upper)?
+    let bounds = schema_range(SchemaField { name: "", kind }, lower, upper, include_lower, include_upper)?
+    if kind is .Text {
+        return .TextRange { keys: move keys, lower: bounds.lower, upper: bounds.upper,
+                            include_lower, include_upper }
+    }
     .Range { keys: move keys, lower: move lower, upper: move upper, include_lower, include_upper }
 }
 
@@ -100,7 +129,7 @@ priv fn typed_json_operand(f: SchemaField, text: str, mut at: u64) -> Clause fai
     let start = at
     while at < text.len() {
         let b = text.byte(at)
-        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { break }
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '_' { break }
         at += 1
     }
     let op = text[start..at]
@@ -113,14 +142,23 @@ priv fn typed_json_operand(f: SchemaField, text: str, mut at: u64) -> Clause fai
         if op == "exact" {
             if !query_take(text, mut at, '"') { fail .Invalid }
             clause.json = .Some(.Exact { keys: move keys, value: query_quoted(text, mut at)? })
-        } else if op == "text" {
+        } else if op == "text" || op == "scored_phrase" {
             if at == text.len() || text.byte(at) != '"' { fail .Invalid }
             let phrase = query_clause(text, mut at, f.name, false, .Analyzed)?
             if phrase.kind != "phrase" { fail .Invalid }
             clause.slop = phrase.slop
-            clause.json = .Some(.Text { keys: move keys, text: phrase.text.clone() })
+            if op == "scored_phrase" {
+                clause.json = .Some(.ScoredPhrase { keys: move keys, text: phrase.text.clone() })
+            } else {
+                clause.json = .Some(.Text { keys: move keys, text: phrase.text.clone() })
+            }
+        } else if op == "term" || op == "scored_term" || op == "prefix" || op == "regex" || op == "fuzzy" ||
+                  op == "fuzzy_prefix" || op == "term_set" {
+            clause.json = .Some(json_lexical_operand(move keys, op, f.name, text, mut at)?)
         } else {
             let kind: FieldKind = match op {
+                "text_range" => .Text,
+                "number" => .Json,
                 "i64" => .I64,
                 "u64" => .U64,
                 "f64" => .F64,

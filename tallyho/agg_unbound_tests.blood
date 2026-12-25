@@ -1,0 +1,86 @@
+namespace tallyho
+
+priv fn unbound_selection(q: Query, many: bool) -> AggregationTree {
+    let node = AggSpec { name: "check", level: Level { kind: "filter" } }
+    if many {
+        node.level.kind = "filters"
+        node.filters = [NamedFilter { name: "all", query: Query {} },
+                        NamedFilter { name: "check", query: q.clone() }]
+    } else { node.filter = .Some(q.clone()) }
+    AggregationTree { specs: [move node] }
+}
+
+test "zero shards validate filter structure and limits even when no bucket survives" {
+    let invalid: Vec<Query> = [
+        Query { ascending: true }, Query { tie_break: "1key" },
+        Query { sort: "not a field" }, Query { decay: Decay { amplitude: 1.0 } },
+        Query { ranges: [Range { name: "n", low: 2, high: 1 }] },
+        Query { tags: [Field { name: "", value: "x" }] },
+        Query { nodes: [Node { kind: "leaf" }] },
+        Query { clauses: [Clause { text: "term", occur: "bad" }] },
+        Query { clauses: [Clause { text: "term", boost: -1.0 }] },
+        Query { clauses: [Clause { field: "n", kind: "number_set" }] },
+        Query { clauses: [Clause { kind: "tag", text: "x" }] },
+        Query { clauses: [Clause { kind: "unknown" }] },
+        Query { clauses: [Clause { kind: "fast_exists" }] },
+        Query { clauses: [Clause { kind: "phrase", positions: [0, 0] }] },
+        Query { clauses: [Clause { kind: "regex", text: "[" }] },
+        Query { clauses: [Clause { field: "meta", kind: "json" }] },
+        Query { clauses: [Clause { field: "meta", kind: "json", json: .Some(.Null([])) }] },
+        Query { clauses: [Clause { field: "meta", kind: "json", json: .Some(.TermSet { keys: ["x"], terms: [] }) }] },
+        Query { clauses: [Clause { field: "meta", kind: "json", json: .Some(.Exists([])), slop: 2 }] },
+        Query { clauses: [Clause { field: "meta", kind: "json",
+            json: .Some(.Fuzzy { keys: ["x"], text: "x", distance: 3, transpose: true }) }] },
+        Query { clauses: [Clause { field: "meta", kind: "json",
+            json: .Some(.Range { keys: ["x"], lower: .Some(.I64(0)), upper: .Some(.U64(5)),
+                                 include_lower: true, include_upper: true }) }] },
+    ]
+    let large: Vec<Query> = [
+        Query { clauses: Vec.filled(257, Clause { text: "ok" }) },
+        Query { nodes: Vec.filled(1025, Node { kind: "leaf" }) },
+        Query { tags: Vec.filled(1025, Field { name: "x", value: "" }) },
+        Query { clauses: [Clause { kind: "number_set", field: "n", numbers: Vec.filled(1025, 0) }] },
+        Query { clauses: [Clause { text: std.text.repeat("x", 65537) }] },
+        Query { clauses: [Clause { field: "meta", kind: "json", json: .Some(.Exists(Vec.filled(33, "x"))) }] },
+        Query { clauses: [Clause { field: "meta", kind: "json",
+            json: .Some(.TermSet { keys: ["x"], terms: Vec.filled(1025, "a") }) }] },
+    ]
+    for many in [true, false] {
+        for q in invalid {
+            let tree = unbound_selection(q, many)
+            tree.specs[0].level.min_doc_count = .Some(1)
+            assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+        }
+        for q in large {
+            assert (try reduce_aggregation_trees([], unbound_selection(q, many))) is .Err(.Limit)
+        }
+    }
+}
+
+test "zero shards defer analyzer-dependent validation and permit typed predicates" {
+    let schema = json_query_schema()
+    schema.fields.push(SchemaField { name: "body", kind: .Text, analyzer: .Some(Analyzer {
+        tokenizer: .Some(Tokenizer { kind: "raw" }) }) })
+    schema.fields.push(SchemaField { name: "normal", kind: .Text })
+    let empty_typed = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move empty_typed)
+    let q = Query { clauses: [
+        typed_fast_exists(schema, "json_p")?, typed_json_exists(schema, "meta", [])?,
+        typed_json_scored_term(schema, "raw", ["x"], "")?,
+        typed_json_fuzzy(schema, "raw", ["x"], "two words", 1, true)?,
+        typed_json_term_set(schema, "raw", ["x"], ["", "two words"])?,
+        typed_json_text(schema, "raw", ["x"], "")?,
+        Clause { field: "body", kind: "raw_term", text: "" },
+        Clause { field: "body", kind: "raw_phrase", terms: ["", "two words"] },
+        Clause { field: "body", text: "two words" },
+        Clause { field: "body", kind: "phrase", text: "two words", positions: [0] },
+        Clause { field: "normal", kind: "phrase", text: "one-two", positions: [0, 2] },
+        Clause { field: "normal", kind: "text_range", lower: .Some("a"), upper: .Some("Z") },
+    ] }
+    for many in [true, false] {
+        let tree = unbound_selection(q, many)
+        let rows = reduce_aggregation_trees([], tree)?
+        assert rows.len() == (if many { 2u64 } else { 1u64 })
+        assert std.json.encode(rows) == std.json.encode(aggregate_tree(empty_typed, Query {}, tree)?)
+    }
+}

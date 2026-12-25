@@ -1,0 +1,359 @@
+namespace tallyho
+
+// No postings or FST: exercise either encoding regardless of writer policy.
+priv fn record_fixture(enabled: bool) -> Segment fails { Error } {
+    let batch = Batch {}
+    for i in 0..16 {
+        batch.documents.push(Document { id: "$i", stored: std.text.repeat("x", 253) })
+    }
+    batch.documents.push(Document { id: "large", stored: std.text.repeat("z", 4097) })
+    for i in 0..2048 { batch.documents.push(Document { id: "e$i" }) }
+    batch.documents.push(Document { id: "tail", stored: "small" })
+    let seg = build_segment(batch, 1)?
+    errdefer close_segment(move seg)
+    seg.data.clear()
+    let shared = Set.new<str>()
+    let blocks = store_records(batch, false, shared, mut seg.meta.rows, mut seg.data, enabled)?
+    seg.meta.record_blocks = move blocks
+    seg.size = seg.data.len()
+    seg.directory = encode_metadata(seg.meta, BUILDER_SEGMENT_LIMIT - seg.size)?
+    move seg
+}
+
+test "the record guard accepts manifest layouts 3 through 11 and keeps segment restrictions" {
+    for version in [3u32, 4, 5, 6, 7, 8, 9, 10, 11] {
+        let wire = version | RECORD_FORMAT
+        let frame = seal_version(LIST_MAGIC, wire, "{}", "", MAX_LIST)?
+        assert check_frame(frame, LIST_MAGIC)? == 14
+        assert base_format(wire)? == version
+        if version == 5 || version == 6 {
+            assert (try segment_format(wire)) is .Err(.Unsupported)
+        } else {
+            assert segment_format(wire)? == version
+        }
+        if version >= ANALYSIS_FORMAT {
+            assert segment_format(wire | FILTER_FORMAT)? == version
+        } else {
+            assert (try base_format(wire | FILTER_FORMAT)) is .Err(.Unsupported)
+        }
+    }
+    for bad in [0x200u32, 0x201, 0x202, 0x20c, 0x30c, 0x408, 0x708, std.u32.MAX] {
+        assert (try base_format(bad)) is .Err(.Unsupported)
+        assert (try segment_format(bad)) is .Err(.Unsupported)
+    }
+}
+
+test "the record guard changes only the manifest frame and checksum" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-block-wire")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        for version in [3u32, 4, 5, 6, 7, 0x108, 0x109, 0x10a, 0x10b] {
+            let list = Manifest { segments: [1], payload: "offset" }
+            if version == 4 { list.analyzer.tokenizer = .Some(Tokenizer {}) }
+            if version >= 0x108 { list.analyzer.shingle_width = .Some(2) }
+            if version >= 5 && version != 0x108 {
+                let field = SchemaField { name: "x", kind: .Text }
+                if version == 6 { field.kind = .I64 }
+                if version == 6 || version == 7 { field.multiple = true }
+                if version >= 0x10a { field.kind = .Json }
+                if version == 0x109 || version == 0x10b { field.fast = .Some(true) }
+                list.schema = .Some(Schema { fields: [move field] })
+            }
+            assert manifest_format(list) == version
+            let plain = encode_manifest(list)?
+            list.guards = RECORD_FORMAT
+            save_manifest(root, list)?
+            let raw = std.sys.Fs.read("$root/CURRENT")?
+            assert std.bytes.load_u32_le(raw.view_of(), 4) == (version | RECORD_FORMAT)
+            assert raw.slice(8, raw.len() - 4) == plain.slice(8, plain.len() - 4)
+            let read = manifest(root)?
+            assert read.guards == RECORD_FORMAT && read.payload == "offset"
+            assert encode_manifest(read)? == raw
+        }
+    }
+}
+
+test "record guard tracks staged chunks, retained segments and writer replacement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-block-stage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        let docs = Batch {}
+        for i in 0..8 {
+            docs.documents.push(Document { id: "$i", stored: std.text.repeat("abc", 100) })
+        }
+        let budget = builder_json_size(docs.documents[0]) * 8
+        docs.documents.push(Document { id: "tail" })
+        assert append_budget(root, docs, .Some("offset"), budget)? == 2
+        let expected = if WRITE_RECORD_BLOCKS { RECORD_FORMAT } else { 0u32 }
+        assert manifest(root)?.guards == expected
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.segments[0].meta.record_blocks.is_empty()
+        assert !index.segments[1].meta.record_blocks.is_empty() == WRITE_RECORD_BLOCKS
+        assert merge_snapshot(root, index, 1)? is .Some(3)
+        assert manifest(root)?.guards == expected
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "new" })?
+        assert commit_writer(mut writer)? is .Some(4)
+        assert writer.base.guards == expected
+        delete_all(mut writer)
+        assert commit_writer(mut writer)? is .Some(5)
+        assert writer.base.guards == 0 && manifest(root)?.guards == 0
+        for doc in docs.documents { upsert(mut writer, doc)? }
+        let tx = prepare(writer, .None)?
+        assert publish_prepared(move tx)? is .Some(6)
+        assert rollback_and_reload(mut writer)? == 6
+        assert writer.base.guards == expected && writer_payload(writer) == "offset"
+        let changed = writer.base.clone()
+        changed.guards ^= RECORD_FORMAT
+        save_manifest(root, changed)?
+        assert (try refresh_writer(mut writer)) is .Err(.Corrupt)
+    }
+}
+
+test "record blocks cover bounded raw and stored spans exactly alongside standalone rows" {
+    let seg = record_fixture(true)?
+    defer close_segment(move seg)
+    assert seg.version == 3 && directory_format(seg.meta) == 0x203
+    assert seg.meta.record_blocks.len() == 2 && seg.size < seg.meta.rows.len()
+    let a = seg.meta.record_blocks[0]
+    let b = seg.meta.record_blocks[1]
+    assert a.raw == 4096 && a.count == 16 && a.offset == 0
+    assert b.raw == 4096 && b.count == 2048 && b.first == 17
+    assert seg.meta.rows[16].compressed && seg.meta.rows[16].offset == a.stored
+    assert b.offset == a.stored + seg.meta.rows[16].length
+    assert !seg.meta.rows[2065].compressed && seg.meta.rows[2065].offset == b.offset + b.stored
+    let meta = decode_directory(seg.directory, seg.size, 0x203)?
+    assert encode_metadata(meta, seg.directory.len())? == seg.directory
+    assert (try decode_metadata(seg.directory, seg.size)) is .Err(.Corrupt)
+    let old = record_fixture(false)?
+    defer close_segment(move old)
+    assert directory_format(old.meta) == 3 && old.meta.record_blocks.is_empty()
+    assert decode_metadata(old.directory, old.size)?.rows.len() == 2066
+    assert (try decode_directory(old.directory, old.size, 0x203)) is .Err(.Corrupt)
+    let cache = RecordCache {}
+    for i in 0..meta.rows.len() {
+        let got = cached_document(seg, i, mut cache)?
+        assert std.json.encode(got) == std.json.encode(stored_document(old, i)?)
+    }
+    assert cache.slot == 1 && cache.bytes.len() == 4096
+    for i in [2065u64, 2064, 0, 17, 16, 15] {
+        assert stored_document(seg, i)?.id == meta.rows[i].id
+    }
+}
+
+test "record block decoder rejects truncation, impossible runs, nested markers and bad sums" {
+    let seg = record_fixture(true)?
+    defer close_segment(move seg)
+    let bytes = seg.directory.view_of()
+    for stop in 0..64 {
+        assert (try decode_directory(bytes[0..stop], seg.size, 0x203)) is .Err(.Corrupt)
+    }
+    for size in [1u64, seg.size - 1, seg.size + 1, std.u64.MAX] {
+        assert (try decode_directory(bytes, size, 0x203)) is .Err(.Corrupt)
+    }
+    // ID "0", marker, count=16, raw=4096, stored, CRC, first length.
+    assert bytes[34] == 0 && bytes[35] == 16 && bytes[36] == 128 && bytes[37] == 32
+    let r = bind.reader_with_budget(38, 64, 0)
+    let _ = posting_uint(bytes, mut r, 4096)?
+    let at = r.at + 4
+    let changes: Vec<(u64, u8)> = [(35, 0), (35, 1), (35, 15), (35, 17), (36, 129),
+        (37, 31), (38, 0), (at, 0), (at, 129), (at, 130), (at + 11, 0)]
+    for change in changes {
+        let bad = seg.directory.clone()
+        bad[change.0] = change.1
+        assert (try decode_directory(bad, seg.size, 0x203)) is .Err(.Corrupt)
+    }
+    let block = seg.meta.record_blocks[1]
+    for mode in 0..5 {
+        let bad = block
+        match mode {
+            0 => bad.count = 2049,
+            1 => bad.stored = bad.raw,
+            2 => bad.stored = 4097,
+            3 => bad.stored -= 1,
+            _ => bad.raw = 4095,
+        }
+        seg.meta.record_blocks[1] = bad
+        let header = encode_metadata(seg.meta, MAX_FILE)?
+        assert (try decode_directory(header, seg.size, 0x203)) is .Err(.Corrupt)
+    }
+}
+
+test "record block cache reuses verified bytes and checks individual IDs and exact inflation" {
+    let seg = record_fixture(true)?
+    defer close_segment(move seg)
+    let cache = RecordCache {}
+    assert cached_document(seg, 0, mut cache)?.id == "0"
+    seg.meta.record_blocks[0].crc ^= 1
+    assert cached_document(seg, 1, mut cache)?.id == "1"
+    assert (try stored_document(seg, 1)) is .Err(.Corrupt)
+    seg.meta.record_blocks[0].crc ^= 1
+    seg.meta.rows[1].id = "other"
+    assert (try cached_document(seg, 1, mut cache)) is .Err(.Corrupt)
+    assert (try stored_document(seg, 1)) is .Err(.Corrupt)
+    seg.meta.record_blocks[0].raw = 4095
+    assert (try stored_document(seg, 0)) is .Err(.Corrupt)
+    seg.meta.record_blocks[0].raw = 4096
+    seg.data[0] ^= 1
+    let n = seg.meta.record_blocks[0].stored
+    seg.meta.record_blocks[0].crc = std.hash.crc32(seg.data.view_of()[0..n])
+    assert (try stored_document(seg, 0)) is .Err(.Corrupt)
+    assert stored_document(seg, 17)?.id == "e0"
+}
+
+test "damaged mapped record blocks fail lazily and cannot be compacted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-block-damage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch { documents: [Document { id: "seed" }] })? == 1
+        let seg = record_fixture(true)?
+        defer close_segment(move seg)
+        seg.data[0] ^= 1
+        write_segment(root, 1, mut seg)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert headers(index).len() == 2066
+        assert get(index, "e0")?.id == "e0"
+        assert (try get(index, "0")) is .Err(.Corrupt)
+        assert (try verify(index)) is .Err(.Corrupt)
+        assert (try compact(root)) is .Err(.Corrupt)
+        assert pin_stats(root)?.generation == 1
+    }
+}
+
+test "each mapped segment gets its own decompressed block across live merges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-block-reuse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["one", "two"] {
+            let batch = Batch { documents: [Document { id: "shared", stored: prefix.clone() }] }
+            for i in 0..24 {
+                batch.documents.push(Document { id: "$prefix$i", stored: std.text.repeat(prefix, 40) })
+            }
+            let _ = commit(root, batch)?
+        }
+        assert commit(root, Batch { deletes: ["one1", "two1", "shared"] })? == 3
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        if WRITE_RECORD_BLOCKS {
+            assert pinned.segments[1].meta.record_blocks.len() == 1
+            assert pinned.segments[2].meta.record_blocks.len() == 1
+        }
+        verify(pinned)?
+        assert compact(root)? == 4
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(fresh)?
+        assert stats(fresh).documents == 46
+        for prefix in ["one", "two"] {
+            assert get(fresh, "${prefix}0")?.stored == std.text.repeat(prefix, 40)
+            assert get(pinned, "${prefix}2")?.stored == get(fresh, "${prefix}2")?.stored
+            assert (try get(fresh, "${prefix}1")) is .Err(.Missing)
+        }
+    }
+}
+
+test "filtered repeated JSON blocks preserve hidden source, pinned readers and live rows across merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-block-json")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [
+            SchemaField { name: "meta", kind: .Json, multiple: true, stored: .Some(false), fast: .Some(true) },
+            SchemaField { name: "body", kind: .Text, multiple: true, fast: .Some(true), stored: .Some(true),
+                analyzer: .Some(Analyzer { compounds: ["rain", "coat"] }) },
+        ] }
+        let input = TypedBatch { schema: schema.clone() }
+        for i in 0..64 {
+            let doc = json_query_doc("doc$i", "{\"x\":\"private\"}")
+            doc.fields.push(text_value("body", "raincoat"))
+            doc.fields.push(TypedField { name: "meta", value: .Json("{\"x\":42}") })
+            doc.fields.push(text_value("body", "last"))
+            doc.stored = "app$i"
+            input.documents.push(move doc)
+        }
+        assert commit_typed(root, input)? == 1
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let wire = JSON_PATH_FORMAT | (if WRITE_RECORD_BLOCKS { 0x30bu32 } else { 0x10bu32 })
+        assert directory_format(pinned.segments[0].meta) == wire
+        assert manifest_format(manifest(root)?) == wire
+        if WRITE_RECORD_BLOCKS { assert pinned.segments[0].meta.record_blocks.len() > 1 }
+        let update = TypedBatch { schema: schema.clone(), documents: [TypedDocument { id: "doc0", stored: "new" }],
+            deletes: ["doc1"] }
+        assert commit_typed(root, update)? == 2
+        let mixed = open_index(root)?
+        defer close(move mixed)
+        assert directory_format(mixed.segments[0].meta) == 0x10b
+        assert directory_format(mixed.segments[1].meta) == wire
+        verify(mixed)?
+        assert compact(root)? == 3
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(fresh)?
+        verify(pinned)?
+        assert get(pinned, "doc0")?.stored == "app0" && get(fresh, "doc0")?.stored == "new"
+        assert get(pinned, "doc1")?.stored == "app1" && (try get(fresh, "doc1")) is .Err(.Missing)
+        let doc = get_typed(fresh, "doc2")?
+        assert doc.stored == "app2" && doc.fields.len() == 2
+        for field in doc.fields { assert field.name == "body" }
+        assert get(fresh, "doc2")?.text.len() == 2
+        assert json_query_count(fresh, typed_json_exists(schema, "meta", ["x"])?)? == 62
+    }
+}
+
+test "record blocks can win against individually gzipped records" {
+    let batch = Batch {}
+    for i in 0..4 {
+        batch.documents.push(Document { id: "$i", stored: std.text.repeat("abcde", 400) })
+    }
+    let seg = build_segment(batch, 1)?
+    defer close_segment(move seg)
+    let expected = if WRITE_RECORD_BLOCKS { 2u64 } else { 0u64 }
+    assert seg.meta.record_blocks.len() == expected
+    for i in 0..4 {
+        assert stored_document(seg, i)?.stored == batch.documents[i].stored
+    }
+}
+
+test "record block descriptor rejects every truncated prefix and bounds the available bytes" {
+    let descriptor: Vec<u8> = []
+    let block = RecordBlock { first: 3, count: 128, raw: 4096, stored: 500, offset: 7, crc: 42 }
+    pack_record_block(block, mut descriptor)
+    for end in 1..descriptor.len() {
+        let r = bind.reader_with_budget(1, 64, 0)
+        assert (try read_record_block(descriptor.view_of()[0..end], mut r, 3, 128, 7, 500)) is .Err(.Corrupt)
+    }
+    for bounds in [(127u64, 500u64), (128, 499)] {
+        let r = bind.reader_with_budget(1, 64, 0)
+        assert (try read_record_block(descriptor, mut r, 3, bounds.0, 7, bounds.1)) is .Err(.Corrupt)
+    }
+}
+
+test "incompressible bytes fall back to independent raw records with their original checksums" {
+    let bytes: Vec<u8> = []
+    let seed: u64 = 7
+    for _ in 0..1024 {
+        seed = (seed * 1664525 + 1013904223) & 0xffff_ffff
+        bytes.push((seed >> 24).to_u8())
+    }
+    let rows: Vec<Row> = []
+    for i in 0..4 {
+        rows.push(Row { id: "$i", lengths: [], tags: [], numbers: [], offset: i * 256, length: 256, compressed: false })
+    }
+    let blocks: Vec<RecordBlock> = []
+    let data: Vec<u8> = []
+    flush_records(bytes, mut rows, 0, 4, mut blocks, mut data)?
+    assert blocks.is_empty() && data == bytes
+    for row in rows {
+        assert !row.compressed && row.length == 256
+        assert record_crc(row.id, data.view_of()[row.offset..row.offset + row.length]) == row.crc
+    }
+}

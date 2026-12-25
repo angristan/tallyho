@@ -17,11 +17,17 @@ pub struct FuzzyField {
 @derive(std.Json)
 pub struct ParseOptions {
     pub conjunction_by_default: bool = false
+    pub tantivy_phrase_prefix: bool = false
     pub tantivy_slop: bool = false
     pub default_fields: Vec<str> = []
     pub field_boosts: Vec<FieldBoost> = []
     pub fuzzy_fields: Vec<FuzzyField> = []
     pub punctuation: bool = true
+    /// Score typed scalar literals with BM25. Ranges and sets keep constant scores.
+    pub score_exact: bool = false
+    pub compact_sets: bool = false
+    pub keyword_operators: bool = false
+    pub extended_operators: bool = false
 }
 
 @derive(std.Json)
@@ -70,12 +76,17 @@ priv fn configured_boost(options: ParseOptions, field: str, boost: f64) -> f64 f
 }
 
 priv fn configured_leaf(mut p: QueryParser, move clause: Clause) -> u64 fails { Error } {
-    if p.options.tantivy_slop && clause.kind == "phrase" && clause.slop > 0 {
+    if p.options.tantivy_slop && clause.slop > 0 && (clause.kind == "phrase" || clause.kind == "json") {
         clause.tantivy_slop = true
     }
     clause.boost = configured_boost(p.options, clause.field, clause.boost)?
+    configure_fuzzy(mut clause, p.options.fuzzy_fields)
+    query_leaf(mut p, move clause)?
+}
+
+priv fn configure_fuzzy(mut clause: Clause, fields: Vec<FuzzyField>) {
     if clause.kind == "term" {
-        for entry in p.options.fuzzy_fields {
+        for entry in fields {
             if entry.field == clause.field {
                 clause.kind = if entry.prefix { "fuzzy_prefix" } else { "fuzzy" }
                 clause.distance = entry.distance
@@ -84,13 +95,13 @@ priv fn configured_leaf(mut p: QueryParser, move clause: Clause) -> u64 fails { 
             }
         }
     }
-    query_leaf(mut p, move clause)?
 }
 
 priv fn query_leaf(mut p: QueryParser, move clause: Clause) -> u64 fails { Error } {
     let id = p.query.clauses.len()
     if id + p.query.ranges.len() >= 256 { fail .Limit }
     p.query.clauses.push(move clause)
+    p.offsets.push(p.atom)
     query_node(mut p, Node { kind: "leaf", clause: id })?
 }
 

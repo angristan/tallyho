@@ -1,0 +1,185 @@
+namespace tallyho
+
+priv fn selection_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "topics", level: Level { kind: "terms", field: "topic", order: "key_asc" } },
+        AggSpec { name: "splits", parent: .Some(0), level: Level { kind: "filters" },
+            filters: [
+                NamedFilter { name: "selected", query: Query { allowed_ids: .Some(["a", "b"]), offset: 100 } },
+                NamedFilter { name: "middle", query: Query { ranges: [Range { name: "n", low: 2, high: 3 }] } },
+                NamedFilter { name: "absent", query: Query { clauses: [Clause { kind: "none" }] } },
+            ], other: .Some("rest") },
+        AggSpec { name: "total", parent: .Some(1), level: Level { kind: "sum", field: "n" } },
+        AggSpec { name: "odd", parent: .Some(1), level: Level { kind: "filter" },
+                  filter: .Some(Query { allowed_ids: .Some(["a", "c"]) }) },
+        AggSpec { name: "missing", parent: .Some(3), level: Level { kind: "missing", field: "title" } },
+    ] }
+}
+
+test "overlapping filters keep their declared order and reuse membership across parents" {
+    let a = analytics_doc("a", 1, ["x", "y"])
+    a.text.push(Field { name: "title", value: "" })
+    let first = Batch { documents: [move a, analytics_doc("b", 2, ["x", "x"])] }
+    let second = Batch { documents: [
+        analytics_doc("c", 3, ["x"]), analytics_doc("d", 4, ["x", "y"]), analytics_doc("e", 5, ["x"]),
+    ] }
+    let left = in_memory(first)?
+    defer close(move left)
+    let right = in_memory(second)?
+    defer close(move right)
+    for doc in second.documents { first.documents.push(doc.clone()) }
+    let all = in_memory(first)?
+    defer close(move all)
+    let query = Query { ranges: [Range { name: "n", low: 1, high: 4 }], limit: 0 }
+    let tree = selection_tree()
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(left, query, tree)?, aggregate_tree_shard(right, query, tree)?,
+    ]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(all, query, tree)?)
+    let multi = multi_collect(all, MultiRequest { query: query.clone(), tree: .Some(tree.clone()) })?
+    assert multi.page.total == 4 && multi.page.hits.is_empty()
+    assert std.json.encode(multi.tree) == std.json.encode(rows)
+    assert rows.len() == 31
+    assert rows[0].path == ["topics", "x"] && rows[0].count == 4
+    assert rows[1].path == ["topics", "x", "splits", "selected"] && rows[1].count == 2
+    assert rows[2].sum == 3.0 && rows[3].count == 1
+    assert rows[4].path == ["topics", "x", "splits", "selected", "odd", "match", "missing", "title"]
+    assert rows[4].count == 0
+    assert rows[5].path == ["topics", "x", "splits", "middle"] && rows[5].count == 2
+    assert rows[6].sum == 5.0 && rows[7].count == 1 && rows[8].count == 1
+    assert rows[9].path == ["topics", "x", "splits", "absent"] && rows[9].count == 0
+    assert rows[10].count == 0 && rows[11].count == 0
+    assert rows[12].path == ["topics", "x", "splits", "rest"] && rows[12].count == 1
+    assert rows[13].sum == 4.0 && rows[14].count == 0 && rows[15].count == 0
+    assert rows[16].path == ["topics", "y"] && rows[16].count == 2
+    assert rows[17].count == 1 && rows[18].sum == 1.0 && rows[28].sum == 4.0
+    tree.specs[1].level.min_doc_count = .Some(2)
+    let few = reduce_aggregation_trees(shards, tree)?
+    assert few.len() == 10 && few[1].count == 2 && few[5].count == 2 && few[9].path == ["topics", "y"]
+    tree.specs[1].filters[0].query.allowed_ids = .Some(["a"])
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "filter trees omit deleted rows and inherit base ranking for top hits" {
+    let index = finish_index(filter_segments()?)?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "all", boost: 3.0 }], offset: 100 }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "one", level: Level { kind: "filter" },
+                  filter: .Some(Query { clauses: [Clause { kind: "all", boost: 9.0 }],
+                                        allowed_ids: .Some(["updated", "deleted"]), limit: 0 }) },
+        AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", size: 2 } },
+        AggSpec { name: "absent", level: Level { kind: "missing", field: "text" } },
+    ] }
+    let rows = aggregate_tree(index, q, tree)?
+    assert rows.len() == 3 && rows[0].count == 1 && rows[2].count == 2
+    let hits = bucket_hits(rows[1])?
+    assert hits.len() == 1 && hits[0].score == 3.0 && hits[0].id == "updated"
+    let combined = multi_collect(index, MultiRequest { query: move q, tree: .Some(tree.clone()) })?
+    assert combined.page.total == 2 && combined.page.hits.is_empty()
+    assert std.json.encode(combined.tree) == std.json.encode(rows)
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    tree.specs[0].filter = .Some(Query {})
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "missing selection accepts indexed objects and fast-only values and rejects stored-only fields" {
+    let schema = Schema { fields: [
+        SchemaField { name: "meta", kind: .Json, stored: .Some(false) },
+        SchemaField { name: "rank", kind: .I64, indexed: false, fast: .Some(true) },
+        SchemaField { name: "private", kind: .Keyword, indexed: false, stored: .Some(true) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", "{}"), json_query_doc("b", "{\"x\":[1.5,2]}"),
+        TypedDocument { id: "c", fields: [TypedField { name: "rank", value: .I64(0) }] },
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "no_rank", level: Level { kind: "missing", field: "rank" } },
+        AggSpec { name: "has_x", parent: .Some(0), level: Level { kind: "filter" },
+            filter: .Some(Query { clauses: [typed_json_number(schema, "meta", ["x"], .F64(1.5))?] }) },
+        AggSpec { name: "no_meta", level: Level { kind: "missing", field: "meta" } },
+        AggSpec { name: "sum", parent: .Some(2), level: Level { kind: "sum", field: "rank" } },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 4 && rows[0].count == 2 && rows[1].count == 1
+    assert rows[2].path == ["no_meta", "meta"] && rows[2].count == 1
+    assert rows[3].sum == 0.0 && rows[3].count == 1
+    assert missing_bucket(index, Query {}, "rank", .None)?.count == rows[0].count
+    let agg = Aggregation { levels: [tree.specs[3].level.clone()] }
+    let standalone = missing_bucket(index, Query {}, "meta", .Some(move agg))?
+    assert standalone.count == rows[2].count && standalone.buckets.len() == 1
+    assert standalone.buckets[0].sum == 0.0 && standalone.buckets[0].count == 1
+    for field in ["private", "unknown"] {
+        tree.specs[0].level.field = field.clone()
+        assert (try aggregate_tree(index, Query { allowed_ids: .Some([]) }, tree)) is .Err(.Invalid)
+        assert (try missing_bucket(index, Query { allowed_ids: .Some([]) }, field, .None)) is .Err(.Invalid)
+    }
+}
+
+test "selection buckets fill after reduction and charge shared slots only for emitted parents" {
+    let tree = AggregationTree { max_buckets: 4, specs: [
+        AggSpec { name: "any", level: Level { kind: "filter" }, filter: .Some(Query {}) },
+        AggSpec { name: "split", parent: .Some(0), level: Level { kind: "filters" },
+            filters: [NamedFilter { name: "z", query: Query {} }, NamedFilter { name: "a", query: Query {} }],
+            other: .Some("rest") },
+    ] }
+    let index = empty()
+    defer close(move index)
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    assert shard.state.groups.len() == 1
+    let rows = reduce_aggregation_trees([], tree)?
+    assert rows.len() == 4 && rows[1].path == ["any", "match", "split", "z"]
+    assert rows[2].path == ["any", "match", "split", "a"] && rows[3].count == 0
+    assert std.json.encode(rows) == std.json.encode(reduce_aggregation_trees([move shard], tree)?)
+    let request = MultiRequest { query: Query {}, tree: .Some(tree.clone()), max_buckets: 3 }
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+    tree.max_buckets = 3
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    tree.specs[0].level.min_doc_count = .Some(1)
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+}
+
+test "64 independent selection bits are valid, the 65th fails before collection" {
+    let index = in_memory(Batch { documents: [Document { id: "a" }, Document { id: "b" }] })?
+    defer close(move index)
+    let tree = AggregationTree { max_buckets: 65, specs: [
+        AggSpec { name: "s", level: Level { kind: "filters" }, other: .Some("unmatched") },
+    ] }
+    for i in 0..64u64 {
+        let q = Query { allowed_ids: .Some(if i == 63 { ["a"] } else { [] }) }
+        tree.specs[0].filters.push(NamedFilter { name: "f$i", query: move q })
+    }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 65 && rows[0].count == 0 && rows[62].count == 0
+    assert rows[63].count == 1 && rows[64].count == 1
+    tree.specs.push(AggSpec { name: "last", level: Level { kind: "filter" }, filter: .Some(Query {}) })
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+    let _ = tree.specs[0].filters.pop()?
+    let split = aggregate_tree(index, Query {}, tree)?
+    assert split.len() == 65 && split[63].count == 2 && split[64].count == 2
+}
+
+test "selection validation rejects malformed requests on an empty index" {
+    let index = empty()
+    defer close(move index)
+    let level = Level { kind: "filter" }
+    let invalid: Vec<AggSpec> = [
+        AggSpec { name: "bad", level: level.clone() },
+        AggSpec { name: "bad", level: level.clone(), filter: .Some(Query { ascending: true }) },
+        AggSpec { name: "bad", level: level.clone(), filter: .Some(Query {}), fields: ["a", "b"] },
+        AggSpec { name: "bad", level: level.clone(), filter: .Some(Query {}), other: .Some("other") },
+        AggSpec { name: "bad", level: Level { kind: "missing" } },
+        AggSpec { name: "bad", level: Level { kind: "missing", field: "foo", size: 1 } },
+        AggSpec { name: "bad", level: Level { kind: "filters" } },
+        AggSpec { name: "bad", level: Level { kind: "filters" }, other: .Some("a"),
+                  filters: [NamedFilter { name: "a", query: Query {} }] },
+        AggSpec { name: "bad", level: Level { kind: "terms", field: "x" }, filter: .Some(Query {}) },
+    ]
+    for spec in move invalid {
+        let tree = AggregationTree { specs: [move spec] }
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+        assert (try multi_collect(index, MultiRequest { query: Query {}, tree: .Some(move tree) })) is .Err(.Invalid)
+    }
+}

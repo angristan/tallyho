@@ -100,19 +100,26 @@ def tv_query(tv, schema, clauses):
     return queries[0][1] if len(queries) == 1 else tv.Query.boolean_query(queries)
 
 
-def time_tv(searcher, query, limit, exact, repeats):
+def ranking(hits):
+    return [(addr.segment_ord, addr.doc, score) for score, addr in hits]
+
+
+def time_tv(searcher, query, limit, exact, repeats, first_cold):
+    start = clock()
     warm = searcher.search(query, limit=limit, count=exact)
+    first_ns = clock() - start
     hits = warm.hits
+    expected = ranking(hits)
     samples = []
     for _ in range(repeats):
         start = clock()
         result = searcher.search(query, limit=limit, count=exact)
         samples.append(clock() - start)
-        if len(result.hits) != len(hits) or (exact and result.count != warm.count):
+        if ranking(result.hits) != expected or (exact and result.count != warm.count):
             raise ValueError("unstable Tantivy result")
         del result
     samples.sort()
-    return dict(total=warm.count if exact else None,
+    return dict(first_ns=first_ns, first_cold=first_cold, total=warm.count if exact else None,
                 hits=[dict(id=searcher.doc(addr).get_first("id"), score=score)
                       for score, addr in hits],
                 **{f"p{p}_ns": samples[(p * repeats - 1) // 100] for p in (50, 95, 99)})
@@ -131,7 +138,7 @@ def read_tv(tv, root):
         query = tv_query(tv, index.schema, q["clauses"])
         for mode in ("exact", "top_k"):
             report[mode].append(time_tv(searcher, query, q["limit"], mode == "exact",
-                                        request["repeats"]))
+                                        request["repeats"], not report["exact"]))
     return report
 
 
@@ -187,6 +194,8 @@ def validate(reports, expected, limit, size):
                         scores != sorted(scores, reverse=True)):
                     raise ValueError(f"{engine} {mode} {name}: invalid counts, IDs or scores")
                 row[engine][mode] = {k: v for k, v in result.items() if k.endswith("_ns")}
+                row[engine][mode].update(first_ns=result.get("first_ns"),
+                                         first_cold=result.get("first_cold"))
                 if mode == "exact":
                     rankings[engine] = dict(zip(ids, scores))
                 elif engine == "tallyho" and hits != report["exact"][i]["hits"]:

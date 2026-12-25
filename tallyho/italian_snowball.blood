@@ -1,0 +1,184 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct ItalianRegions {
+    rv: u64
+    r1: u64
+    r2: u64
+}
+
+priv fn italian_vowel(c: u32) -> bool {
+    // Includes à è ì ò ù. The tokenizer controls casing.
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' ||
+    c == 224 || c == 232 || c == 236 || c == 242 || c == 249
+}
+
+// Scan by scalar, recording byte offsets for suffix comparisons. R1 and R2
+// begin after successive vowel-to-consonant transitions.
+priv fn italian_regions(word: str) -> ItalianRegions {
+    let r = ItalianRegions { rv: word.len(), r1: word.len(), r2: word.len() }
+    let at: u64 = 0
+    let index: u64 = 0
+    let first = false
+    let second = false
+    let previous = false
+    for c: u32 in word.chars() {
+        at += std.text.scalar_len(word.byte(at))
+        let vowel = italian_vowel(c)
+        if previous && !vowel {
+            if r.r1 == word.len() { r.r1 = at }
+            else if r.r2 == word.len() { r.r2 = at }
+        }
+        if index == 0 { first = vowel }
+        else if index == 1 { second = vowel }
+        else if r.rv == word.len() {
+            if (!second && vowel) || (second && (!first || !vowel)) { r.rv = at }
+        }
+        previous = vowel
+        index += 1
+    }
+    r
+}
+
+priv fn italian_drop(mut word: str, suffix: str, boundary: u64) -> bool {
+    if !word.ends_with(suffix) || word.len() - suffix.len() < boundary { return false }
+    word = word[0..word.len() - suffix.len()].clone()
+    true
+}
+
+// Normalize acute accents before marking consonantal u after q and
+// intervocalic i/u. A marked glide cannot start another vowel pair.
+priv fn italian_prepare(word: str) -> str {
+    let chars: Vec<u32> = []
+    for c: u32 in word.chars() {
+        let v = match c {
+            225 | 233 | 237 | 243 | 250 => c - 1,
+            _ => c,
+        }
+        chars.push(v)
+    }
+    let text: str = ""
+    for i in 0..chars.len() {
+        if i > 0 {
+            let glide = italian_vowel(chars[i - 1]) && i + 1 < chars.len() && italian_vowel(chars[i + 1])
+            if chars[i] == 'u' && (chars[i - 1] == 'q' || glide) { chars[i] = 'U' }
+            else if chars[i] == 'i' && glide { chars[i] = 'I' }
+        }
+        text.push_char(std.text.Char(chars[i]))
+    }
+    text
+}
+
+priv fn italian_pronoun(mut word: str, rv: u64) {
+    let pronouns: [str; 37] = [
+        "gliela", "gliele", "glieli", "glielo", "gliene", "sene", "mela", "mele", "meli",
+        "melo", "mene", "tela", "tele", "teli", "telo", "tene", "cela", "cele", "celi", "celo",
+        "cene", "vela", "vele", "veli", "velo", "vene", "gli", "ci", "la", "le", "li", "lo",
+        "mi", "ne", "si", "ti", "vi"
+    ]
+    for pronoun in pronouns {
+        if !word.ends_with(pronoun) { continue }
+        let base = word[0..word.len() - pronoun.len()]
+        for ending in ["ando", "endo", "ar", "er", "ir"] {
+            if !base.ends_with(ending) || base.len() - ending.len() < rv { continue }
+            word = base.clone()
+            if ending.len() == 2 { word.push("e") }
+            return
+        }
+        return
+    }
+}
+
+// Select the longest suffix before testing its region.
+priv fn italian_standard(mut word: str, r: ItalianRegions) -> bool {
+    let suffixes: [str; 51] = [
+        "atrice", "atrici", "azione", "azioni", "uzione", "uzioni", "usione", "usioni",
+        "amento", "amenti", "imento", "imenti", "amente", "abile", "abili", "ibile", "ibili",
+        "mente", "atore", "atori", "logia", "logie", "anza", "anze", "iche", "ichi", "ismo", "ismi",
+        "ista", "iste", "isti", "istà", "istè", "istì", "ante", "anti", "enza", "enze", "ico",
+        "ice", "ici", "ica", "oso", "osi", "osa", "ose", "ità", "ivo", "ivi", "iva", "ive"
+    ]
+    for suffix in suffixes {
+        if !word.ends_with(suffix) { continue }
+        let boundary = match suffix {
+            "amente" => r.r1,
+            "amento" | "amenti" | "imento" | "imenti" => r.rv,
+            _ => r.r2,
+        }
+        if !italian_drop(mut word, suffix, boundary) { return false }
+        match suffix {
+            "azione" | "azioni" | "atore" | "atori" => {
+                let _ = italian_drop(mut word, "ic", r.r2)
+            },
+            "logia" | "logie" => word.push("log"),
+            "uzione" | "uzioni" | "usione" | "usioni" => word.push("u"),
+            "enza" | "enze" => word.push("ente"),
+            "amente" => {
+                if italian_drop(mut word, "iv", r.r2) {
+                    let _ = italian_drop(mut word, "at", r.r2)
+                } else {
+                    for extra in ["os", "ic", "abil"] {
+                        if italian_drop(mut word, extra, r.r2) { break }
+                    }
+                }
+            },
+            "ità" => {
+                for extra in ["abil", "ic", "iv"] {
+                    if italian_drop(mut word, extra, r.r2) { break }
+                }
+            },
+            "ivo" | "ivi" | "iva" | "ive" => {
+                if italian_drop(mut word, "at", r.r2) {
+                    let _ = italian_drop(mut word, "ic", r.r2)
+                }
+            },
+            _ => (),
+        }
+        return true
+    }
+    false
+}
+
+priv fn italian_verb(mut word: str, rv: u64) {
+    // The classic table includes literal Yamo. Only search within RV.
+    let endings: [str; 88] = [
+        "erebbero", "irebbero", "assero", "assimo", "essero", "eranno", "erebbe", "eremmo",
+        "ereste", "eresti", "issero", "iranno", "irebbe", "iremmo", "ireste", "iresti",
+        "iscano", "iscono", "arono", "avamo", "avano", "avate", "erono", "evamo", "evano",
+        "evate", "eremo", "erete", "irono", "ivamo", "ivano", "ivate", "iremo", "irete", "ammo",
+        "ando", "asse", "assi", "emmo", "endo", "enda", "ende", "endi", "erai", "erei", "immo",
+        "irai", "irei", "isca", "isce", "isci", "isco", "iamo", "Yamo", "iate",
+        "ano", "are", "ata", "ate", "ati", "ato", "ava", "avi", "avo", "ere", "ete", "eva",
+        "evi", "evo", "erà", "erò", "ire", "ita", "ite", "iti", "ito", "iva", "ivi", "ivo",
+        "irà", "irò", "ono", "uta", "ute", "uti", "uto", "ar", "ir"
+    ]
+    for ending in endings {
+        if italian_drop(mut word, ending, rv) { return }
+    }
+}
+
+priv fn italian_snowball(word: str) -> str {
+    let stem = italian_prepare(word)
+    let r = italian_regions(stem)
+    italian_pronoun(mut stem, r.rv)
+    if !italian_standard(mut stem, r) { italian_verb(mut stem, r.rv) }
+    for ending in ["a", "e", "i", "o", "à", "è", "ì", "ò"] {
+        if italian_drop(mut stem, ending, r.rv) {
+            let _ = italian_drop(mut stem, "i", r.rv)
+            break
+        }
+    }
+    if stem.len() >= r.rv + 2 && (stem.ends_with("ch") || stem.ends_with("gh")) {
+        let _ = italian_drop(mut stem, "h", r.rv)
+    }
+    // Literal uppercase I and U also fold when lowercasing is disabled.
+    let result: str = ""
+    for c: u32 in stem.chars() {
+        match c {
+            'I' => result.push("i"),
+            'U' => result.push("u"),
+            _ => result.push_char(std.text.Char(c)),
+        }
+    }
+    result
+}

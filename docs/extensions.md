@@ -1,14 +1,14 @@
 # Search extensions and compatibility
 
-Tantivy defines the reference behavior. Tallyho keeps its own storage,
-Blood API, error types and stable string IDs. Each feature needs a native
-test of the behavior a caller observes. Where practical, a separate test
-compares with an independent implementation on the same generated input.
+Tallyho uses Tantivy as a reference for [selected observable behaviors](conformance.md).
+Its storage, Blood API, error types and stable string IDs are independent.
+Native tests specify the behavior of each extension. Comparison guides
+identify the cases checked against Tantivy and the differences that remain.
 
 ## Query execution
 
 Keep `Query` and `Clause` backward compatible. All new request fields have
-defaults. A plan resolves the analyzer and validates each clause once.
+defaults. A plan resolves analyzers and validates clauses before execution.
 A typed predicate must work in a nested tree and with the ordinary `occur`
 rules. Zero boost suppresses scoring while preserving membership. A
 non-text predicate never highlights an unrelated text field.
@@ -41,7 +41,8 @@ must acquire the full new snapshot before releasing the old one.
 Expose term statistics, term enumeration and postings without exposing
 unstable row ordinals. Keep all limits explicit. An optional schema can
 validate and convert typed application data into indexable primitives.
-Retain unindexed source values for retrieval and compaction. Existing
+Honor [field capabilities](field-capabilities-design.md) on retrieval
+and retain enough private data to verify and compact the index. Existing
 schemaless callers keep their original representation.
 
 ## Analytics

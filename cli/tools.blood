@@ -4,6 +4,9 @@ namespace th
 priv struct TokenRequest { text: str, tokenizer: tallyho.Tokenizer = tallyho.Tokenizer {} }
 
 @derive(std.Json)
+priv struct StopwordRequest { preset: str, tokenizer: tallyho.Tokenizer = tallyho.Tokenizer {} }
+
+@derive(std.Json)
 priv struct AnalysisRequest { text: str, analyzer: tallyho.Analyzer = tallyho.Analyzer {} }
 
 @derive(std.Json)
@@ -30,6 +33,10 @@ priv fn inspect_text(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Err
             return std.json.encode(tallyho.parse_typed_lenient(item.schema, item.text, item.options)?)
         }
         return std.json.encode(tallyho.parse_typed(item.schema, item.text, item.options)?)
+    }
+    if op == "with-stopwords" {
+        let item = request<StopwordRequest>()?
+        return std.json.encode(tallyho.with_stopwords(item.tokenizer, item.preset)?)
     }
     if op == "tokenize" {
         let item = request<TokenRequest>()?
@@ -114,6 +121,44 @@ priv fn grouped(index: tallyho.Index, item: TopRequest) -> str fails { tallyho.E
 @derive(std.Json)
 priv struct FastRequest { field: str, kind: str = "typed", id: Option<str> = .None }
 
+@derive(std.Json)
+priv struct BatchValues { field: str, ids: Vec<str> }
+
+@derive(std.Json)
+priv struct PrefixTerms {
+    field: str
+    prefix: str = ""
+    after: Option<str> = .None
+    limit: u64 = 100
+    physical: bool = false
+    filter: Option<tallyho.Query> = .None
+}
+
+priv fn ranked_terms(index: tallyho.Index, move item: PrefixTerms) -> str fails { tallyho.Error } {
+    let PrefixTerms { field, prefix, after, limit, physical, filter } = move item
+    let query = tallyho.TermQuery { field: move field, prefix: move prefix, after: move after, limit, physical }
+    std.json.encode(tallyho.terms_with_prefix(index, query, filter)?)
+}
+
+@derive(std.Json)
+priv struct FastJsonRequest { id: str, field: str, keys: Vec<str>, kind: tallyho.FieldKind }
+
+@derive(std.Json)
+priv struct VisitJsonRequest { query: tallyho.Query = tallyho.Query {}, selector: tallyho.JsonFastField }
+
+priv fn stream_fast_json(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let item = request<VisitJsonRequest>()?
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let failed = false
+    let _ = tallyho.visit_fast_json(index, item.query, item.selector) { id, values =>
+        // Encode the two borrowed values directly, without copying the projected strings.
+        failed = (try line("{\"id\":${std.json.encode(id)},\"projection\":${std.json.encode(values)}}")).is_err()
+        !failed
+    }?
+    if failed { fail tallyho.Error.Io }
+}
+
 priv fn fast(index: tallyho.Index, op: str, item: FastRequest) -> str fails { tallyho.Error } {
     let field: tallyho.FastField = match item.kind {
         "typed" => .Typed(item.field.clone()),
@@ -156,9 +201,14 @@ priv fn stream_postings(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { t
     if failed { fail tallyho.Error.Io }
 }
 
-priv fn stream_pages(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
-    let query = request<tallyho.Query>()?
-    let cursor = tallyho.pages(tallyho.open_index(root)?, query)
+priv fn stream_pages(root: str, sorted: bool) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let cursor = if sorted {
+        let item = request<SortedRequest>()?
+        tallyho.sorted_pages(tallyho.open_index(root)?, item.query, item.keys)
+    } else {
+        let query = request<tallyho.Query>()?
+        tallyho.pages(tallyho.open_index(root)?, query)
+    }
     defer tallyho.close(tallyho.into_index(move cursor))
     let seen: u64 = 0
     loop {
@@ -191,8 +241,12 @@ priv fn convert(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Error } 
             let item = request<ConvertDocument>()?
             std.json.encode(tallyho.typed_document(item.schema, item.document)?)
         },
-        "typed-range" => {
+        "typed-range" | "typed-fast-range" => {
             let item = request<ConvertRange>()?
+            if op == "typed-fast-range" {
+                return std.json.encode(tallyho.typed_fast_range(item.schema, item.field, item.lower, item.upper,
+                                                                item.include_lower, item.include_upper)?)
+            }
             std.json.encode(tallyho.typed_range(item.schema, item.field, item.lower, item.upper,
                                                 item.include_lower, item.include_upper)?)
         },
@@ -210,28 +264,38 @@ priv fn help() -> str {
     """
     Usage: th COMMAND [INDEX [ARG]]
       stats, headers, verify, compact, maintain, schema, analyzer, payload INDEX
+      gc INDEX    remove verified unreferenced segments in a dedicated index
       get INDEX ID | get-typed INDEX ID | query INDEX TEXT | query-typed INDEX TEXT
+      query-index INDEX TEXT
+      parse-index, parse-index-lenient INDEX  {text, options?}
     Read one JSON request from stdin:
       commit INDEX                       Batch
+      append INDEX                       {documents: [AppendDocument], schema?, analyzer?, payload?, expected_generation?}
       commit-typed INDEX                 TypedBatch
+      import-json INDEX                  {schema, analyzer?, documents?: [{id, source: string}], deletes?}
+      import-json-with-payload INDEX     {batch: JsonBatch, payload: string}
       commit-with-payload INDEX          {batch: Batch, payload: string}
       commit-typed-with-payload INDEX    {batch: TypedBatch, payload: string}
       search, top, count INDEX           Query
+      search-highlighted INDEX           {query, fields: [{field, mode?, width?, boundary?}]}
       search-sorted INDEX                {query?, keys: [SortKey]}
       top-hits INDEX                     {field, query?, size?, per_group?, prefix?}
       fast-values INDEX                  {id, field, kind?: typed|number|keyword}
+      fast-field-values INDEX            {field, ids} -> first numeric value or null per ID
+      fast-json INDEX                    {id, field, keys, kind: Text|I64|U64|F64|Bool}
+      fast-json-stats INDEX              {field, keys, kind: Text|I64|U64|F64|Bool}
       fast-stats INDEX                   {field, kind?: typed|number|keyword}
       explain INDEX ID                   Query
       similar INDEX ID                   Similarity
       similar-text INDEX                 {text: [Field], options?: Similarity}
       aggregate, typed-aggregate INDEX   {query?, aggregation}
-      aggregate-tree INDEX               {query?, tree: {specs: [{name, parent?, level}], max_buckets?}}
+      aggregate-tree INDEX               {query?, tree: {specs: [{name, parent?, level, docvalue_fields?}], max_buckets?}}
       numeric-buckets INDEX              {query?, buckets: {field, interval?, offset?, count_values?, min_doc_count?,
                                            hard_bounds?, extended_bounds?, max_buckets?, max_work?}}
       filter-buckets INDEX               {query?, buckets: {filters: [{name, query}], other?, nested?, max_buckets?, max_work?}}
       missing-bucket INDEX               {query?, field, nested?}
       multi-terms INDEX                  {query?, buckets: {fields, size?, max_buckets?, max_work?}}
-      multi-collect INDEX                {query, aggregations?: [{name, aggregation}], max_buckets?}
+      multi-collect INDEX                {query, aggregations?: [{name, aggregation}], tree?, max_buckets?}
       collect-facets INDEX               {query?, facets: {field, roots, size?, max_buckets?, max_work?}}
       facet-filter INDEX                 {field, path} -> Query
       snippet INDEX                      {query, id, field, width?}
@@ -239,14 +303,20 @@ priv fn help() -> str {
       collapse INDEX                     {field, kind: keyword|number, query?}
       field-stats INDEX                  {field}
       term-stats INDEX                   {field, term}
-      terms INDEX                        {field, prefix?, after?, limit?}
+      terms INDEX                        {field, prefix?, after?, limit?, physical?}
+      terms-with-prefix INDEX            {field, prefix?, after?, limit?, physical?, filter?: Query}
       term-vector INDEX                  {id, fields?}
       document-similarity INDEX          {left, right, fields?}
     Stream JSON Lines from one snapshot:
       postings INDEX                     {field, term} (analyzed term; alias visit-postings)
+      visit-fast-json INDEX              {query?, selector: {field, keys, kind}}
       search-after INDEX                 Query (offset 0, limit per page)
+      search-sorted-after INDEX          {query?, keys: [SortKey]} (offset 0, limit per page)
     Convert JSON without opening an index:
+      encode-facet                       [string] -> canonical FacetEscaped path
+      decode-facet                       canonical FacetEscaped path -> [string]
       tokenize                           {text, tokenizer?}
+      with-stopwords                     {preset, tokenizer?} -> Tokenizer
       analyze-tokens                     {text, analyzer?}
       split-compounds                    {text, dictionary, tokens?, preserve_original?}
       shingles                           {tokens, width, preserve_original?}
@@ -254,7 +324,7 @@ priv fn help() -> str {
       parse-typed, parse-typed-lenient   {schema, text, options?}
       typed-document                     {schema, document}
       typed-clause, typed-filter         {schema, field, value}
-      typed-range                        {schema, field, lower?, upper?, include_lower?, include_upper?}
+      typed-range, typed-fast-range      {schema, field, lower?, upper?, include_lower?, include_upper?}
     Examples:
       echo '{"text":"Raincoat sale","dictionary":["rain","coat"]}' | th split-compounds
       echo '{"buckets":{"fields":["team","region"]}}' | th multi-terms ./index

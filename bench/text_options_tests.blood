@@ -1,0 +1,34 @@
+namespace measure
+
+test "multiplicity repeats the shared terms and preserves one unique term" {
+    assert text_body(258, 2) == "common bucket8 group64 shard1 common bucket8 group64 shard1 item258"
+}
+
+test "text options reject unknown modes and invalid sizes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        assert text_options(["unknown", "20", "2"]) == 2
+        assert text_options(["freq", "20"]) == 2
+        assert text_options(["freq", "0", "2"]) == 2
+        assert text_options(["basic", "20", "1025"]) == 2
+        assert text_options(["position", "20", "2", "bad"]) == 2
+    }
+}
+
+test "typed commits preserve term counts and replay ranked hits across frequency-capable modes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let full = text_run("position", 131, 3, 2)?
+        assert full.tokens == 1703 && full.segments == 1 && full.bytes > 0
+        assert full.queries[0].matches == 131 && full.queries[0].hits == 10
+        assert full.queries[1].matches == 14 && full.queries[2].matches == 1
+        assert full.queries[3].matches == 0 && full.queries[3].hits == 0
+        for mode in ["basic", "freq"] {
+            let other = text_run(mode, 131, 3, 1)?
+            check_digest(full.input, other.input)?
+            for i in 0..full.queries.len() {
+                assert other.queries[i].matches == full.queries[i].matches
+                if mode == "freq" { assert other.queries[i].hits_crc32 == full.queries[i].hits_crc32 }
+            }
+            if mode == "basic" { assert other.queries[0].hits_crc32 != full.queries[0].hits_crc32 }
+        }
+    }
+}

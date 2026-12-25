@@ -76,12 +76,13 @@ test "filter roots share the collector but track separate nested limits" {
         Number { name: "n", value: 7 }], offset: 0, length: 0, compressed: false }])
     let levels: Vec<Level> = [Level { kind: "stats", field: "n" }]
     let state = Collector { groups: [Group { children: Map.new() }, Group { children: Map.new() }], limit: 3 }
+    let plan = aggregation_plan(.None, Aggregation { levels: levels.clone() })?
     let remaining = Vec.filled<u64>(2, 1)
     for i in 0..2 {
-        collect_filter(mut state, i, mut remaining[i], levels, columns, 0)?
+        collect_filter(mut state, i, mut remaining[i], plan, columns, [], [], 0)?
         assert remaining[i] == 0
     }
-    collect_filter(mut state, 0, mut remaining[0], levels, columns, 0)?
+    collect_filter(mut state, 0, mut remaining[0], plan, columns, [], [], 0)?
     assert state.groups.len() == 4 && state.groups[0].count == 2 && state.groups[1].count == 1
     let buckets: Vec<Bucket> = []
     emit_groups(mut state, levels, 0, [], mut buckets)?

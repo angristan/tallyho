@@ -1,8 +1,9 @@
 # BM25 scoring
 
-An exact term scores once per matching field. For a phrase, sum the IDF
-of its words (including repeats) and use the [phrase count](phrases.md)
-as `tf`. Multiply each field score by the clause boost.
+For ordinary text, an exact term scores once per matching field. For a
+phrase, sum the IDF of its words (including repeats) and use the
+[phrase count](phrases.md) as `tf`. Multiply each field score by the
+clause boost.
 
 ```
 idf(word) = ln(1 + (N - df + 0.5) / (df + 0.5))
@@ -17,9 +18,20 @@ even in segments missing other phrase words. Filters leave both counts
 unchanged. `dl` counts emitted tokens, so gaps add no length and several
 grams at one position can each contribute. See [analysis](analysis.md).
 
+For [text options](text-options.md), `index_option: "basic"` on a field or
+on a `term` or `raw_term` clause sets matching term `tf` to 1. A field with
+`fieldnorms: false` uses `dl = 1` regardless of `tantivy_norms`. Neither
+setting changes `N`, `df` or `avgdl`.
+
+For [indexed JSON strings](json-scoring.md), `@scored_term` and
+`@scored_phrase` use the same formula with `dl = 1`. Frequencies are
+specific to the path, while `avgdl` covers the entire JSON field.
+Other JSON predicates contribute the clause boost once per matching row.
+
 ## Tantivy comparisons
 
-Two independent `Query` flags default to `false`:
+Two independent `Query` flags control corpus statistics and length normalization.
+Both default to `false`:
 
 - `tantivy_stats: true` uses every physical row in each segment with at
   least one live row. Missing fields add to `N` with zero tokens. Deleted
@@ -49,9 +61,20 @@ the documents included in field statistics also matter.
 Prefixes, fuzzy terms, regexes and phrase prefixes of one or two words
 contribute the boost once per matching field, regardless of how many
 spellings match. Longer phrase prefixes score the complete words with
-BM25 once the suffix qualifies. Term sets, regex phrases and matching
+BM25 once the suffix qualifies. By default, term sets, regex phrases and matching
 ID, tag, existence, range and `all` clauses contribute the boost once
 per row. A blank query or filters alone give a base score of zero.
+
+Set `tantivy_regex_phrase: true` on the **query** to score ordinary
+[`regex_phrase` clauses](regex-phrase.md) with BM25. Tantivy 0.26.2
+uses the number of matching starts at zero slop. Tallyho uses matching
+starts for ordered phrases and the [merge count](regex-phrase.md#tantivy-slop)
+for positive Tantivy slop. Both modes sum the IDF of the
+literal pattern strings, including repeats. For example, `be.*` matches
+`bee` and `bear`, but its `df` is zero unless the index contains the
+literal term `be.*`. The clause boost multiplies the result. This option
+works independently of `tantivy_stats` and `tantivy_norms` and leaves
+ordered matching, slop and expansion limits unchanged.
 
 `Query.decay` multiplies the accepted base score by
 `1 + amplitude * 2^(-age / half_life)`. The default amplitude is zero.

@@ -23,21 +23,36 @@ Compaction can change the order. Use [search](query.md) for ranked results.
 - With no clauses or filters, `count` returns the snapshot's live document
   count after planning. `visit_ids` scans rows. With filters, both scan rows
   and check the live mask, allowed IDs, tags and numeric ranges.
-- A single positive exact clause (including a one-token phrase) uses
-  the reader's analyzer unless the term is raw. When the dictionary
-  finds one posting list in a segment, both
-  operations check filters only for its rows. Current formats decode up to
-  128 frequency records at a time and skip position streams. Legacy v1
+- A single required or optional clause without nodes can scan directly
+  when it plans as `term` with one word. This includes raw terms and
+  one-token phrases. A segment with no matching list contributes nothing.
+  With exactly one list, both operations check visibility and filters
+  only for its rows. [Block formats](blocks.md) decode up to 128
+  frequency records at a time and skip position deltas. [Legacy v1](postings.md)
   materializes and validates the list's frequencies before the first callback.
-- If the term occurs in several fields, the general matcher deduplicates
-  rows in that segment. Nested queries, exclusions and other complex
-  clauses also use the general matcher, which evaluates the whole segment
-  before its first callback. The [nested match limit](collectors.md) applies.
+- For flat queries with at least two clauses, both operations use up to
+  three bits per row (rounded to 64-bit words) when every clause plans as
+  a single-word `term`, `prefix`, `regex`, `fuzzy` or `fuzzy_prefix` without
+  field variants. Matches across fields and spellings count once per clause.
+  Required clauses intersect. With no required clauses, optional clauses
+  form a union, or all rows qualify if every clause is prohibited.
+  Both operations remove prohibited matches and apply visibility and filters.
+  On an unfiltered segment with all rows live, `count` counts set bits directly.
+- Other queries, including a single term with overlapping field lists, use
+  the general matcher. The [nested match limit](nested-execution.md) applies
+  to trees.
+
+Both the bitmap path and the general matcher evaluate the entire segment
+before its first callback. Expansion limits and posting checks still apply
+to optional clauses even when required clauses determine membership.
 
 The direct scans need no row-sized result array. Planning still uses memory
 for the query and allowed IDs. For mapped v2 and later segments, the
 reader checks the whole posting list's CRC32 before decoding its first block.
 Even an immediate stop pays for that check. In-memory lists skip this CRC.
+The [mapped length cache](execution.md) can supply position bounds, but
+the collector still checks each posting in the decoded block before
+visiting IDs. Dictionary frequencies include hidden rows.
 
 Each decoded block undergoes row, frequency and last-position checks before
 callbacks. Returning `false` on a direct scan skips decoding later blocks. All

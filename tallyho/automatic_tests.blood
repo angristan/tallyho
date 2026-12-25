@@ -1,0 +1,241 @@
+namespace tallyho
+
+priv fn auto_sequence(commits: AutoCommits, count: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let last: u64 = 0
+    for i in 0..count {
+        let batch = Batch { documents: [Document { id: "doc$i" }] }
+        last = auto_commit(commits, batch, .Some("offset:$i"))?
+    }
+    last
+}
+
+test "automatic merges drain the eighth commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let (result, report) = with_auto_merges(root) { commits => try auto_sequence(commits, 8) }
+        assert result is .Ok(8)
+        assert report.published == 1 && report.failures == 0
+        assert pin_stats(root)?.generation == 9
+    }
+}
+
+test "empty and rejected scopes never schedule; a foreground error still drains earlier work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let (_, empty) = with_auto_merges(root) { _ => () }
+        assert empty.attempts == 0 && !std.sys.Fs.exists(root)?
+        let invalid = Batch { deletes: [""] }
+        let (bad, skipped) = with_auto_merges(root) { commits => try auto_commit(commits, invalid, .None) }
+        assert bad is .Err(.Invalid) && skipped.attempts == 0
+        let (ok, below) = with_auto_merges(root) { commits => try auto_sequence(commits, 7) }
+        assert ok is .Ok(7) && below.attempts >= 1 && below.attempts <= 7
+        assert below.published == 0 && below.failures == 0
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "pending" })?
+        let ((first, failed), drained) = with_auto_merges(root) { commits =>
+            let first = try auto_commit(commits, Batch { deletes: ["doc0"] }, .None)
+            (move first, try auto_commit(commits, invalid, .Some("rejected")))
+        }
+        assert first is .Ok(8) && failed is .Err(.Invalid) && drained.attempts == 1 && drained.published == 1
+        assert commit_if_dirty(mut writer)? is .Stale
+        assert writer_stats(writer).base_generation == 7 && writer_stats(writer).pending_documents == 1
+        assert payload(pinned) == "offset:6" && get(pinned, "doc0")?.id == "doc0"
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "offset:6" && stats(current).generation == 9
+        assert (try get(current, "doc0")) is .Err(.Missing)
+    }
+}
+
+test "background corruption is separate from the successful foreground commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        for i in 0..7 {
+            let _ = commit(root, Batch { documents: [Document { id: "old$i" }] })?
+        }
+        let original = std.sys.Fs.read("$root/seg-1.th")?
+        std.sys.Fs.write("$root/seg-1.th", Vec.filled(24, 0u8))?
+        let (ok, report) = with_auto_merges(root) { commits => try auto_sequence(commits, 1) }
+        assert ok is .Ok(8) && report.attempts == 1 && report.published == 0
+        assert report.failures == 1 && report.first_error is .Some(.Corrupt)
+        std.sys.Fs.write("$root/seg-1.th", original)?
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).generation == 8 && payload(current) == "offset:0"
+        assert get(current, "doc0")?.id == "doc0"
+    }
+}
+
+test "a burst racing merges retains every append and the last checkpoint" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let (result, report) = with_auto_merges(root) { commits => try auto_sequence(commits, 40) }
+        let last = result?
+        assert report.published >= 1 && report.published <= report.attempts && report.attempts <= 40
+        assert report.failures == 0 && report.first_error.is_none()
+        let current = open_index(root)?
+        defer close(move current)
+        let s = stats(current)
+        assert s.documents == 40 && s.segments < 8 && s.generation == 40 + report.published
+        assert s.generation >= last && payload(current) == "offset:39"
+        for i in 0..40 { assert get(current, "doc$i")?.id == "doc$i" }
+        verify(current)?
+    }
+}
+
+priv fn scoped_imports(commits: AutoCommits, schema: Schema) -> u64 needs { std.sys.Fs } fails { Error } {
+    for i in 0..7 {
+        let batch = TypedBatch { schema: schema.clone(), documents: [
+            TypedDocument { id: "p$i", fields: [TypedField { name: "meta", value: .Json("{\"x\":$i}") }] },
+        ] }
+        let _ = auto_commit_typed(commits, batch, if i == 0 { .Some("start") } else { .None })?
+    }
+    let update = JsonBatch { schema: schema.clone(), deletes: ["p1"], documents: [
+        JsonDocument { id: "p0", source: "{\"meta\":{\"x\":42,\"label\":\"merged\"}}" },
+    ] }
+    auto_commit_json(commits, update, .Some("end"))?
+}
+
+test "typed publications and JSON imports signal the same worker only after committing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = Schema { fields: [SchemaField { name: "meta", kind: .Json, fast: .Some(true),
+                                                      stored: .Some(false), required: true }] }
+        let (writes, report) = with_auto_merges(root) { commits => try scoped_imports(commits, schema) }
+        assert writes is .Ok(8) && report.published == 1 && report.failures == 0
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).documents == 6 && stats(current).segments == 1 && payload(current) == "end"
+        assert get_typed(current, "p0")?.fields.is_empty()
+        assert (try get_typed(current, "p1")) is .Err(.Missing)
+        assert count(current, Query { clauses: [typed_json_term(schema, "meta", ["label"], "merged")?] })? == 1
+        let values = fast_json(current, "p0", "meta", ["x"], .U64)?
+        assert values.values.len() == 1 && values.values[0] is .U64(42)
+        verify(current)?
+        let bad = JsonBatch { schema: schema.clone(), documents: [JsonDocument { id: "bad", source: "{}" }] }
+        let ((failed, wrong), skipped) = with_auto_merges(root) { commits =>
+            let failed = try auto_commit_json(commits, bad, .Some("rejected"))
+            (move failed, try auto_commit(commits, Batch { deletes: ["p0"] }, .None))
+        }
+        assert failed is .Err(.Invalid) && wrong is .Err(.Invalid) && skipped.attempts == 0
+        assert !reload_if_changed(root, mut current)? && payload(current) == "end"
+    }
+}
+
+priv fn competing_appends(root: str) needs { std.sys.Fs } fails { Error } {
+    for i in 0..16 {
+        let _ = commit(root, Batch { documents: [Document { id: "other$i" }] })?
+    }
+}
+
+test "typed and JSON publications share the same merge worker, checkpoint and schema" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = Schema { fields: [
+            SchemaField { name: "meta", kind: .Json, fast: .Some(true), stored: .Some(false), required: true },
+        ] }
+        let first = TypedBatch { schema: schema.clone(), documents: [
+            TypedDocument { id: "a", fields: [TypedField { name: "meta", value: .Json("{\"k\":\"old\"}") }] },
+        ] }
+        assert commit_typed_with_payload(root, first, "start")? == 1
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        for i in 0..5 {
+            let _ = commit_typed(root, first)?
+        }
+        let next = JsonBatch { schema: schema.clone(), documents: [
+            JsonDocument { id: "b", source: "{\"meta\":{\"k\":\"fresh\",\"n\":42}}" },
+        ] }
+        let deletion = TypedBatch { schema: schema.clone(), deletes: ["a"] }
+        let ((imported, removed), report) = with_auto_merges(root) { commits =>
+            let imported = try auto_commit_json(commits, next, .Some("offset:7"))
+            (move imported, try auto_commit_typed(commits, deletion, .None))
+        }
+        assert imported is .Ok(7) && removed is .Ok(8)
+        assert report.failures == 0 && report.published == 1
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "offset:7" && payload(pinned) == "start"
+        assert stats(current).generation == 9 && stats(current).segments == 1
+        assert (try get_typed(current, "a")) is .Err(.Missing)
+        assert get_typed(current, "b")?.fields.is_empty()
+        assert count(current, Query { clauses: [typed_json_term(schema, "meta", ["k"], "fresh")?] })? == 1
+        assert count(pinned, Query { clauses: [typed_json_term(schema, "meta", ["k"], "old")?] })? == 1
+        assert fast_json(current, "b", "meta", ["n"], .U64)?.values[0] is .U64(42)
+        verify(current)?
+        let ((typed, json), below) = with_auto_merges(root) { commits =>
+            let typed = try auto_commit_typed(commits, first, .Some("offset:10"))
+            (move typed, try auto_commit_json(commits, next, .None))
+        }
+        assert typed is .Ok(10) && json is .Ok(11) && below.published == 0 && below.failures == 0
+        assert reload_if_changed(root, mut current)? && payload(current) == "offset:10"
+        assert stats(current).documents == 2
+        verify(current)?
+    }
+}
+
+test "rejected schema, JSON and checkpoint changes do not signal maintenance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = Schema { fields: [SchemaField { name: "n", kind: .U64, required: true }] }
+        let input = JsonBatch { schema: move schema, documents: [JsonDocument { id: "a", source: "{\"n\":1}" }] }
+        let oversized = std.text.repeat("x", MAX_LIST / 2 + 1)
+        assert (try commit_json_with_payload(root, input, oversized)) is .Err(.Limit)
+        assert !std.sys.Fs.exists(root)?
+        assert commit_json_with_payload(root, input, "start")? == 1
+        let wrong = TypedBatch { schema: Schema { fields: [SchemaField { name: "n", kind: .I64 }] }, deletes: ["a"] }
+        let bad = input.clone()
+        bad.documents.push(JsonDocument { id: "b", source: "{}" })
+        let ((typed, json, size), report) = with_auto_merges(root) { commits =>
+            (try auto_commit_typed(commits, wrong, .Some("wrong")),
+             try auto_commit_json(commits, bad, .Some("bad")),
+             try auto_commit_json(commits, input, .Some(oversized.clone())))
+        }
+        assert typed is .Err(.Invalid) && json is .Err(.Invalid) && size is .Err(.Limit)
+        assert report.attempts == 0 && report.failures == 0
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "start" && stats(current).generation == 1 && get_typed(current, "a")?.id == "a"
+    }
+}
+
+test "ordinary commits can race the scope without losing either stream" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let (ordinary, scoped) = scope {
+            let other = fork { try competing_appends(root) }
+            let result = with_auto_merges(root) { commits => try auto_sequence(commits, 16) }
+            (other.join_ok(), move result)
+        }
+        ordinary?
+        let (writes, report) = move scoped
+        let _ = writes?
+        assert report.failures == 0
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).generation == 32 + report.published && payload(current) == "offset:15"
+        for i in 0..16 {
+            assert get(current, "doc$i")?.id == "doc$i"
+            assert get(current, "other$i")?.id == "other$i"
+        }
+        verify(current)?
+    }
+}

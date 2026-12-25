@@ -29,9 +29,33 @@ complete path for each start, including matching grams at the same position.
 An incomplete path adds no highlights.
 
 Use a named field and 2–64 nonempty patterns totaling at most 65,536
-bytes. Matching documents score the clause's boost once, as with `regex`.
-The ordered matcher accepts up to 1,024 extra positions. The optional
-Tantivy slop mode applies only to complete literal phrases.
+bytes. By default, matching documents score the clause's boost once.
+Set `tantivy_regex_phrase: true` on the enclosing query for
+[BM25 scoring](scoring.md#other-contributions).
+The ordered matcher accepts up to 1,024 extra positions.
+
+## Tantivy slop
+
+Set `tantivy_slop: true` on the clause to use the [Tantivy position
+merge](slop.md) with positive slop. For example:
+
+```json
+{"kind":"regex_phrase","field":"title","terms":["r.*","fox(es)?"],"slop":2,"tantivy_slop":true}
+```
+
+This also matches `fox red`. With `positions: [0, 2]` and `slop: 1`,
+`red fox` qualifies because the gap may shrink by one. Zero slop keeps
+exact matching. Two slots allow slop up to 1,024; longer phrases allow 255.
+
+The merge processes slots by increasing number of distinct matching rows
+in the segment, breaking ties in query order. Each row counts once per
+slot even if several spellings match. The merge count supplies the frequency
+when `tantivy_regex_phrase` is enabled. Otherwise the boost still applies once.
+
+Highlights follow completed merge paths, including every matching gram at
+a selected slot and position. A [repeated field](repeated-text.md) can
+match across values. Snippets and passages merge each value separately
+and show only local matches.
 
 ## Expansion limits
 
@@ -46,6 +70,10 @@ charges nine units per posting plus one per encoded byte, including
 repeated expansions.
 
 The matcher merges each slot's postings by row, sorts and deduplicates
-positions, then intersects them with the surviving starts. Memory depends
-on the postings for the first and current slots. The expansion limit bounds
+positions, then intersects them with the surviving starts in ordered mode.
+Ordered matching keeps the first and current slots. Positive Tantivy slop
+keeps all slot unions and uses the [slop work limits](slop.md#limits).
+Previews compute the segment order once per cached clause and can trace
+up to 2,097,152 matching token indices across slots per value.
+The expansion limit bounds
 the number of terms, while a common term can still occur in every row.

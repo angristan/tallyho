@@ -78,14 +78,15 @@ test "query access is checked on empty snapshots and before writer deletion" {
 test "selective source envelopes reject undeclared, repeated and missing values" {
     let input = shared_text_batch()
     let doc = typed_projection(input)?.documents[0]
-    check_retained_source(.Some(input.schema.clone()), doc)?
+    let plan = projection_plan(input.schema)?
+    check_retained_source(.Some(input.schema.clone()), plan, doc)?
     for values in [Vec.new<TypedField>(), [text_value("other", "x")],
                    [text_value("source", "x"), text_value("source", "y")],
                    [text_value("source", "x"), text_value("note", "secret")],
                    [TypedField { name: "source", value: .I64(4) }]] {
         doc.stored = std.json.encode(StoredFields { fields: values.clone(), stored: "" })
         assert (try restore_typed(input.schema, doc)) is .Err(.Corrupt)
-        assert (try check_retained_source(.Some(input.schema.clone()), doc)) is .Err(.Corrupt)
+        assert (try check_retained_source(.Some(input.schema.clone()), plan, doc)) is .Err(.Corrupt)
     }
 }
 

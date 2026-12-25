@@ -1,0 +1,227 @@
+namespace tallyho
+
+/// Parse typed syntax against this snapshot's field and default analyzers.
+pub fn parse_index(index: Index, text: str, options: ParseOptions) -> Query fails { Error } {
+    index_input(index, text, options, false)?.query
+}
+
+/// Recover syntax errors and unavailable positions at the original byte offsets.
+pub fn parse_index_lenient(index: Index, text: str, options: ParseOptions) -> LenientQuery fails { Error } {
+    index_input(index, text, options, true)?
+}
+
+priv fn index_input(index: Index, text: str, options: ParseOptions, lenient: bool)
+    -> LenientQuery fails { Error } {
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let ParsedInput { result, requirements, offsets, prefixes } = typed_input(schema, text, options, lenient, .Parsing)?
+    // Plan the entire input once. Even a discarded operand spends field
+    // and byte budgets, and an invalid sibling cannot hide behind it.
+    let budget = VariantBudget { mode: .Parsing }
+    let plan = plan_bounded(result.query, 0, index.analyzer, index.schema, mut budget)?
+    let keep = Vec.filled<bool>(result.query.clauses.len(), true)
+    for i in prefixes {
+        let part = plan.clauses[i]
+        keep[i] = part.words.len() >= 2 || !part.variants.is_empty()
+    }
+    for i in prefixes { result.query.clauses[i].kind = "phrase_prefix" }
+    analysis_warnings(schema, plan, offsets, keep, lenient, mut result)?
+    let dropped = false
+    for i in 0..result.query.clauses.len() {
+        let c = result.query.clauses[i]
+        if !keep[i] || !plan.clauses[i].nonpositional.is_empty() {
+            keep[i] = false
+            dropped = true
+            continue
+        }
+        if c.kind != "term" && c.kind != "phrase" {
+            continue
+        }
+        let width = plan.clauses[i].words.len()
+        for part in plan.clauses[i].variants { width = std.num.max(width, part.words.len()) }
+        keep[i] = width > 0
+        if width == 0 { dropped = true }
+        else if width > 1 { result.query.clauses[i].kind = "phrase" }
+        else if c.kind == "term" {
+            configure_fuzzy(mut result.query.clauses[i], options.fuzzy_fields)
+            // Only a named field can have a fuzzy default. Unlike an
+            // exact raw term, a fuzzy pattern must have a spelling.
+            if fuzzy_kind(result.query.clauses[i].kind) && plan.clauses[i].words[0].is_empty() { fail .Invalid }
+        }
+    }
+    if dropped { prune_parsed(mut result.query, mut keep, requirements)? }
+    move result
+}
+
+// All leaves for a default-field expansion share their source offset.
+// Ignore unavailable fields when at least one alternative can run.
+priv fn analysis_warnings(schema: Schema, plan: SearchPlan, offsets: Vec<u64>, keep: Vec<bool>, lenient: bool,
+                          mut result: LenientQuery) fails { Error } {
+    let first: u64 = 0
+    let added = false
+    while first < plan.clauses.len() {
+        let end = first + 1
+        while end < plan.clauses.len() && offsets[end] == offsets[first] { end += 1 }
+        let viable = for i in first..end {
+            let c = plan.clauses[i]
+            if keep[i] && c.nonpositional.is_empty() && (!c.words.is_empty() || !c.variants.is_empty()) { break true }
+        } else { false }
+        if !viable {
+            for i in first..end {
+                if !keep[i] && plan.clauses[i].nonpositional.is_empty() {
+                    if !lenient { fail .Invalid }
+                    short_prefix_warning(schema, result.query.clauses[i].field, offsets[i], mut result.warnings)?
+                    added = true
+                }
+                for id in plan.clauses[i].nonpositional {
+                    if !lenient { fail .Invalid }
+                    if result.warnings.len() >= 32 { fail .Limit }
+                    result.warnings.push(ParseWarning { offset: offsets[i], message: "positions unavailable for ${schema.fields[id].name}" })
+                    added = true
+                }
+            }
+        }
+        first = end
+    }
+    if added { result.warnings.sort_by { a, b => a.offset.cmp(b.offset) } }
+}
+
+// Local polarity matters: interpreting a child through a surrounding
+// NOT before pruning it can turn a removed stopword into a positive hit.
+@derive(Copy)
+priv struct ParsedBranch {
+    positive: bool = false
+    negative: bool = false
+    had_positive: bool = false
+    had_negative: bool = false
+}
+
+priv fn lost_anchor(branch: ParsedBranch) -> bool {
+    branch.had_positive && !branch.positive
+}
+
+priv fn include_branch(mut parent: ParsedBranch, child: ParsedBranch) {
+    parent.had_positive = parent.had_positive || child.had_positive
+    parent.had_negative = parent.had_negative || child.had_negative
+    parent.positive = parent.positive || child.positive
+    parent.negative = parent.negative || child.negative
+}
+
+priv fn parsed_branch(mut nodes: Vec<Node>, i: u64, branches: Vec<ParsedBranch>, keep: Vec<bool>,
+                      mandatory: Vec<bool>, mut live: Vec<bool>) -> ParsedBranch {
+    let node = nodes[i].clone()
+    if node.kind == "leaf" {
+        return ParsedBranch { had_positive: true, positive: keep[node.clause] }
+    }
+    let branch = ParsedBranch {}
+    if node.kind == "not" {
+        let id = node.children[0]
+        let child = branches[id]
+        branch.had_positive = child.had_negative
+        branch.had_negative = child.had_positive
+        if lost_anchor(child) { live[id] = false }
+        if live[id] {
+            branch.positive = child.negative
+            branch.negative = child.positive
+        }
+    } else {
+        let optional: Option<u64> = .None
+        let required = false
+        for id in node.children {
+            let child = branches[id]
+            if node.kind == "and" && nodes[id].minimum == 0 {
+                optional = .Some(id)
+                continue
+            }
+            // A conjunction reduced to just its exclusions can constrain
+            // an AND, but must never become a new alternative in an OR.
+            if node.kind == "or" && lost_anchor(child) {
+                live[id] = false
+                branch.had_positive = true
+                continue
+            }
+            if mandatory[id] && live[id] && !lost_anchor(child) { required = true }
+            include_branch(mut branch, child)
+        }
+        if optional is .Some(id) && !required {
+            nodes[id].minimum = 1
+            include_branch(mut branch, branches[id])
+            required = live[id] && !lost_anchor(branches[id])
+        }
+        // A surviving required complement is a condition in its own
+        // right. Removing a sibling must not promote a scoring clause
+        // or make a group such as +(NOT fox) +the disappear.
+        if required { branch.had_positive = branch.positive }
+    }
+    // A surviving disjunction can have explicit complement alternatives.
+    // Dropping another disjunct narrows it. Likewise, a surviving NOT
+    // takes its polarity from the fully pruned child.
+    if node.kind != "and" && (branch.positive || branch.negative) {
+        branch.had_positive = branch.positive
+        branch.had_negative = branch.negative
+    }
+    branch
+}
+
+// Only syntax produced by typed_input reaches here. A zero-minimum OR is
+// the optional part of an AND with at least one required operand.
+priv fn prune_parsed(mut query: Query, mut keep: Vec<bool>, requirements: Vec<u64>) fails { Error } {
+    let n = query.nodes.len()
+    let live = Vec.filled<bool>(n, false)
+    let branches: Vec<ParsedBranch> = Vec.with_capacity(n)
+    let mandatory = Vec.filled<bool>(n, false)
+    for id in requirements { mandatory[id] = true }
+    let lost = false
+    if n == 0 {
+        let any_positive = false
+        let remaining = false
+        for i in 0..keep.len() {
+            if query.clauses[i].occur == "not" { continue }
+            any_positive = true
+            if keep[i] { remaining = true }
+        }
+        lost = any_positive && !remaining
+    }
+    for i in 0..n {
+        let branch = parsed_branch(mut query.nodes, i, branches, keep, mandatory, mut live)
+        live[i] = branch.positive || branch.negative
+        branches.push(branch)
+    }
+    if n > 0 {
+        lost = !live[n - 1] || lost_anchor(branches[n - 1])
+        // Node and clause order need not coincide. Remove descendants of
+        // discarded branches before allocating either set of new ordinals.
+        let i = n
+        while i > 0 {
+            i -= 1
+            if live[i] { continue }
+            let node = query.nodes[i]
+            if node.kind == "leaf" { keep[node.clause] = false }
+            for child in node.children { live[child] = false }
+        }
+    }
+    if lost {
+        query.clauses = [Clause { kind: "none" }]
+        query.nodes.clear()
+        return
+    }
+    let clauses = std.mem.take(mut query.clauses)
+    let ids = Vec.filled<u64>(keep.len(), 0)
+    for i in 0..keep.len() {
+        if !keep[i] { continue }
+        ids[i] = query.clauses.len()
+        query.clauses.push(clauses[i].clone())
+    }
+    if query.clauses.is_empty() { query.clauses.push(Clause { kind: "none" }) }
+    let nodes = std.mem.take(mut query.nodes)
+    let roots = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        if !live[i] { continue }
+        let node = nodes[i].clone()
+        if node.kind == "leaf" { node.clause = ids[node.clause] }
+        node.children.retain { child => live[child] }
+        for child in mut node.children { child = roots[child] }
+        roots[i] = query.nodes.len()
+        query.nodes.push(move node)
+    }
+    check_nodes(query)?
+}

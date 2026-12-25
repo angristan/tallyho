@@ -1,0 +1,198 @@
+namespace tallyho
+
+test "expansion limits reject the entire query before row filtering or pagination" {
+    let index = in_memory(Batch { documents: [search_doc("a", "red cat cat"), search_doc("b", "red car")] })?
+    defer close(move index)
+    for c in [
+        Clause { kind: "prefix", text: "ca" },
+        Clause { kind: "raw_prefix", text: "ca" },
+        Clause { kind: "fuzzy", text: "cat" },
+        Clause { kind: "raw_fuzzy", text: "cat", transpose: false },
+        Clause { kind: "fuzzy_prefix", text: "cat" },
+        Clause { kind: "raw_fuzzy_prefix", text: "cat", distance: 2 },
+        Clause { kind: "regex", text: "ca.*" },
+        Clause { kind: "phrase_prefix", text: "ca" },
+        Clause { kind: "phrase_prefix", text: "red ca" },
+        Clause { kind: "raw_phrase_prefix", terms: ["red", "ca"] },
+    ] {
+        let q = Query { clauses: [c.clone()] }
+        q.clauses[0].field = "title"
+        let page = search(index, q)?
+        assert page.total == 2
+        q.clauses[0].max_expansions = .Some(2)
+        assert std.json.encode(search(index, q)?) == std.json.encode(page)
+        assert count(index, q)? == 2
+        q.clauses[0].max_expansions = .Some(1)
+        assert (try search(index, q)) is .Err(.Limit)
+        assert (try count(index, q)) is .Err(.Limit)
+        assert (try aggregate_tree(index, Query {}, identity_filter(q))) is .Err(.Limit)
+        q.limit = 0
+        q.allowed_ids = .Some(["a"])
+        assert (try search(index, q)) is .Err(.Limit)
+        // Rendering a stored value doesn't enumerate dictionary terms.
+        assert !snippet(index, "a", "title", q, 80)?.spans.is_empty()
+    }
+}
+
+test "expansion budgets reset across fields for legacy and current dictionaries" {
+    for version in [1u32, FORMAT] {
+        let seg = distance_fixture(["car", "cat"], version)?
+        defer close_segment(move seg)
+        for c in [
+            Clause { kind: "prefix", text: "ca" },
+            Clause { kind: "regex", text: "ca." },
+            Clause { kind: "fuzzy", text: "cat" },
+            Clause { kind: "fuzzy_prefix", text: "cat", distance: 2 },
+        ] {
+            let plan = prepare_query(Query { clauses: [c.clone()] }, 1)?
+            plan.clauses[0].max_expansions = 2
+            assert clause_terms(seg, plan.clauses[0])? == [0, 1, 2, 3]
+            plan.clauses[0].max_expansions = 1
+            assert (try clause_terms(seg, plan.clauses[0])) is .Err(.Limit)
+        }
+    }
+}
+
+test "regex phrases charge repeated slots and zero permits only empty expansions" {
+    let index = in_memory(Batch { documents: [search_doc("a", "car cat")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "regex_phrase", field: "title", terms: ["ca.", "ca."],
+                                     max_expansions: .Some(4) }] }
+    assert search(index, q)?.total == 1
+    q.clauses[0].max_expansions = .Some(3)
+    assert (try count(index, q)) is .Err(.Limit)
+    assert (try search(index, q)) is .Err(.Limit)
+    assert (try aggregate_tree(index, Query {}, identity_filter(q))) is .Err(.Limit)
+    q.clauses[0] = Clause { kind: "prefix", text: "dog", max_expansions: .Some(0) }
+    assert count(index, q)? == 0
+    q.clauses[0].text = "cat"
+    assert (try count(index, q)) is .Err(.Limit)
+    q.clauses[0].kind = "term"
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try check_unbound_filter(q)) is .Err(.Invalid)
+}
+
+test "caller limits survive JSON and cannot raise the phrase ceilings" {
+    let text = "red "
+    for i in 0..1025u64 { text.push("w$i ") }
+    let index = in_memory(Batch { documents: [search_doc("a", text)] })?
+    defer close(move index)
+    for c in [
+        Clause { kind: "phrase_prefix", text: "red w" },
+        Clause { kind: "regex_phrase", field: "title", terms: ["red", "w.*"] },
+    ] {
+        let q = Query { clauses: [c.clone()] }
+        assert !std.json.encode(q).contains("max_expansions")
+        assert (try count(index, q)) is .Err(.Limit)
+        q.clauses[0].max_expansions = .Some(2000)
+        let decoded = std.json.decode<Query>(std.json.encode(q))?
+        assert decoded.clauses[0].max_expansions is .Some(n) && n == 2000
+        assert (try count(index, decoded)) is .Err(.Limit)
+    }
+    assert count(index, Query { clauses: [Clause { kind: "prefix", text: "w" }] })? == 1
+}
+
+test "regex dictionary seeks agree with whole-field scans on both segment formats" {
+    let words: Vec<str> = []
+    for stem in ["a", "A", "ab", "abb", "ac", "b", "é", "猫", "𐐀"] {
+        for tail in ["", "b", "1", ".", "|", "é", "猫", "𐐀"] {
+            words.push("$stem$tail")
+        }
+    }
+    words.sort()
+    words.dedup()
+    for version in [1u32, FORMAT] {
+        let seg = distance_fixture(words, version)?
+        defer close_segment(move seg)
+        for pattern in [
+            "ab", "^ab$", "ab.*", "^ab[1猫]?", "ab[^b]*", "ab[[:digit:]]", "ab.*z",
+            "é.", "猫.*", "^𐐀.*", "zz.*", "a[|]b", "ab|猫", "^ab.*|b$", "ab[ab]|a",
+            "ab?", "ab*", "ab{0,2}", "a猫?", "a𐐀*", "a(b|c)", "(?i)ab", "a(?i)b",
+            r"a\.", r"a\|", r"\x61b", "(?!b).*", "a(?!b).*", ".*ab",
+        ] {
+            let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+            for field in ["", "a", "missing", "猫"] {
+                let expected = matching_terms(seg.meta.terms, field, std.u64.MAX) { key => matcher.matches(key) }?
+                assert lookup_terms(seg, field, pattern, "regex")? == expected
+                let limit = if field.is_empty() { expected.len() / 2 } else { expected.len() }
+                assert bounded_lookup(seg, field, pattern, "regex", limit)? == expected
+                if limit > 0 {
+                    assert (try bounded_lookup(seg, field, pattern, "regex", limit - 1)) is .Err(.Limit)
+                }
+            }
+        }
+        assert (try bounded_lookup(seg, "missing", "zz[", "regex", 0)) is .Err(.Invalid)
+    }
+}
+
+// Scan every ordinal independently of the field and prefix lower bounds.
+priv fn scanned_phrase_slots(seg: Segment, clause: SearchClause) -> Vec<Vec<u64>> fails { Error } {
+    let slots: Vec<Vec<u64>> = []
+    for pattern in clause.words {
+        let matcher = regex_phrase_matcher(pattern)?
+        let terms: Vec<u64> = []
+        for i in 0..seg.meta.terms.len() {
+            let term = seg.meta.terms[i]
+            if term.field == clause.field && matcher.matches(term.word) { terms.push(i) }
+        }
+        if terms.is_empty() { return [] }
+        slots.push(move terms)
+    }
+    slots
+}
+
+test "regex phrase seeks preserve whole-field ordinals and shared expansion limits" {
+    let words: Vec<str> = ["", "A", "Ab", "a", "a.", "a1", "ab", "abb", "ac", "a|", "a猫", "b", "é", "猫", "猫b", "𐐀"]
+    for version in [1u32, FORMAT] {
+        let seg = distance_fixture(words, version)?
+        defer close_segment(move seg)
+        for pattern in [
+            "ab", "^ab$", "ab.*", "a[1猫]", "a[^b]*", "é.", "猫.*", "^𐐀.*", "zz.*", "ab.*z",
+            "(?i)ab", "a(?i)b", r"a\.", r"a\|", r"\x61b", "a(?!b).*", ".*ab",
+            "^$", ".*", "a*", "ab?", "ab{0,2}", "a猫?", "a(b|c)", "ab|猫", "^ab.*|b$",
+        ] {
+            for field in ["", "a", "missing", "猫", "𐐀"] {
+                let c = regex_phrase_case(["a.", pattern.clone(), pattern.clone()])
+                c.field = field.clone()
+                let expected = scanned_phrase_slots(seg, c)?
+                assert regex_phrase_terms(seg, c)? == expected
+                if expected.is_empty() { continue }
+                c.max_expansions = expected[0].len() + expected[1].len() + expected[2].len()
+                assert regex_phrase_terms(seg, c)? == expected
+                c.max_expansions -= 1
+                assert (try regex_phrase_terms(seg, c)) is .Err(.Limit)
+            }
+        }
+    }
+}
+
+test "regex phrase work counts tested candidates and postings count only matches per slot" {
+    for version in [1u32, FORMAT] {
+        let seg = distance_fixture(["a", "car", "cart", "cat", "z"], version)?
+        defer close_segment(move seg)
+        let c = regex_phrase_case(["ca.", "ca."])
+        c.field = "猫"
+        c.max_expansions = 4
+        // Both slots test car, cart and cat. Only car and cat match.
+        assert regex_phrase_terms(seg, c, 6, 20)? == [[6, 8], [6, 8]]
+        assert (try regex_phrase_terms(seg, c, 5, 20)) is .Err(.Limit)
+        assert (try regex_phrase_terms(seg, c, 6, 19)) is .Err(.Limit)
+        c.words[1] = "car|cat"
+        assert regex_phrase_terms(seg, c, 8, 22)? == [[6, 8], [6, 8]]
+        assert (try regex_phrase_terms(seg, c, 7, 22)) is .Err(.Limit)
+        c.words[0] = "cc.*"
+        c.max_expansions = 0
+        assert regex_phrase_terms(seg, c, 0, 0)?.is_empty()
+        c.words[0] = "ca["
+        assert (try regex_phrase_terms(seg, c, 0, 0)) is .Err(.Invalid)
+
+        c.words = ["ca.", "ca."]
+        c.max_expansions = 4
+        seg.meta.terms[7].length = POSTING_UNITS
+        seg.meta.terms[6].df = 2
+        seg.meta.terms[6].length = POSTING_UNITS / 2 - 3 * (POSTING_COST + 1) - 1
+        assert regex_phrase_terms(seg, c)? == [[6, 8], [6, 8]]
+        seg.meta.terms[6].length += 1
+        assert (try regex_phrase_terms(seg, c)) is .Err(.Limit)
+    }
+}

@@ -1,0 +1,139 @@
+namespace tallyho
+
+priv fn capacity_doc(id: str, start: u64, length: u64) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone() }
+    for i in start..(start + length) {
+        doc.fields.push(TypedField { name: "n", value: .I64(i.to_i64()) })
+    }
+    move doc
+}
+
+test "numeric cardinality unions beyond default with a one bucket budget" {
+    let a = capacity_doc("a", 0, 50_001)
+    let b = capacity_doc("b", 50_000, 50_001)
+    let both = multi_metric_index([a.clone(), b.clone()])?
+    defer close(move both)
+    let request = Aggregation { max_buckets: 1, levels: [Level { kind: "numeric_cardinality", field: "n" }] }
+    assert (try aggregate(both, Query {}, request)) is .Err(.Limit)
+    let left = multi_metric_index([move a])?
+    defer close(move left)
+    let right = multi_metric_index([move b])?
+    defer close(move right)
+    let parts: Vec<ShardAggregation> = [
+        aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?,
+    ]
+    assert (try reduce_aggregations(parts, request)) is .Err(.Limit)
+    request.levels[0].max_values = .Some(100_001)
+    assert aggregate(both, Query {}, request)?[0].count == 100_001
+    assert reduce_aggregations(parts, request)?[0].count == 100_001
+    request.levels[0].max_values = .Some(100_000)
+    assert (try reduce_aggregations(parts, request)) is .Err(.Limit)
+    request.levels[0].max_values = .Some(100_001)
+    let tree = AggregationTree { specs: [AggSpec { name: "other", level: request.levels[0].clone() }] }
+    let multi = MultiRequest { query: Query {}, tree: .Some(move tree),
+        aggregations: [NamedAggregation { name: "first", aggregation: move request }] }
+    assert (try multi_collect(both, multi)) is .Err(.Limit)
+}
+
+test "named tree reduction checks every percentile occurrence" {
+    // Each parent occurrence replays all 1000 child values into the same group.
+    let left = multi_metric_index([capacity_doc("a", 0, 1000)])?
+    defer close(move left)
+    let right = multi_metric_index([capacity_doc("b", 1000, 1)])?
+    defer close(move right)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "all", level: Level { kind: "range", field: "n", count_values: true,
+            ranges: [BucketRange { key: "everything" }] } },
+        AggSpec { name: "p", parent: .Some(0), level: Level { kind: "percentiles", field: "n",
+            percentiles: [100.0, 50.0, 0.0] } },
+    ] }
+    let parts: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(left, Query {}, tree)?, aggregate_tree_shard(right, Query {}, tree)?,
+    ]
+    assert (try reduce_aggregation_trees(parts, tree)) is .Err(.Limit)
+    tree.specs[1].level.max_values = .Some(1_000_001)
+    let rows = reduce_aggregation_trees(parts, tree)?
+    assert rows.len() == 2 && rows[1].count == 1_000_001
+    assert rows[1].percentiles == [1000.0, 500.0, 0.0]
+    tree.specs[1].level.max_values = .Some(999_999)
+    assert (try aggregate_tree(left, Query {}, tree)) is .Err(.Limit)
+}
+
+test "exact caps validate before collection including special tree kinds" {
+    for kind in ["sum", "terms", "value_count", "top_hits", "filter", "multi_terms"] {
+        let level = Level { kind: kind.clone(), field: "n", max_values: .Some(1) }
+        let tree = AggregationTree { specs: [AggSpec { name: "s", level: move level }] }
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    }
+    for kind in ["cardinality", "numeric_cardinality", "percentiles"] {
+        let request = Aggregation { levels: [Level { kind: kind.clone(), field: "n", max_values: .Some(0) }] }
+        let max: u64 = 200_000
+        if kind == "percentiles" {
+            request.levels[0].percentiles = [50.0]
+            max = 2_000_000
+        }
+        assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+        request.levels[0].max_values = .Some(max)
+        assert reduce_aggregations([], request)?.is_empty()
+        request.levels[0].max_values = .Some(max + 1)
+        assert (try reduce_aggregations([], request)) is .Err(.Limit)
+    }
+}
+
+test "text caps are per parent and charge only novel keys including substitutes" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 0, ["x"]), analytics_doc("b", 0, []), analytics_doc("c", 1, ["y"]),
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "n", numeric_type: "i64" },
+        Level { kind: "cardinality", field: "topic", missing: .Some("x"), max_values: .Some(1) },
+    ] }
+    let rows = aggregate(index, Query {}, request)?
+    assert rows.len() == 4 && rows[1].count == 1 && rows[3].count == 1
+    request.levels[1].missing = .Some("z")
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+}
+
+test "raised budgets preserve default pools and output work and byte charges" {
+    let level = Level { kind: "percentiles", field: "n", percentiles: [0.0], max_values: .Some(2_000_000) }
+    let state = new_collector(Aggregation { levels: [level.clone()] })
+    let slot = ensure_group(mut state, 0, "n", 0)?
+    state.samples = 1_000_000
+    state.output = 7
+    assert (try collect_metric_number(mut state, level, slot, 1)) is .Err(.Limit)
+    state.output = 8
+    collect_metric_number(mut state, level, slot, 1)?
+    assert state.output == 0
+    assert (try reserve_samples(mut state, slot, 1_000_000, level)) is .Err(.Limit)
+    level.max_values = .None
+    assert (try collect_metric_number(mut state, level, slot, 1)) is .Err(.Limit)
+    let card = Level { kind: "numeric_cardinality", field: "n", max_values: .Some(200_000) }
+    let other = new_collector(Aggregation { levels: [card.clone()] })
+    let key = ensure_group(mut other, 0, "n", 0)?
+    other.bytes = 0
+    assert (try collect_metric_number(mut other, card, key, 1)) is .Err(.Limit)
+    other.bytes = 5
+    other.work = 0
+    assert (try collect_metric_number(mut other, card, key, 1)) is .Err(.Limit)
+    other.work = 5
+    other.output = 1
+    collect_metric_number(mut other, card, key, 1)?
+    collect_metric_number(mut other, card, key, 1)?
+    assert other.work == 3 && other.bytes == 3 && other.output == 0
+    assert (try collect_metric_number(mut other, card, key, 2)) is .Err(.Limit)
+}
+
+test "JSON cardinality deduplicates before applying the decoded cap" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":["x","x","y"]}"#),
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [json_agg_level("cardinality", .Text)] }
+    assert !std.json.encode(request).contains("max_values")
+    request.levels[0].max_values = .Some(1)
+    let decoded = std.json.decode<Aggregation>(std.json.encode(request))?
+    assert (try aggregate(index, Query {}, decoded)) is .Err(.Limit)
+    decoded.levels[0].max_values = .Some(2)
+    assert aggregate(index, Query {}, decoded)?[0].count == 2
+}

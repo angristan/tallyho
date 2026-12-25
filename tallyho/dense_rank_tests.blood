@@ -1,0 +1,152 @@
+namespace tallyho
+
+test "required single-list ranking checks late ties and overflow with a full heap" {
+    let index = in_memory(Batch { documents: [
+        competitive_doc("z", "red pad pad pad"), competitive_doc("b", "red pad pad pad"),
+        competitive_doc("a", "red pad pad pad"), competitive_doc("y", "red red red red"),
+        competitive_doc("m", "pad pad pad pad"), competitive_doc("n", "pad pad pad pad"),
+        competitive_doc("o", "pad pad pad pad"), competitive_doc("p", "pad pad pad pad"),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "body", text: "red", occur: "must" }], limit: 1, offset: 1 }
+    let page = search(index, q)?
+    assert page.total == 4 && page.hits[0].id == "a"
+    q.clauses[0].boost = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    assert (try search(index, q)) is .Err(.Invalid)
+    q.allowed_ids = .Some(["a", "b", "z"])
+    let finite = search(index, q)?
+    assert finite.total == 3 && finite.hits[0].id == "b" && finite.hits[0].score.is_finite()
+}
+
+test "dense top k skips losing frames and admits a late tied leader" {
+    let docs: Vec<Document> = []
+    let leader = "red blue red blue red blue red blue red blue red blue"
+    docs.push(competitive_doc("z", leader))
+    for i in 1..1024u64 {
+        // Equal lengths keep the leaders above the one-occurrence ceiling.
+        // Blue frames straddle both red frames and the 512-row boundary.
+        let text = if i % 5 == 0 { "red pad" } else { "red blue" }
+        text.push(" pad pad pad pad pad pad pad pad pad pad")
+        docs.push(competitive_doc("other$i", text))
+    }
+    docs.push(competitive_doc("a", leader))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { limit: 1 }
+    for word in ["red", "blue"] {
+        q.clauses.push(Clause { field: "body", text: word.clone() })
+        let run = check_competitive(index, q, false)?
+        let counted = check_competitive(index, q, true)?
+        assert run.page.hits[0].id == "a"
+        assert run.skipped_blocks > 0 && run.pruned_windows > 0
+        assert run.decoded_blocks + run.skipped_blocks == counted.decoded_blocks
+        if q.clauses.len() == 1 { assert run.scored_rows == 129 }
+        else { assert run.dense_windows == 2 }
+    }
+    // The first window decoded a blue frame extending past row 511.
+    // Pruning the rest of that frame must still validate its positions.
+    index.segments[0].meta.rows[512].lengths[0].value = 1
+    assert (try top_k(index, q)) is .Err(.Corrupt)
+}
+
+test "dense top k preserves underflow ties, offsets and repeated scores" {
+    let docs: Vec<Document> = []
+    for i in 0..513u64 { docs.push(competitive_doc("z$i", "red blue")) }
+    docs.push(competitive_doc("b", "red blue"))
+    docs.push(competitive_doc("a", "red blue"))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { limit: 1, offset: 1, tantivy_norms: true }
+    for word in ["red", "blue", "red"] {
+        q.clauses.push(Clause { field: "body", text: word.clone(), boost: std.f64.from_bits(1) })
+        let run = check_competitive(index, q, false)?
+        assert run.page.hits[0].id == "b" && run.page.hits[0].score == 0.0
+        assert run.skipped_blocks == 0
+        if q.clauses.len() > 1 { assert run.dense_windows == 2 }
+        else { assert run.dense_windows == 0 }
+    }
+}
+
+test "dense top k rejects nonfinite sums and invalid final positions" {
+    let index = in_memory(Batch { documents: [
+        competitive_doc("a", "red blue"), competitive_doc("b", "pad pad"),
+    ] })?
+    defer close(move index)
+    let maximum = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    let q = Query { limit: 1, clauses: [Clause { field: "body", text: "blue", boost: maximum }] }
+    // Each score is finite even though the conservative ceiling overflows.
+    assert check_competitive(index, q, false)?.page.hits[0].score.is_finite()
+    q.clauses.push(Clause { field: "body", text: "red", boost: maximum })
+    assert (try search_exhaustive(index, q)) is .Err(.Invalid)
+    assert (try top_k(index, q)) is .Err(.Invalid)
+    index.segments[0].meta.rows[0].lengths[0].value = 1
+    assert (try top_k(index, q)) is .Err(.Corrupt)
+    q.clauses = [Clause { field: "body", text: "blue" }]
+    assert (try top_k(index, q)) is .Err(.Corrupt)
+}
+
+test "dense top k scores only live candidates after deletion" {
+    let seg = build_segment(Batch { documents: [
+        competitive_doc("a", "red blue"), competitive_doc("b", "red blue"),
+    ] }, 1)?
+    seg.live[0] = false
+    let base = empty()
+    base.segments.push_linear(move seg)
+    let index = finish_index(move base)?
+    defer close(move index)
+    let q = Query { limit: 1 }
+    for word in ["red", "blue"] {
+        q.clauses.push(Clause { field: "body", text: word.clone() })
+        let run = check_competitive(index, q, false)?
+        assert run.page.hits[0].id == "b"
+        assert run.scored_rows == 1 && run.sparse_windows == 0
+        if q.clauses.len() == 2 { assert run.dense_windows == 1 }
+        assert check_competitive(index, q, true)?.page.total == 1
+    }
+}
+
+test "dense scans exclude deleted rows across frames with live and physical statistics" {
+    let docs: Vec<Document> = []
+    for i in 0..1301u64 {
+        let body = if i % 2 == 0 { "red blue red" } else { "red gray" }
+        docs.push(competitive_doc("id${1301 - i}", body))
+    }
+    let seg = build_segment(Batch { documents: move docs }, 1)?
+    for i in 0..seg.live.len() {
+        if i % 17 == 0 || (i >= 384 && i <= 700) || i == 1300 { seg.live[i] = false }
+    }
+    let base = empty()
+    base.segments.push_linear(move seg)
+    let index = finish_index(move base)?
+    defer close(move index)
+    for stats in [false, true] {
+        let q = Query { limit: 5, offset: 2, tantivy_stats: stats }
+        for word in ["red", "blue", "red", "gray"] {
+            q.clauses.push(Clause { field: "body", text: word.clone() })
+            assert check_competitive(index, q, true)?.page.total == index.count
+            let _ = check_competitive(index, q, false)?
+        }
+    }
+    index.segments[0].meta.rows[512].lengths[0].value = 1
+    let query = Query { tantivy_stats: true, clauses: [Clause { field: "body", text: "red" }] }
+    assert (try search(index, query)) is .Err(.Corrupt)
+    query.clauses.push(Clause { field: "body", text: "blue" })
+    assert (try search(index, query)) is .Err(.Corrupt)
+}
+
+test "a fully deleted field still validates but does not require BM25 statistics" {
+    let seg = build_segment(Batch { documents: [
+        competitive_doc("gone", "red blue"), Document { id: "present" },
+    ] }, 1)?
+    seg.live[0] = false
+    let base = empty()
+    base.segments.push_linear(move seg)
+    let index = finish_index(move base)?
+    defer close(move index)
+    let q = Query { limit: 1 }
+    for word in ["red", "blue"] {
+        q.clauses.push(Clause { field: "body", text: word.clone() })
+        assert check_competitive(index, q, true)?.page.total == 0
+        assert check_competitive(index, q, false)?.page.hits.is_empty()
+    }
+}

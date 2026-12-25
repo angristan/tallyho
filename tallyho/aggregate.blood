@@ -1,6 +1,8 @@
 namespace tallyho
 
 priv const AGG_BUCKET_LIMIT: u64 = 100_000
+priv const AGG_DISTINCT: u64 = 100_000
+priv const AGG_SAMPLES: u64 = 1_000_000
 priv const AGG_DEPTH_LIMIT: u64 = 8
 
 priv const AGG_WORK: u64 = 16_777_216
@@ -8,6 +10,7 @@ priv const AGG_BYTES: u64 = 268_435_456
 
 priv struct Group {
     children: Map<str, u64>
+    heap: u64 = 0
     last_visit: u64 = 0
     path_bytes: u64 = 0
     order: i64 = 0
@@ -21,15 +24,27 @@ priv struct Group {
     scale: f64 = 1.0
     mean: f64 = 0.0
     m2: f64 = 0.0
+    squares: SquareSum = SquareSum {}
     samples: Vec<i64> = []
 }
 
 priv struct Collector {
+    // Levels at or below default share the original pool. Raised levels and
+    // that pool together may use at most twice the default, in any visit order.
     samples: u64 = 0
     distinct: u64 = 0
+    raised_samples: u64 = 0
+    raised_distinct: u64 = 0
     groups: Vec<Group>
+    // Child slots for the current document. Each level borrows a suffix.
+    pending: Vec<u64> = []
+    heaps: Vec<TreeHeap> = []
+    selectors: Vec<HitSelector> = []
+    visit: u64 = 0
+    remaining_hits: u64 = AGG_BUCKET_LIMIT
     limit: u64
     work: u64 = AGG_WORK
+    json_work: u64 = JSON_QUERY_WORK
     bytes: u64 = AGG_BYTES
     output: u64 = 16_777_216
 }
@@ -38,11 +53,16 @@ priv fn facet_path(value: str) -> bool {
     value.starts_with("/") && !value.ends_with("/") && !value.contains("//")
 }
 
-priv fn validate_aggregation(request: Aggregation) fails { Error } {
+priv fn validate_aggregation(request: Aggregation) -> Vec<Option<i64>> fails { Error } {
+    if request.levels.len() > AGG_DEPTH_LIMIT { fail .Limit }
+    for level in request.levels {
+        if level.json.is_some() { fail .Invalid }
+    }
     validate_levels(request, [])?
 }
 
-priv fn validate_levels(request: Aggregation, types: Vec<str>) fails { Error } {
+priv fn validate_levels(request: Aggregation, types: Vec<str>) -> Vec<Option<i64>> fails { Error } {
+    let missing: Vec<Option<i64>> = []
     if request.levels.is_empty() || request.max_buckets == 0 { fail .Invalid }
     if request.levels.len() > AGG_DEPTH_LIMIT || request.max_buckets > AGG_BUCKET_LIMIT {
         fail .Limit
@@ -50,7 +70,21 @@ priv fn validate_levels(request: Aggregation, types: Vec<str>) fails { Error } {
     for i in 0..request.levels.len() {
         let .Some(level) = request.levels.get_view(i) else { fail .Invalid }
         if level.field.len() > 1024 || level.prefix.len() > 1024 { fail .Limit }
-        if !valid_name(level.field) { fail .Invalid }
+        if level.json is .Some(selector) {
+            let _ = aggregation_json_path(level, selector)?
+            let number = level_number(selector.kind, level)?
+            if types.is_empty() {
+                if number != level.numeric_type { fail .Invalid }
+            } else if number != types[i] { fail .Invalid }
+        } else if !valid_name(level.field) { fail .Invalid }
+        if level.count_values && level.kind != "range" && level.kind != "histogram" && level.kind != "date_histogram" {
+            fail .Invalid
+        }
+        validate_metric_mode(level)?
+        if level.sigma is .Some(sigma) {
+            if level.kind != "extended_stats" || !sigma.is_finite() || sigma < 0.0 { fail .Invalid }
+        }
+        if level.terms_metadata.is_some() && level.kind != "terms" { fail .Invalid }
         if level.kind != "facet" && !level.prefix.is_empty() { fail .Invalid }
         if level.kind == "terms" || level.kind == "facet" {
             match level.order {
@@ -61,7 +95,6 @@ priv fn validate_levels(request: Aggregation, types: Vec<str>) fails { Error } {
             fail .Invalid
         }
         if level.missing is .Some(key) {
-            if level.kind != "terms" { fail .Invalid }
             if key.len() > 65536 { fail .Limit }
         }
         if level.interval != 1 && level.kind != "histogram" && level.kind != "date_histogram" { fail .Invalid }
@@ -69,7 +102,7 @@ priv fn validate_levels(request: Aggregation, types: Vec<str>) fails { Error } {
         if level.kind != "date_histogram" && !level.calendar.is_empty() { fail .Invalid }
         if level.kind != "percentiles" && !level.percentiles.is_empty() { fail .Invalid }
         let number = if types.is_empty() { level.numeric_type.clone() } else { types[i].clone() }
-        validate_numeric_level(level.kind, number)?
+        missing.push(validate_numeric_level(level, number)?)
         validate_histogram(level, number)?
         match level.kind {
             "facet" => if !level.prefix.is_empty() && level.prefix != "/" && !facet_path(level.prefix) {
@@ -101,10 +134,11 @@ priv fn validate_levels(request: Aggregation, types: Vec<str>) fails { Error } {
                     if !rank.is_finite() || rank < 0.0 || rank > 100.0 { fail .Invalid }
                 }
             },
-            "extended_stats" | "numeric_cardinality" | "stats" | "min" | "max" | "avg" | "sum" | "count" | "cardinality" => if i + 1 != request.levels.len() { fail .Invalid },
+            "extended_stats" | "numeric_cardinality" | "stats" | "min" | "max" | "avg" | "sum" | "count" | "value_count" | "cardinality" => if i + 1 != request.levels.len() { fail .Invalid },
             _ => fail .Invalid,
         }
     }
+    move missing
 }
 
 priv fn charge_group(mut state: Collector, bytes: u64) fails { Error } {
@@ -121,6 +155,8 @@ priv fn charge_aggregation(mut state: Collector, work: u64, bytes: u64) fails { 
 // a long parent can otherwise be repeated in every output record.
 priv fn ensure_group(mut state: Collector, parent: u64, key: str, order: i64) -> u64 fails { Error } {
     if state.groups[parent].children.lookup(key) is .Some(slot) {
+        // A formatted label must identify one and only one numeric key.
+        if state.groups[slot].order != order { fail .Limit }
         return slot
     }
     insert_group(mut state, parent, key, order)?
@@ -137,11 +173,18 @@ priv fn insert_group(mut state: Collector, parent: u64, key: str, order: i64) ->
 }
 
 // Terminal cardinality groups use their child map as a set, with no child nodes.
-priv fn remember_distinct(mut state: Collector, slot: u64, key: str) fails { Error } {
+priv fn remember_distinct(mut state: Collector, slot: u64, key: str, level: Level) fails { Error } {
     if state.groups[slot].children.contains(key) { return }
-    if state.distinct >= AGG_BUCKET_LIMIT || key.len() > state.output { fail .Limit }
+    let limit = level.max_values ?? AGG_DISTINCT
+    if state.groups[slot].count >= limit || key.len() > state.output ||
+       state.distinct + state.raised_distinct >= 2 * AGG_DISTINCT { fail .Limit }
+    if limit > AGG_DISTINCT {
+        state.raised_distinct += 1
+    } else {
+        if state.distinct >= AGG_DISTINCT { fail .Limit }
+        state.distinct += 1
+    }
     state.output -= key.len()
-    state.distinct += 1
     state.groups[slot].children.insert(key.clone(), 0)
     state.groups[slot].count += 1
 }
@@ -180,43 +223,15 @@ priv fn record_number(mut group: Group, value: i64, number: str) {
     group.sum_low += value % 4_294_967_296
 }
 
-priv fn histogram_label(quotient: i64, interval: i64) -> str {
-    // The lower edge can be below MIN. Its magnitude still fits in u64.
-    let magnitude = quotient.unsigned_abs() * interval.to_u64()
-    if quotient < 0 { "-$magnitude" } else { "$magnitude" }
-}
-
-// Keep edges in whole units until histogram_label: the first bucket
-// can start below i64.MIN milliseconds.
 priv fn calendar_scale(calendar: str) -> i64 {
     match calendar {
         "second" => 1000,
         "minute" => 60_000,
         "hour" => 3_600_000,
-        "day" | "week" | "month" | "quarter" | "year" => 86_400_000,
+        "day" | "month" | "quarter" | "year" => 86_400_000,
+        "week" => 604_800_000,
         _ => 0,
     }
-}
-
-priv fn calendar_start(days: i64, calendar: str) -> i64 {
-    // The Monday before the Unix epoch was day -3.
-    if calendar == "week" { return (days + 3).div_floor(7) * 7 - 3 }
-    // March-based Gregorian cycles (civil_from_days).
-    let shifted = days + 719_468
-    let day = shifted - shifted.div_floor(146_097) * 146_097
-    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365
-    let ordinal = day - (365 * year + year / 4 - year / 100)
-    let march = days - ordinal
-    // January and February follow December in the March-based year.
-    if calendar == "year" || (calendar == "quarter" && (ordinal < 31 || ordinal >= 306)) {
-        if ordinal >= 306 { return march + 306 }
-        let leap = year % 4 == 0 && (year % 100 != 0 || year == 0)
-        return march - (if leap { 60 } else { 59 })
-    }
-    let month = (5 * ordinal + 2) / 153
-    // April, July and October have March-based indices 1, 4 and 7.
-    if calendar == "quarter" { month = 1 + (month - 1) / 3 * 3 }
-    march + (153 * month + 2) / 5
 }
 
 // Subtract before conversion to preserve small differences near i64.MAX.
@@ -229,23 +244,30 @@ priv fn record_moment(mut group: Group, value: i64, number: str) {
     if group.count == 1 {
         group.origin = value
         if number == "f64" { group.scale = moment_scale(value) }
-        return
+    } else if number == "f64" {
+        rescale_moments(mut group, moment_scale(value))
     }
-    if number == "f64" { rescale_moments(mut group, moment_scale(value)) }
+    let sample = metric_value(value, number) / group.scale
+    let square = sample * sample
+    add_square(mut group.squares, square, sample.fma(sample, -square))
+    if group.count == 1 { return }
     let x = metric_delta(value, group.origin, number, group.scale)
     let delta = x - group.mean
     group.mean += delta / group.count.to_f64()
     group.m2 += delta * (x - group.mean)
 }
 
-priv fn reserve_samples(mut state: Collector, slot: u64, count: u64, ranks: u64) fails { Error } {
-    if count > 1_000_000 - state.samples { fail .Limit }
+priv fn reserve_samples(mut state: Collector, slot: u64, count: u64, level: Level) fails { Error } {
+    let limit = level.max_values ?? AGG_SAMPLES
+    if count > limit || state.groups[slot].samples.len() > limit - count ||
+       count > 2 * AGG_SAMPLES - state.samples - state.raised_samples { fail .Limit }
+    if limit <= AGG_SAMPLES && count > AGG_SAMPLES - state.samples { fail .Limit }
     if state.groups[slot].samples.is_empty() {
-        let bytes = ranks * 8
+        let bytes = level.percentiles.len() * 8
         if bytes > state.output { fail .Limit }
         state.output -= bytes
     }
-    state.samples += count
+    if limit > AGG_SAMPLES { state.raised_samples += count } else { state.samples += count }
 }
 
 priv fn missing_term_slot(mut state: Collector, parent: u64, name: str, level: Level) -> Option<u64> fails { Error } {
@@ -254,66 +276,130 @@ priv fn missing_term_slot(mut state: Collector, parent: u64, name: str, level: L
     .Some(bucket_group(mut state, parent, name, key, 0)?)
 }
 
-priv fn collect_tag(mut state: Collector, levels: Vec<Level>, depth: u64, parent: u64, name: str,
-                    columns: Columns, row: u64, visit: u64, key: str) fails { Error } {
+priv fn tag_bucket(mut state: Collector, level: Level, parent: u64, name: str, key: str)
+    -> Option<u64> fails { Error } {
     charge_group(mut state, key.len())?
-    let slot = if levels[depth].kind == "facet" {
-        let end = facet_end(key, levels[depth].prefix)
-        if end == 0 { return }
-        bucket_group(mut state, parent, name, key[0..end].clone(), 0)?
-    } else {
-        bucket_group(mut state, parent, name, key, 0)?
+    if level.kind == "facet" {
+        let end = facet_end(key, level.prefix)
+        if end == 0 { return .None }
+        return .Some(bucket_group(mut state, parent, name, key[0..end].clone(), 0)?)
     }
-    if enter_bucket(mut state.groups[slot], visit) && depth + 1 < levels.len() {
-        collect_groups(mut state, levels, depth + 1, slot, columns, row)?
-    }
+    .Some(bucket_group(mut state, parent, name, key, 0)?)
 }
 
-priv fn collect_groups(mut state: Collector, levels: Vec<Level>, depth: u64, parent: u64,
-                       columns: Columns, row: u64) fails { Error } {
-    collect_level(mut state, levels, depth, parent, "", columns, row)?
+priv fn collect_groups(mut state: Collector, plan: AggregationPlan, depth: u64, parent: u64,
+                       columns: Columns, json_rows: Vec<Vec<TypedJsonProjection>>, tags: Vec<Field>, row: u64) fails { Error } {
+    let .Some(level) = plan.request.levels.get_view(depth) else { fail .Invalid }
+    let .Some(source) = plan.sources.get_view(depth) else { fail .Invalid }
+    let start = state.pending.len()
+    collect_level(mut state, level, source, parent, "", columns, json_rows, tags, row, depth + 1 < plan.request.levels.len())?
+    let end = state.pending.len()
+    for i in start..end {
+        let slot = state.pending[i]
+        collect_groups(mut state, plan, depth + 1, slot, columns, json_rows, tags, row)?
+    }
+    state.pending.truncate(start)
 }
 
-priv fn collect_level(mut state: Collector, levels: Vec<Level>, depth: u64, parent: u64, name: str,
-                      columns: Columns, row: u64) fails { Error } {
-    let .Some(level) = levels.get_view(depth) else { fail .Invalid }
+// A chain and a tree differ only in which children to visit. Share key
+// generation, clipping, accounting and document deduplication at every level.
+priv fn collect_level(mut state: Collector, level: Level, source: LevelSource, parent: u64, name: str,
+                      columns: Columns, json_rows: Vec<Vec<TypedJsonProjection>>, tags: Vec<Field>, row: u64, children: bool) fails { Error } {
     // Each call consumes work, so its starting budget uniquely identifies
     // this row under this parent, even across segments and nested calls.
     let visit = state.work
+    if level.json is .Some(selector) {
+        let .Some(fields) = json_rows.get_view(row) else { fail .Corrupt }
+        collect_json_level(mut state, level, selector, source, parent, name, fields, visit, children)?
+        return
+    }
     charge_group(mut state, level.field.len())?
-    if level.kind == "cardinality" {
-        let .Some(col) = columns.tags.get_view(level.field) else { return }
-        let codes = tag_ordinals(col, row)
-        if codes.len() == 0 { return }
-        let slot = bucket_group(mut state, parent, name, level.field, 0)?
-        for code in codes {
-            let key = col.dictionary.keys_view()[code.to_u64()]
-            charge_group(mut state, key.len())?
-            remember_distinct(mut state, slot, key)?
+    if level.kind == "value_count" && level.numeric_type.is_empty() {
+        // Ordinals deduplicate equal values. Row metadata retains every occurrence.
+        let budget = FastTagBudget { work: state.work, bytes: state.bytes }
+        let count: u64 = 0
+        for tag in tags {
+            if fast_tag_matches(tag, level.field, mut budget)? { count += 1 }
+        }
+        state.work = budget.work
+        state.bytes = budget.bytes
+        if count > 0 {
+            let slot = metric_group(mut state, parent, name, level.field)?
+            state.groups[slot].count += count
+        } else {
+            missing_text_metric(mut state, level, level.field, parent, name)?
         }
         return
     }
-    if level.kind == "terms" || level.kind == "facet" {
+    if level.kind == "cardinality" {
+        if columns.tags.get_view(level.field) is .Some(col) {
+            let codes = tag_ordinals(col, row)
+            if codes.len() != 0 {
+                let slot = metric_group(mut state, parent, name, level.field)?
+                for code in codes {
+                    let key = col.dictionary.keys_view()[code.to_u64()]
+                    charge_group(mut state, key.len())?
+                    remember_distinct(mut state, slot, key, level)?
+                }
+                return
+            }
+        }
+        missing_text_metric(mut state, level, level.field, parent, name)?
+        return
+    }
+    if (level.kind == "terms" && level.numeric_type.is_empty()) || level.kind == "facet" {
         if columns.tags.get_view(level.field) is .Some(col) {
             let codes = tag_ordinals(col, row)
             for code in codes {
-                collect_tag(mut state, levels, depth, parent, name, columns, row, visit,
-                            col.dictionary.keys_view()[code.to_u64()])?
+                let key = col.dictionary.keys_view()[code.to_u64()]
+                let .Some(slot) = tag_bucket(mut state, level, parent, name, key)? else { continue }
+                if enter_bucket(mut state.groups[slot], visit) && children { state.pending.push(slot) }
             }
             if codes.len() != 0 { return }
         }
         if missing_term_slot(mut state, parent, name, level)? is .Some(slot) {
-            if enter_bucket(mut state.groups[slot], visit) && depth + 1 < levels.len() {
-                collect_groups(mut state, levels, depth + 1, slot, columns, row)?
-            }
+            if enter_bucket(mut state.groups[slot], visit) && children { state.pending.push(slot) }
         }
         return
     }
-    let .Some(col) = columns.numbers.get_view(level.field) else { return }
+    let .Some(col) = columns.numbers.get_view(level.field) else {
+        missing_number(mut state, level, source, level.field, parent, name, visit, children)?
+        return
+    }
     let span = numeric_span(col, row)
-    for i in 0..span.len {
-        let value = numeric_at(col, span, i)
+    collect_numbers(mut state, level, source, level.field, parent, name, visit, children, span.len) { i =>
+        numeric_at(col, span, i)
+    }?
+}
+
+// Read sortable keys directly from packed columns or a borrowed JSON
+// vector. Both sources use the same clipping and membership rules.
+@inline
+priv fn collect_numbers(mut state: Collector, level: Level, source: LevelSource, field: str, parent: u64, name: str,
+                        visit: u64, children: bool, count: u64, read: u64 -> i64) fails { Error } {
+    if count == 0 {
+        missing_number(mut state, level, source, field, parent, name, visit, children)?
+        return
+    }
+    // One metric group per parent, irrespective of how many values a row
+    // has. Avoid rehashing a potentially long field name for every sample.
+    let metric: u64 = 0
+    if level.kind != "terms" && level.kind != "range" && level.kind != "histogram" && level.kind != "date_histogram" {
+        metric = metric_group(mut state, parent, name, field)?
+    }
+    let hard = hard_bins(level)?
+    let ticket = visit
+    for i in 0..count {
+        // Every value consumes work. A fresh visit queues the whole row for
+        // each match, even when consecutive values enter the same bucket.
+        if level.count_values { ticket = state.work }
+        let value = read(i)
+        if level.kind == "terms" {
+            numeric_term_slot(mut state, level, parent, name, value, visit, children)?
+            continue
+        }
         if level.numeric_type == "f64" && value.unsigned_abs() >= 0x7ff0_0000_0000_0000 { fail .Invalid }
+        if level.numeric_type == "bool" && value != 0 && value != 1 { fail .Invalid }
         if level.kind == "range" {
             for j in 0..level.ranges.len() {
                 charge_group(mut state, 0)?
@@ -321,70 +407,38 @@ priv fn collect_level(mut state: Collector, levels: Vec<Level>, depth: u64, pare
                 if !in_bucket_range(r, value) { continue }
                 charge_group(mut state, r.key.len())?
                 let slot = bucket_group(mut state, parent, name, r.key, j.to_i64())?
-                if !enter_bucket(mut state.groups[slot], visit) { continue }
-                if depth + 1 < levels.len() {
-                    collect_groups(mut state, levels, depth + 1, slot, columns, row)?
-                }
+                if enter_bucket(mut state.groups[slot], ticket) && children { state.pending.push(slot) }
             }
-            continue
-        }
-        if level.kind == "numeric_cardinality" {
-            let key = "$value"
-            charge_group(mut state, key.len())?
-            let slot = bucket_group(mut state, parent, name, level.field, 0)?
-            remember_distinct(mut state, slot, key)?
             continue
         }
         if level.kind != "histogram" && level.kind != "date_histogram" {
-            charge_group(mut state, level.field.len())?
-            let slot = bucket_group(mut state, parent, name, level.field, 0)?
-            if level.kind == "percentiles" { reserve_samples(mut state, slot, 1, level.percentiles.len())? }
-            state.groups[slot].count += 1
-            if level.kind == "percentiles" {
-                state.groups[slot].samples.push(value)
-            } else {
-                record_number(mut state.groups[slot], value, level.numeric_type)
-                if level.kind == "extended_stats" { record_moment(mut state.groups[slot], value, level.numeric_type) }
-            }
+            collect_metric_number(mut state, level, metric, value)?
             continue
         }
-        let order: i64 = 0
-        let key = ""
-        if level.calendar.is_empty() {
-            order = fixed_order(value, level)
-            if hard_bins(level) is .Some(bounds) && (order < bounds.first || order > bounds.last) {
-                charge_group(mut state, 0)?
-                continue
-            }
-            key = fixed_label(order, level)
-        } else {
-            let calendar = level.calendar
-            let scale = calendar_scale(calendar)
-            order = value.div_floor(scale)
-            if calendar == "week" || calendar == "month" || calendar == "quarter" || calendar == "year" {
-                order = calendar_start(order, calendar)
-            }
-            key = histogram_label(order, scale)
+        let .Some(order) = histogram_bin(value, level, hard)? else {
+            charge_group(mut state, 0)?
+            continue
         }
+        let key = histogram_label(order, level)?
         charge_group(mut state, key.len())?
         let slot = bucket_group(mut state, parent, name, key, order)?
-        if !enter_bucket(mut state.groups[slot], visit) { continue }
-        if depth + 1 < levels.len() {
-            collect_groups(mut state, levels, depth + 1, slot, columns, row)?
-        }
+        if enter_bucket(mut state.groups[slot], ticket) && children { state.pending.push(slot) }
     }
 }
 
-priv fn group_order(groups: Vec<Group>, parent: u64, a: u64, b: u64, histogram: bool, order: str) -> Ordering {
+priv fn group_order(groups: Vec<Group>, parent: u64, a: u64, b: u64, numeric: bool, order: str) -> Ordering {
     let .Some(node) = groups.get_view(parent) else { return .Equal }
     let left = node.children.values_view()[a]
     let right = node.children.values_view()[b]
-    if histogram { return std.Ord.cmp(groups[left].order, groups[right].order) }
-    if order == "key_desc" { return std.Ord.cmp(node.children.keys_view()[b], node.children.keys_view()[a]) }
-    if order != "key_asc" && groups[left].count != groups[right].count {
+    if order != "key_asc" && order != "key_desc" && groups[left].count != groups[right].count {
         if order == "count_asc" { return std.Ord.cmp(groups[left].count, groups[right].count) }
         return std.Ord.cmp(groups[right].count, groups[left].count)
     }
+    if numeric {
+        if order == "key_desc" { return std.Ord.cmp(groups[right].order, groups[left].order) }
+        return std.Ord.cmp(groups[left].order, groups[right].order)
+    }
+    if order == "key_desc" { return std.Ord.cmp(node.children.keys_view()[b], node.children.keys_view()[a]) }
     std.Ord.cmp(node.children.keys_view()[a], node.children.keys_view()[b])
 }
 
@@ -415,7 +469,9 @@ priv fn exact_percentiles(samples: Vec<i64>, ranks: Vec<f64>, number: str) -> Ve
 
 priv fn ordered_children(groups: Vec<Group>, levels: Vec<Level>, depth: u64, parent: u64) -> Vec<u64> {
     let kind = levels[depth].kind
-    let histogram = kind == "histogram" || kind == "date_histogram" || kind == "range"
+    let fixed = kind == "histogram" || kind == "date_histogram" || kind == "range" || selection_kind(kind)
+    let numeric = fixed || (kind == "terms" && !levels[depth].numeric_type.is_empty())
+    let ordering = if fixed { "key_asc" } else { levels[depth].order.clone() }
     let order: Vec<u64> = []
     let minimum = levels[depth].min_doc_count ?? 0
     for i in 0..groups[parent].children.len() {
@@ -423,19 +479,50 @@ priv fn ordered_children(groups: Vec<Group>, levels: Vec<Level>, depth: u64, par
         if groups[slot].count >= minimum { order.push(i) }
     }
     order.sort_unstable_by({ (a: u64, b: u64) -> Ordering =>
-        group_order(groups, parent, a, b, histogram, levels[depth].order)
+        group_order(groups, parent, a, b, numeric, ordering)
     })
     move order
+}
+
+priv fn value_count_field(level: Level) -> str {
+    if level.json is .Some(selector) { return selector.field.clone() }
+    level.field.clone()
+}
+
+// A shard retains only occupied buckets. Fill the missing keys once, for
+// each parent that survives the final order, size and count filters.
+priv fn fill_empty_buckets(mut state: Collector, parent: u64, level: Level) fails { Error } {
+    if emits_zero_count(level) && state.groups[parent].children.is_empty() {
+        let field = value_count_field(level)
+        charge_group(mut state, field.len())?
+        let _ = insert_group(mut state, parent, field, 0)?
+        return
+    }
+    if level.min_doc_count != .Some(0) { return }
+    if level.kind == "histogram" || level.kind == "date_histogram" {
+        fill_histogram(mut state, parent, level)?
+    } else if level.kind == "range" {
+        let absent = level.ranges.len() - state.groups[parent].children.len()
+        if absent == 0 { return }
+        if absent > state.limit - (state.groups.len() - 1) || absent > state.work { fail .Limit }
+        for i in 0..level.ranges.len() {
+            let key = level.ranges[i].key
+            if state.groups[parent].children.contains(key) { continue }
+            charge_group(mut state, key.len())?
+            let _ = insert_group(mut state, parent, key, i.to_i64())?
+        }
+    }
 }
 
 priv fn emit_groups(mut state: Collector, levels: Vec<Level>, parent: u64, path: Vec<str>,
                     mut output: Vec<Bucket>) fails { Error } {
     let depth = path.len()
     let kind = levels[depth].kind
-    if (kind == "histogram" || kind == "date_histogram") && levels[depth].min_doc_count == .Some(0) {
-        fill_histogram(mut state, parent, levels[depth])?
-    }
+    fill_empty_buckets(mut state, parent, levels[depth])?
     let order = ordered_children(state.groups, levels, depth, parent)
+    if levels[depth].terms_metadata ?? false {
+        emit_terms_metadata(mut state, levels[depth], .Some(parent), order, path, "", mut output)?
+    }
     let size = levels[depth].size
     for rank in 0..order.len() {
         if size != 0 && rank >= size { break }
@@ -447,8 +534,10 @@ priv fn emit_groups(mut state: Collector, levels: Vec<Level>, parent: u64, path:
         if kind == "percentiles" {
             bucket.percentiles = exact_percentiles(state.groups[slot].samples, levels[depth].percentiles, levels[depth].numeric_type)?
         }
-        if kind == "extended_stats" { emit_moments(mut bucket, state.groups[slot])? }
         emit_totals(mut bucket, state.groups[slot], levels[depth])?
+        if kind == "extended_stats" {
+            emit_moments(mut bucket, state.groups[slot], levels[depth])?
+        }
         if depth + 1 < levels.len() {
             let prefix = bucket.path.clone()
             output.push(move bucket)
@@ -468,5 +557,5 @@ priv fn finish_groups(mut state: Collector, request: Aggregation) -> Vec<Bucket>
 /// Aggregate every matching live document, independent of the requested page.
 pub fn aggregate(index: Index, query: Query, request: Aggregation) -> Vec<Bucket> fails { Error } {
     let shard = aggregate_shard(index, query, request)?
-    finish_groups(mut shard.state, shard.request)?
+    finish_groups(mut shard.state, shard.plan.request)?
 }

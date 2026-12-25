@@ -73,7 +73,17 @@ priv fn mark_phrase(items: Vec<Token>, clause: SearchClause, mut marks: Vec<bool
     }
 }
 
-priv fn charge_highlights(items: Vec<Token>, plan: SearchPlan, field: str, mut work: u64) fails { Error } {
+priv fn highlightable(c: SearchClause, field: str, positive: bool) -> bool {
+    if !positive || c.occur is .Prohibited || (!c.field.is_empty() && c.field != field) { return false }
+    match c.kind {
+        "term" | "prefix" | "term_set" | "text_range" | "phrase_prefix" | "regex_phrase" | "regex" => true,
+        _ => fuzzy_kind(c.kind),
+    }
+}
+
+priv fn charge_highlights(items: Vec<Token>, plan: SearchPlan, field: str, keep: Vec<bool>,
+                          parts: Vec<u64>, mut work: u64) fails { Error } {
+    if items.is_empty() { return }
     let units = items.len()
     let fanout: u64 = 1
     let run: u64 = 0
@@ -83,8 +93,9 @@ priv fn charge_highlights(items: Vec<Token>, plan: SearchPlan, field: str, mut w
         run += 1
         fanout = std.num.max(fanout, run)
     }
-    for c in plan.clauses {
-        if c.occur is .Prohibited || (!c.field.is_empty() && c.field != field) { continue }
+    for j in 0..plan.clauses.len() {
+        let c = highlight_clause(plan.clauses[j], parts, j)
+        if !highlightable(c, field, keep[j]) { continue }
         let passes = if c.kind == "term_set" { 1 } else { std.num.max(1, c.words.len()) }
         if c.kind == "regex" || c.kind == "regex_phrase" {
             for pattern in c.words { passes += pattern.len() / 8 }
@@ -98,14 +109,22 @@ priv fn charge_highlights(items: Vec<Token>, plan: SearchPlan, field: str, mut w
 
 priv const HIGHLIGHT_WORK: u64 = 16_777_216
 
-priv fn snippet_marks(seg: Segment, items: Vec<Token>, plan: SearchPlan, field: str, keep: Vec<bool>)
+priv fn snippet_marks(seg: Segment, items: Vec<Token>, plan: SearchPlan, field: str, keep: Vec<bool>,
+                      parts: Vec<u64>, mut cache: Map<u64, SlopPreview>, mut work: u64)
     -> Vec<bool> fails { Error } {
+    if items.is_empty() { return [] }
     let marks = Vec.filled<bool>(items.len(), false)
     for j in 0..plan.clauses.len() {
-        let c = plan.clauses[j]
-        if !keep[j] || c.occur is .Prohibited || (!c.field.is_empty() && c.field != field) { continue }
+        let c = highlight_clause(plan.clauses[j], parts, j)
+        if !highlightable(c, field, keep[j]) { continue }
         if c.tantivy_slop && c.slop > 0 && c.words.len() > 1 {
-            slop_marks(seg, field, items, c, mut marks)?
+            if !cache.contains(j) { cache.insert(j, prepare_slop(seg, field, c, mut work)?) }
+            let .Some(preview) = cache.get_view(j) else { fail .Corrupt }
+            if c.kind == "regex_phrase" {
+                regex_slop_marks(preview.order, items, c, mut marks, mut work)?
+            } else {
+                slop_marks(preview, items, c.slop, mut marks, mut work)?
+            }
         } else if (c.kind == "term" && c.words.len() > 1) || c.kind == "phrase_prefix" {
             mark_phrase(items, c, mut marks)
         } else if c.kind == "regex_phrase" {
@@ -207,7 +226,7 @@ pub fn snippet(index: Index, id: str, field: str, query: Query, width: u64) -> S
     if !valid_name(field) || width == 0 { fail .Invalid }
     if width > 65536 { fail .Limit }
     let plan = highlight_plan(index, query, field)?
-    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
     let doc = stored_document(index.segments[at.segment], at.row)?
     snippet_values(index.segments[at.segment], doc, field, query, plan, field_analyzer(index, field)?, width)?
 }
@@ -220,7 +239,8 @@ priv fn snippet_values(seg: Segment, doc: Document, field: str, query: Query, pl
     }
     if count == 0 { fail .Missing }
     let keep = positive_clauses(query)?
-    let work = HIGHLIGHT_WORK
+    let work = if count == 1 { POSTING_UNITS * 2 } else { HIGHLIGHT_WORK }
+    let cache = Map.new<u64, SlopPreview>()
     let analysis = analysis_plan(analyzer)?
     let stream = analysis_stream(analysis)
     let first: Option<Snippet> = .None
@@ -229,8 +249,8 @@ priv fn snippet_values(seg: Segment, doc: Document, field: str, query: Query, pl
         if item.name != field { continue }
         let words = analyze_value(item.value, analysis, mut stream)?
         // Single-value previews predate the passage work limit.
-        if count > 1 { charge_highlights(words, plan, field, mut work)? }
-        let marks = snippet_marks(seg, words, plan, field, keep)?
+        if count > 1 { charge_highlights(words, plan, field, keep, [], mut work)? }
+        let marks = snippet_marks(seg, words, plan, field, keep, [], mut cache, mut work)?
         let preview = render_snippet(item.value, words, marks, width)
         if !preview.spans.is_empty() || count == 1 || (item.value.is_empty() && marks.contains(true)) {
             preview.value_index = value_index

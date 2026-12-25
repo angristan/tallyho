@@ -198,17 +198,11 @@ priv fn slop_order(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>
             terms.push(term)
             slots.insert(term, slot)
         }
-        // Segment df determines the asymmetric merge order. Preserve query
-        // order on ties, including repeated uses of the same list.
-        let word = SlopWord { slot, shift: last - phrase_at(sequence, k), df: info.df }
-        order.push(word)
-        let at = k
-        while at > 0 && order[at - 1].df > word.df {
-            order[at] = order[at - 1]
-            at -= 1
-        }
-        order[at] = word
+        order.push(SlopWord { slot, shift: last - phrase_at(sequence, k), df: info.df })
     }
+    // The asymmetric merge depends on segment df. Stable sorting preserves
+    // query order on ties, including repeated uses of the same list.
+    order.sort_by { a, b => a.df.cmp(b.df) }
     order
 }
 
@@ -216,6 +210,7 @@ priv fn slop_counts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64
                     -> Vec<Frequency> fails { Error } {
     let terms: Vec<u64> = []
     let order = slop_order(seg, first, words, sequence, slop, mut terms)?
+    if order.is_empty() { return [] }
     let lists: Vec<SlopList> = []
     let budget = POSTING_UNITS
     for term in terms {
@@ -227,7 +222,11 @@ priv fn slop_counts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64
         budget -= info.df * (POSTING_COST + 1)
         lists.push(SlopList { hits: postings(seg, term)? })
     }
-    if order.is_empty() { return [] }
+    slop_lists(mut lists, order, slop)?
+}
+
+priv fn slop_lists(mut lists: Vec<SlopList>, order: Vec<SlopWord>, slop: u64)
+    -> Vec<Frequency> fails { Error } {
     let trace = SlopTrace {}
     let out: Vec<Frequency> = []
     let left: Vec<SlopPoint> = []
@@ -251,24 +250,46 @@ priv fn slop_counts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64
     out
 }
 
-priv fn slop_marks(seg: Segment, field: str, items: Vec<Token>, clause: SearchClause,
-                   mut marks: Vec<bool>) fails { Error } {
-    if clause.slop == 0 || clause.words.len() < 2 { return }
-    if marks.len() != items.len() { fail .Invalid }
-    if items.len() > SLOP_POINTS { fail .Limit }
+// A cache belongs to one field and one segment. Keep dictionary order
+// and spelling slots across values, never the positions of those values.
+priv struct SlopPreview {
+    order: Vec<SlopWord> = []
+    slots: Map<str, u64> = Map.new()
+}
+
+priv fn prepare_slop(seg: Segment, field: str, clause: SearchClause, mut work: u64)
+    -> SlopPreview fails { Error } {
+    let n = clause.words.len()
+    if n < 2 || clause.slop == 0 { fail .Invalid }
+    if clause.kind == "regex_phrase" {
+        let slots = regex_phrase_terms(seg, clause)?
+        let discard: Vec<SlopList> = []
+        let order = regex_slop_order(seg, clause, slots, false, mut discard)?
+        return SlopPreview { order: move order }
+    }
+    // Lookup keys and a logarithmic number of stable sorting passes.
+    slop_charge(mut work, planned_words(clause) + n * (field.len() + gap_width(n - 1)))?
     let first = lookup_terms(seg, field, clause.words[0], "term")?
-    if first.is_empty() { return }
+    if first.is_empty() { return SlopPreview {} }
     let terms: Vec<u64> = []
     let order = slop_order(seg, first[0], clause.words, clause.positions, clause.slop, mut terms)?
-    if order.is_empty() { return }
+    if order.is_empty() { return SlopPreview {} }
     let slots = Map.new<str, u64>()
+    for term in terms { slots.insert(seg.meta.terms[term].word.clone(), slots.len()) }
+    SlopPreview { order: move order, slots: move slots }
+}
+
+priv fn slop_marks(preview: SlopPreview, items: Vec<Token>, slop: u64, mut marks: Vec<bool>,
+                   mut work: u64) fails { Error } {
+    if preview.order.is_empty() || items.is_empty() { return }
+    if marks.len() != items.len() { fail .Invalid }
+    if items.len() > SLOP_POINTS { fail .Limit }
     let lists: Vec<SlopList> = []
-    for term in terms {
-        slots.insert(seg.meta.terms[term].word.clone(), lists.len())
+    for _ in 0..preview.slots.len() {
         lists.push(SlopList { hits: [Posting { row: 0, positions: [] }] })
     }
     for i in 0..items.len() {
-        if slots.lookup(items[i].text) is .Some(slot) {
+        if preview.slots.lookup(items[i].text) is .Some(slot) {
             lists[slot].hits[0].positions.push(items[i].position)
             lists[slot].tokens.push(i)
         }
@@ -276,8 +297,7 @@ priv fn slop_marks(seg: Segment, field: str, items: Vec<Token>, clause: SearchCl
     let trace = SlopTrace { enabled: true, matched: Vec.filled(items.len(), false) }
     let left: Vec<SlopPoint> = []
     let next: Vec<SlopPoint> = []
-    let work = POSTING_UNITS * 2
-    let _ = slop_row(lists, order, clause.slop, mut left, mut next, mut work, mut trace)?
+    let _ = slop_row(lists, preview.order, slop, mut left, mut next, mut work, mut trace)?
     for i in 0..items.len() {
         if trace.matched[i] { marks[i] = true }
     }

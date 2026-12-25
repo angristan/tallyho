@@ -1,0 +1,182 @@
+namespace tallyho
+
+/// One component of a composite key. Fixed date intervals are milliseconds.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CompositeSource {
+    pub kind: str
+    pub field: str
+    pub order: str = "asc"
+    pub missing_bucket: bool = false
+    pub missing_order: str = "default"
+    @std.Json(omit_empty: true) pub interval: Option<f64> = .None
+    @std.Json(omit_empty: true) pub fixed_interval: Option<i64> = .None
+    @std.Json(omit_empty: true) pub calendar_interval: str = ""
+}
+
+priv struct CompositePart {
+    missing: bool = false
+    number: i64 = 0
+    text: str = ""
+}
+
+priv struct CompositePlan {
+    sources: Vec<CompositeSource> = []
+    after: Vec<CompositePart> = []
+}
+
+priv fn validate_composite_source(s: CompositeSource) fails { Error } {
+    if s.field.len() > 1024 || s.kind.len() > 32 || s.order.len() > 32 ||
+       s.missing_order.len() > 32 || s.calendar_interval.len() > 32 { fail .Limit }
+    inspect_field(s.field)?
+    if s.order != "asc" && s.order != "desc" { fail .Invalid }
+    if s.missing_order != "default" &&
+       (!s.missing_bucket || (s.missing_order != "first" && s.missing_order != "last")) { fail .Invalid }
+    if s.kind == "histogram" {
+        let .Some(width) = s.interval else { fail .Invalid }
+        if !width.is_finite() || width <= 0.0 { fail .Invalid }
+    } else if s.interval.is_some() { fail .Invalid }
+    if s.kind == "date_histogram" {
+        if s.fixed_interval is .Some(width) {
+            if width <= 0 || !s.calendar_interval.is_empty() { fail .Invalid }
+        } else {
+            match s.calendar_interval {
+                "week" | "month" | "year" => (),
+                _ => fail .Invalid,
+            }
+        }
+    } else if s.fixed_interval.is_some() || !s.calendar_interval.is_empty() { fail .Invalid }
+    if s.kind != "terms" && s.kind != "histogram" && s.kind != "date_histogram" { fail .Unsupported }
+}
+
+priv fn composite_field(s: CompositeSource, schema: Option<Schema>, names: Map<str, u64>,
+                        shards: Vec<ShardAggregationTree>, node: u64, part: u64) -> FieldKind fails { Error } {
+    if schema is .Some(fields) {
+        let .Some(i) = names.lookup(s.field) else { fail .Invalid }
+        let .Some(field) = fields.fields.get_view(i) else { fail .Invalid }
+        if !fast_enabled(field) || field.kind is .Json { fail .Invalid }
+        return field.kind
+    }
+    if !shards.is_empty() {
+        let .Some(field) = shards[0].plan.nodes[node].tuples.get_view(part) else { fail .Invalid }
+        return field.kind
+    }
+    // Untyped indexes read terms from tags and both histograms from numbers.
+    match s.kind {
+        "histogram" => .I64,
+        "date_histogram" => .Date,
+        _ => .Keyword,
+    }
+}
+
+priv fn plan_composite(spec: AggSpec, schema: Option<Schema>, names: Map<str, u64>,
+                       shards: Vec<ShardAggregationTree>, node: u64, reducing: bool, mut bytes: u64)
+    -> (CompositePlan, Vec<FastPlan>) fails { Error } {
+    if spec.sources.len() > AGG_DEPTH_LIMIT || spec.level.size > AGG_BUCKET_LIMIT { fail .Limit }
+    if spec.sources.is_empty() || spec.level.size == 0 || !spec.level.order.is_empty() ||
+       spec.level.min_doc_count.is_some() { fail .Invalid }
+    validate_tuple_level(spec.level)?
+    if !spec.after.is_empty() && spec.after.len() != spec.sources.len() { fail .Invalid }
+    let plan = CompositePlan {}
+    let fields: Vec<FastPlan> = []
+    for i in 0..spec.sources.len() {
+        let .Some(s) = spec.sources.get_view(i) else { fail .Invalid }
+        validate_composite_source(s)?
+        json_charge(mut bytes, builder_json_size(spec.sources[i]))?
+        let kind = composite_field(s, schema, names, shards, node, i)?
+        if s.kind == "histogram" && !(kind is .I64 || kind is .U64 || kind is .F64) { fail .Invalid }
+        if s.kind == "date_histogram" && !(kind is .Date) { fail .Invalid }
+        if !spec.after.is_empty() {
+            if spec.after[i].len() > 65540 { fail .Limit }
+            json_charge(mut bytes, builder_json_size(spec.after[i]))?
+            let unbound = reducing && shards.is_empty() && s.kind == "terms"
+            plan.after.push(composite_part(s, kind, spec.after[i], unbound)?)
+        }
+        fields.push(FastPlan { name: s.field.clone(), kind, numeric: numeric_kind(kind) })
+        plan.sources.push(spec.sources[i].clone())
+    }
+    (move plan, move fields)
+}
+
+// Source order and grids must agree even on empty shards. The cursor and
+// page size are applied only once, to the merged children of each parent.
+priv fn same_composite(mut state: Collector, a: CompositePlan, b: CompositePlan) -> bool fails { Error } {
+    if a.sources.len() != b.sources.len() { return false }
+    for i in 0..a.sources.len() {
+        let left = a.sources[i]
+        let right = b.sources[i]
+        charge_group(mut state, left.kind.len() + left.order.len() + left.missing_order.len() +
+                     left.calendar_interval.len())?
+        // same_tuples checks field names and resolved types.
+        if left.kind != right.kind || left.order != right.order || left.missing_bucket != right.missing_bucket ||
+           left.missing_order != right.missing_order || left.interval != right.interval ||
+           left.fixed_interval != right.fixed_interval || left.calendar_interval != right.calendar_interval {
+            return false
+        }
+    }
+    true
+}
+
+// The same typed tokens identify buckets and cursor positions. Distinguish
+// real strings (including the empty string and "null:") from absent values.
+priv fn composite_prefix(kind: FieldKind) -> str {
+    match kind {
+        .I64 => "i64:",
+        .U64 => "u64:",
+        .F64 => "f64:",
+        .Bool => "bool:",
+        .Date => "dt:",
+        .Ip => "ip:",
+        _ => "str:",
+    }
+}
+
+priv fn composite_part(s: CompositeSource, kind: FieldKind, token: str, unbound: bool)
+    -> CompositePart fails { Error } {
+    if token == "null:" {
+        if !s.missing_bucket { fail .Invalid }
+        return CompositePart { missing: true }
+    }
+    let key_kind: FieldKind = if s.kind == "histogram" { .F64 } else { kind }
+    if unbound {
+        let candidates: Vec<FieldKind> = [.I64, .U64, .F64, .Bool, .Date, .Ip, .Keyword]
+        for candidate in candidates {
+            if token.starts_with(composite_prefix(candidate)) { key_kind = candidate }
+        }
+    }
+    if s.kind == "terms" && key_kind is .F64 && token.starts_with("i64:") {
+        let n = std.num.parse_i64(token[4..token.len()]) catch { _ => fail .Invalid }
+        let x = n.to_f64()
+        if x >= 9223372036854775808.0 || x.to_i64() != n { fail .Invalid }
+        let .Numeric(key) = schema_key(SchemaField { name: "", kind: .F64 }, .F64(x))? else { fail .Invalid }
+        return CompositePart { number: key }
+    }
+    let prefix = composite_prefix(key_kind)
+    if !token.starts_with(prefix) { fail .Invalid }
+    let value = token[prefix.len()..token.len()]
+    if key_kind is .Date {
+        let ns = std.num.parse_i64(value) catch { _ => fail .Invalid }
+        if ns % 1_000_000 != 0 { fail .Invalid }
+        return CompositePart { number: ns / 1_000_000 }
+    }
+    if numeric_kind(key_kind) {
+        return CompositePart { number: numeric_term_literal(key_kind, value)? }
+    }
+    if key_kind is .Ip { return CompositePart { text: schema_ip(value)? } }
+    CompositePart { text: value.clone() }
+}
+
+priv fn composite_compare(sources: Vec<CompositeSource>, left: Vec<CompositePart>,
+                          right: Vec<CompositePart>) -> Ordering {
+    for i in 0..sources.len() {
+        let asc = sources[i].order == "asc"
+        let first = sources[i].missing_order == "first" || (asc && sources[i].missing_order == "default")
+        if left[i].missing != right[i].missing { return missing_order(left[i].missing, right[i].missing, first) }
+        let a = if asc { left[i].number } else { right[i].number }
+        let b = if asc { right[i].number } else { left[i].number }
+        if a != b { return a.cmp(b) }
+        let cmp = if asc { std.text.cmp(left[i].text, right[i].text) } else { std.text.cmp(right[i].text, left[i].text) }
+        if !(cmp is .Equal) { return cmp }
+    }
+    .Equal
+}

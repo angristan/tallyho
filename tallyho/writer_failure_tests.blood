@@ -1,0 +1,96 @@
+namespace tallyho
+
+test "a second staged chunk write failure leaves the replacement buffered and invisible" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let root = "/index"
+        let writer = open_writer_with_limits(root, Analyzer {}, WriterLimits { target_segment_bytes: 1 })?
+        upsert(mut writer, Document { id: "old" })?
+        assert commit_checkpoint(mut writer, "before")? is .Some(1)
+        let current = std.sys.Fs.read("$root/CURRENT")?
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "a" })?
+        upsert(mut writer, Document { id: "b" })?
+        let charged = writer_stats(writer).charged_bytes
+
+        // First commit: 11 writes and syncs. Staging seg-2 takes three more
+        // (write, file sync, directory sync). Fail the write of seg-3.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 15, space: 0 })
+        assert (try commit_checkpoint(mut writer, "after")) is .Err(.Io)
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        assert !std.sys.Fs.exists("$root/seg-2.th")? && !std.sys.Fs.exists("$root/seg-3.th")?
+        assert std.sys.Fs.read("$root/CURRENT")? == current
+        let pending = writer_stats(writer)
+        assert pending.reset && pending.pending_documents == 2 && pending.charged_bytes == charged
+        assert pending.base_generation == 1 && writer_payload(writer) == "before"
+        let old = open_index(root)?
+        defer close(move old)
+        assert get(old, "old")?.id == "old" && payload(old) == "before"
+
+        assert commit_checkpoint(mut writer, "after")? is .Some(3)
+        assert !writer_stats(writer).dirty && !std.sys.Fs.exists("$root/.txn-0")?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && stats(reader).segments == 2
+        assert get(reader, "a")?.id == "a" && get(reader, "b")?.id == "b"
+        assert payload(reader) == "after"
+        verify(reader)?
+    }
+}
+
+test "writer preparation rejects a checkpoint that fits only before splitting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-split")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer_with_limits(root, Analyzer {}, WriterLimits { target_segment_bytes: 1 })?
+        upsert(mut writer, Document { id: "a" })?
+        // Each quote adds two encoded bytes. Leave at most one byte free;
+        // the second segment needs two more bytes for ",2".
+        let one = writer.base.clone()
+        one.segments.push(1)
+        let room = MAX_LIST - encode_manifest(one)?.len()
+        let checkpoint = std.text.repeat("\"", room / 2)
+        abort_prepared(prepare(writer, .Some(checkpoint.clone()))?)
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        upsert(mut writer, Document { id: "b" })?
+        assert reject_preparation(writer, checkpoint)
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/CURRENT")?
+        assert !std.sys.Fs.exists("$root/seg-1.th")? && !std.sys.Fs.exists("$root/seg-2.th")?
+        assert writer_stats(writer).pending_documents == 2 && writer_stats(writer).base_generation == 0
+        assert commit_checkpoint(mut writer, "retry")? is .Some(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "retry" && stats(reader).documents == 2
+        verify(reader)?
+    }
+}
+
+test "an over-target singleton survives a failed install and releases the writer lease" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let root = "/index"
+        let limits = WriterLimits { target_segment_bytes: 128 }
+        let writer = open_writer_with_limits(root, Analyzer {}, limits)?
+        upsert(mut writer, Document { id: "a" })?
+        assert commit_checkpoint(mut writer, "before")? is .Some(1)
+        let doc = Document { id: "a", stored: std.text.repeat("x", 4096) }
+        upsert(mut writer, doc)?
+        let charged = writer_stats(writer).charged_bytes
+        assert charged > limits.target_segment_bytes
+        // After the first commit (11) and one staged segment (3), fail the
+        // install directory sync under the exclusive lease, before CURRENT.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 15, space: 0 })
+        assert (try commit_checkpoint(mut writer, "after")) is .Err(.Io)
+        assert std.sys.Fs.exists("$root/seg-2.th")? && !std.sys.Fs.exists("$root/.txn-0")?
+        assert writer_stats(writer).charged_bytes == charged && writer_payload(writer) == "before"
+        let old = open_index(root)?
+        defer close(move old)
+        assert stats(old).generation == 1 && get(old, "a")?.stored.is_empty()
+        assert commit_checkpoint(mut writer, "after")? is .Some(2)
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !writer_stats(writer).dirty
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert get(reader, "a")?.stored == doc.stored && payload(reader) == "after"
+        assert stats(reader).documents == 1 && stats(reader).segments == 2
+        verify(reader)?
+    }
+}

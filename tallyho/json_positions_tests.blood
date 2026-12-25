@@ -1,0 +1,240 @@
+namespace tallyho
+
+test "JSON offsets and opt-in slop stay within one string across arrays, keys and roots" {
+    let schema = json_query_schema()
+    let roots = json_query_doc("e", r#"{"x":"red"}"#)
+    roots.fields.push(TypedField { name: "meta", value: .Json(r#"{"x":"fox"}"#) })
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", r#"{"x":["fox RUBY","fox red"]}"#),
+        json_query_doc("b", r#"{"x":"red the fox"}"#),
+        json_query_doc("c", r#"{"x":["red","fox"]}"#),
+        json_query_doc("d", r#"{"x":"red","x":"fox"}"#), move roots,
+    ] })?
+    defer close(move index)
+    let options = ParseOptions { tantivy_slop: true }
+    let text = r#"meta:["x"]@scored_phrase:"ruby fox"~2^3"#
+    let ordered = parse_index(index, text, ParseOptions {})?
+    let q = parse_index(index, text, options)?
+    assert !ordered.clauses[0].tantivy_slop && q.clauses[0].tantivy_slop
+    assert parse_typed_lenient(schema, text, options)?.query.clauses[0].tantivy_slop
+    let fixed = parse_index(index, r#"meta:["x"]@text:"red fox"~1024^3"#, options)?
+    let gap = parse_index(index, r#"meta:["x"]@text:"red the fox""#, options)?
+    assert !gap.clauses[0].tantivy_slop
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        check_count_ids(index, ordered, ["b"])?
+        check_count_ids(index, q, ["a", "b"])?
+        check_count_ids(index, fixed, ["a", "b"])?
+        assert search(index, fixed)?.hits[0].score == 3.0
+        let page = search(index, q)?
+        check_json_hit(index, q, page.hits[0], "a", 3.0 * expected_json_score(5, 12, [5, 5], 2), ["red", "fox"])?
+        assert !explain(index, q, "e")?.matched
+        check_count_ids(index, gap, ["b"])?
+        let repeated = parse_index(index, r#"meta:["x"]@scored_phrase:"ruby red"~1^2"#, options)?
+        let hits = search(index, repeated)?
+        assert hits.total == 5
+        check_json_hit(index, repeated, hits.hits[0], "a", 2.0 * expected_json_score(5, 12, [5, 5], 2), ["red", "red"])?
+        for original in [q.clone(), fixed.clone()] {
+            let explicit = original.clone()
+            explicit.clauses[0].positions = [0, 2]
+            explicit.clauses[0].slop = 0
+            check_count_ids(index, explicit, ["b"])?
+            explicit.clauses[0].tantivy_slop = false
+            check_count_ids(index, explicit, ["b"])?
+            explicit.clauses[0].positions = [0, 3]
+            assert count(index, explicit)? == 0
+            explicit.clauses[0].slop = 1
+            assert count(index, explicit)? == 0
+            explicit.clauses[0].tantivy_slop = true
+            check_count_ids(index, explicit, ["b"])?
+        }
+    }
+}
+
+test "JSON positive slop frequencies follow ordinary single-string text with asymmetric DF and repeats" {
+    let schema = json_query_schema()
+    let docs: Vec<TypedDocument> = []
+    let plain: Vec<Document> = []
+    for value in ["a a b b", "a", "a c b", "b a c b c a"] {
+        docs.push(json_query_doc(value, "{\"x\":\"$value\"}"))
+        plain.push(search_doc(value, value))
+    }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: move docs })?
+    defer close(move index)
+    let seg = build_segment(Batch { documents: move plain }, 1)?
+    defer close_segment(move seg)
+    let first = lookup_terms(seg, "title", "a", "term")?
+    let phrases: Vec<Vec<str>> = [["a", "b"], ["a", "a"], ["a", "b", "c"], ["a", "a", "a"]]
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        for words in phrases {
+            let clause = typed_json_scored_phrase(schema, "meta", ["x"], std.text.join(words, " "))?
+            clause.tantivy_slop = true
+            for slop in 1..4 {
+                clause.slop = slop
+                let plan = plan_json(clause, Analyzer {})?
+                let expected = slop_counts(seg, first[0], words, [], slop)?
+                let work = JSON_QUERY_WORK
+                let at: u64 = 0
+                let _ = scan_json_term(index.segments[0], "meta", plan, .None, true, mut work) { row, tf =>
+                    assert at < expected.len() && row == expected[at].row && tf == expected[at].count
+                    at += 1
+                    true
+                }?
+                assert at == expected.len()
+                assert json_query_count(index, clause)? == at
+            }
+        }
+    }
+}
+
+test "JSON phrase validation defers analyzer-dependent offsets on zero shards" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move index)
+    let c = typed_json_scored_phrase(schema, "meta", ["x"], "red the fox")?
+    c.tantivy_slop = true
+    c.positions = [0]
+    let _ = reduce_aggregation_trees([], unbound_selection(Query { clauses: [c.clone()] }, false))?
+    assert (try json_query_count(index, c)) is .Err(.Invalid)
+    let term = typed_json_term(schema, "meta", ["x"], "red")?
+    term.positions = [0]
+    let exact = typed_json_exact(schema, "meta", ["x"], "red")?
+    exact.tantivy_slop = true
+    c.positions = [0, 0]
+    for bad in [term, exact, c.clone()] {
+        assert (try json_query_count(index, bad)) is .Err(.Invalid)
+        assert (try check_unbound_filter(Query { clauses: [bad.clone()] })) is .Err(.Invalid)
+    }
+    c.positions = [0, BUILDER_DOCUMENT_LIMIT]
+    assert (try check_unbound_filter(Query { clauses: [c.clone()] })) is .Err(.Limit)
+    c.positions = [0, 1, 2]
+    c.slop = 256
+    assert (try check_unbound_filter(Query { clauses: [c.clone()] })) is .Err(.Limit)
+    c.positions = [0, 1]
+    assert json_query_count(index, c)? == 0
+    c.positions = []
+    c.json = .Some(.Text { keys: ["x"], text: "a b c" })
+    assert (try json_query_count(index, c)) is .Err(.Limit)
+    c.json = .Some(.Text { keys: ["x"], text: "the" })
+    assert (try json_query_count(index, c)) is .Err(.Invalid)
+}
+
+test "JSON slop charges each merge against the shared string budget" {
+    let analyzer = Analyzer {}
+    let row = project_json("meta", [r#"{"x":"fox red"}"#], analysis_plan(analyzer)?)?
+    let fields: Vec<TypedJsonProjection> = [move row]
+    let clause = typed_json_text(json_query_schema(), "meta", ["x"], "red fox")?
+    clause.tantivy_slop = true
+    clause.slop = 2
+    let plan = plan_json(clause, analyzer)?
+    // Lookup, merge order, visit, slots, comparisons, rows, first point, merge.
+    let budget: u64 = 3 + 2 + 1 + 4 + 6 + 2 + 1 + 2
+    let work = budget - 1
+    assert (try matches_json_with_budget(fields, "meta", plan, mut work)) is .Err(.Limit)
+    work = budget
+    assert matches_json_with_budget(fields, "meta", plan, mut work)?
+    assert work == 0
+}
+
+test "path positions join only the requested JSON strings and preserve analyzer gaps" {
+    let schema = json_query_schema()
+    let roots = json_query_doc("b", r#"{"a":{"x":"red the"}}"#)
+    roots.fields.push(TypedField { name: "meta", value: .Json(r#"{"a":{"x":"fox"}}"#) })
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", r#"{"a":[{"x":"ruby"},{"y":"skip"},{"x":"fox"},{"x":["red","fox"]}]}"#),
+        move roots,
+        json_query_doc("c", r#"{"a":{"x":"red","x":"fox"}}"#),
+        json_query_doc("d", r#"{"a":{"x":"red"},"a.x":"fox"}"#),
+        json_query_doc("e", r#"{"a":{"x":["red","the","fox"]}}"#),
+        json_query_doc("f", r#"{"a":{"x":["red","the fox"]}}"#),
+        json_query_doc("g", r#"{"a":{"x":["red",true,null,1,"fox"]}}"#),
+    ] })?
+    defer close(move index)
+    let q = parse_index(index, r#"meta:["a","x"]@scored_phrase:"red the fox""#, ParseOptions {})?
+    assert !std.json.encode(q).contains("tantivy_json_positions")
+    assert count(index, q)? == 0
+    q.clauses[0].tantivy_json_positions = .Some(true)
+    let decoded = std.json.decode<Query>(std.json.encode(q))?
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        check_count_ids(index, decoded, ["a", "b", "c", "g"])?
+        // Tokens and scalars per row: 5, 2, 2, 2, 2, 2, 4.
+        check_json_hit(index, decoded, search(index, decoded)?.hits[0], "a",
+                       expected_json_score(7, 19, [7, 6], 2), ["red", "fox"])?
+        assert !explain(index, decoded, "d")?.matched
+        let fixed = typed_json_text(schema, "meta", ["a", "x"], "red fox")?
+        fixed.tantivy_json_positions = .Some(true)
+        assert json_query_count(index, fixed)? == 0
+        fixed.positions = [0, 3]
+        check_count_ids(index, Query { clauses: [fixed.clone()] }, ["e", "f"])?
+        fixed.positions = []
+        fixed.slop = 1
+        for merge in [false, true] {
+            fixed.tantivy_slop = merge
+            check_count_ids(index, Query { clauses: [fixed.clone()] }, ["a", "b", "c", "g"])?
+        }
+        fixed.tantivy_json_positions = .Some(false)
+        assert json_query_count(index, fixed)? == 0
+    }
+}
+
+test "path positions validate clause scope and charge all strings before matching" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move index)
+    for original in [Clause { kind: "phrase", text: "red fox" }, typed_json_term(schema, "meta", ["x"], "red")?] {
+        let c = original.clone()
+        c.tantivy_json_positions = .Some(true)
+        assert (try json_query_count(index, c)) is .Err(.Invalid)
+        assert (try check_unbound_filter(Query { clauses: [move c] })) is .Err(.Invalid)
+    }
+    let clause = typed_json_text(schema, "meta", ["x"], "red fox")?
+    clause.tantivy_json_positions = .Some(true)
+    clause.positions = [0, 2]
+    check_unbound_filter(Query { clauses: [clause.clone()] })?
+    let plan = plan_json(clause, Analyzer {})?
+    let row = project_json("meta", [r#"{"x":["red","fox"]}"#], analysis_plan(Analyzer {})?)?
+    let fields: Vec<TypedJsonProjection> = [move row]
+    // Lookup, two visits, slots, comparisons, positional check.
+    let budget: u64 = 3 + 2 + 4 + 6 + 1
+    let work = budget - 1
+    assert (try matches_json_with_budget(fields, "meta", plan, mut work)) is .Err(.Limit)
+    work = budget
+    assert matches_json_with_budget(fields, "meta", plan, mut work)?
+    assert work == 0
+}
+
+test "path positions survive mixed JSON caches, source replay and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-position")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_query_schema()
+        for id in ["a", "b"] {
+            let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+                json_query_doc(id, r#"{"x":["red","red","red"]}"#),
+            ] })?
+        }
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.segments[0].json_postings.is_some()
+        reader.segments[1].json_postings = .None
+        let c = typed_json_scored_phrase(schema, "meta", ["x"], "red red")?
+        c.positions = [0, 2]
+        c.tantivy_json_positions = .Some(true)
+        let q = Query { clauses: [move c] }
+        for merge in [false, true] {
+            if merge {
+                assert compact(root)? == 3
+                assert reload_if_changed(root, mut reader)?
+            }
+            verify(reader)?
+            let hits = search(reader, q)?
+            assert hits.total == 2
+            for hit in hits.hits {
+                check_json_hit(reader, q, hit, hit.id, expected_json_score(2, 6, [2, 2], 2), ["red", "red"])?
+            }
+        }
+    }
+}

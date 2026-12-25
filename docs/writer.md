@@ -45,15 +45,161 @@ draft with a published document. Rerunning the query protects that replacement.
   replacement. Upserts after that point survive. Even an empty replacement
   publishes a new generation. `rollback` clears all pending work, including
   this marker, and retains the original generation.
-- Pending changes fit at most `WRITER_IDS` (100,000 distinct IDs) and
-  `WRITER_BYTES` (64 MiB of JSON document or delete-ID bytes). Replacing a
-  change releases its previous charge. Each document is limited to 16 MiB.
-  Typed writes charge the projected document, including any retained source.
-  Use smaller batches or `delete_all` for larger workloads. Maps, duplicate
-  key storage, the query snapshot, posting lists and staging buffers use
-  additional memory. These limits measure input, not process memory.
+
+## Append independent documents
+
+Use `append_documents` for events or other records that can share an
+application key. Store that key as a tag or typed field. The writer
+generates a distinct ID for each input, even for two identical documents.
+Use `upsert` or `upsert_typed` when a repeated ID should replace the
+previous record.
+
+```blood
+pub fn add_events(root: str, checkpoint: str)
+    -> Option<Vec<str>> needs { std.sys.Fs } fails { tallyho.Error } {
+    let writer = tallyho.open_writer(root, tallyho.Analyzer {})?
+    let event = tallyho.Document { id: "", stored: "opened" }
+    let .Some(ids) = tallyho.append_documents(mut writer, [
+        .Plain(event.clone()), .Plain(move event)
+    ])? else { return .None }
+    if tallyho.commit_checkpoint(mut writer, checkpoint)?.is_none() { return .None }
+    .Some(move ids)
+}
+```
+
+An untyped writer accepts `AppendDocument.Plain(Document)`. A typed writer
+accepts `Typed(TypedDocument)` and `Json(source)` in the same group. The
+first two require `id: ""`. `source` is a string containing a single
+[schema-bound object](import-json.md). The group uses the writer's existing
+ID and byte limits. Validation errors and stale bases leave earlier work
+unchanged. An empty group returns `Some([])` without checking the base.
+
+For a nonempty group the writer maps the base once, checks live and pending
+IDs (including pending deletes) and returns **provisional IDs in input
+order**. Batch records together to amortize that read. A subsequent upsert
+or delete can target a provisional ID. `delete_all` clears the group along
+with earlier pending changes.
+
+Two writers can receive the same IDs. Keep them private until the matching
+commit or prepared publication succeeds. After rollback or a stale result,
+discard the IDs, reconcile the checkpoint and generate fresh IDs on retry.
+For `Uncertain`, check the published checkpoint before retrying: repeated
+appends can duplicate events. Treat published IDs as opaque and local to
+one index. They survive compaction. See [the CLI example](cli.md#append-independent-documents).
+
+## Choosing limits
+
+`open_writer` and `open_typed_writer` use `WriterLimits {}`. To lower
+one or more limits, pass a final argument to `open_writer_with_limits`
+or `open_typed_writer_with_limits(root, analyzer, schema, limits)`:
+
+```blood
+let limits = tallyho.WriterLimits {
+    max_ids: 500,
+    max_bytes: 8_388_608,
+    target_segment_bytes: 2_097_152,
+}
+let writer = tallyho.open_writer_with_limits(root, tallyho.Analyzer {}, limits)?
+```
+
+| Field | Default and maximum | What it measures |
+| --- | ---: | --- |
+| `max_ids` | `WRITER_IDS` (100,000) | Distinct pending IDs, including deletes |
+| `max_bytes` | `WRITER_BYTES` (64 MiB) | JSON bytes of pending documents and delete IDs |
+| `target_segment_bytes` | 16 MiB | Target input per [segment](transactions.md#building-segments) |
+
+Each setting is independent. Zero or a value above its maximum returns
+`Invalid` before opening the directory. `writer_limits(writer)` returns a
+copy. The settings stay with the writer across rollback, publication and
+reload. They are never saved in the index.
+
+Replacing an ID releases its previous charge. Typed writes charge the
+logical projection, including any retained source. The 16 MiB document
+limit still applies. Exceeding either buffer limit returns `Limit` and
+leaves the previous buffer intact. This includes query deletes and entire
+`apply_operations` or `apply_ordered` calls. The writer never flushes on
+overflow. Choose smaller transactions only where a separate publication is
+acceptable.
+
+The segment target also applies when `delete_query_pending` builds a
+temporary index of pending documents. One record can exceed the target.
+Maps, duplicate keys, query snapshots, postings and staging buffers use
+additional memory. These settings cannot cap process memory.
+
+## Atomic groups
+
+Use `apply_operations` when several edits must enter the buffer together.
+For example, replace a document under a new ID and remove its old ID:
+
+```blood
+pub fn rename_document(mut writer: tallyho.Writer, old_id: str, replacement: tallyho.Document)
+    fails { tallyho.Error } {
+    tallyho.apply_operations(mut writer, [
+        .DeleteId(old_id.clone()),
+        .Upsert(replacement.clone()),
+    ])?
+}
+```
+
+The writer processes the `Vec<WriterOperation>` in order. Use `Upsert` for
+a plain writer and `UpsertTyped` for a typed writer. Both accept `DeleteId`
+and `DeleteAll`. The last operation for each ID wins. `DeleteAll` clears
+earlier changes in the group and any work already pending in the writer.
+An empty group leaves the buffer unchanged.
+
+Each step must pass the same validation and size limits as an individual
+call, even if a later step would replace the document or reset the buffer.
+On the first error, the writer keeps its original documents, deletes, reset
+marker and byte count. The group stages changes only for the IDs it touches.
+
+Success leaves the group pending. Call `commit_writer` to publish all
+pending work or `rollback` to discard it, including earlier groups.
+
+## Checking a writer before a batch
+
+Compare `writer_stats(writer).base_generation` and `writer_payload(writer)`
+with the generation and application checkpoint used to compute your changes.
+If either differs, reconsider the batch before buffering it. Both calls read
+the writer's captured base. A competing publication leaves that pair unchanged.
+Even a matching pair can become stale before publication.
+
+`writer_payload` borrows the checkpoint as a `view str` (empty for a new
+index). Clone it to keep a copy across writer mutations. `writer_stats` scans
+the buffered IDs once. Its `pending_documents` and `pending_deletes` count
+distinct IDs by their last operation. Their sum counts against `max_ids`;
+`charged_bytes` counts against `max_bytes`. `reset` marks a pending
+`delete_all`, so `dirty` can be true even with zero IDs and zero bytes.
+
+Choose how to handle pending work before starting another batch:
+
+- `rollback(mut writer)` discards pending work immediately and keeps the
+  captured generation and checkpoint. It performs no filesystem access.
+- `refresh_writer(mut writer)` loads a compatible base on a clean writer.
+  Pending work returns `Invalid`.
+- `rollback_and_reload(mut writer)` loads a compatible base before discarding
+  pending work. Use it when you want to keep the batch if reloading fails.
+
+Both reload operations use the same analyzer and schema checks as opening.
+They adopt the manifest's declarations and checkpoint, keep the typed
+projection and return the base generation. Reload requires the existing
+directory and lock. Once the writer has a committed generation, it also
+requires `CURRENT`. A lower generation or a changed segment list or
+checkpoint at the same generation returns `Corrupt`. Any failure leaves
+the writer unchanged. These checks cannot identify an unrelated index
+with matching metadata, so keep the index directory in place.
 
 ## Publication and retries
+
+For a periodic flush, `commit_if_dirty(mut writer)` returns a `WriterCommit`:
+
+- `Clean` skips all filesystem access and makes no freshness check.
+- `Stale` keeps the pending work and the captured base. Reconcile the batch
+  against the latest snapshot before retrying.
+- `Published(generation)` advances the base, preserves the checkpoint and
+  clears the buffer.
+
+Dirty flushes use `commit_writer` and propagate its errors. To advance only
+the application checkpoint, call `commit_checkpoint` on a clean writer.
 
 `commit_writer` preserves the current payload. `commit_checkpoint` replaces
 it, including when given an empty string. Checkpoints are limited to 512 KiB;
@@ -69,7 +215,9 @@ or `prepare(writer, .None)` makes an independent, linear `Prepared` copy.
 Consume it exactly once with `publish_prepared(move tx)` or
 `abort_prepared(move tx)`. Changes to the writer, including rollback, leave
 the prepared copy intact. Publication leaves the source writer unchanged;
-open a fresh writer after success. No lease spans the two calls.
+after success, open a fresh writer or refresh a clean one. If the source
+still holds the published batch, check for later edits before using
+`rollback`. No lease spans the two calls.
 
 - A generation mismatch returns `None` without installing the staged files.
   This includes concurrent merges. Reopen the writer and reconsider the

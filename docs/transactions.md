@@ -6,7 +6,8 @@ generation is the last segment ID. For example, a three-segment commit after
 generation 7 returns 10. Readers see generation 7 or 10. Generations 8 and 9
 identify files within the new snapshot.
 
-`commit_with_payload` and `commit_typed_with_payload` replace the checkpoint.
+`commit_with_payload`, `commit_typed_with_payload` and
+`commit_json_with_payload` replace the checkpoint.
 An empty string clears it. Plain commits and merges retain it. Read
 `payload(index)` on the same snapshot as the documents it describes.
 The checkpoint can contain up to 512 KiB of UTF-8. JSON escaping, the
@@ -15,18 +16,36 @@ schema, analyzer, segment IDs and framing all count toward the separate
 
 ## Building segments
 
-Small appends build one segment directly. Larger batches and merges target
-16 MiB of uncompressed JSON per segment, counting each projected document
-and delete ID. Compression does not change this target.
+An append first tries one segment if the encoded batch fits in 16 MiB or
+contains at most one change. Larger appends, [buffered writes](writer.md)
+and merges group changes by the JSON size of each [logical projection](builder.md)
+and delete ID. The default target is 16 MiB per segment before compression.
+A [buffered writer](writer.md#choosing-limits) can lower this target with
+`WriterLimits.target_segment_bytes`. Both `prepare` and direct writer
+commits use that setting. Smaller targets can increase the generation
+advance and the space needed for segment IDs in the manifest. All chunks
+still publish in one transaction. Batch appends and compaction keep their
+own default target.
+
+Indexed fast text counts once per occurrence, including in writer buffering.
+The initial batch check can count both copies and send a batch to staging
+even when its logical projections fit in one segment.
+
+For schemas with [registered JSON](typed-json-design.md#limits), a build
+with multiple documents also charges the packed JSON rows alongside the
+logical documents against the selected target. This can force another split.
+Standalone in-memory indexes build one segment and skip this target. The per-document
+checks and 256 MiB framed segment limit still apply.
+
 A record can occupy a segment by itself. If building or writing a segment hits
 a size limit, the writer bisects the group and retries. A single record that
 still exceeds a hard limit fails the transaction with `Limit`. The manifest
 size limit and available generation numbers also constrain a transaction.
 
 Compaction decodes live rows into one chunk at a time. It can hold the next
-row while flushing the previous chunk. The target measures input bytes;
-index metadata, the builder's postings and temporary buffers use additional
-memory. A suffix merge also tracks distinct deleted IDs to keep older rows
+row while flushing the previous chunk. The chunk target excludes postings,
+temporary buffers and most index metadata. A suffix merge also tracks
+distinct deleted IDs to keep older rows
 hidden. It skips IDs with a live replacement. A full rewrite drops tombstones
 and emits an empty segment if no rows survive. Appends still receive the
 whole caller-owned batch and validate its IDs together.
@@ -63,3 +82,21 @@ can continue using them.
 A crash or failure can leave staging directories or unreferenced segment
 files. Readers follow only `CURRENT`. If publication returns `Uncertain`,
 reopen the index and check the generation and checkpoint before retrying.
+
+## Exercise the hard limits
+
+The optional [native stress fixture](../tests/hard_cap_tests.blood) builds
+real segments one byte below, exactly at and one byte above 256 MiB. It
+checks the manifest, checkpoint, pinned and reopened data, staged files,
+the 16 MiB chunk target, writer rejection and rollback. It uses long
+synthetic delete IDs to control the encoded size. Run it in a disposable
+copy of the workspace with the matching Blood packages available:
+
+```sh
+cp tests/hard_cap_tests.blood tallyho/
+blood test tallyho/hard_cap_tests.blood --engine native --release --timeout 150
+```
+
+The fixture passed with 4 GiB of RAM and 2 GiB of temporary storage. It
+exercises normal publication and rejection. See [recovery tests](../tests/recovery.py)
+for interrupted operations.

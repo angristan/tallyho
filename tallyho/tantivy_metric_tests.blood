@@ -1,0 +1,74 @@
+namespace tallyho
+
+test "tantivy metrics suppress singleton moments only after reduction" {
+    let index = multi_metric_index([multi_metric_doc("a", [2], [], []), multi_metric_doc("b", [4], [], [])])?
+    defer close(move index)
+    let request = std.json.decode<Aggregation>(r#"{"levels":[{"kind":"extended_stats","field":"n","tantivy_metrics":true}]}"#)?
+    let a = Query { allowed_ids: .Some(["a"]) }
+    let b = Query { allowed_ids: .Some(["b"]) }
+    let parts: Vec<ShardAggregation> = [aggregate_shard(index, a, request)?]
+    let single = reduce_aggregations(parts, request)?[0]
+    assert single.sum_of_squares == .Some(4.0) && single.avg == 2.0
+    assert single.variance.is_none() && single.std_deviation.is_none()
+    assert single.variance_population.is_none() && single.std_deviation_population.is_none()
+    assert single.variance_sampling.is_none() && single.std_deviation_sampling.is_none()
+    assert single.std_deviation_bounds.is_none()
+    let encoded = std.json.encode(single)
+    assert encoded.contains(r#""std_deviation_bounds":null"#) && encoded.contains(r#""variance_population":null"#)
+    assert std.json.encode(std.json.decode<Bucket>(encoded)?) == encoded
+    parts.push(aggregate_shard(index, b, request)?)
+    let both = reduce_aggregations(parts, request)?[0]
+    assert both.variance == .Some(1.0) && both.variance_sampling == .Some(2.0)
+    request.levels[0].tantivy_metrics = .Some(false)
+    assert (try reduce_aggregations(parts, request)) is .Err(.Invalid)
+    assert aggregate(index, a, request)?[0].variance == .Some(0.0)
+}
+
+test "tantivy text metrics ignore missing keys while preserving duplicates and empty counts" {
+    let schema = json_agg_schema()
+    schema.fields.push(SchemaField { name: "s", kind: .Keyword, multiple: true })
+    let doc = json_agg_doc("a", r#"{"a.b":["x","x"]}"#)
+    for _i in 0..2 { doc.fields.push(TypedField { name: "s", value: .Keyword("x") }) }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc, json_agg_doc("b", "{}")] })?
+    defer close(move index)
+    let empty_query = Query { allowed_ids: .Some(["b"]) }
+    for kind in ["cardinality", "value_count"] {
+        let expected: u64 = if kind == "cardinality" { 1 } else { 2 }
+        for base in [Level { kind: kind.clone(), field: "s" }, json_agg_level(kind, .Text)] {
+            let level = base.clone()
+            level.missing = .Some("7")
+            assert aggregate_tree(index, Query {}, json_agg_root(level))?[0].count == expected + 1
+            level.tantivy_metrics = .Some(true)
+            let tree = json_agg_root(level)
+            let shards: Vec<ShardAggregationTree> = [
+                aggregate_tree_shard(index, Query { allowed_ids: .Some(["a"]) }, tree)?,
+                aggregate_tree_shard(index, empty_query, tree)?,
+            ]
+            assert reduce_aggregation_trees(shards, tree)?[0].count == expected
+            assert aggregate_tree(index, empty_query, tree)?[0].count == 0
+            tree.specs[0].level.tantivy_metrics = .None
+            assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+            level.missing = .Some("other")
+            let request = Aggregation { levels: [level.clone()] }
+            if kind == "value_count" {
+                assert (try aggregate(index, empty_query, request)) is .Err(.Invalid)
+                assert (try reduce_aggregation_trees([], json_agg_root(level))) is .Err(.Invalid)
+            } else {
+                assert aggregate(index, Query {}, request)?[0].count == expected
+            }
+        }
+    }
+}
+
+test "tantivy metric options retain validation and missing work limits" {
+    let level = Level { kind: "terms", field: "s", tantivy_metrics: .Some(true) }
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Invalid)
+    assert (try reduce_aggregation_trees([], json_agg_root(Level { kind: "top_hits", tantivy_metrics: .Some(true) }))) is .Err(.Invalid)
+    level.kind = "value_count"
+    level.missing = .Some(std.text.repeat("1", 321))
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Limit)
+    level.missing = .Some("1.5")
+    let state = new_collector(Aggregation { levels: [level.clone()] })
+    state.bytes = 2
+    assert (try missing_text_metric(mut state, level, "s", 0, "")) is .Err(.Limit)
+}

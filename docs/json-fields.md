@@ -4,6 +4,10 @@
 the original JSON in `stored`, so `get(index, id)?.stored` returns the input
 including whitespace. Use `in_memory` or `commit` with an ordinary `Batch`.
 
+These helpers are schemaless. For [fast reads by path](json-fast.md) or
+[BM25 ranking with `@scored_term`](json-lexical.md), index the original
+objects as [registered JSON fields](typed-json-design.md) in a typed index.
+
 ```blood
 let source = "{\"items\":[{\"name\":\"Red fox\",\"price\":12},{\"name\":\"Blue jay\",\"price\":28}]}"
 let doc = tallyho.json_document("order-7", source)?

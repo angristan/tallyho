@@ -1,0 +1,111 @@
+namespace tallyho
+
+test "open rejects resealed row and dictionary violations in binary and legacy metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-open-directory")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [search_doc("x", "apple pear")] }
+        assert commit(root, batch)? == 1
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        let raw = original.view_of()
+        let start = check_frame(raw, SEG_MAGIC)?
+        let data = raw[start..raw.len - 4]
+        // Opening validates the directory without reading the record payload.
+        let valid = decode_metadata(raw[12..start], data.len)?
+        let control = seal_version(SEG_MAGIC, 2, std.json.encode(valid), data, MAX_FILE)?
+        std.sys.Fs.write(path, control)?
+        assert pin_stats(root)?.documents == 1
+        for mode in 0..9 {
+            let meta = decode_metadata(raw[12..start], data.len)?
+            if mode == 0 { meta.rows[0].lengths[0].name = "1" }
+            else if mode == 1 { meta.rows[0].lengths[0].value = -1 }
+            else if mode == 2 { meta.rows[0].numbers = [Number { name: "title", value: 1 }] }
+            else if mode == 3 { meta.terms[0].field = "1" }
+            else if mode == 4 { meta.terms[1].field = "body" }
+            else if mode == 5 { meta.terms[1].word = "apple" }
+            else if mode == 6 { meta.terms[1].word = "aardvark" }
+            else if mode == 7 { meta.terms[0].word = "" }
+            else { meta.rows[0].offset += 1 }
+            if mode < 8 {
+                let header = encode_metadata(meta, MAX_FILE)?
+                let forged = seal(SEG_MAGIC, header.view_of(), data, MAX_FILE)?
+                std.sys.Fs.write(path, forged)?
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+            }
+            let legacy = seal_version(SEG_MAGIC, 2, std.json.encode(meta), data, MAX_FILE)?
+            std.sys.Fs.write(path, legacy)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "mapped segments detect sparse numbers and tags independently of text-only rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-open-columns")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch { documents: [search_doc("x", "apple")] })? == 1
+        assert commit(root, Batch { documents: [search_doc("y", "pear"),
+            Document { id: "n", numbers: [Number { name: "price", value: 42 }] },
+            search_doc("z", "plum")] })? == 2
+        assert commit(root, Batch { documents: [search_doc("w", "apple"),
+            Document { id: "t", tags: [Field { name: "color", value: "red" }] }] })? == 3
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        let .Some(tag) = index.segments[0].columns.tags.get_view("color") else { fail Error.Missing }
+        assert tag_ordinals(tag, 1).len() == 1
+        assert column_number(index.segments[1].columns, 1, "price") == .Some(42)
+        assert index.segments[2].columns.tags.len() == 0
+        assert index.segments[2].columns.numbers.len() == 0
+    }
+}
+
+test "adjacent mixed rows recheck record and text bounds and every stream of names" {
+    let row = Row { id: "x", offset: 0, length: 1, compressed: false,
+        lengths: [Number { name: "title", value: 1 }, Number { name: "body", value: 2 }],
+        numbers: [Number { name: "price", value: 3 }, Number { name: "stock", value: 4 }],
+        tags: [Field { name: "color", value: "red" }, Field { name: "size", value: "S" }] }
+    let repeated = RepeatedFields {}
+    let rows: Vec<Row> = [row.clone(), row.clone(), row.clone()]
+    rows[1].length = BUILDER_DOCUMENT_LIMIT
+    rows[1].lengths[0].value = 0
+    rows[1].lengths[1].value = BUILDER_DOCUMENT_LIMIT.to_i64()
+    rows[1].numbers[1].value = std.i64.MIN
+    rows[1].tags[1].value = ""
+    for i in 0..rows.len() { check_next_row(rows, i, repeated)? }
+    for mode in 0..10 {
+        rows[2] = row.clone()
+        if mode == 0 { rows[2].length = 0 }
+        else if mode == 1 { rows[2].length = BUILDER_DOCUMENT_LIMIT + 1 }
+        else if mode == 2 { rows[2].lengths[1].value = -1 }
+        else if mode == 3 { rows[2].lengths[1].value = BUILDER_DOCUMENT_LIMIT.to_i64() + 1 }
+        else if mode == 4 { rows[2].lengths[1].name = "title" }
+        else if mode == 5 { rows[2].numbers[1].name = "price" }
+        else if mode == 6 { rows[2].tags[1].name = "stock" }
+        else if mode == 7 { rows[2].numbers[0].name = "body" }
+        else if mode == 8 { rows[2].tags.push(Field { name: "1", value: "" }) }
+        else { rows[2].lengths[0].name = "bad-name" }
+        assert (try check_next_row(rows, 2, repeated)) is .Err(.Corrupt)
+    }
+}
+
+test "adjacent rows honor declared numeric repeats and shared text across shape changes" {
+    let row = Row { id: "x", offset: 0, length: 1, compressed: false,
+        lengths: [Number { name: "body", value: 1 }],
+        numbers: [Number { name: "n", value: 1 }, Number { name: "n", value: 2 }],
+        tags: [Field { name: "body", value: "red" }] }
+    let rows: Vec<Row> = [row.clone(), row.clone(), row.clone(), row.clone()]
+    let repeated = RepeatedFields {}
+    assert (try check_next_row(rows, 0, repeated)) is .Err(.Corrupt)
+    let _ = repeated.numbers.insert("n")
+    assert (try check_next_row(rows, 0, repeated)) is .Err(.Corrupt)
+    let _ = repeated.fast_text.insert("body")
+    rows[2].numbers[1].name = "other"
+    rows[3].numbers[1].name = "other"
+    for i in 0..rows.len() { check_next_row(rows, i, repeated)? }
+    rows[3].tags[0].name = "other"
+    assert (try check_next_row(rows, 3, repeated)) is .Err(.Corrupt)
+}

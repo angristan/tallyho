@@ -1,0 +1,306 @@
+namespace tallyho
+
+test "highlighted page follows search and reads only returned hits" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "skipped"), search_doc("b", "<&>"), search_doc("c", "skipped"),
+    ] })?
+    defer close(move index)
+    let query = Query { offset: 1, limit: 1 }
+    let fields: Vec<HighlightField> = [HighlightField { field: "missing" }, HighlightField { field: "title" }]
+    let expected = search(index, query)?
+    let page = highlighted_with_budget(index, query, fields,
+        HighlightBudget { passage: PassageBudget { source: 3 } })?
+    assert page.generation == expected.generation && page.total == 3 && page.hits.len() == 1
+    assert std.json.encode(page.hits[0].hit) == std.json.encode(expected.hits[0])
+    let h = page.hits[0].highlights
+    assert h.len() == 2 && h[0].field == "missing" && h[1].field == "title"
+    assert h[0].passage.is_none() && h[0].snippet.is_none()
+    let .Some(p) = h[1].passage else { fail Error.Invalid }
+    assert p.html == "&lt;&amp;&gt;" && p.spans.is_empty()
+    query.limit = 0
+    let empty_page = highlighted_with_budget(index, query, fields, HighlightBudget { slots: 0 })?
+    assert empty_page.hits.is_empty() && empty_page.total == 3
+    assert search_highlighted(index, Query { clauses: [Clause { text: "absent" }] }, fields)?.total == 0
+}
+
+test "highlighted fields reuse live frequencies across hits but isolate spellings by field" {
+    let docs: Vec<Document> = []
+    for id in ["a", "b", "c"] {
+        docs.push(Document { id: id.clone(), text: [
+            Field { name: "title", value: "fox" },
+            Field { name: "body", value: if id == "c" { "cat" } else { "fox" } },
+        ] })
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "fox" }] }
+    let fields: Vec<HighlightField> = [HighlightField { field: "body" }, HighlightField { field: "title" }]
+    let page = highlighted_with_budget(index, q, fields,
+        HighlightBudget { passage: PassageBudget { probes: 2, source: 18 } })?
+    let expected = search(index, q)?
+    assert page.hits.len() == 3
+    for i in 0..page.hits.len() {
+        let row = page.hits[i]
+        assert row.hit.id == expected.hits[i].id && row.hit.score == expected.hits[i].score
+        for j in 0..fields.len() {
+            let .Some(p) = row.highlights[j].passage else { fail Error.Invalid }
+            let single = best_passage(index, PassageRequest {
+                id: row.hit.id.clone(), field: fields[j].field.clone(), query: q.clone() })?
+            assert std.json.encode(p) == std.json.encode(single)
+        }
+    }
+    for budget in [
+        HighlightBudget { passage: PassageBudget { probes: 1 } },
+        HighlightBudget { passage: PassageBudget { source: 17 } },
+        HighlightBudget { passage: PassageBudget { work: 30 } },
+        HighlightBudget { records: 30 }, HighlightBudget { slots: 5 }, HighlightBudget { output: 50 },
+    ] {
+        assert (try highlighted_with_budget(index, q, fields, budget.clone())) is .Err(.Limit)
+    }
+}
+
+test "highlighted repeated values keep local matches, escaped text and first ties" {
+    let index = highlight_fixture(["none", "é café", "🐈café café", "café café"])?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "café" }] }
+    let fields: Vec<HighlightField> = [HighlightField { field: "body", width: 11 },
+                  HighlightField { field: "title", mode: "snippet", width: 5 }]
+    let page = search_highlighted(index, q, fields)?
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    let .Some(s) = page.hits[0].highlights[1].snippet else { fail Error.Invalid }
+    assert p.value_index == 2 && p.start == 4 && p.spans.len() == 2
+    assert s.html == "<mark>café</mark>" && s.spans[0].end == 5
+    fields[0].mode = "snippet"
+    let first = search_highlighted(index, q, fields)?
+    let .Some(preview) = first.hits[0].highlights[0].snippet else { fail Error.Invalid }
+    assert preview.value_index == 1 && preview.html == "é <mark>café</mark>"
+    assert (try highlighted_with_budget(index, q, fields,
+        HighlightBudget { passage: PassageBudget { source: 15 } })) is .Err(.Limit)
+}
+
+test "highlighted validates typed access and settings even on an empty page" {
+    let index = in_memory_typed(TypedBatch { schema: capability_schema() })?
+    defer close(move index)
+    let q = Query { limit: 0 }
+    for name in ["body", "note", "price", "raw", "unknown", "label"] {
+        assert (try search_highlighted(index, q, [HighlightField { field: name.clone() }])) is .Err(.Invalid)
+    }
+    let raw = empty()
+    defer close(move raw)
+    let f = HighlightField { field: "body" }
+    assert (try search_highlighted(raw, q, [])) is .Err(.Invalid)
+    assert (try search_highlighted(raw, q, [f.clone(), f.clone()])) is .Err(.Invalid)
+    assert (try search_highlighted(raw, q, Vec.filled(17, f.clone()))) is .Err(.Limit)
+    for spec in [HighlightField { field: "bad name" }, HighlightField { field: "body", width: 0 },
+                 HighlightField { field: "body", mode: "other" },
+                 HighlightField { field: "body", boundary: "line" },
+                 HighlightField { field: "body", mode: "snippet", boundary: "word" }] {
+        assert (try search_highlighted(raw, q, [spec.clone()])) is .Err(.Invalid)
+    }
+    f.width = 65537
+    assert (try search_highlighted(raw, q, [move f])) is .Err(.Limit)
+}
+
+test "highlighted field variants preserve stopword gaps, slop and negative polarity" {
+    let schema = Schema { fields: [
+        SchemaField { name: "body", kind: .Text, analyzer: .Some(Analyzer {
+            tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }) },
+        SchemaField { name: "title", kind: .Text },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [text_value("body", "red the fox blue red fox"),
+                                            text_value("title", "fox red <blue> & the")] },
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase", text: "red fox" }, Clause { text: "blue" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+            Node { kind: "not", children: [1] }, Node { kind: "or", children: [0, 2] }] }
+    let fields: Vec<HighlightField> = [HighlightField { field: "body" }, HighlightField { field: "title", mode: "snippet" }]
+    let exact = search_highlighted(index, q, fields)?
+    let .Some(p) = exact.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.html == "red the fox blue <mark>red</mark> <mark>fox</mark>"
+    q.clauses[0].slop = 2
+    q.clauses[0].tantivy_slop = true
+    let loose = search_highlighted(index, q, fields)?
+    let .Some(s) = loose.hits[0].highlights[1].snippet else { fail Error.Invalid }
+    assert s.html == "<mark>fox</mark> <mark>red</mark> &lt;blue&gt; &amp; the"
+    let stop = search_highlighted(index, Query { clauses: [Clause { text: "the" }] }, fields)?
+    let .Some(unmarked) = stop.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert unmarked.spans.is_empty()
+}
+
+test "highlighted cross-value phrases have no local marks and empty values stay present" {
+    let index = highlight_fixture(["", "red", "fox"])?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase", field: "body", text: "red fox", slop: 1 }] }
+    for mode in ["passage", "snippet"] {
+        let page = search_highlighted(index, q, [HighlightField { field: "body", mode: mode.clone() }])?
+        assert page.total == 1
+        let h = page.hits[0].highlights[0]
+        if mode == "passage" {
+            let .Some(p) = h.passage else { fail Error.Invalid }
+            assert p.value_index == 0 && p.text.is_empty() && p.score == 0.0 && p.spans.is_empty()
+        } else {
+            let .Some(s) = h.snippet else { fail Error.Invalid }
+            assert s.value_index == 0 && s.text.is_empty() && s.spans.is_empty()
+        }
+    }
+}
+
+test "negative regex leaves cost no matcher setup or token passes" {
+    let index = highlight_fixture(["red fox", "red fox"])?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "red" }, Clause { kind: "regex", text: "f.*" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+            Node { kind: "not", children: [1] }, Node { kind: "or", children: [0, 2] }] }
+    let fields: Vec<HighlightField> = [HighlightField { field: "body" }]
+    let small = HighlightBudget { passage: PassageBudget { work: 256 } }
+    let page = highlighted_with_budget(index, q, fields, small.clone())?
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.html == "<mark>red</mark> fox"
+    let plan = plan_index(index, q, 0)?
+    let units: u64 = 8
+    charge_highlights(analyze_tokens("red fox", Analyzer {})?, plan, "body", positive_clauses(q)?, [], mut units)?
+    assert units == 0
+    q.nodes[2].kind = "constant"
+    assert (try highlighted_with_budget(index, q, fields, move small)) is .Err(.Limit)
+}
+
+test "slop preview setup is shared and each value spends its own matcher work" {
+    let index = highlight_fixture(["a b", "a b", "a b"])?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase", text: "a b", slop: 1, tantivy_slop: true }] }
+    let seg = index.segments[0]
+    let plan = plan_index(index, q, 0)?
+    let items = analyze_tokens("a b", Analyzer {})?
+    let cache = Map.new<u64, SlopPreview>()
+    let keep: Vec<bool> = [true]
+    // One point, two cursor steps and one trace link for each value.
+    let work = planned_words(plan.clauses[0]) + 2 * (4 + 1) + 2 * 4
+    for i in 0..2u64 {
+        let marks = snippet_marks(seg, items, plan, "body", keep, [], mut cache, mut work)?
+        assert marks == [true, true] && cache.len() == 1 && work == (1 - i) * 4
+    }
+    assert (try snippet_marks(seg, items, plan, "body", keep, [], mut cache, mut work)) is .Err(.Limit)
+    let fields: Vec<HighlightField> = [HighlightField { field: "body" }]
+    let page = search_highlighted(index, q, fields)?
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.value_index == 0 && p.spans.len() == 2
+}
+
+test "repeated passage values share one slop budget including the final trace" {
+    let index = highlight_fixture(["a b", "a b", "a b"])?
+    defer close(move index)
+    let request = PassageRequest { id: "x", field: "body", query: Query {
+        clauses: [Clause { field: "body", kind: "phrase", text: "a b", slop: 1, tantivy_slop: true }]
+    } }
+    let seg = index.segments[0]
+    let doc = stored_document(seg, 0)?
+    let plan = highlight_plan(index, request.query, "body")?
+    // Two dictionary keys and stable ordering, two IDF lookups, then
+    // two token passes (8) and the position merge and trace (4) per value.
+    let units = planned_words(plan.clauses[0]) + 2 * (4 + 1) + 2 * (4 + 1) + 3 * (8 + 4)
+    let p = passage_values(index, seg, doc, request, plan, PassageBudget { work: units, probes: 2 })?
+    assert p.html == "<mark>a</mark> <mark>b</mark>" && p.value_index == 0
+    assert (try passage_values(index, seg, doc, request, plan,
+        PassageBudget { work: units - 1 })) is .Err(.Limit)
+}
+
+test "double negation restores slop and regex highlights on repeated text" {
+    let index = highlight_fixture(["none", "a x b red"])?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { kind: "phrase", field: "body", text: "a b", slop: 1, tantivy_slop: true },
+        Clause { kind: "regex", field: "body", text: "r.d" }
+    ], nodes: [
+        Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "and", children: [0, 1] },
+        Node { kind: "not", children: [2] }, Node { kind: "not", children: [3] }
+    ] }
+    let fields: Vec<HighlightField> = [HighlightField { field: "body" }]
+    let page = search_highlighted(index, q, fields)?
+    assert page.total == 1
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.value_index == 1 && p.html == "<mark>a</mark> x <mark>b</mark> <mark>red</mark>"
+    assert snippet(index, "x", "body", q, 160)?.html == p.html
+    assert best_passage(index, PassageRequest { id: "x", field: "body", query: q.clone() })?.html == p.html
+    assert (try highlighted_with_budget(index, q, fields,
+        HighlightBudget { passage: PassageBudget { work: 512 } })) is .Err(.Limit)
+}
+
+test "long slop phrases preserve a rare last term and stable ties in the preview order" {
+    let words: Vec<str> = []
+    for i in 0..256 { words.push("w$i") }
+    let text = std.text.join(words, " ")
+    let index = in_memory(Batch { documents: [
+        search_doc("hit", "w0 filler $text tail"),
+        search_doc("common", text[0..text.len() - 5].clone()),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { kind: "phrase", field: "title", text: text.clone(), slop: 1, tantivy_slop: true }
+    ] }
+    let plan = highlight_plan(index, q, "title")?
+    let work = planned_words(plan.clauses[0]) + 256 * (5 + 8)
+    let preview = prepare_slop(index.segments[0], "title", plan.clauses[0], mut work)?
+    assert work == 0 && preview.order.len() == 256 && preview.order[0].slot == 255
+    for i in 1..256 { assert preview.order[i].slot == i - 1 }
+    let page = search_highlighted(index, q, [HighlightField { field: "title", width: 2048 }])?
+    assert page.total == 1 && page.hits[0].hit.id == "hit"
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.spans.len() == 256 && p.spans[0].start == 10 && p.spans[255].end == 10 + text.len()
+    assert p.html == snippet(index, "hit", "title", q, 2048)?.html
+}
+
+test "highlighted slop ordering is refreshed on each segment change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-preview-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [search_doc("1", "a a b b"), search_doc("2", "x")] })?
+        let _ = commit(root, Batch { documents: [search_doc("3", "a a b b"), search_doc("4", "a")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { kind: "phrase", text: "a b", slop: 1, tantivy_slop: true }] }
+        let page = search_highlighted(index, q, [HighlightField { field: "title", mode: "snippet" }])?
+        assert page.total == 2
+        for row in page.hits {
+            let .Some(s) = row.highlights[0].snippet else { fail Error.Invalid }
+            assert s.spans.len() == (if row.hit.id == "1" { 2 } else { 4 })
+            assert s.html == snippet(index, row.hit.id, "title", q, 160)?.html
+        }
+    }
+}
+
+test "raw empty matches select the later value in both preview modes" {
+    let s = Schema { fields: [SchemaField { name: "raw", kind: .Text, multiple: true,
+        analyzer: .Some(Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) }) }] }
+    let index = in_memory_typed(TypedBatch { schema: move s, documents: [
+        TypedDocument { id: "x", fields: [text_value("raw", "x"), text_value("raw", "")] }
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "raw", kind: "raw_term", text: "" }] }
+    let fields: Vec<HighlightField> = [HighlightField { field: "raw" }]
+    let page = search_highlighted(index, q, fields)?
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.value_index == 1 && p.score > 0.0 && p.text.is_empty() && p.spans.is_empty()
+    fields[0].mode = "snippet"
+    let first = search_highlighted(index, q, fields)?
+    let .Some(preview) = first.hits[0].highlights[0].snippet else { fail Error.Invalid }
+    assert preview.value_index == 1 && preview.text.is_empty() && preview.spans.is_empty()
+}
+
+test "highlighted escapes inside marks and respects word boundaries" {
+    let raw = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) },
+        documents: [search_doc("a", "<É&\"'>")] })?
+    defer close(move raw)
+    let query = Query { clauses: [Clause { kind: "regex", text: ".+" }] }
+    let page = search_highlighted(raw, query, [HighlightField { field: "title" }])?
+    let .Some(p) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert p.html == "<mark>&lt;É&amp;&quot;&#39;&gt;</mark>"
+    let index = in_memory(Batch { documents: [search_doc("b", "oversize fox ok tail")] })?
+    defer close(move index)
+    let word = search_highlighted(index, Query { clauses: [Clause { text: "fox" }] },
+        [HighlightField { field: "title", width: 6, boundary: "word" }])?
+    let .Some(w) = word.hits[0].highlights[0].passage else { fail Error.Invalid }
+    assert w.start == 9 && w.html == "<mark>fox</mark> ok"
+}

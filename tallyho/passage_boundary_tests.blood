@@ -1,0 +1,124 @@
+namespace tallyho
+
+test "passage boundary defaults to scalar and validates JSON options" {
+    let index = in_memory(Batch { documents: [search_doc("a", "oversize fox ok tail")] })?
+    defer close(move index)
+    let request = std.json.decode<PassageRequest>(r#"{"id":"a","field":"title","width":6,"query":{"clauses":[{"text":"fox"}]}}"#)?
+    let original = best_passage(index, request)?
+    assert request.boundary == "scalar" && original.text == "ze fox"
+    request.boundary = "word"
+    let p = best_passage(index, std.json.decode<PassageRequest>(std.json.encode(request))?)?
+    assert p.start == 9 && p.end == 15 && p.text == "fox ok"
+    assert p.score == original.score && p.html == "<mark>fox</mark> ok"
+    request.boundary = "sentence"
+    assert best_passage(index, request)?.text == "fox ok"
+    request.boundary = "paragraph"
+    assert (try best_passage(index, request)) is .Err(.Invalid)
+}
+
+test "passage words refill from Unicode gaps and escape shifted context" {
+    let index = in_memory(Batch { documents: [search_doc("a", "🐈🐈\u{2003}é café <&> end")] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", boundary: "word", width: 12,
+        query: Query { clauses: [Clause { text: "café" }] } }
+    let p = best_passage(index, request)?
+    assert p.start == 11 && p.end == 23 && p.text == "é café <&>"
+    assert p.spans[0].start == 3 && p.spans[0].end == 8
+    assert p.html == "é <mark>café</mark> &lt;&amp;&gt;"
+    request.width = 11
+    assert best_passage(index, request)?.text == "é café"
+}
+
+test "passage sentences include contiguous punctuation and honor line boundaries" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "Avant。«Café?!»\u{2028}Après"),
+        search_doc("b", "before\r\n  café now \u{2029} after"),
+        search_doc("c", "one。café！next"),
+    ] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", boundary: "sentence",
+        query: Query { clauses: [Clause { text: "café" }] } }
+    let p = best_passage(index, request)?
+    assert p.start == 8 && p.end == 19 && p.html == "«<mark>Café</mark>?!»"
+    request.id = "b"
+    assert best_passage(index, request)?.text == "café now"
+    request.id = "c"
+    assert best_passage(index, request)?.text == "café！"
+}
+
+test "passage boundaries preserve the winning value and all contributing sentences" {
+    let index = highlight_fixture(["café", "lost. Café. Café! tail", "café café"])?
+    defer close(move index)
+    let request = PassageRequest { id: "x", field: "body", boundary: "sentence", width: 13,
+        query: Query { clauses: [Clause { text: "café" }] } }
+    let p = best_passage(index, request)?
+    assert p.value_index == 1 && p.start == 6 && p.end == 19
+    assert p.html == "<mark>Café</mark>. <mark>Café</mark>!"
+    request.boundary = "scalar"
+    assert best_passage(index, request)?.score == p.score
+}
+
+test "passage sentences keep phrase gaps with stopwords" {
+    let index = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) },
+        documents: [search_doc("a", "red. See red the fox! Next.")] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", boundary: "sentence",
+        query: Query { clauses: [Clause { kind: "phrase", text: "red fox", slop: 1 }] } }
+    assert best_passage(index, request)?.html == "See <mark>red</mark> the <mark>fox</mark>!"
+}
+
+test "passage boundaries fall back for overlapping grams and an oversized word" {
+    let index = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram" }) },
+        documents: [search_doc("a", "abcde")] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", width: 4,
+        query: Query { clauses: [Clause { kind: "regex", text: ".+" }] } }
+    let original = best_passage(index, request)?
+    for mode in ["word", "sentence"] {
+        request.boundary = mode.clone()
+        let p = best_passage(index, request)?
+        assert p.score == original.score && p.html == "<mark>abcd</mark>" && p.spans.len() == 1
+        request.width = 1
+        let tiny = best_passage(index, request)?
+        assert tiny.text == "a" && tiny.spans.is_empty() && tiny.score == 0.0
+        request.width = 4
+    }
+}
+
+test "passage boundaries preserve winning offsets across byte limits" {
+    let source = "🐈🐈. é fox fox! fox… café"
+    let index = in_memory(Batch { documents: [search_doc("a", source.clone())] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title",
+        query: Query { clauses: [Clause { text: "fox" }] } }
+    for width in 1..=source.len() {
+        request.width = width
+        request.boundary = "scalar"
+        let original = best_passage(index, request)?
+        for mode in ["word", "sentence"] {
+            request.boundary = mode.clone()
+            let p = best_passage(index, request)?
+            assert p.text.len() <= width && p.text == source[p.start..p.end]
+            assert p.score == original.score && p.spans.len() == original.spans.len()
+            for i in 0..p.spans.len() {
+                assert p.start + p.spans[i].start == original.start + original.spans[i].start
+                assert p.start + p.spans[i].end == original.start + original.spans[i].end
+            }
+        }
+    }
+}
+
+test "passage boundaries preserve raw markup matches and scalar fallback on every width" {
+    let index = in_memory(Batch { analyzer: Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) },
+        documents: [search_doc("a", "🐈 <é. &> ")] })?
+    defer close(move index)
+    let request = PassageRequest { id: "a", field: "title", boundary: "sentence",
+        query: Query { clauses: [Clause { kind: "regex", text: ".+" }] } }
+    let p = best_passage(index, request)?
+    assert p.html == "<mark>🐈 &lt;é. &amp;&gt; </mark>"
+    for width in 1..p.text.len() {
+        request.width = width
+        let tiny = best_passage(index, request)?
+        assert tiny.text == p.text[0..p.text.floor_char_boundary(width)] && tiny.spans.is_empty()
+    }
+}

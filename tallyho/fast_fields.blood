@@ -1,6 +1,8 @@
 namespace tallyho
 
-pub enum FastField { Number(str), Keyword(str), Typed(str) }
+/// TypedOccurrences keeps repeated Keyword and facet values in input order.
+/// Other typed FAST fields have the same value order as Typed.
+pub enum FastField { Number(str), Keyword(str), Typed(str), TypedOccurrences(str) }
 
 @derive(std.Json)
 pub struct FastStats {
@@ -19,7 +21,7 @@ priv fn fast_plan(index: Index, field: FastField) -> FastPlan fails { Error } {
     let name = match field {
         .Number(s) => s.clone(),
         .Keyword(s) => s.clone(),
-        .Typed(s) => s.clone(),
+        .Typed(s) | .TypedOccurrences(s) => s.clone(),
     }
     inspect_field(name)?
     let repeated_tags = false
@@ -32,11 +34,12 @@ priv fn fast_plan(index: Index, field: FastField) -> FastPlan fails { Error } {
             check_access(index.schema, name, .FastTag)?
             .Keyword
         },
-        .Typed(_) => {
+        .Typed(_) | .TypedOccurrences(_) => {
             let .Some(schema) = index.schema else { fail .Invalid }
             for f in schema.fields {
-                if f.name == name && fast_enabled(f) {
-                    repeated_tags = f.multiple && (f.kind is .Text || f.kind is .Ip || f.kind is .Bytes)
+                if f.name == name && fast_enabled(f) && !(f.kind is .Json) {
+                    repeated_tags = f.multiple && (f.kind is .Text || f.kind is .Ip || f.kind is .Bytes ||
+                        (field is .TypedOccurrences(_) && (f.kind is .Keyword || facet_component_kind(f.kind))))
                     break f.kind
                 }
             } else { fail .Invalid }
@@ -46,7 +49,7 @@ priv fn fast_plan(index: Index, field: FastField) -> FastPlan fails { Error } {
 }
 
 priv fn fast_location(index: Index, id: str) -> Address fails { Error } {
-    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
     at
 }
 
@@ -79,15 +82,40 @@ priv fn read_fast(columns: Columns, row: u64, plan: FastPlan, mut values: Vec<Ty
     }
 }
 
-priv fn read_fast_row(seg: Segment, row: u64, plan: FastPlan, mut values: Vec<TypedValue>) fails { Error } {
+// A visit or statistics request shares one budget across all segments.
+// Projections reserve their scan and output against the collector instead.
+@derive(Copy)
+priv struct FastTagBudget {
+    work: u64 = AGG_WORK
+    bytes: u64 = AGG_BYTES
+}
+
+priv fn fast_tag_budget(field: FastField) -> FastTagBudget {
+    if field is .TypedOccurrences(_) { return FastTagBudget {} }
+    // Preserve the existing streaming limits for Typed text, IP and bytes.
+    FastTagBudget { work: std.u64.MAX, bytes: std.u64.MAX }
+}
+
+priv fn fast_tag_matches(tag: Field, name: str, mut budget: FastTagBudget) -> bool fails { Error } {
+    json_charge(mut budget.work, 1)?
+    json_charge(mut budget.bytes, tag.name.len())?
+    if tag.name != name { return false }
+    json_charge(mut budget.bytes, tag.value.len())?
+    true
+}
+
+priv fn read_fast_row(seg: Segment, row: u64, plan: FastPlan, mut budget: FastTagBudget,
+                      mut values: Vec<TypedValue>) fails { Error } {
     if !plan.repeated_tags {
         read_fast(seg.columns, row, plan, mut values)?
         return
     }
-    // Tag ordinals retain only the first occurrence of each key in a row.
     values.clear()
+    // Tag ordinals retain only the first occurrence of each key in a row.
     for tag in seg.meta.rows[row].tags {
-        if tag.name == plan.name { values.push(fast_tag(plan.kind, tag.value)?) }
+        if fast_tag_matches(tag, plan.name, mut budget)? {
+            values.push(fast_tag(plan.kind, tag.value)?)
+        }
     }
 }
 
@@ -96,7 +124,8 @@ pub fn fast_values(index: Index, id: str, field: FastField) -> Vec<TypedValue> f
     let plan = fast_plan(index, field)?
     let at = fast_location(index, id)?
     let values: Vec<TypedValue> = []
-    read_fast_row(index.segments[at.segment], at.row, plan, mut values)?
+    let budget = fast_tag_budget(field)
+    read_fast_row(index.segments[at.segment], at.row, plan, mut budget, mut values)?
     move values
 }
 
@@ -109,6 +138,7 @@ pub fn visit_fast(index: Index, query: Query, field: FastField,
     let fields = Map.new<str, FieldStats>()
     let values: Vec<TypedValue> = []
     let total: u64 = 0
+    let budget = fast_tag_budget(field)
     let json_work = JSON_QUERY_WORK
     for seg in index.segments {
         let rows: Vec<RowMatch> = []
@@ -119,7 +149,7 @@ pub fn visit_fast(index: Index, query: Query, field: FastField,
             if rows.is_empty() {
                 if !allowed(seg, i, query, search_plan) { continue }
             } else if rows[i].blocked { continue }
-            read_fast_row(seg, i, plan, mut values)?
+            read_fast_row(seg, i, plan, mut budget, mut values)?
             total += 1
             if !visit(seg.meta.rows[i].id, values) { return total }
         }
@@ -130,6 +160,7 @@ pub fn visit_fast(index: Index, query: Query, field: FastField,
 /// Compare sortable keys and decode only the extrema.
 pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
     let plan = fast_plan(index, field)?
+    let budget = fast_tag_budget(field)
     let result = FastStats { documents: index.count, missing: index.count }
     let numbers = Set.new<i64>()
     let tags = Map.new<str, u64>()
@@ -169,7 +200,7 @@ pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
                 if plan.repeated_tags {
                     count = 0
                     for tag in seg.meta.rows[i].tags {
-                        if tag.name == plan.name { count += 1 }
+                        if fast_tag_matches(tag, plan.name, mut budget)? { count += 1 }
                     }
                 }
                 result.max_per_document = std.num.max(result.max_per_document, count)

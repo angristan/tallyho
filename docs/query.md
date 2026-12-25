@@ -116,6 +116,13 @@ let query = parse_with_options("red fox", options)?
 - `tantivy_slop` enables [Tantivy's phrase matching rules](slop.md) for
   quoted phrases with a positive slop. For example, `"red fox"~2` then
   accepts `fox red`. Phrase prefixes keep ordered positions.
+- `tantivy_phrase_prefix: true` requires at least two analyzed tokens for
+  quoted text prefixes, as in Tantivy 0.26.2. For example, `"be"*` fails
+  strict parsing with simple analysis. Lenient parsing drops the operand
+  and warns at its UTF-8 byte offset. The default still accepts `"be"*`.
+  This option leaves `be*`, unquoted compounds and direct clauses unchanged.
+  `parse_with_options` uses simple analysis; `parse_typed` honors field
+  overrides. Use [`parse_index`](index-parse.md) for the snapshot default.
 - `default_fields` defaults to `[]`, leaving unqualified terms open to
   all fields. With a list, each unqualified text operand becomes a choice
   across those fields. A sign applies to the whole choice. A phrase

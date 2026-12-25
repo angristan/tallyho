@@ -1,0 +1,163 @@
+namespace tallyho
+
+priv fn escaped_category() -> Schema {
+    Schema { fields: [SchemaField { name: "cat", kind: .FacetEscaped, multiple: true }] }
+}
+
+test "facet components preserve literal separators percent sequences and Unicode spelling" {
+    assert encode_facet_components([])? == "/"
+    assert decode_facet_components("/")?.is_empty()
+    let parts: Vec<str> = ["a/b", "%", "%2F", "/", "É\\é", "%25%2f"]
+    let path = "/a%2Fb/%25/%252F/%2F/É\\é/%2525%252f"
+    assert encode_facet_components(parts)? == path
+    assert decode_facet_components(path)? == parts
+    let nul = "x"
+    nul.push_char(std.text.Char(0))
+    assert (try encode_facet_components(["a", ""])) is .Err(.Invalid)
+    assert (try encode_facet_components([nul.clone()])) is .Err(.Invalid)
+    for bad in ["", "a", "//", "/a/", "/a//b", "/%", "/%2", "/%2f", "/%20", "/%00",
+                "/%252F%", "/%é", "/%2界", "/%界", "/$nul"] {
+        assert (try decode_facet_components(bad)) is .Err(.Invalid)
+    }
+    let full = std.text.repeat("/", 21845)
+    let encoded = encode_facet_components([full.clone()])?
+    assert encoded.len() == 65536 && decode_facet_components(encoded)? == [full.clone()]
+    assert (try encode_facet_components(["${full}x"])) is .Err(.Limit)
+    assert (try decode_facet_components("${encoded}x")) is .Err(.Limit)
+}
+
+test "escaped facet APIs separate literal slashes from hierarchy and return encoded keys" {
+    let schema = escaped_category()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        typed_json_document(schema, "one", "{\"cat\":[\"/a%2Fb/%25\",\"/a%2Fb\",\"/a%2Fb/%25\"]}")?,
+        typed_json_document(schema, "two", "{\"cat\":\"/a%2Fb/%25/x\"}")?,
+        typed_json_document(schema, "nested", "{\"cat\":\"/a/b\"}")?,
+        typed_json_document(schema, "literal", "{\"cat\":\"/a%252Fb\"}")?,
+        TypedDocument { id: "absent" },
+    ] })?
+    defer close(move index)
+    let options = ParseOptions { keyword_operators: true }
+    let query = facet_filter(index, "cat", "/a%2Fb")?
+    assert query.clauses.len() == 1 && query.clauses[0].kind == "facet_prefix"
+    assert count(index, query)? == 2
+    assert count(index, parse_index(index, "cat:/a%2Fb*", options)?)? == 2
+    assert count(index, parse_index(index, "cat:/a%2Fb", options)?)? == 1
+    assert count(index, facet_filter(index, "cat", "/")?)? == 4
+    assert count(index, facet_filter(index, "cat", "/a")?)? == 1
+    assert count(index, Query { clauses: [Clause { kind: "tag_contains", field: "cat", text: "%2" }] })? == 3
+    let exact = typed_set(schema, "cat", [.Facet("/a/b"), .Facet("/a%252Fb")])?
+    assert count(index, Query { clauses: [move exact] })? == 2
+    let range = typed_range(schema, "cat", .Some(.Facet("/a%252Fb")), .Some(.Facet("/a%2Fb")), true, false)?
+    assert count(index, Query { clauses: [move range] })? == 1
+    let roots = collect_facets(index, query, FacetRequest { field: "cat", roots: ["/", "/a%2Fb"] })?
+    assert roots[0].children.len() == 1 && roots[0].children[0].path == "/a%2Fb"
+    assert roots[1].count == 2 && roots[1].children.len() == 1
+    assert roots[1].children[0].path == "/a%2Fb/%25" && roots[1].children[0].count == 2
+    let top = facet_top_hits(index, Query {}, "cat", "/a%2Fb", 1, 1)?
+    assert top.len() == 1 && top[0].key == "/a%2Fb/%25" && top[0].count == 2
+    let buckets = aggregate(index, Query {}, Aggregation { levels: [
+        Level { kind: "facet", field: "cat", prefix: "/a%2Fb" },
+    ] })?
+    assert buckets.len() == 1 && buckets[0].path == ["/a%2Fb/%25"] && buckets[0].count == 2
+    let values = fast_values(index, "one", .TypedOccurrences("cat"))?
+    assert values.len() == 3 && fast_values(index, "one", .Typed("cat"))?.len() == 2
+    assert values[0] is .Facet(a) && a == "/a%2Fb/%25"
+    assert values[1] is .Facet(b) && b == "/a%2Fb"
+    assert values[2] is .Facet(c) && c == "/a%2Fb/%25"
+    assert get_typed(index, "two")?.fields[0].value is .Facet(key) && key == "/a%2Fb/%25/x"
+}
+
+test "escaped facets validate raw and typed selectors before scanning empty indexes" {
+    let schema = escaped_category()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move index)
+    for bad in ["/", "/a%2f", "/%2界"] {
+        assert (try typed_json_document(schema, "id", "{\"cat\":\"$bad\"}")) is .Err(.Invalid)
+        assert (try typed_clause(schema, "cat", .Facet(bad.clone()))) is .Err(.Invalid)
+        assert (try typed_set(schema, "cat", [.Facet("/ok"), .Facet(bad.clone())])) is .Err(.Invalid)
+        assert (try typed_range(schema, "cat", .None, .Some(.Facet(bad.clone())), true, true)) is .Err(.Invalid)
+        assert (try count(index, Query { tags: [Field { name: "cat", value: bad.clone() }] })) is .Err(.Invalid)
+        for clause in [
+            Clause { kind: "tag", field: "cat", text: bad.clone() },
+            Clause { kind: "tag_set", field: "cat", terms: ["/ok", bad.clone()] },
+            Clause { kind: "tag_range", field: "cat", lower: .Some(bad.clone()) },
+            Clause { kind: "tag_range", field: "cat", upper: .Some(bad.clone()) },
+        ] {
+            assert (try count(index, Query { clauses: [clause.clone()] })) is .Err(.Invalid)
+        }
+    }
+    let options = ParseOptions { keyword_operators: true }
+    assert (try parse_index(index, "cat:/a%2f*", options)) is .Err(.Invalid)
+    assert (try facet_filter(index, "cat", "/a%2f")) is .Err(.Invalid)
+    let raw = Clause { kind: "facet_prefix", field: "cat", text: "/a%2f" }
+    assert (try count(index, Query { clauses: [move raw] })) is .Err(.Invalid)
+    let req = FacetRequest { field: "cat", roots: ["/", "/a%2f"] }
+    assert (try collect_facets(index, Query {}, req)) is .Err(.Invalid)
+    assert (try facet_top_hits(index, Query {}, "cat", "/a%2f", 0, 0)) is .Err(.Invalid)
+    let agg = Aggregation { levels: [Level { kind: "facet", field: "cat", prefix: "/a%2f" }] }
+    assert (try aggregate(index, Query {}, agg)) is .Err(.Invalid)
+}
+
+test "escaped facet index fast and stored permissions are independent" {
+    let schema = Schema { fields: [
+        SchemaField { name: "filter", kind: .FacetEscaped, fast: .Some(false), stored: .Some(false) },
+        SchemaField { name: "group", kind: .FacetEscaped, indexed: false, fast: .Some(true) },
+        SchemaField { name: "read", kind: .FacetEscaped, indexed: false, stored: .Some(true) },
+    ] }
+    let doc = typed_json_document(schema, "id", "{\"filter\":\"/%25\",\"group\":\"/%25\",\"read\":\"/%25\"}")?
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [move doc] })?
+    defer close(move index)
+    let q = facet_filter(index, "filter", "/%25")?
+    assert count(index, q)? == 1
+    let req = FacetRequest { field: "group", roots: ["/"] }
+    assert collect_facets(index, q, req)?[0].children[0].path == "/%25"
+    let stored = get_typed(index, "id")?
+    assert stored.fields.len() == 1 && stored.fields[0].name == "read"
+    for name in ["group", "read"] {
+        assert (try facet_filter(index, name, "/")) is .Err(.Invalid)
+        assert (try count(index, Query { clauses: [Clause { kind: "tag", field: name.clone(), text: "/%25" }] })) is .Err(.Invalid)
+    }
+    for name in ["filter", "read"] {
+        req.field = name.clone()
+        assert (try collect_facets(index, q, req)) is .Err(.Invalid)
+        assert (try fast_values(index, "id", .Typed(name.clone()))) is .Err(.Invalid)
+    }
+}
+
+test "facet shards distinguish declarations and reject missing substitutions even without rows" {
+    for filled in [false, true] {
+        let legacy = source_fixture(.Facet, .Facet("/%2F"), "old", filled, .Text)?
+        defer close(move legacy)
+        let escaped = source_fixture(.FacetEscaped, .Facet("/%2F"), "new", filled, .Text)?
+        defer close(move escaped)
+        let compatible = source_fixture(.FacetEscaped, .Facet("/%2F"), "other", filled, .Date)?
+        defer close(move compatible)
+        for kind in ["facet", "terms", "cardinality", "value_count"] {
+            let level = Level { kind: kind.clone(), field: "v" }
+            check_source_compatibility(legacy, escaped, level, false)?
+            check_source_compatibility(escaped, compatible, level, true)?
+            level.missing = .Some("/%25")
+            let request = Aggregation { levels: [level.clone()] }
+            assert (try aggregate(escaped, Query {}, request)) is .Err(.Invalid)
+            assert (try aggregate(legacy, Query {}, request)) is .Err(.Invalid)
+            assert (try aggregate_tree(escaped, Query {}, json_agg_root(level))) is .Err(.Invalid)
+        }
+    }
+}
+
+test "legacy facets and untyped tags keep literal percent spellings" {
+    let schema = escaped_category()
+    schema.fields[0].kind = .Facet
+    let doc = typed_json_document(schema, "old", "{\"cat\":[\"/%2f/x\",\"/%2F/y\",\"/%\"]}")?
+    let legacy = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [move doc] })?
+    defer close(move legacy)
+    let plain = in_memory(Batch { documents: [category_doc("raw", ["/%2f/x", "/%2F/y", "/%"])] })?
+    defer close(move plain)
+    for root in ["/%2f", "/%2F", "/%"] {
+        assert count(legacy, facet_filter(legacy, "cat", root)?)? == 1
+        assert count(plain, facet_filter(plain, "category", root)?)? == 1
+    }
+    let groups = collect_facets(legacy, Query {}, FacetRequest { field: "cat", roots: ["/"] })?
+    assert groups[0].children.len() == 3
+    assert (directory_format(legacy.segments[0].meta) & FACET_FORMAT) == 0
+}

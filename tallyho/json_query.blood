@@ -5,11 +5,28 @@ priv const JSON_QUERY_WORK: u64 = 10_000_000
 @derive(std.Json)
 pub enum JsonPredicate {
     Exists { keys: Vec<str> },
+    FastExists { keys: Vec<str>, subpaths: bool },
     Null { keys: Vec<str> },
     Exact { keys: Vec<str>, value: str },
     Text { keys: Vec<str>, text: str },
     Range { keys: Vec<str>, lower: Option<TypedValue>, upper: Option<TypedValue>,
             include_lower: bool, include_upper: bool },
+    NumberRange { keys: Vec<str>, lower: Option<TypedValue>, upper: Option<TypedValue>,
+                  include_lower: bool, include_upper: bool },
+    FastRange { keys: Vec<str>, lower: Option<TypedValue>, upper: Option<TypedValue>,
+                include_lower: bool, include_upper: bool },
+    FastNumberRange { keys: Vec<str>, lower: Option<TypedValue>, upper: Option<TypedValue>,
+                      include_lower: bool, include_upper: bool },
+    Term { keys: Vec<str>, text: str },
+    ScoredTerm { keys: Vec<str>, text: str },
+    ScoredPhrase { keys: Vec<str>, text: str },
+    Prefix { keys: Vec<str>, text: str },
+    Regex { keys: Vec<str>, pattern: str },
+    Fuzzy { keys: Vec<str>, text: str, distance: u64, transpose: bool },
+    FuzzyPrefix { keys: Vec<str>, text: str, distance: u64, transpose: bool },
+    TextRange { keys: Vec<str>, lower: Option<str>, upper: Option<str>,
+                include_lower: bool, include_upper: bool },
+    TermSet { keys: Vec<str>, terms: Vec<str> },
 }
 
 priv fn json_field_clause(schema: Schema, name: str, keys: Vec<str>, root: bool) -> Clause fails { Error } {
@@ -43,6 +60,14 @@ pub fn typed_json_text(schema: Schema, name: str, keys: Vec<str>, text: str) -> 
     if text.len() > 65536 { fail .Limit }
     let c = json_field_clause(schema, name, keys, false)?
     c.json = .Some(.Text { keys: keys.clone(), text: text.clone() })
+    move c
+}
+
+/// Score phrase starts at this path. Repeated words contribute repeated IDF.
+pub fn typed_json_scored_phrase(schema: Schema, name: str, keys: Vec<str>, text: str) -> Clause fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.ScoredPhrase { keys: keys.clone(), text: text.clone() })
     move c
 }
 
@@ -92,17 +117,34 @@ pub fn typed_json_equal(schema: Schema, name: str, keys: Vec<str>, value: TypedV
 }
 
 @derive(Copy)
-priv enum JsonOperation { Exists, Null, Exact, Text, Range }
+priv enum JsonOperation { Exists, FastExists, Null, Exact, Text, Range, NumberRange, Term, Prefix, Regex, Fuzzy, FuzzyPrefix, TextRange, TermSet }
 
 priv struct JsonPlan {
     path: str
     op: JsonOperation
+    descendant_prefix: str = ""
+    // A nonempty key selects BM25. ':' cannot occur in a schema field.
+    score_field: str = ""
     exact: str = ""
     bounds: Option<JsonBounds> = .None
+    numbers: JsonNumberBounds = JsonNumberBounds {}
     words: Vec<str> = []
+    // Keep the original sequence for phrase weights and explanations.
+    // Lookup and matching share the distinct spellings in words.
+    phrase_words: Vec<str> = []
     order: Vec<u64> = []
     positions: Vec<u64> = []
     slop: u64 = 0
+    tantivy_slop: bool = false
+    path_positions: bool = false
+    scalars: Vec<u32> = []
+    distance: u64 = 1
+    transpose: bool = true
+    patterns: Vec<regex.Matcher> = []
+    lower: Option<str> = .None
+    upper: Option<str> = .None
+    include_lower: bool = true
+    include_upper: bool = true
 }
 
 priv fn json_word_slot(words: Vec<str>, word: str) -> u64 {
@@ -110,37 +152,91 @@ priv fn json_word_slot(words: Vec<str>, word: str) -> u64 {
 }
 
 priv fn plan_json(c: Clause, analyzer: Analyzer) -> JsonPlan fails { Error } {
+    let budget = VariantBudget {}
+    plan_json_mode(c, analyzer, .Request, mut budget.filter_work)?
+}
+
+priv fn json_phrase_plan(c: Clause, keys: Vec<str>, text: str, analyzer: Analyzer,
+                         mode: PlanMode, mut work: u64, scored: bool) -> JsonPlan fails { Error } {
+    if text.len() > 65536 || c.positions.len() > 1024 { fail .Limit }
+    let plan = JsonPlan { op: .Text, path: json_path(keys)?, slop: c.slop,
+                          tantivy_slop: c.tantivy_slop, path_positions: c.tantivy_json_positions ?? false }
+    let phrase = Clause { kind: "phrase", text: text.clone(), slop: c.slop,
+                          positions: c.positions.clone(), tantivy_slop: c.tantivy_slop }
+    let part = plan_operand(phrase, .Optional, 1.0, analyzer, mode, mut work)?
+    if mode is .Unbound { return move plan }
+    plan.words = part.words.clone()
+    plan.words.sort()
+    plan.words.dedup()
+    for word in part.words { plan.order.push(json_word_slot(plan.words, word)) }
+    plan.positions = part.positions
+    if scored {
+        plan.score_field = "${c.field}:${plan.path}"
+        plan.phrase_words = part.words
+    }
+    move plan
+}
+
+priv fn plan_json_mode(c: Clause, analyzer: Analyzer, mode: PlanMode, mut work: u64) -> JsonPlan fails { Error } {
     let .Some(predicate) = c.json else { fail .Invalid }
-    if c.tantivy_slop || (c.slop != 0 && !(predicate is .Text { .. })) { fail .Invalid }
+    if (c.tantivy_json_positions.is_some() || c.tantivy_slop || c.slop != 0 || !c.positions.is_empty()) &&
+       !(predicate is .Text { .. }) && !(predicate is .ScoredPhrase { .. }) { fail .Invalid }
     match predicate {
         .Exists(keys) => JsonPlan { op: .Exists, path: if keys.is_empty() { "" } else { json_path(keys)? } },
+        .FastExists { keys, subpaths } => {
+            let path = if keys.is_empty() { "" } else { json_path(keys)? }
+            let prefix = if subpaths { "${path}_" } else { "" }
+            JsonPlan { op: .FastExists, path: move path, descendant_prefix: move prefix }
+        },
         .Null(keys) => JsonPlan { op: .Null, path: json_path(keys)? },
+        .Term { keys, text } => json_token_plan(keys, .Term, Clause { text: text.clone() }, analyzer, mode, mut work)?,
+        .ScoredTerm { keys, text } => {
+            let plan = json_token_plan(keys, .Term, Clause { text: text.clone() }, analyzer, mode, mut work)?
+            plan.score_field = "${c.field}:${plan.path}"
+            move plan
+        },
+        .Prefix { keys, text } => json_token_plan(keys, .Prefix, Clause { kind: "prefix", text: text.clone() }, analyzer, mode, mut work)?,
+        .Fuzzy { keys, text, distance, transpose } => json_token_plan(keys, .Fuzzy,
+            Clause { kind: "fuzzy", text: text.clone(), distance, transpose }, analyzer, mode, mut work)?,
+        .FuzzyPrefix { keys, text, distance, transpose } => json_token_plan(keys, .FuzzyPrefix,
+            Clause { kind: "fuzzy_prefix", text: text.clone(), distance, transpose }, analyzer, mode, mut work)?,
+        .Regex { keys, pattern } => {
+            json_check_pattern(pattern)?
+            JsonPlan { op: .Regex, path: json_path(keys)?, words: [pattern.clone()],
+                       patterns: [regex_phrase_matcher(pattern)?] }
+        },
+        .TextRange { keys, lower, upper, include_lower, include_upper } => {
+            if lower.is_none() && upper.is_none() { fail .Invalid }
+            json_token_plan(keys, .TextRange, Clause { kind: "text_range", field: c.field.clone(),
+                lower: lower.clone(), upper: upper.clone(), include_lower, include_upper }, analyzer, mode, mut work)?
+        },
+        .TermSet { keys, terms } => {
+            if terms.is_empty() { fail .Invalid }
+            json_token_plan(keys, .TermSet, Clause { kind: "term_set", field: c.field.clone(),
+                terms: terms.clone() }, analyzer, mode, mut work)?
+        },
         .Exact { keys, value } => {
             if value.len() > 65536 { fail .Limit }
             JsonPlan { op: .Exact, path: json_path(keys)?, exact: value.clone() }
         },
-        .Range { keys, lower, upper, include_lower, include_upper } => {
+        .NumberRange { keys, lower, upper, include_lower, include_upper } |
+        .FastNumberRange { keys, lower, upper, include_lower, include_upper } => {
+            let numbers = json_number_bounds(lower, upper)?
+            JsonPlan { op: .NumberRange, path: json_path(keys)?, numbers, include_lower, include_upper }
+        },
+        .Range { keys, lower, upper, include_lower, include_upper } |
+        .FastRange { keys, lower, upper, include_lower, include_upper } => {
             let bounds = json_bounds(lower, upper, include_lower, include_upper)?
             JsonPlan { op: .Range, path: json_path(keys)?, bounds: .Some(bounds) }
         },
-        .Text { keys, text } => {
-            if text.len() > 65536 { fail .Limit }
-            let path = json_path(keys)?
-            let phrase = Clause { kind: "phrase", text: text.clone(), slop: c.slop }
-            let part = plan_clause(phrase, .Optional, 1.0, analyzer)?
-            let words = part.words.clone()
-            words.sort()
-            words.dedup()
-            let order: Vec<u64> = []
-            for word in part.words { order.push(json_word_slot(words, word)) }
-            JsonPlan { op: .Text, path: move path, words: move words, order: move order,
-                       positions: part.positions.clone(), slop: c.slop }
-        },
+        .Text { keys, text } => json_phrase_plan(c, keys, text, analyzer, mode, mut work, false)?,
+        .ScoredPhrase { keys, text } => json_phrase_plan(c, keys, text, analyzer, mode, mut work, true)?,
     }
 }
 
-priv fn json_in_range(values: Vec<i64>, bounds: JsonBounds) -> bool {
+priv fn json_in_range(values: Vec<i64>, bounds: JsonBounds, mut work: u64) -> bool fails { Error } {
     for n in values {
+        json_charge(mut work, 1)?
         if bounds.low is .Some(lo) && (n < lo || (n == lo && !bounds.include_lower)) { continue }
         if bounds.high is .Some(hi) && (n > hi || (n == hi && !bounds.include_upper)) { continue }
         return true
@@ -148,24 +244,86 @@ priv fn json_in_range(values: Vec<i64>, bounds: JsonBounds) -> bool {
     false
 }
 
+// One comparison covers up to a machine word, including empty strings.
+// Charge each additional candidate byte even when the first byte differs.
+priv fn json_comparison_work(candidate: str) -> u64 {
+    if candidate.len() <= 8 { return 1 }
+    1 + (candidate.len() - 8)
+}
+
+priv fn json_sloppy(plan: JsonPlan) -> bool {
+    plan.tantivy_slop && plan.slop > 0 && plan.order.len() > 1
+}
+
+priv fn json_slop_order(plan: JsonPlan, dfs: Vec<u64>, mut work: u64) -> Vec<SlopWord> fails { Error } {
+    if !json_sloppy(plan) { return [] }
+    json_charge(mut work, plan.order.len())?
+    let last = phrase_at(plan.positions, plan.order.len() - 1)
+    let order: Vec<SlopWord> = []
+    for i in 0..plan.order.len() {
+        let slot = plan.order[i]
+        // Standalone projection checks have no segment; all words tie.
+        let df = if dfs.is_empty() { 1u64 } else { dfs[slot] }
+        let word = SlopWord { slot, shift: last - phrase_at(plan.positions, i), df }
+        order.push(word)
+        let at = i
+        while at > 0 && order[at - 1].df > df {
+            json_charge(mut work, 1)?
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = word
+    }
+    order
+}
+
 // Each distinct spelling gets one ordered list. Repeated query words share
 // that list but advance independent cursors, as in phrase_frequency.
-priv fn json_phrase(tokens: Vec<JsonToken>, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
-    if tokens.len() < plan.order.len() { return false }
+priv fn json_phrase(strings: [JsonString], plan: JsonPlan, order: Vec<SlopWord>,
+                    scored: bool, mut work: u64) -> u64 fails { Error } {
+    json_charge(mut work, strings.len)?
+    // Positive slop can reuse a position for repeated query words.
+    if strings.len == 1 && strings[0].tokens.len() <
+       (if order.is_empty() { plan.order.len() } else { plan.words.len() }) { return 0 }
+    let count: u64 = 0
     if plan.order.len() == 1 {
-        for token in tokens {
-            json_charge(mut work, 1)?
-            if token.text == plan.words[0] { return true }
+        for token in strings[0].tokens {
+            json_charge(mut work, json_comparison_work(token.text))?
+            if token.text != plan.words[0] { continue }
+            if !scored { return 1 }
+            count += 1
         }
-        return false
+        return count
     }
+    // Reserve both arrays before allocation. Each token pays for the
+    // worst-case binary search depth plus the final equality check.
+    let comparisons = 1 + (64 - plan.words.len().leading_zeros())
+    json_charge(mut work, plan.words.len() + plan.order.len())?
     let lists: Vec<Vec<u64>> = Vec.filled(plan.words.len(), [])
-    for token in tokens {
-        json_charge(mut work, 1)?
-        let slot = json_word_slot(plan.words, token.text)
-        if slot < plan.words.len() && plan.words[slot] == token.text {
-            lists[slot].push(token.position)
+    // Projection order is source order within this exact path. Extents
+    // include internal analyzer holes and are bounded by the JSON row budget.
+    let base: u64 = 0
+    for item in strings {
+        for token in item.tokens {
+            json_charge(mut work, comparisons * json_comparison_work(token.text))?
+            let slot = json_word_slot(plan.words, token.text)
+            if slot < plan.words.len() && plan.words[slot] == token.text {
+                lists[slot].push(base + token.position)
+            }
         }
+        base += item.extent + 1
+    }
+    if !order.is_empty() {
+        json_charge(mut work, lists.len())?
+        let rows: Vec<SlopList> = []
+        for positions in move lists {
+            if positions.is_empty() { return 0 }
+            rows.push(SlopList { hits: [Posting { row: 0, positions: move positions }] })
+        }
+        let left: Vec<SlopPoint> = []
+        let next: Vec<SlopPoint> = []
+        let trace = SlopTrace {}
+        return slop_row(rows, order, plan.slop, mut left, mut next, mut work, mut trace)?
     }
     let offsets = Vec.filled<u64>(plan.order.len(), 0)
     for first in lists[plan.order[0]] {
@@ -175,52 +333,95 @@ priv fn json_phrase(tokens: Vec<JsonToken>, plan: JsonPlan, mut work: u64) -> bo
             let target = prev + (distance - phrase_at(plan.positions, i - 1))
             let slot = plan.order[i]
             loop {
-                if offsets[i] == lists[slot].len() { return false }
+                if offsets[i] == lists[slot].len() { return count }
                 json_charge(mut work, 1)?
                 prev = lists[slot][offsets[i]]
                 if prev >= target { break }
                 offsets[i] += 1
             }
             if prev - first - distance > plan.slop { break }
-            if i + 1 == plan.order.len() { return true }
+            if i + 1 == plan.order.len() {
+                if !scored { return 1 }
+                count += 1
+            }
         }
     }
-    false
+    count
+}
+
+priv fn json_phrase_count(group: JsonGroup, plan: JsonPlan, order: Vec<SlopWord>,
+                          scored: bool, mut work: u64) -> u64 fails { Error } {
+    let strings = group.strings.view_of()
+    if plan.path_positions && plan.order.len() > 1 && strings.len > 1 {
+        return json_phrase(strings, plan, order, scored, mut work)?
+    }
+    let count: u64 = 0
+    for i in 0..strings.len {
+        count += json_phrase(strings[i..i + 1], plan, order, scored, mut work)?
+        if !scored && count != 0 { break }
+    }
+    count
 }
 
 priv fn json_group_matches(group: JsonGroup, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
     match plan.op {
         .Exists => true,
+        .FastExists => json_has_scalar(group),
         .Null => group.has_null,
+        .Term | .Prefix | .Regex | .Fuzzy | .FuzzyPrefix | .TextRange | .TermSet => {
+            for item in group.strings {
+                json_charge(mut work, 1)?
+                for token in item.tokens {
+                    if json_token_matches(token.text, plan, mut work)? { return true }
+                }
+            }
+            false
+        },
         .Exact => {
-            for item in group.strings { if item.value == plan.exact { return true } }
+            for item in group.strings {
+                json_charge(mut work, json_comparison_work(item.value))?
+                if item.value == plan.exact { return true }
+            }
             false
         },
         .Text => {
-            for item in group.strings {
-                if json_phrase(item.tokens, plan, mut work)? { return true }
-            }
-            false
+            let order = json_slop_order(plan, [], mut work)?
+            json_phrase_count(group, plan, order, false, mut work)? != 0
+        },
+        .NumberRange => {
+            json_number_matches(group.signed, .I64, plan, mut work)? ||
+            json_number_matches(group.unsigned, .U64, plan, mut work)? ||
+            json_number_matches(group.floats, .F64, plan, mut work)?
         },
         .Range => {
             let .Some(bounds) = plan.bounds else { fail .Invalid }
             match bounds.kind {
-                .I64 => json_in_range(group.signed, bounds),
-                .U64 => json_in_range(group.unsigned, bounds),
-                .F64 => json_in_range(group.floats, bounds),
-                .Bool => json_in_range(group.booleans, bounds),
+                .I64 => json_in_range(group.signed, bounds, mut work)?,
+                .U64 => json_in_range(group.unsigned, bounds, mut work)?,
+                .F64 => json_in_range(group.floats, bounds, mut work)?,
+                .Bool => json_in_range(group.booleans, bounds, mut work)?,
                 _ => fail .Invalid,
             }
         },
     }
 }
 
+// Every binary search may also make a final equality comparison. Bound
+// the comparison by the query path even when that path has no group.
+priv fn json_query_group(field: TypedJsonProjection, path: str, mut work: u64) -> Option<u64> fails { Error } {
+    let comparisons = 1 + (64 - field.groups.len().leading_zeros())
+    json_charge(mut work, comparisons * json_comparison_work(path))?
+    json_group_index(field, path)
+}
+
 priv fn matches_json_with_budget(fields: Vec<TypedJsonProjection>, name: str, plan: JsonPlan,
                                  mut work: u64) -> bool fails { Error } {
     for field in fields {
+        json_charge(mut work, json_comparison_work(field.name))?
         if field.name != name { continue }
+        if plan.op is .FastExists { return fast_json_presence(field, plan, mut work)? }
         if plan.path.is_empty() { return field.roots != 0 }
-        let .Some(i) = json_group_index(field, plan.path) else { return false }
+        let .Some(i) = json_query_group(field, plan.path, mut work)? else { return false }
         return json_group_matches(field.groups[i], plan, mut work)?
     }
     false

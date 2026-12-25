@@ -3,7 +3,15 @@
 Call `aggregate(index, query, request)?` on the same snapshot as search.
 It uses every live document that matches the query, even when the page is
 empty. Filters still apply. Each output bucket contains its full path and
-count. Parents appear immediately before their descendants.
+count. Parents appear immediately before their descendants. From the CLI,
+pass `{"aggregation":{"levels":[{"kind":"terms","field":"topic"}]}}` to
+`th aggregate INDEX` on stdin. Add `query` alongside `aggregation` to
+restrict the matches.
+
+Use a [named tree](aggregation-tree.md) for sibling metrics, `top_hits`,
+`filter`, `filters`, `missing`, [tuple buckets](aggregation-tuples.md) or
+[ordering by a child metric](agg-order.md). Use [multi_collect](multi-collect.md)
+to return the search page alongside chains and a tree.
 
 ```blood
 let request = Aggregation { levels: [
@@ -18,14 +26,28 @@ For example, the path `["books", "-10", "rating"]` summarizes ratings for
 documents tagged `books` with at least one price between −10 and −1 inclusive.
 
 Set `multiple: true` on a numeric schema field to index several values.
-Each range or histogram bucket counts a document once. Child levels see
+By default, each range or histogram bucket counts a document once. Child levels see
 the entire document once per matching parent. For example, prices
 `[2, 12, 2]` enter buckets `0` and `10` at interval 10. A `stats` child on
 `price` reports `count: 3` and `sum: 16` under each bucket.
 
-- **terms** counts a document once for each distinct keyword value.
-  Values are case-sensitive. A document with several tags can enter several
-  branches, so child counts can add up to more than the parent count.
+Set `count_values: true` on a `range`, `histogram` or `date_histogram`
+level to count every matching value, including duplicates. Each match
+passes the entire document to every child. In the example above, bucket
+`0` now counts two matches and its `stats` child reports `count: 6` and
+`sum: 32`. Bucket `10` is unchanged. Overlapping ranges count each match
+independently. The option defaults to `false` and other level kinds reject it.
+
+Nested counts multiply: two matches in a parent and three in its child
+send the document to each grandchild six times. Each visit consumes work.
+A `terms` child still counts each distinct value once per visit, and
+`top_hits` can return the same document several times. `min_doc_count`
+applies to the resulting bucket count.
+
+- **terms** counts a document once for each distinct value.
+  Keyword values are case-sensitive. [Numeric terms](numeric-terms.md)
+  compare by value, including dates and booleans. A document with several tags can
+  enter several branches, so child counts can add up to more than the parent count.
 - **facet** groups keyword paths by direct child. With `prefix: "/art"`,
   `/art/print` and `/art/print/wood` both contribute to `/art/print`.
   A document contributes once to that child and its descendants in the
@@ -37,6 +59,9 @@ the entire document once per matching parent. For example, prices
   interval (default 1).
   Keys are decimal lower edges in ascending numeric order. The upper edge
   is exclusive. A lower edge may fall below the smallest signed integer.
+  For F64 fields use [fractional histograms](fractional-histogram.md)
+  with `interval_f64`. See [histogram bounds](histogram-bounds.md) for
+  offsets, clipping and filling empty bins per parent.
 - **date_histogram** reads signed Unix milliseconds. Set a positive
   `interval` in milliseconds for fixed buckets aligned to the Unix epoch.
   For UTC calendar buckets, leave `interval` at 1 and set `calendar` to
@@ -48,6 +73,12 @@ the entire document once per matching parent. For example, prices
   is inclusive and the upper bound exclusive. Omit either bound to leave
   that end open. If both are present, `from_value` must be less than
   `to_value`. Use unique, nonempty keys. Results follow declaration order.
+  By default empty ranges are omitted. `min_doc_count: .Some(0)` includes
+  every declared range, even with no matches. A positive minimum filters
+  the counts after shard reduction. Empty buckets count toward `max_buckets`.
+  The same rules apply to [tree parents](aggregation-tree.md) and nested
+  ranges. An empty parent has no metric rows, but a child can still request
+  empty ranges or extended histogram bins.
 
 For example, a price of 10 enters both `under 20` and `10 and up`. A price
 of 20 enters only the second bucket.
@@ -60,13 +91,14 @@ let prices = Level { kind: "range", field: "price", ranges: [
 ```
 
 Only `facet` accepts a nonempty `prefix`. Leave `interval` at 1 except
-for fixed histograms.
+for fixed integer and date histograms. Ranges and histograms use fixed
+ordering and reject a nonzero `size` or nonempty `order`.
 
 ## Selecting terms and facets
 
 For each parent, Tallyho combines all shards before applying these options:
 
-1. `min_doc_count` drops children below the requested document count,
+1. `min_doc_count` drops children below the requested bucket count,
    along with their descendants. Zero (default) and one both keep every
    observed bucket. Tallyho never creates buckets for unseen keys.
 2. `order` sorts the remaining children. Use `"count_desc"` (default),
@@ -86,8 +118,13 @@ In Blood, use `min_doc_count: .Some(2)` and `missing: .Some("unknown")`. Documen
 `unknown` keyword share the same bucket and child metrics. An empty
 string is a present keyword and is also a valid replacement. The
 replacement can occupy up to 65,536 bytes and consumes the same budgets
-as a stored keyword. Typed requests require an indexed Keyword field
-for this option. Omit `missing` to skip documents without a value.
+as a stored keyword. Typed requests accept replacements for Keyword
+and numeric terms (including Bool and Date). Use a string in the field's
+original units, such as `"0"` for a U64. Children see the original fields.
+Omit `missing` to skip absent values. To count absence separately, use
+[missing_bucket](missing.md) or a [tree selection](aggregation-selections.md).
+The tree's `missing` bucket can also select documents by absence of an
+indexed field without a fast column, including an indexed JSON root.
 
 ## Terminal metrics
 
@@ -100,7 +137,7 @@ Numeric metrics include repeated values, except for `numeric_cardinality`.
 - `min`, `max`, `sum`, `avg` and `count` report the same sample count and
   only the selected statistic. Unselected extrema are absent and unselected
   floating-point fields are zero.
-- `cardinality` reports the exact number of distinct keyword values in
+- `cardinality` reports the exact number of distinct tag values in
   `count`. Use `numeric_cardinality` for distinct numeric values. Each
   parent has its own set.
 - `extended_stats` adds population `variance` and `std_deviation` to
@@ -119,15 +156,16 @@ let summary = Level { kind: "percentiles", field: "n", percentiles: [25.0, 50.0,
 ```
 
 By default, a missing field skips that level and its descendants. Parents
-keep their counts. Empty groups produce no buckets.
+keep their counts. With no samples, a metric emits no row. A range or
+histogram can still emit empty buckets when explicitly requested.
 
 ## Typed numeric fields
 
 `aggregate` and `aggregate_shard` read the schema on a typed index.
 If you built a plain index with `typed_document`, pass the same schema to
-`typed_aggregate` or set `Level.numeric_type` explicitly. A plain index
-has no type information. Omitting the type there treats each stored key
-as a signed integer, which gives incorrect metrics for U64 and F64.
+`typed_aggregate` or set `Level.numeric_type` explicitly. On a plain
+index `terms` reads tags by default. Numeric metrics default to signed
+integer keys, which gives incorrect results for U64 and F64.
 
 ```blood
 let request = Aggregation { levels: [
@@ -151,13 +189,21 @@ second. These options also work in JSON.
 | `"f64"` | `min_f64`, `max_f64` | `from_f64`, `to_f64` |
 
 Use bounds of the selected type. Float bounds and inputs must be finite.
-Use named ranges for floats; `histogram` requires integers. Schema checks
-require an indexed field, a matching explicit type and a compatible level.
-`date_histogram` requires Date, `facet` requires Facet, and `terms` and
-`cardinality` accept Keyword, Facet, Ip or Bytes. Dates use signed
-milliseconds. Bool supports `count` and `numeric_cardinality` only.
-Text fields cannot be aggregated. The query still uses the normal Query
-API, including `typed_filter` and `typed_range`.
+On a registered schema, each linear level requires a [fast field](fast-fields.md)
+and any explicit type must match. Use `date_histogram` for Date and `facet`
+for Facet or FacetEscaped. Both `terms` and `cardinality` accept Keyword,
+Facet, FacetEscaped, Ip, Bytes
+and whole Text strings with fast access enabled. For a registered `Json`
+field with `fast: true`, use a [path and scalar domain](json-fast.md#aggregate-an-exact-path)
+in `Level.json` and leave `field` empty.
+Numeric fields support `terms` and `numeric_cardinality`. Bool supports
+those two levels, `count` and `value_count`. Bool metrics resolve to
+`numeric_type: "bool"` with or without `missing`. For compatibility,
+a Bool field or JSON Bool selector also accepts `"i64"` on these three
+metrics. On raw columns, specify `"bool"` to reject keys outside 0 and 1.
+Dates use signed milliseconds. For F64
+histograms set `interval_f64` and leave `interval` at 1. The query still
+uses the normal Query API, including `typed_filter` and `typed_range`.
 
 All metrics use the original units. Unsigned extrema and distinct counts
 remain exact above 2⁵³. Sums, averages, percentiles and variance statistics
@@ -175,17 +221,29 @@ shards.push(aggregate_shard(right, query, request)?)
 let buckets = reduce_aggregations(shards, request)?
 ```
 
-Use disjoint live documents and the same query on each shard. The caller
-ensures both conditions. For plain indexes built with `typed_document`,
+Use disjoint live documents and apply the same search criteria on each
+shard. You can restrict the base query's `allowed_ids` to IDs local to
+that shard. The linear reducer checks the aggregation levels and leaves
+query consistency and document ownership to the caller.
+
+For plain indexes built with `typed_document`,
 use `let request = typed_aggregation(schema, request)?` before collecting
 and reducing. With schema-bearing shards, reduction infers omitted types
 from a typed shard and checks all shards against the resolved request.
+The original kinds of each selected field must also agree across typed
+shards. For example, a `Date` and an `I64` can share a key encoding but
+cannot be merged. This check includes empty shards and ignores unrelated
+fields. For `Level.json`, also keep the exact sequence of decoded keys
+and scalar kind unchanged.
 
 With no shards, `reduce_aggregations([], request)` validates the request
-and returns no buckets. Each range level can infer its type from its
+and can emit empty ranges and extended histogram bins. The reducer infers
+F64 from `interval_f64` and U64 from unsigned histogram bounds when the
+type is omitted. Each range level can infer its type from its
 bounds, even if the first range is unbounded. Mixing bound types within
 a level or contradicting an explicit type returns `Error.Invalid`.
-Without bounds or a schema, numeric levels default to signed integers.
+Without bounds or a schema, ordinary numeric levels default to signed integers.
+JSON selectors supply their own scalar kind, including with zero shards.
 Set `numeric_type` explicitly for unsigned or floating-point fields in
 that case, or call `typed_aggregation` first to check the schema.
 
@@ -193,20 +251,28 @@ Reduction merges numeric totals, variance accumulators,
 distinct sets and raw percentile samples before computing metrics and
 applying `size`. Floating-point totals and variance statistics can round
 differently across shard layouts. You can reuse the shards with different
-`order`, `min_doc_count`, `size` and `max_buckets` values. Keep all other
-level options identical, including `missing`, range order and percentile
+`order`, `min_doc_count`, `size`, histogram extensions and `max_buckets`. Keep all other
+level options identical, including `count_values`, `missing`, range order and percentile
 order. A mismatch returns `Error.Invalid`.
 
-`tallyho/typed_aggregate_tests.blood` covers signed JSON compatibility,
-unsigned limits, float overflow, small deviations, typed ranges, histogram
-ordering, schema validation and shard compatibility.
+[Named trees](aggregation-tree.md) also check the fields and effective
+text analysis used by selections and, for positive-size `top_hits`, the
+base ranking query. Even empty shards participate. Keep selection queries
+identical, including their own `allowed_ids`. A count-only `top_hits`
+(`size: 0`) still requires compatible explicit sort field types across
+shards, even though it needs no scores.
+
+With zero shards, tree reduction checks filter structure and operand
+limits but defers field access and tokenization checks until collection
+against an index.
 
 ## Limits
 
 Use one to eight levels. Field names follow query syntax. Each field name
 and prefix can occupy up to 1,024 bytes. `max_buckets` defaults to 10,000
 and accepts 1 through 100,000. It counts every path before trimming, including
-parents and metrics. Cardinality sets share a separate limit of 100,000
+parents, metric rows and generated empty buckets. Filling runs only
+under surviving parents. Cardinality sets share a separate limit of 100,000
 entries. A range level accepts 1 to 1,024 ranges with keys of at most
 1,024 bytes each. A percentile level accepts 1 to 1,000 ranks and retains
 at most 1,000,000 samples across all groups, including repeated contributions
@@ -215,12 +281,27 @@ keys and eight bytes per requested percentile per populated group.
 
 Collection holds matches for one segment at a time. It allows 16,777,216
 visits to fields, keys and range checks and 256 MiB of visited names and
-keys. Repeated values consume work even when they enter the same bucket.
+keys. Repeated numeric values consume work even when they enter the same bucket.
 Reduction accepts up to 100,000 shards, charges their combined original
-visits and bytes, and applies the path, sample and entry limits to the
-merged groups.
+visits and bytes plus validation and merge work, and applies the path, sample
+and entry limits to the merged groups.
+JSON predicates and [path levels](json-fast.md#aggregate-an-exact-path)
+share 10,000,000 JSON work units across the request. This includes
+lookups, repeated visits and the UTF-8 bytes of each selected string.
+Reduction charges the combined JSON work spent on all shards.
 Exceeding a budget returns `Error.Limit` without partial results. A malformed
 request, including a zero bucket limit, returns `Error.Invalid`.
+
+Query planning has separate limits: 8,192 field variants, 16 MiB of
+expanded input and 16 MiB of planned output. In a tree or
+[multi-collect](multi-collect.md) request, the base query and all tree
+selections share these limits per index.
+
+See the [typed aggregation tests](../tallyho/typed_aggregate_tests.blood)
+for numeric edge cases and shard compatibility. The optional
+[Tantivy comparison](aggregation-conformance.md) covers shared cases.
+Use `count_values: true` to match Tantivy's range and histogram counts
+when several values from one document fall in the same bucket.
 
 ## Segment columns
 

@@ -8,25 +8,34 @@ priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
 priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportunistic: bool)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
     if n > index.segments.len() { fail .Invalid }
+    let projection = snapshot_projection(index.schema)?
+    let plans = if projection.json {
+        compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
+    } else { AnalysisPlans { plans: [] } }
     let path = staging_dir(root)?
     defer discard_stage(path)
     let out = Chunks { path: path.clone(), last: index.generation, budget, schema: index.schema.clone(),
                        batch: Batch { analyzer: index.analyzer.clone() } }
     let deleted = Set.new<str>()
     for s in 0..n {
+        let cache = RecordCache {}
         for r in 0..index.segments[s].live.len() {
             if !index.segments[s].live[r] { continue }
-            let doc = stored_document(index.segments[s], r)?
-            check_retained_source(index.schema, doc)?
-            check_json_record(index, Address { segment: s, row: r }, doc)?
-            reserve_chunk(mut out, builder_json_size(doc))?
+            let doc = cached_document(index.segments[s], r, mut cache)?
+            check_retained_source(index.schema, projection, doc)?
+            let size = projected_size(doc, projection.shared)
+            if index.segments[s].version >= JSON_FORMAT {
+                let .Some(schema) = index.schema else { fail .Corrupt }
+                replay_json_row(schema, projection, plans, index.segments[s].meta.json_rows[r], doc, size)?
+            }
+            reserve_chunk(mut out, size)?
             out.batch.documents.push(move doc)
         }
         // Only a suffix rewrite can expose older rows. A later reinsertion
         // is already represented by its live row in this snapshot.
         if n < index.segments.len() {
             for id in index.segments[s].meta.deletes {
-                if !index.locations.contains(id) && deleted.insert_str_view(id) {
+                if locate_id(index, id).is_none() && deleted.insert_str_view(id) {
                     reserve_chunk(mut out, builder_json_size(id))?
                     out.batch.deletes.push(id.clone())
                 }

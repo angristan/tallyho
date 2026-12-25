@@ -1,0 +1,83 @@
+namespace tallyho
+
+test "wildcards match whole indexed terms and count Unicode scalars including LF" {
+    let s = parse_fixture()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "title", value: .Text("CAFÉ noir") },
+            TypedField { name: "tag", value: .Keyword("a🦊z") },
+            TypedField { name: "tag", value: .Keyword("a🦊z") },
+        ] },
+        TypedDocument { id: "b", fields: [TypedField { name: "tag", value: .Keyword("a\nz") }] },
+        TypedDocument { id: "c", fields: [TypedField { name: "tag", value: .Keyword("az") }] },
+        TypedDocument { id: "d", fields: [TypedField { name: "tag", value: .Keyword("aéz") }] },
+        TypedDocument { id: "e", fields: [TypedField { name: "tag", value: .Keyword("") }] },
+        TypedDocument { id: "f" },
+    ] })?
+    defer close(move index)
+    check_count_ids(index, Query { clauses: [wildcard("", "caf?")?] }, ["a"])?
+    check_count_ids(index, Query { clauses: [typed_wildcard(s, "title", "c**é")?] }, ["a"])?
+    for pattern in ["CAF?", "caf", "af?", "c*r"] {
+        check_count_ids(index, Query { clauses: [wildcard("title", pattern)?] }, [])?
+    }
+    let single = Query { clauses: [typed_wildcard(s, "tag", "a?z")?] }
+    check_count_ids(index, single, ["a", "b"])?
+    assert explain(index, single, "a")?.score == 1.0
+    check_count_ids(index, Query { clauses: [typed_wildcard(s, "tag", "a*z")?] }, ["a","b","c","d"])?
+    check_count_ids(index, Query { clauses: [typed_wildcard(s, "tag", "*")?] }, ["a","b","c","d","e"])?
+}
+
+test "wildcard escapes quote scalars and regex syntax stays literal" {
+    let s = parse_fixture()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "tag", value: .Keyword(r".^$|()[]{}+*?\dÉ") }] },
+        TypedDocument { id: "b", fields: [TypedField { name: "tag", value: .Keyword("AB") }] },
+    ] })?
+    defer close(move index)
+    let literal = typed_wildcard(s, "tag", r".^$|()[]{}+\*\?\\\d\É")?
+    check_count_ids(index, Query { clauses: [move literal] }, ["a"])?
+    check_count_ids(index, Query { clauses: [typed_wildcard(s, "tag", "A.")?] }, [])?
+}
+
+test "star includes empty raw text tokens and excludes missing fields" {
+    let index = empty_raw_index()?
+    defer close(move index)
+    let q = Query { clauses: [wildcard("body", "*")?] }
+    check_count_ids(index, q, ["mixed", "empty", "other"])?
+    assert explain(index, q, "mixed")?.score == 1.0
+    check_count_ids(index, Query { clauses: [wildcard("body", "?")?] }, ["mixed", "other"])?
+}
+
+test "JSON wildcard stays within one string token at the selected path" {
+    let s = json_query_schema()
+    let doc = json_query_doc("a", r#"{"x":["red","red","fox"]}"#)
+    doc.fields.push(TypedField { name: "raw", value: .Json(r#"{"x":["","red\nfox"],"empty":""}"#) })
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        move doc, json_query_doc("b", r#"{"y":"red","x":42}"#),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [typed_json_wildcard(s, "meta", ["x"], "r?d")?] }
+    check_count_ids(index, q, ["a"])?
+    assert explain(index, q, "a")?.score == 1.0
+    assert json_query_count(index, typed_json_wildcard(s, "meta", ["x"], "red*fox")?)? == 0
+    assert json_query_count(index, typed_json_wildcard(s, "raw", ["empty"], "*")?)? == 1
+    assert json_query_count(index, typed_json_wildcard(s, "raw", ["empty"], "?")?)? == 0
+    assert json_query_count(index, typed_json_wildcard(s, "raw", ["x"], "red?fox")?)? == 1
+}
+
+test "wildcard constructors validate fields paths escapes and both byte budgets" {
+    let s = parse_fixture()
+    for name in ["", "unknown", "hidden", "path", "i"] {
+        assert (try typed_wildcard(s, name, "*")) is .Err(.Invalid)
+    }
+    assert (try wildcard("bad field", "*")) is .Err(.Invalid)
+    assert (try wildcard("title", "")) is .Err(.Invalid)
+    assert (try typed_wildcard(s, "tag", "x\\")) is .Err(.Invalid)
+    let j = json_query_schema()
+    assert (try typed_json_wildcard(j, "raw", [], "*")) is .Err(.Invalid)
+    assert (try typed_json_wildcard(j, "saved", ["x"], "*")) is .Err(.Invalid)
+    assert (try typed_json_wildcard(j, "raw", ["x"], "\\")) is .Err(.Invalid)
+    assert wildcard("", std.text.repeat("*", 65536))?.text == wildcard("", "*")?.text
+    assert (try wildcard("", std.text.repeat("*", 65537))) is .Err(.Limit)
+    assert (try wildcard("", std.text.repeat(".", 32769))) is .Err(.Limit)
+}

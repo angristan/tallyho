@@ -179,3 +179,44 @@ test "a maximum generation is readable and the next commit fails without publish
         assert get(index, "x")?.text[0].value == "apple"
     }
 }
+
+priv fn checked_directory_rows(bytes: [u8], size: u64, mapped: bool) -> str fails { Error } {
+    let columns = false
+    let repeated = RepeatedFields {}
+    let meta = read_directory(bytes, size, FORMAT, repeated, mapped, mut columns)?
+    if !mapped {
+        for row in meta.rows { check_row(row, repeated)? }
+    }
+    "$columns:${std.json.encode(meta)}"
+}
+
+test "adjacent text rows match ordinary decoding across length and column changes" {
+    let rows: Vec<Row> = []
+    for value in [1i64, 63, 0, 64, 7, 42, 3] {
+        rows.push(Row { id: "x", length: 1, offset: rows.len(), compressed: false,
+            lengths: [Number { name: "body", value }], tags: [], numbers: [] })
+    }
+    rows[4].lengths[0].name = "text"
+    rows[5].lengths[0].name = "text"
+    rows[5].numbers.push(Number { name: "score", value: 1 })
+    let meta = Metadata { generation: 1, rows: move rows, terms: [], deletes: [] }
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    let size = meta.rows.len()
+    assert checked_directory_rows(bytes, size, true)? == checked_directory_rows(bytes, size, false)?
+    // First row: 2 ID bytes, flags, CRC, 7 lengths bytes and 2 empty columns.
+    // Replace each byte of the next lengths and column counts in turn.
+    let start = DIRECTORY_BYTES + 16 + 7
+    for i in start..start + 9 {
+        let saved = bytes[i]
+        for byte in [0u8, 1, 2, 49, 126, 127, 128, 255] {
+            bytes[i] = byte
+            let expected = try checked_directory_rows(bytes, size, false)
+            if expected is .Ok(json) {
+                assert checked_directory_rows(bytes, size, true)? == json
+            } else {
+                assert (try checked_directory_rows(bytes, size, true)) is .Err(.Corrupt)
+            }
+        }
+        bytes[i] = saved
+    }
+}

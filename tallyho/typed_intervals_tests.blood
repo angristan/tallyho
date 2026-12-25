@@ -1,0 +1,81 @@
+namespace tallyho
+
+priv fn interval_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "at", kind: .Date },
+        SchemaField { name: "private_ip", kind: .Ip, indexed: false, fast: .Some(true) },
+        SchemaField { name: "private_at", kind: .Date, indexed: false, fast: .Some(true) },
+    ] }
+}
+
+priv fn interval_doc(id: str, ip: str, ms: i64) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [
+        TypedField { name: "ip", value: .Ip(ip.clone()) },
+        TypedField { name: "at", value: .Date(ms) },
+    ] }
+}
+
+test "CIDR keeps families separate, masks host bits and includes both ends" {
+    let s = interval_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        interval_doc("a", "192.0.2.127", -1), interval_doc("b", "192.0.2.128", 0),
+        interval_doc("c", "192.0.2.255", 1), interval_doc("d", "192.0.3.0", 2),
+        interval_doc("e", "2001:db8:0:0:7fff:ffff:ffff:ffff", 3),
+        interval_doc("f", "2001:db8:0:0:8000::", 4),
+        interval_doc("g", "2001:db8::ffff:ffff:ffff:ffff", 5),
+        interval_doc("h", "2001:db8:0:1::", 6), TypedDocument { id: "missing" },
+    ] })?
+    defer close(move index)
+    assert clause_ids(index, typed_cidr(s, "ip", "192.0.2.200/0")?)? == ["a", "b", "c", "d"]
+    assert clause_ids(index, typed_cidr(s, "ip", "::/0")?)? == ["e", "f", "g", "h"]
+    assert clause_ids(index, typed_cidr(s, "ip", "192.0.2.200/24")?)? == ["a", "b", "c"]
+    assert clause_ids(index, typed_cidr(s, "ip", "192.0.2.200/25")?)? == ["b", "c"]
+    assert clause_ids(index, typed_cidr(s, "ip", "192.0.2.255/32")?)? == ["c"]
+    assert clause_ids(index, typed_cidr(s, "ip", "2001:Db8::1/64")?)? == ["e", "f", "g"]
+    assert clause_ids(index, typed_cidr(s, "ip", "2001:DB8:0:0:AbCd::1/65")?)? == ["f", "g"]
+    assert clause_ids(index, typed_cidr(s, "ip", "2001:dB8::Ffff:ffff:ffff:ffff/128")?)? == ["g"]
+}
+
+test "RFC 3339 bounds compare instants on both sides of the epoch" {
+    let s = interval_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        interval_doc("a", "::1", -1), interval_doc("b", "::1", 0),
+        interval_doc("c", "::1", 1), TypedDocument { id: "missing" },
+    ] })?
+    defer close(move index)
+    let before: Option<str> = .Some("1970-01-01T00:59:59.999999999+01:00")
+    let zero: Option<str> = .Some("1970-01-01T00:00:00Z")
+    let after: Option<str> = .Some("1970-01-01T00:00:00.000000001Z")
+    for flag in [true, false] {
+        assert clause_ids(index, typed_rfc3339_range(s, "at", before, after, flag, flag)?)? == ["b"]
+        assert clause_ids(index, typed_rfc3339_range(s, "at", .None, before, true, flag)?)? == ["a"]
+        assert clause_ids(index, typed_rfc3339_range(s, "at", after, .None, flag, true)?)? == ["c"]
+    }
+    assert clause_ids(index, typed_rfc3339_range(s, "at", .None, .None, true, true)?)? == ["a", "b", "c"]
+    assert clause_ids(index, typed_rfc3339_range(s, "at", zero, zero, true, true)?)? == ["b"]
+    assert clause_ids(index, typed_rfc3339_range(s, "at", zero, .None, false, true)?)? == ["c"]
+    assert clause_ids(index, typed_rfc3339_range(s, "at", .None, zero, true, false)?)? == ["a"]
+    let tiny: Option<str> = .Some("1970-01-01T00:00:00.0000000001Z")
+    assert clause_ids(index, typed_rfc3339_range(s, "at", tiny, after, true, true)?)?.is_empty()
+    assert clause_ids(index, typed_rfc3339_range(s, "at", zero, tiny, true, false)?)? == ["b"]
+    assert (try typed_rfc3339_range(s, "at", tiny, zero, true, true)) is .Err(.Invalid)
+    assert date_value("1970-01-01T00:59:59.999999999+01:00")? is .Date(-1)
+}
+
+test "typed intervals reject invalid endpoints and incompatible fields" {
+    let s = interval_schema()
+    for bad in ["::1", "::/", "/0", "bad/0", "::/129", "::/+1", "::/1/2", "1.2.3.4/33", "::/ 0"] {
+        assert (try typed_cidr(s, "ip", bad)) is .Err(.Invalid)
+    }
+    for name in ["at", "private_ip", "unknown"] {
+        assert (try typed_cidr(s, name, "::/0")) is .Err(.Invalid)
+    }
+    for name in ["ip", "private_at", "unknown"] {
+        assert (try typed_rfc3339_range(s, name, .None, .None, true, true)) is .Err(.Invalid)
+    }
+    assert (try typed_rfc3339_range(s, "at", .None, .Some("2023-02-29T00:00:00Z"), true, true)) is .Err(.Invalid)
+    let a = "1970-01-01T00:00:00.0002Z"
+    let b = "1970-01-01T00:00:00.0001Z"
+    assert (try typed_rfc3339_range(s, "at", .Some(a), .Some(b), true, true)) is .Err(.Invalid)
+}

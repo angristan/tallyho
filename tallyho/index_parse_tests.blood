@@ -1,0 +1,243 @@
+namespace tallyho
+
+priv fn parsed_snapshot() -> Index fails { Error } {
+    let stop = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+    let schema = Schema { fields: [
+        SchemaField { name: "title", kind: .Text, analyzer: .Some(Analyzer {}) },
+        SchemaField { name: "body", kind: .Text, multiple: true },
+        SchemaField { name: "tag", kind: .Keyword },
+        SchemaField { name: "hidden", kind: .Text, indexed: false, stored: .Some(true) },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, analyzer: move stop, documents: [
+        TypedDocument { id: "a", fields: [text_value("title", "the"), text_value("body", "other"),
+            text_value("body", "red swift fox"), TypedField { name: "tag", value: .Keyword("the") }] },
+        TypedDocument { id: "b", fields: [text_value("body", "red fox")] },
+        TypedDocument { id: "c", fields: [text_value("body", "blue")] },
+        TypedDocument { id: "d" },
+    ] })?
+}
+
+test "index parsing prunes empty branches and repairs optional minimums" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"] }
+    for text in ["the AND red", "the OR red", "red -the", "+the red",
+        "+the (red)", "+(NOT the) red", "NOT the AND red", "(the OR red)^2 AND NOT blue",
+        "(the AND NOT fox) OR red", "NOT NOT (the OR red)"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["a", "b"])?
+    }
+    check_count_ids(index, parse_index(index, "+the (red OR blue) -fox", o)?, ["c"])?
+    check_count_ids(index, parse_index(index, "+fox +the (blue)", o)?, ["a", "b"])?
+    check_count_ids(index, parse_index(index, "-fox", o)?, ["c", "d"])?
+    check_count_ids(index, parse_index(index, "the AND tag:the", o)?, ["a"])?
+    check_count_ids(index, parse_index(index, "the * -red", o)?, ["c", "d"])?
+    let q = parse_index(index, "body:(the OR \"red the fox\")^3 -blue", o)?
+    let s = snippet(index, "a", "body", q, 64)?
+    assert s.value_index == 1 && s.html == "<mark>red</mark> swift <mark>fox</mark>"
+    assert snippet(index, "c", "body", q, 64)?.spans.is_empty()
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a"
+    assert explain(index, q, "a")?.score == page.hits[0].score
+    let base = parse_index(index, "body:\"red the fox\"", o)?
+    assert page.hits[0].score == 3.0 * search(index, base)?.hits[0].score
+}
+
+test "pruning a negative subtree is independent of the polarity of its parents" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"] }
+    for text in ["NOT (fox AND NOT the)", "blue OR NOT (fox AND NOT the)",
+                 "NOT (NOT the AND red)", "NOT (+(NOT the) red)", "NOT (the AND red)",
+                 "NOT (NOT NOT fox AND NOT the)", "-(red -the)", "the OR NOT fox", "blue OR NOT fox OR the", "blue OR (NOT fox OR the)"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["c", "d"])?
+    }
+    for text in ["NOT ((the AND NOT fox) OR blue)", "NOT (blue OR (the AND NOT fox))",
+                 "NOT NOT NOT (blue OR (the AND NOT fox))", "NOT (the OR blue)", "NOT (NOT the AND blue)"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["a", "b", "d"])?
+    }
+    check_count_ids(index, parse_index(index, "NOT (+(the AND NOT fox) red)", o)?, ["a", "b", "c", "d"])?
+    for text in ["NOT (the AND NOT fox)", "the AND NOT fox", "NOT NOT (the AND NOT fox)", "-(the -fox)"] {
+        check_count_ids(index, parse_index(index, text, o)?, [])?
+    }
+    check_count_ids(index, parse_index(index, "blue AND NOT ((the AND NOT fox) OR red)", o)?, ["c"])?
+    check_count_ids(index, parse_index(index, "blue -(the -fox)", o)?, ["c"])?
+    check_count_ids(index, parse_index(index, "red OR (the AND NOT blue)", o)?, ["a", "b"])?
+    check_count_ids(index, parse_index(index, "red AND (the AND NOT blue)", o)?, ["a", "b"])?
+}
+
+test "only surviving requirements keep scoring alternatives optional" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"] }
+    for text in ["+(NOT NOT fox) +the (blue)", "+the +(NOT NOT fox) blue", "+(NOT the) -blue red"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["a", "b"])?
+    }
+    for text in ["+the -fox -blue red", "+(the AND NOT fox) red", "+(NOT the) -fox red"] {
+        check_count_ids(index, parse_index(index, text, o)?, [])?
+    }
+    for text in ["+the +(-fox -blue) red", "+the +(NOT (fox OR blue)) red",
+                 "+the +(NOT fox AND NOT blue) red", "+(NOT fox) +the -blue"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["d"])?
+    }
+    check_count_ids(index, parse_index(index, "+the +(NOT fox OR NOT blue) red", o)?, ["a", "b", "c", "d"])?
+    check_count_ids(index, parse_index(index, "NOT (+(NOT fox) +the blue)", o)?, ["a", "b"])?
+    check_count_ids(index, parse_index(index, "+the -fox blue", o)?, ["c"])?
+    for text in ["+(NOT fox) blue", "+(-fox) -the red", "+(((-fox))) -the red", "+(NOT fox) (the AND NOT blue)", "+(NOT fox) the", "+(NOT fox) -the red",
+                 "+(NOT the) +(NOT fox) red", "+(NOT fox) (blue OR the)"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["c", "d"])?
+    }
+    check_count_ids(index, parse_index(index, "red OR (+(NOT fox) the)", o)?, ["a","b","c","d"])?
+    for text in ["+(NOT fox) -the blue", "+(-fox) blue", "+(NOT fox) +(-the) blue",
+                 "+(NOT fox) +the blue", "+the +(-fox) blue", "+(NOT fox) +the", "+the NOT fox"] {
+        check_count_ids(index, parse_index(index, text, o)?, ["c", "d"])?
+    }
+    let q = parse_index(index, "+(NOT fox) (blue OR the)^3", o)?
+    let page = search(index, q)?
+    assert page.total == 2 && page.hits[0].id == "c" && page.hits[0].score > 0.0
+    assert page.hits[1].id == "d" && page.hits[1].score == 0.0
+    assert explain(index, q, "c")?.score == page.hits[0].score
+    let recovered = parse_index_lenient(index, "(-blue)^bad +(NOT fox) -the red", o)?
+    assert recovered.warnings.len() == 1
+    check_count_ids(index, recovered.query, ["c", "d"])?
+    let rollback = parse_index_lenient(index, "(+fox +blue)^bad +the -fox blue", o)?
+    assert rollback.warnings.len() == 1
+    check_count_ids(index, rollback.query, ["c"])?
+    let valid = parse_index_lenient(index, "bad:(-fox) +(NOT the) -fox blue", o)?
+    assert valid.warnings.len() == 1
+    check_count_ids(index, valid.query, ["c"])?
+}
+
+test "pruned field variants and surviving operators share one planning allowance" {
+    let schema = Schema { fields: [] }
+    let a = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+    for i in 0..128u64 {
+        schema.fields.push(SchemaField { name: "field$i", kind: .Text, analyzer: .Some(a.clone()) })
+    }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [] })?
+    defer close(move index)
+    let removed = std.text.repeat("the ", 32)
+    let kept = std.text.repeat("red* ", 32)
+    let ok = parse_index(index, "$removed$kept", ParseOptions {})?
+    assert ok.clauses.len() == 32
+    for text in ["$removed$kept red*", "$kept$removed the", "$removed$kept red"] {
+        assert (try parse_index(index, text, ParseOptions {})) is .Err(.Limit)
+        assert (try parse_index_lenient(index, text, ParseOptions {})) is .Err(.Limit)
+    }
+}
+
+test "discarded operands share expanded input bytes with surviving phrase prefixes" {
+    let filter = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+    // Each phrase alone fits. Across 300 fields they require 18 MB.
+    let filler = std.text.repeat(" ", 30_000)
+    let parts = "\"the$filler\" \"red$filler\"*"
+    let more: Vec<SchemaField> = []
+    for i in 0..300u64 {
+        more.push(SchemaField { name: "body$i", kind: .Text, analyzer: .Some(filter.clone()) })
+    }
+    let wide = in_memory_typed(TypedBatch { schema: Schema { fields: move more }, documents: [] })?
+    defer close(move wide)
+    assert parse_index(wide, "\"red$filler\"*", ParseOptions {})?.clauses.len() == 1
+    assert (try parse_index(wide, parts, ParseOptions {})) is .Err(.Limit)
+}
+
+test "index parsing distinguishes empty input, discarded positives and raw empty tokens" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"] }
+    assert count(index, parse_index(index, "　 ", o)?)? == 4
+    for text in ["the", "\"the the\"", "\"\"", "the -fox", "-the", "the AND NOT fox",
+        "(the OR \"the\") -blue", "NOT (the OR the)", "+the -tag:the"] {
+        let q = parse_index(index, text, o)?
+        assert q.clauses.len() == 1 && q.clauses[0].kind == "none" && q.nodes.is_empty()
+        assert count(index, q)? == 0
+    }
+    let raw = empty_raw_index()?
+    defer close(move raw)
+    assert count(raw, parse_index(raw, "body:\"\"", ParseOptions {})?)? == 2
+}
+
+test "index parsing keeps field alternatives and their configured boosts" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body", "title"],
+        field_boosts: [FieldBoost { field: "title", boost: 2.0 }] }
+    let q = parse_index(index, "+the^3 blue", o)?
+    check_count_ids(index, q, ["a"])?
+    assert q.clauses[0].field == "title" && q.clauses[0].boost == 6.0
+    assert snippet(index, "a", "title", q, 64)?.html == "<mark>the</mark>"
+    check_count_ids(index, parse_index(index, "red -the", o)?, ["b"])?
+    check_count_ids(index, parse_index(index, "the", ParseOptions {})?, ["a"])?
+    let r = parse_index_lenient(index, "body:the bad:x body:red", o)?
+    assert r.warnings.len() == 1 && r.warnings[0].offset == "body:the ".len()
+    check_count_ids(index, r.query, ["a", "b"])?
+}
+
+test "index analysis precedes implicit fuzziness and leaves explicit operators strict" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["body"], fuzzy_fields: [
+        FuzzyField { field: "body", prefix: true, distance: 2, transpose: false }
+    ] }
+    let q = parse_index(index, "the AND red", o)?
+    assert q.clauses.len() == 1 && q.clauses[0].kind == "fuzzy_prefix"
+    assert q.clauses[0].distance == 2 && !q.clauses[0].transpose
+    check_count_ids(index, q, ["a", "b"])?
+    assert count(index, parse_index(index, "the", o)?)? == 0
+    assert (try parse_index(index, "the~", o)) is .Err(.Invalid)
+    assert (try parse_index_lenient(index, "the~*", o)) is .Err(.Invalid)
+    assert parse_index(index, "red~", o)?.clauses[0].kind == "fuzzy"
+    o.default_fields.push("title")
+    check_count_ids(index, parse_index(index, "the", o)?, ["a"])?
+    o.fuzzy_fields[0].field = "hidden"
+    assert (try parse_index(index, "the", o)) is .Err(.Invalid)
+}
+
+test "multi-token terms use overlapping positions in named and fieldless queries" {
+    let grams = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 2 }) }
+    let schema = Schema { fields: [
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "body", kind: .Text, analyzer: .Some(move grams) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [text_value("body", "aba")] },
+        TypedDocument { id: "b", fields: [text_value("body", "abba")] },
+        TypedDocument { id: "c", fields: [text_value("title", "aba")] },
+    ] })?
+    defer close(move index)
+    let o = ParseOptions {}
+    let q = parse_index(index, "aba", o)?
+    assert q.clauses.len() == 1 && q.clauses[0].kind == "phrase"
+    check_count_ids(index, q, ["a", "c"])?
+    let x = explain(index, q, "a")?
+    assert x.clauses[0].field_words[0].positions == [0, 0, 1, 1, 2]
+    assert snippet(index, "a", "body", q, 64)?.html == "<mark>aba</mark>"
+    assert snippet(index, "b", "body", q, 64)?.spans.is_empty()
+    let fuzz = ParseOptions { fuzzy_fields: [FuzzyField { field: "body", distance: 2, transpose: false }] }
+    let promoted = parse_index(index, "body:aba", fuzz)?
+    assert promoted.clauses[0].kind == "phrase" && promoted.clauses[0].distance == 1
+    assert promoted.clauses[0].transpose
+    check_count_ids(index, promoted, ["a"])?
+    assert (try parse_index(index, "body:aba~", fuzz)) is .Err(.Invalid)
+    let named = parse_index(index, "body:aba", o)?
+    check_count_ids(index, named, ["a"])?
+    let explicit = parse_index(index, "aba", ParseOptions { default_fields: ["body", "title"] })?
+    assert std.json.encode(search(index, explicit)?) == std.json.encode(search(index, q)?)
+    assert (try count(index, parse_typed(schema, "body:aba", o)?)) is .Err(.Invalid)
+}
+
+test "index parsing validates syntax, field access and other operators before pruning" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    for text in ["body:the AND", "body:the -hidden:fox", "missing:the", "body:the^bad",
+        "body:the -body:/[/", "body:the -body:the*", "body:IN [the fox]", "body:>=the"] {
+        assert (try parse_index(index, text, ParseOptions {})) is .Err(.Invalid)
+    }
+    let bad = ParseOptions { default_fields: ["hidden"] }
+    assert (try parse_index(index, "the", bad)) is .Err(.Invalid)
+    assert (try parse_index_lenient(index, "the", bad)) is .Err(.Invalid)
+    let long = std.text.repeat("the ", 257)
+    assert (try parse_index(index, long, ParseOptions {})) is .Err(.Limit)
+    let plain = in_memory(Batch { documents: [search_doc("a", "the")] })?
+    defer close(move plain)
+    assert (try parse_index(plain, "the", ParseOptions {})) is .Err(.Invalid)
+}

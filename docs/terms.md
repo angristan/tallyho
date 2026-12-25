@@ -53,8 +53,8 @@ Both requests and results support JSON. Omit `fields` or pass `[]` for all
 text fields. Duplicate names count once. Absent fields contribute no terms.
 Invalid names return `Invalid`; deleted or unknown IDs return `Missing`.
 
-Each request accepts up to 64 field names of at most 256 bytes each.
+Each request accepts up to 64 field names of at most 1,024 bytes each.
 Each document allows 262,144 bytes of selected text including field names,
-256 bytes per selected name and 4,096 distinct field and term pairs.
+1,024 bytes per selected name and 4,096 distinct field and term pairs.
 Exceeding a bound returns `Limit` without truncation. The reader still
 decodes the full stored record before applying the field selection.

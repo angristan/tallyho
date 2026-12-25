@@ -1,0 +1,116 @@
+namespace tallyho
+
+/// Ordered, per-token transformations. Stop words are literal at this stage.
+@derive(std.Json, bind.Pack)
+pub enum TokenFilter {
+    Lowercase,
+    AsciiFold,
+    AlphaNumOnly,
+    RemoveLong { limit: u64 },
+    StopWords { words: Vec<str> },
+    Stem { language: str },
+}
+
+@derive(std.Json, bind.Pack)
+pub struct PhraseSynonym {
+    pub words: Vec<str>
+    pub value: str
+}
+
+// Keep options out of the hot loop. In particular a StopWords match must
+// never copy its slice of words into the candidate being tested.
+@derive(Copy)
+priv enum StepKind { Lowercase, AsciiFold, AlphaNumOnly, RemoveLong, StopWords, Stem }
+
+priv struct TokenStep {
+    kind: StepKind
+    limit: u64 = 0
+    stops: Set<str> = Set.new()
+    language: str = ""
+}
+
+priv fn compile_steps(filters: Vec<TokenFilter>) -> Vec<TokenStep> fails { Error } {
+    if filters.len() > 16 { fail .Limit }
+    let out: Vec<TokenStep> = []
+    let remaining: u64 = 1024
+    for filter in filters {
+        let step = match filter {
+            .Lowercase => TokenStep { kind: .Lowercase },
+            .AsciiFold => TokenStep { kind: .AsciiFold },
+            .AlphaNumOnly => TokenStep { kind: .AlphaNumOnly },
+            .RemoveLong(limit) => TokenStep { kind: .RemoveLong, limit },
+            .StopWords(words) => {
+                if words.len() > remaining { fail .Limit }
+                remaining -= words.len()
+                let stops = Set.new<str>()
+                for word in words {
+                    if word.len() > 256 { fail .Limit }
+                    let _ = stops.insert_str_view(word)
+                }
+                TokenStep { kind: .StopWords, stops: move stops }
+            },
+            .Stem(language) => {
+                if language == "simple" || !supported_language(language) { fail .Invalid }
+                TokenStep { kind: .Stem, language: language.clone() }
+            },
+        }
+        out.push(move step)
+    }
+    move out
+}
+
+priv fn ascii_alphanumeric(word: str) -> bool {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn lowercase_token(word: str) -> str {
+    let out: str = ""
+    for c: u32 in word.chars() {
+        // The default Unicode lowercase expansion of dotted capital I.
+        if c == 304 { out.push("i̇") }
+        else { out.push_char(std.text.lower_char(std.text.Char(c))) }
+    }
+    move out
+}
+
+priv fn run_steps(steps: Vec<TokenStep>, mut word: str, mut work: u64) -> bool fails { Error } {
+    for step in steps {
+        json_charge(mut work, 1 + word.len())?
+        match step.kind {
+            .Lowercase => word = lowercase_token(word),
+            .AsciiFold => word = fold_ascii_token(word),
+            .AlphaNumOnly => if !ascii_alphanumeric(word) { return false },
+            .RemoveLong => if word.len() >= step.limit { return false },
+            .StopWords => if step.stops.contains(word) { return false },
+            .Stem => word = stem_word(word, step.language),
+        }
+    }
+    true
+}
+
+// Preserve stage order but compare each literal stop list as a set.
+// Trie state numbers and source declaration order are local to the plan.
+priv fn normalized_extensions(plan: AnalysisPlan, mut result: Analyzer) {
+    for step in plan.tokens.steps {
+        let filter: TokenFilter = match step.kind {
+            .Lowercase => .Lowercase,
+            .AsciiFold => .AsciiFold,
+            .AlphaNumOnly => .AlphaNumOnly,
+            .RemoveLong => .RemoveLong(step.limit),
+            .Stem => .Stem(step.language.clone()),
+            .StopWords => {
+                let words: Vec<str> = []
+                for word in step.stops.items_view() { words.push(word.clone()) }
+                words.sort()
+                .StopWords(move words)
+            },
+        }
+        result.filters.push(move filter)
+    }
+    result.phrase_synonyms = plan.phrases.rules.clone()
+    result.phrase_synonyms.sort_unstable_by(alias_order)
+}

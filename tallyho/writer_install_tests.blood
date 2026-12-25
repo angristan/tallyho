@@ -1,0 +1,70 @@
+namespace tallyho
+
+test "a failed second rename leaves the first segment invisible and the split replacement retryable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "old" })?
+        assert commit_checkpoint(mut writer, "before")? is .Some(1)
+        let old = open_index(root)?
+        defer close(move old)
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "a" })?
+        upsert(mut writer, Document { id: "b" })?
+
+        std.sys.Fs.make_dir_all("$root/seg-3.th")?
+        let tx = prepare_writer_budget(writer, .Some("after"), 1)?
+        assert (try publish_prepared(move tx)) is .Err(.Io)
+        assert std.sys.Fs.exists("$root/seg-2.th")?
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let unchanged = open_index(root)?
+        defer close(move unchanged)
+        assert stats(unchanged).generation == 1 && payload(unchanged) == "before"
+        assert stats(unchanged).documents == 1 && get(unchanged, "old")?.id == "old"
+
+        std.sys.Fs.remove("$root/seg-3.th")?
+        let retry = prepare_writer_budget(writer, .Some("after"), 1)?
+        assert publish_prepared(move retry)? is .Some(3)
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        assert get(old, "old")?.id == "old" && payload(old) == "before"
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).documents == 2 && payload(current) == "after"
+        assert get(current, "a")?.id == "a" && get(current, "b")?.id == "b"
+        verify(current)?
+    }
+}
+
+test "an uncertain replacement retains both segment sets and the writer until reconciliation" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let root = "/index"
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "old" })?
+        assert commit_checkpoint(mut writer, "before")? is .Some(1)
+        let old = open_index(root)?
+        defer close(move old)
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "new" })?
+        // SimDisk counts writes and syncs from creation. The first commit takes
+        // 11 (three atomic files, parent and install syncs). Fail the seventh
+        // operation of the replacement: the directory sync after CURRENT moves.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 18, space: 0 })
+        assert (try commit_checkpoint(mut writer, "after")) is .Err(.Uncertain)
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        assert std.sys.Fs.exists("$root/seg-1.th")?
+        assert get(old, "old")?.id == "old" && payload(old) == "before"
+        let pending = writer_stats(writer)
+        assert pending.reset && pending.pending_documents == 1
+        assert pending.base_generation == 1 && writer_payload(writer) == "before"
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).generation == 2 && payload(current) == "after"
+        assert stats(current).documents == 1 && get(current, "new")?.id == "new"
+        assert commit_if_dirty(mut writer)? is .Stale
+        assert rollback_and_reload(mut writer)? == 2
+        assert !writer_stats(writer).dirty && writer_payload(writer) == "after"
+    }
+}

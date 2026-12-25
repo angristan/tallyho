@@ -1,0 +1,84 @@
+namespace tallyho
+
+test "quoted prefix compatibility is opt in and recovers at original byte offsets" {
+    let o = ParseOptions { tantivy_phrase_prefix: true }
+    assert parse_with_options("\"be\"*", ParseOptions {})?.clauses[0].kind == "phrase_prefix"
+    assert parse_with_options("be*", o)?.clauses[0].kind == "prefix"
+    for text in ["\"be\"*", "\"!!!\"*", "\"\"*"] {
+        assert (try parse_with_options(text, o)) is .Err(.Invalid)
+        let r = parse_lenient(text, o)?
+        assert r.query.clauses[0].kind == "none" && r.warnings.len() == 1
+        assert r.warnings[0].message.contains("two terms")
+    }
+    let r = parse_lenient("été OR \"be\"* OR \"red fo\"*^2", o)?
+    assert r.warnings.len() == 1 && r.warnings[0].offset == 9
+    assert r.query.clauses.len() == 2 && r.query.clauses[1].kind == "phrase_prefix"
+    assert r.query.clauses[1].boost == 2.0
+    let rollback = parse_lenient("(\"be\"*)^bad fox", o)?
+    assert rollback.warnings.len() == 1 && rollback.query.clauses[0].kind == "term"
+    assert (try parse_lenient(std.text.repeat("\"be\"* ", 33), o)) is .Err(.Limit)
+}
+
+test "typed prefix validation uses analyzed width and skips only failed alternatives" {
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw" }) }
+    let grams = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 1 }) }
+    let schema = Schema { fields: [
+        SchemaField { name: "raw", kind: .Text, analyzer: .Some(raw) },
+        SchemaField { name: "grams", kind: .Text, analyzer: .Some(grams) },
+        SchemaField { name: "body", kind: .Text },
+    ] }
+    let o = ParseOptions { tantivy_phrase_prefix: true }
+    assert (try parse_typed(schema, "raw:\"a be\"*", o)) is .Err(.Invalid)
+    assert (try parse_typed(schema, "raw:\"\"*", o)) is .Err(.Invalid)
+    let q = parse_typed(schema, "\"be\"*", o)?
+    assert q.clauses.len() == 1 && q.clauses[0].field == "grams"
+    let r = parse_typed_lenient(schema, "body:été raw:\"a be\"* body:\"!\"*", o)?
+    assert r.warnings.len() == 2 && r.warnings[0].offset == 11 && r.warnings[1].offset == 23
+    assert r.query.clauses.len() == 1 && r.query.clauses[0].text == "été"
+}
+
+test "snapshot stopwords preserve gaps and cannot reenter an implicit prefix expansion" {
+    let index = parsed_snapshot()?
+    defer close(move index)
+    let o = ParseOptions { tantivy_phrase_prefix: true }
+    for text in ["body:\"the\"*", "body:\"the re\"*", "body:\"\"*"] {
+        assert (try parse_index(index, text, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, "$text AND blue", o)?
+        assert r.warnings.len() == 1 && r.warnings[0].offset == 0
+        check_count_ids(index, r.query, ["c"])?
+    }
+    check_count_ids(index, parse_index(index, "body:\"red the fo\"*", o)?, ["a"])?
+    check_count_ids(index, parse_index(index, "body:the-re*", o)?, ["a", "b"])?
+    check_count_ids(index, Query { clauses: [Clause { field: "body", kind: "phrase_prefix", text: "re" }] }, ["a", "b"])?
+    for explicit in [false, true] {
+        if explicit { o.default_fields = ["body", "title"] }
+        let q = parse_index(index, "\"the re\"*", o)?
+        assert q.clauses.len() == 1 && q.clauses[0].field == "title"
+        check_count_ids(index, q, [])?
+        let r = parse_index_lenient(index, "+\"re\"* blue", o)?
+        assert r.warnings.len() == 2 && r.warnings[0].offset == 0 && r.warnings[1].offset == 0
+        check_count_ids(index, r.query, ["c"])?
+    }
+}
+
+test "missing positions and short prefixes share expansion recovery" {
+    let schema = Schema { fields: [
+        SchemaField { name: "basic", kind: .Text, index_option: .Some("basic") },
+        SchemaField { name: "raw", kind: .Text, analyzer: .Some(Analyzer {
+            tokenizer: .Some(Tokenizer { kind: "raw" })
+        }) },
+        SchemaField { name: "full", kind: .Text },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let o = ParseOptions { tantivy_phrase_prefix: true, default_fields: ["basic", "raw"] }
+    assert (try parse_index(index, "\"a be\"*", o)) is .Err(.Invalid)
+    let r = parse_index_lenient(index, "full:été \"a be\"* bad:x", o)?
+    assert r.warnings.len() == 3 && r.warnings[0].offset == 11 && r.warnings[1].offset == 11
+    assert r.warnings[0].message.contains("positions") && r.warnings[1].message.contains("two terms")
+    assert r.warnings[2].offset == 19
+    o.default_fields.push("full")
+    let ok = parse_index_lenient(index, "\"a be\"*", o)?
+    assert ok.warnings.is_empty() && ok.query.clauses.len() == 1
+    assert ok.query.clauses[0].field == "full" && ok.query.clauses[0].kind == "phrase_prefix"
+}

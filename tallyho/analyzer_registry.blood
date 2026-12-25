@@ -1,0 +1,142 @@
+namespace tallyho
+
+pub struct NamedAnalyzer {
+    pub name: str
+    pub analyzer: Analyzer
+}
+
+pub struct AnalyzerBinding {
+    pub field: str
+    pub name: str
+}
+
+priv const REGISTRY_LIMIT: u64 = 4 * 1024 * 1024
+
+priv fn registry_name(name: str) fails { Error } {
+    if name.len() > 1024 { fail .Limit }
+    if !valid_name(name) { fail .Invalid }
+}
+
+// Charge for each owned string, including tiny or repeated entries.
+// Bound each dimension before summing so malformed inputs cannot wrap.
+priv fn registry_string(value: str) -> u64 fails { Error } {
+    if value.len() > 256 { fail .Limit }
+    64 + value.len()
+}
+
+priv fn registry_cost(a: Analyzer) -> u64 fails { Error } {
+    if a.synonyms.len() > 256 || a.compounds.len() > 1024 { fail .Limit }
+    if a.filters.len() > 16 || a.phrase_synonyms.len() > 256 { fail .Limit }
+    let cost = 512 + registry_string(a.language)?
+    let remaining: u64 = 1024
+    for filter in a.filters {
+        cost += 64
+        match filter {
+            .StopWords(words) => {
+                if words.len() > remaining { fail .Limit }
+                remaining -= words.len()
+                for word in words { cost += registry_string(word)? }
+            },
+            .Stem(language) => cost += registry_string(language)?,
+            _ => (),
+        }
+    }
+    for rule in a.phrase_synonyms {
+        if rule.words.len() > 8 { fail .Limit }
+        cost += 64 + registry_string(rule.value)?
+        for word in rule.words { cost += registry_string(word)? }
+    }
+    for pair in a.synonyms {
+        cost += registry_string(pair.name)?
+        cost += registry_string(pair.value)?
+    }
+    for word in a.compounds { cost += registry_string(word)? }
+    if a.tokenizer is .Some(t) {
+        if t.stopwords.len() > 1024 { fail .Limit }
+        cost += registry_string(t.kind)?
+        cost += registry_string(t.language)?
+        cost += registry_string(t.pattern)?
+        for word in t.stopwords { cost += registry_string(word)? }
+        // Each expanded regex field compiles a separate matcher.
+        if t.kind == "regex" { cost += 65536 }
+    }
+    cost
+}
+
+priv struct AnalyzerRegistry {
+    slots: Map<str, u64> = Map.new()
+    costs: Vec<u64> = []
+}
+
+priv fn analyzer_registry(declarations: Vec<NamedAnalyzer>) -> AnalyzerRegistry fails { Error } {
+    if declarations.len() > 1024 { fail .Limit }
+    let registry = AnalyzerRegistry {}
+    let total: u64 = 0
+    for d in declarations {
+        registry_name(d.name)?
+        if registry.slots.contains(d.name) { fail .Invalid }
+        let cost = registry_cost(d.analyzer)?
+        total += cost + d.name.len()
+        if total > REGISTRY_LIMIT { fail .Limit }
+        registry.slots.insert(d.name.clone(), registry.costs.len())
+        registry.costs.push(cost)
+    }
+    move registry
+}
+
+priv fn validate_registry(declarations: Vec<NamedAnalyzer>) fails { Error } {
+    for d in declarations { validate_analyzer(d.analyzer)? }
+}
+
+/// Validate every declaration and return the original configuration for one name.
+pub fn named_analyzer(declarations: Vec<NamedAnalyzer>, name: str) -> Analyzer fails { Error } {
+    registry_name(name)?
+    let registry = analyzer_registry(declarations)?
+    let .Some(slot) = registry.slots.lookup(name) else { fail .Invalid }
+    validate_registry(declarations)?
+    declarations[slot].analyzer.clone()
+}
+
+/// Expand explicit bindings, leaving inherited defaults absent, then validate the schema.
+pub fn resolve_analyzers(schema: Schema, declarations: Vec<NamedAnalyzer>, bindings: Vec<AnalyzerBinding>)
+    -> Schema fails { Error } {
+    if schema.fields.len() > 1024 || bindings.len() > 1024 { fail .Limit }
+    let registry = analyzer_registry(declarations)?
+    let targets = Map.new<str, u64>()
+    for b in bindings {
+        registry_name(b.field)?
+        registry_name(b.name)?
+        if targets.contains(b.field) { fail .Invalid }
+        let .Some(slot) = registry.slots.lookup(b.name) else { fail .Invalid }
+        targets.insert(b.field.clone(), slot)
+    }
+    // Do not compile or copy analyzer payloads until the entire expansion fits.
+    let total: u64 = 0
+    let seen = Set.new<str>()
+    let matched: u64 = 0
+    for f in schema.fields {
+        registry_name(f.name)?
+        if seen.contains(f.name) { fail .Invalid }
+        let _ = seen.insert_str_view(f.name)
+        total += f.name.len()
+        if f.index_option is .Some(option) { check_index_option(option)? }
+        if targets.lookup(f.name) is .Some(slot) {
+            if f.analyzer.is_some() || !f.indexed || !(f.kind is .Text || f.kind is .Json) { fail .Invalid }
+            total += registry.costs[slot]
+            matched += 1
+        } else if f.analyzer is .Some(a) {
+            total += registry_cost(a)?
+        }
+        if total > REGISTRY_LIMIT { fail .Limit }
+    }
+    if matched != bindings.len() { fail .Invalid }
+    validate_registry(declarations)?
+    let result = schema.clone()
+    for f in mut result.fields {
+        if targets.lookup(f.name) is .Some(slot) {
+            f.analyzer = .Some(declarations[slot].analyzer.clone())
+        }
+    }
+    validate_schema(result)?
+    move result
+}

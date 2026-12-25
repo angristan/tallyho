@@ -1,0 +1,158 @@
+namespace tallyho
+
+// Analyzer-dependent validation belongs to the snapshot planner.
+pub fn typed_json_term(schema: Schema, name: str, keys: Vec<str>, text: str) -> Clause fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Term { keys: keys.clone(), text: text.clone() })
+    move c
+}
+
+/// Match one analyzed string term at a path and rank by BM25.
+pub fn typed_json_scored_term(schema: Schema, name: str, keys: Vec<str>, text: str) -> Clause fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.ScoredTerm { keys: keys.clone(), text: text.clone() })
+    move c
+}
+
+pub fn typed_json_prefix(schema: Schema, name: str, keys: Vec<str>, text: str) -> Clause fails { Error } {
+    if text.is_empty() { fail .Invalid }
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Prefix { keys: keys.clone(), text: text.clone() })
+    move c
+}
+
+priv fn json_check_pattern(pattern: str) fails { Error } {
+    if pattern.is_empty() { fail .Invalid }
+    if pattern.len() > 65536 { fail .Limit }
+}
+
+pub fn typed_json_regex(schema: Schema, name: str, keys: Vec<str>, pattern: str) -> Clause fails { Error } {
+    json_check_pattern(pattern)?
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Regex { keys: keys.clone(), pattern: pattern.clone() })
+    move c
+}
+
+pub fn typed_json_fuzzy(schema: Schema, name: str, keys: Vec<str>, text: str,
+                        distance: u64, transpose: bool) -> Clause fails { Error } {
+    if text.is_empty() || distance > 2 { fail .Invalid }
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.Fuzzy { keys: keys.clone(), text: text.clone(), distance, transpose })
+    move c
+}
+
+pub fn typed_json_fuzzy_prefix(schema: Schema, name: str, keys: Vec<str>, text: str,
+                               distance: u64, transpose: bool) -> Clause fails { Error } {
+    if text.is_empty() || distance > 2 { fail .Invalid }
+    if text.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.FuzzyPrefix { keys: keys.clone(), text: text.clone(), distance, transpose })
+    move c
+}
+
+pub fn typed_json_text_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<str>,
+                             upper: Option<str>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    if lower.is_none() && upper.is_none() { fail .Invalid }
+    if lower is .Some(lo) && lo.len() > 65536 { fail .Limit }
+    if upper is .Some(hi) && hi.len() > 65536 { fail .Limit }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.TextRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                                include_lower, include_upper })
+    move c
+}
+
+pub fn typed_json_term_set(schema: Schema, name: str, keys: Vec<str>, terms: Vec<str>) -> Clause fails { Error } {
+    if terms.is_empty() { fail .Invalid }
+    if terms.len() > 1024 { fail .Limit }
+    let remaining: u64 = 65536
+    for term in terms { json_charge(mut remaining, term.len())? }
+    let c = json_field_clause(schema, name, keys, false)?
+    c.json = .Some(.TermSet { keys: keys.clone(), terms: terms.clone() })
+    move c
+}
+
+priv fn json_lexical_operand(move keys: Vec<str>, op: str, field: str, text: str, mut at: u64)
+    -> JsonPredicate fails { Error } {
+    if op == "term_set" {
+        if !query_take(text, mut at, '[') { fail .Invalid }
+        let set = query_set(text, mut at, field, .Analyzed)?
+        return .TermSet { keys: move keys, terms: set.terms }
+    }
+    if !query_take(text, mut at, '"') { fail .Invalid }
+    let value = query_quoted(text, mut at)?
+    if op == "term" { return .Term { keys: move keys, text: move value } }
+    if op == "scored_term" { return .ScoredTerm { keys: move keys, text: move value } }
+    if value.is_empty() { fail .Invalid }
+    if op == "prefix" { return .Prefix { keys: move keys, text: move value } }
+    if op == "regex" { return .Regex { keys: move keys, pattern: move value } }
+    let distance: u64 = 1
+    if query_take(text, mut at, '~') {
+        if at == text.len() || text.byte(at) < '0' || text.byte(at) > '2' { fail .Invalid }
+        distance = (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if op == "fuzzy" { return .Fuzzy { keys: move keys, text: move value, distance, transpose: true } }
+    if op != "fuzzy_prefix" { fail .Invalid }
+    .FuzzyPrefix { keys: move keys, text: move value, distance, transpose: true }
+}
+
+priv fn json_token_plan(keys: Vec<str>, op: JsonOperation, c: Clause, analyzer: Analyzer, mode: PlanMode,
+                        mut work: u64)
+    -> JsonPlan fails { Error } {
+    let path = json_path(keys)?
+    let part = plan_operand(c, .Optional, 1.0, analyzer, mode, mut work)?
+    if mode is .Unbound { return JsonPlan { op, path: move path } }
+    let plan = JsonPlan { op, path: move path, distance: part.distance, transpose: part.transpose,
+                          include_lower: part.include_lower, include_upper: part.include_upper,
+                          lower: part.lower, upper: part.upper }
+    if op is .Fuzzy || op is .FuzzyPrefix {
+        plan.scalars = distance_scalars(part.words[0])
+    } else {
+        plan.words = part.words
+    }
+    move plan
+}
+
+priv fn json_plan_bytes(plan: JsonPlan) -> u64 {
+    let bytes = plan.path.len() + plan.descendant_prefix.len() + plan.exact.len() + plan.score_field.len() +
+                (plan.order.len() + plan.positions.len()) * 8 +
+                plan.words.len() * 24 + plan.scalars.len() * 4
+    for word in plan.words { bytes += word.len() }
+    for word in plan.phrase_words { bytes += 24 + word.len() }
+    if plan.lower is .Some(lo) { bytes += lo.len() }
+    if plan.upper is .Some(hi) { bytes += hi.len() }
+    bytes
+}
+
+priv fn json_token_matches(word: str, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
+    // Precharge before matching. The distance automaton visits at most
+    // 2d+1 cells per scalar; UTF-8 bytes bound the number of scalars.
+    let width: u64 = match plan.op {
+        .Regex => 1 + plan.words[0].len(),
+        .Fuzzy | .FuzzyPrefix => 1 + 2 * plan.distance,
+        .TermSet => 1 + (64 - plan.words.len().leading_zeros()),
+        .TextRange => 2,
+        _ => 1,
+    }
+    json_charge(mut work, (1 + word.len()) * width)?
+    match plan.op {
+        .Term => word == plan.words[0],
+        .Prefix => word.starts_with(plan.words[0]),
+        .Regex => plan.patterns[0].matches(word),
+        .Fuzzy | .FuzzyPrefix => distance_word(plan.scalars, word, plan.op is .FuzzyPrefix,
+                                               plan.distance, plan.transpose),
+        .TermSet => (try plan.words.binary_search(word)).is_ok(),
+        .TextRange => {
+            if plan.lower is .Some(lo) && (std.text.cmp(word, lo) is .Less ||
+                (!plan.include_lower && word == lo)) { return false }
+            if plan.upper is .Some(hi) && (std.text.cmp(word, hi) is .Greater ||
+                (!plan.include_upper && word == hi)) { return false }
+            true
+        },
+        _ => fail .Invalid,
+    }
+}

@@ -1,0 +1,103 @@
+namespace tallyho
+
+test "named stopwords normalize and merge independently of custom order" {
+    let base = Tokenizer { ascii_folding: true, language: "en_snowball", stopwords: ["CAFÉ", "THE", "runs"] }
+    let en = with_stopwords(base, "en")?
+    assert base.stopwords == ["CAFÉ", "THE", "runs"]
+    assert en.stopwords.len() == 35
+    base.stopwords = ["runs", "cafe", "café"]
+    assert std.json.encode(en) == std.json.encode(with_stopwords(base, "en")?)
+    assert std.json.encode(en) == std.json.encode(with_stopwords(en, "en")?)
+    let tokens = tokenize("The café RUNS running run", en)?
+    assert tokens.len() == 2 && tokens[0].position == 3 && tokens[0].text == "run" && tokens[1].text == "run"
+    let fr = with_stopwords(Tokenizer {}, "fr")?
+    assert fr.stopwords.len() == 154
+    assert tokenize("cela celà", fr)?.is_empty()
+    let words = tokenize("À même LES sont est été son", fr)?
+    assert words.len() == 3 && words[0].position == 4 && words[0].text == "est"
+    assert words[1].text == "été" && words[2].text == "son"
+    let folded = with_stopwords(Tokenizer { ascii_folding: true, language: "fr" }, "fr")?
+    assert tokenize("a MEME", folded)?.is_empty()
+    let exact = with_stopwords(Tokenizer { lowercase: false }, "en")?
+    assert tokenize("the The", exact)?.len() == 1
+}
+
+test "named stopwords validate both input and normalized union" {
+    assert (try with_stopwords(Tokenizer {}, "xx")) is .Err(.Invalid)
+    assert (try with_stopwords(Tokenizer { language: "en" }, "fr")) is .Err(.Invalid)
+    assert (try with_stopwords(Tokenizer { language: "fr_snowball" }, "en")) is .Err(.Invalid)
+    assert (try with_stopwords(Tokenizer { kind: "regex" }, "en")) is .Err(.Invalid)
+    let config = Tokenizer { ascii_folding: true, stopwords: ["́"] }
+    assert (try with_stopwords(config, "fr")) is .Err(.Invalid)
+    let large = Tokenizer { stopwords: [std.text.repeat("Ⱥ", 128)] }
+    assert (try with_stopwords(large, "en")) is .Err(.Limit)
+    let many = Tokenizer { stopwords: ["THE"] }
+    for i in 0..991 { many.stopwords.push("custom$i") }
+    assert with_stopwords(many, "en")?.stopwords.len() == 1024
+    many.stopwords.push("extra")
+    assert (try with_stopwords(many, "en")) is .Err(.Limit)
+    let duplicates = Tokenizer {}
+    for i in 0..1025 { duplicates.stopwords.push("the") }
+    assert (try with_stopwords(duplicates, "en")) is .Err(.Limit)
+}
+
+test "all named stopword lists are unique and remove literal spellings" {
+    let codes = ["da", "de", "en", "es", "fi", "fr", "hu", "it", "nl", "no", "pt", "ru", "sv"]
+    let counts: Vec<u64> = [94, 231, 33, 308, 229, 154, 198, 279, 101, 172, 203, 159, 114]
+    for i in 0..codes.len() {
+        let config = with_stopwords(Tokenizer { kind: "whitespace" }, codes[i])?
+        assert config.stopwords.len() == counts[i]
+        let text: str = ""
+        for word in config.stopwords {
+            text.push(word)
+            text.push(" ")
+        }
+        text.push("kept123")
+        let tokens = tokenize(text, config)?
+        assert tokens.len() == 1 && tokens[0].position == counts[i] && tokens[0].text == "kept123"
+        assert with_stopwords(config, codes[i])?.stopwords == config.stopwords
+    }
+}
+
+test "German and Spanish remove stops before stemming and preserve gaps" {
+    let german = with_stopwords(Tokenizer { language: "de_snowball" }, "de")?
+    let spanish = with_stopwords(Tokenizer { language: "es_snowball" }, "es")?
+    let de = tokenize("Die Häuser und Straßen", german)?
+    let es = tokenize("Los niños y pingüinos", spanish)?
+    assert de.len() == 2 && de[0].text == "haus" && de[1].text == "strass"
+    assert es.len() == 2 && es[0].text == "niñ" && es[1].text == "pingüin"
+    assert de[0].position == 1 && de[1].position == 3 && de[1].start == 16
+    assert es[0].position == 1 && es[1].position == 3 && es[1].start == 13
+    assert (try with_stopwords(spanish, "de")) is .Err(.Invalid)
+    assert (try with_stopwords(german, "es")) is .Err(.Invalid)
+}
+
+test "expanded stopwords persist and keep phrase gaps local to repeated value snippets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stops")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let config = with_stopwords(Tokenizer { stopwords: ["SKIP"] }, "en")?
+        let analyzer = Analyzer { tokenizer: .Some(move config) }
+        let batch = TypedBatch { analyzer: analyzer.clone(), schema: text_values_schema(), documents: [
+            TypedDocument { id: "local", fields: [
+                text_value("body", "skip the"), text_value("body", "Fox and fox"),
+            ] },
+            TypedDocument { id: "split", fields: [text_value("body", "Fox"), text_value("body", "fox")] },
+        ] }
+        assert commit_typed(root, batch)? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert std.json.encode(index_analyzer(index)) == std.json.encode(analyzer)
+        let vector = term_vector(index, VectorRequest { id: "local" })?
+        assert vector.tokens == 2 && vector.terms[0].positions == [1, 3]
+        let q = Query { clauses: [Clause { kind: "phrase", text: "fox the fox" }] }
+        assert count(index, q)? == 2
+        let preview = snippet(index, "local", "body", q, 80)?
+        assert preview.value_index == 1 && preview.html == "<mark>Fox</mark> and <mark>fox</mark>"
+        assert snippet(index, "split", "body", q, 80)?.spans.is_empty()
+        q.clauses[0].text = "fox fox"
+        assert count(index, q)? == 0
+    }
+}

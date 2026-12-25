@@ -1,11 +1,21 @@
 namespace tallyho
 
+// Parsing accepts zero or multiple tokens for plain terms. Its temporary
+// plan provides the widths used to prune operands and promote phrases.
+// Unbound checks a filter at reduction without producing an executable plan.
+@derive(Copy)
+priv enum PlanMode { Request, Parsing, Unbound }
+
 // Bound fan-out before compiling analyzers and bound expanded token storage
 // independently. A large synonym replacement may dwarf the input.
+@derive(Copy)
 priv struct VariantBudget {
+    mode: PlanMode = .Request
     fields: u64 = 8192
     input: u64 = 16_777_216
     output: u64 = 16_777_216
+    // Includes analysis of discarded variants and duplicate set entries.
+    filter_work: u64 = 16_777_216
 }
 
 priv fn field_dependent(c: Clause) -> bool {
@@ -17,78 +27,212 @@ priv fn field_dependent(c: Clause) -> bool {
     }
 }
 
-priv fn plan_text_field(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer, field: SchemaField)
+priv fn plan_text_field(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer, field: SchemaField,
+                        mut budget: VariantBudget)
     -> SearchClause fails { Error } {
-    if field.analyzer is .Some(config) { return plan_clause(c, occur, boost, config)? }
-    plan_clause(c, occur, boost, defaults)?
+    if field.analyzer is .Some(config) {
+        return plan_operand(c, occur, boost, config, budget.mode, mut budget.filter_work)?
+    }
+    plan_operand(c, occur, boost, defaults, budget.mode, mut budget.filter_work)?
 }
 
-priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer,
-                    schema: Schema, mut budget: VariantBudget) -> SearchClause fails { Error } {
-    if c.kind == "json" {
-        require_access(schema, c.field, .JsonIndex)?
-        if c.slop > 1024 { fail .Limit }
-        if !c.text.is_empty() || !c.terms.is_empty() || !c.positions.is_empty() ||
-           c.distance != 1 || !c.transpose { fail .Invalid }
-        check_bounds(c)?
-        let input = builder_json_size(c)
-        if input > budget.input { fail .Limit }
-        budget.input -= input
-        for field in schema.fields {
-            if field.name != c.field { continue }
-            let json = if field.analyzer is .Some(a) { plan_json(c, a)? } else { plan_json(c, defaults)? }
-            let bytes = json.path.len() + json.exact.len() + (json.order.len() + json.positions.len()) * 8 +
-                        json.words.len() * 24
-            for word in json.words { bytes += word.len() }
-            if bytes > budget.output { fail .Limit }
-            budget.output -= bytes
-            return SearchClause { field: c.field.clone(), kind: "json", json: .Some(move json),
-                                  words: [], occur, boost, lexical: false, slop: c.slop }
-        }
-        fail .Invalid
-    }
-    if !c.field.is_empty() {
-        for field in schema.fields {
-            if field.name == c.field && field.analyzer is .Some(custom) {
-                return plan_clause(c, occur, boost, custom)?
-            }
-        }
-        return plan_clause(c, occur, boost, defaults)?
-    }
-    if !field_dependent(c) { return plan_clause(c, occur, boost, defaults)? }
-    let custom = false
-    for field in schema.fields {
-        if field.kind is .Text && field.analyzer.is_some() { custom = true; break }
-    }
-    if !custom { return plan_clause(c, occur, boost, defaults)? }
+priv fn operand_input(c: Clause) -> u64 fails { Error } {
     if c.terms.len() > 1024 || c.positions.len() > 1024 || c.text.len() > 65536 { fail .Limit }
     let bytes = c.text.len() + c.positions.len() * 8 + c.terms.len() * 24
     for term in c.terms {
         if term.len() > 65536 { fail .Limit }
         bytes += term.len()
     }
-    let result = SearchClause { field: "", kind: "fields", words: [], occur, boost, slop: 0, lexical: false }
+    bytes
+}
+
+priv fn planned_words(part: SearchClause) -> u64 {
+    let bytes = part.words.len() * 24 + part.positions.len() * 8
+    for word in part.words { bytes += word.len() }
+    bytes
+}
+
+priv fn single_operand(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer,
+                       mut budget: VariantBudget) -> SearchClause fails { Error } {
+    let input = operand_input(c)?
+    if c.lower is .Some(lo) { input += lo.len() }
+    if c.upper is .Some(hi) { input += hi.len() }
+    if input > budget.input { fail .Limit }
+    budget.input -= input
+    plan_operand(c, occur, boost, analyzer, budget.mode, mut budget.filter_work)?
+}
+
+// Only charge retained spellings. A single analyzer can expand every
+// token, even when no field expansion is needed.
+priv fn retain_single(c: Clause, move part: SearchClause, mut budget: VariantBudget)
+    -> SearchClause fails { Error } {
+    let size = part.field.len() + planned_words(part) + part.tag_scalars.len() * 4
+    if part.lower is .Some(lo) { size += lo.len() }
+    if part.upper is .Some(hi) { size += hi.len() }
+    // Parsing probes a term as a phrase, but only promoted terms keep offsets.
+    if budget.mode is .Parsing && c.kind == "term" && part.words.len() == 1 && !part.positions.is_empty() {
+        size -= 8
+    }
+    if size > budget.output { fail .Limit }
+    budget.output -= size
+    move part
+}
+
+priv fn plan_single(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer,
+                    mut budget: VariantBudget) -> SearchClause fails { Error } {
+    let part = single_operand(c, occur, boost, analyzer, mut budget)?
+    retain_single(c, move part, mut budget)?
+}
+
+priv fn check_json_options(c: Clause) fails { Error } {
+    if c.slop > 1024 || c.positions.len() > 1024 { fail .Limit }
+    if c.field.is_empty() || !c.text.is_empty() || !c.terms.is_empty() ||
+       c.distance != 1 || !c.transpose { fail .Invalid }
+    check_bounds(c)?
+}
+
+priv fn needs_positions(part: SearchClause, field: SchemaField) -> bool {
+    part.words.len() > 1 && (part.kind == "term" || part.kind == "phrase_prefix" || part.kind == "regex_phrase") &&
+        !(posting_mode(field) is .Position)
+}
+
+priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer,
+                    schema: Schema, mut budget: VariantBudget) -> SearchClause fails { Error } {
+    if c.kind == "json" {
+        require_access(schema, c.field, json_predicate_access(c))?
+        check_json_options(c)?
+        let input = builder_json_size(c)
+        if input > budget.input { fail .Limit }
+        budget.input -= input
+        for field in schema.fields {
+            if field.name != c.field { continue }
+            // Explicit JSON predicates keep their required token counts during parsing.
+            let json = if field.analyzer is .Some(a) {
+                plan_json_mode(c, a, .Request, mut budget.filter_work)?
+            } else {
+                plan_json_mode(c, defaults, .Request, mut budget.filter_work)?
+            }
+            let bytes = json_plan_bytes(json)
+            if bytes > budget.output { fail .Limit }
+            budget.output -= bytes
+            let lexical = !json.score_field.is_empty()
+            return SearchClause { field: c.field.clone(), kind: "json", json: .Some(move json),
+                                  words: [], occur, boost, lexical, slop: c.slop }
+        }
+        fail .Invalid
+    }
+    if !c.field.is_empty() {
+        for i in 0..schema.fields.len() {
+            let field = schema.fields[i]
+            if field.name != c.field { continue }
+            if c.kind == "fast_exists" && field.kind is .Json {
+                // Fast access was checked separately. Root presence includes
+                // empty objects and uses the same budget as indexed existence.
+                let part = plan_single(c, occur, boost, defaults, mut budget)?
+                part.json = .Some(JsonPlan { op: .Exists, path: "" })
+                return move part
+            }
+            let part = if field.analyzer is .Some(custom) {
+                single_operand(c, occur, boost, custom, mut budget)?
+            } else { single_operand(c, occur, boost, defaults, mut budget)? }
+            if needs_positions(part, field) {
+                if !(budget.mode is .Parsing) { fail .Invalid }
+                // A failed default-field alternative needs only an ordinal
+                // for diagnostics. Do not retain or charge its token buffers.
+                return SearchClause { field: "", kind: "none", words: [], occur, boost,
+                                      slop: 0, lexical: false, nonpositional: [i] }
+            }
+            return retain_single(c, move part, mut budget)?
+        }
+        return plan_single(c, occur, boost, defaults, mut budget)?
+    }
+    let can_promote = (budget.mode is .Parsing && c.kind == "term") ||
+        c.kind == "phrase" || c.kind == "phrase_prefix" || c.kind == "raw_phrase" || c.kind == "raw_phrase_prefix"
+    let analyzed = field_dependent(c)
+    if !analyzed && !can_promote { return plan_single(c, occur, boost, defaults, mut budget)? }
+    let custom = false
+    let reduced = false
     for field in schema.fields {
+        if !(field.kind is .Text) || !field.indexed { continue }
+        if analyzed && field.analyzer.is_some() { custom = true; break }
+        if can_promote && !(posting_mode(field) is .Position) { reduced = true }
+    }
+    if !custom && !reduced { return plan_single(c, occur, boost, defaults, mut budget)? }
+    let bytes = operand_input(c)?
+    // Recording detail only matters after analysis. A one-word result
+    // can still use the ordinary fieldless lookup on a mixed schema.
+    let shared: Option<SearchClause> = .None
+    let shared_size: u64 = 0
+    if !custom {
+        if bytes > budget.input { fail .Limit }
+        let part = plan_operand(c, occur, boost, defaults, budget.mode, mut budget.filter_work)?
+        if part.words.len() < 2 {
+            budget.input -= bytes
+            return retain_single(c, move part, mut budget)?
+        }
+        shared_size = planned_words(part)
+        shared = .Some(move part)
+    }
+    let result = SearchClause { field: "", kind: "fields", words: [], occur, boost, slop: 0, lexical: false }
+    let parsed = budget.mode is .Parsing && (c.kind == "term" || c.kind == "phrase")
+    let positions: u64 = 0
+    let promoted = false
+    for i in 0..schema.fields.len() {
+        let field = schema.fields[i]
         if !(field.kind is .Text) || !field.indexed { continue }
         if budget.fields == 0 || bytes > budget.input { fail .Limit }
         budget.fields -= 1
         budget.input -= bytes
+        if shared is .Some(common) {
+            if needs_positions(common, field) {
+                if budget.mode is .Parsing { result.nonpositional.push(i) }
+                continue
+            }
+            let size = field.name.len() + shared_size
+            if size > budget.output { fail .Limit }
+            budget.output -= size
+            result.lexical = common.lexical
+            result.variants.push(SearchClause {
+                field: field.name.clone(), words: common.words.clone(), positions: common.positions.clone(),
+                kind: common.kind.clone(), lexical: common.lexical, occur, boost, slop: common.slop,
+                tantivy_slop: common.tantivy_slop, max_expansions: common.max_expansions, basic: common.basic,
+            })
+            continue
+        }
         // A stopword, multi-token term or explicit position sequence may
         // be unusable in one field and valid in another. Structural errors
         // fail every field. Resource errors always reject the whole query.
-        let part = plan_text_field(c, occur, boost, defaults, field) catch {
-            Error.Invalid => continue,
+        let part = plan_text_field(c, occur, boost, defaults, field, mut budget) catch {
+            Error.Invalid if !parsed => continue,
             e => fail e,
         }
-        let size = field.name.len() + part.words.len() * 24 + part.positions.len() * 8
-        for word in part.words { size += word.len() }
+        if parsed && part.words.is_empty() { continue }
+        if needs_positions(part, field) {
+            if budget.mode is .Parsing { result.nonpositional.push(i) }
+            continue
+        }
+        let size = field.name.len() + planned_words(part)
+        if parsed && c.kind == "term" {
+            if part.words.len() > 1 { promoted = true }
+            // Count positions on every field if any field promotes the
+            // clause to a phrase. Single terms never retain positions.
+            if part.words.len() == 1 && !part.positions.is_empty() {
+                positions += 8
+                size -= 8
+            }
+        }
         if size > budget.output { fail .Limit }
         budget.output -= size
         part.field = field.name.clone()
         if part.lexical { result.lexical = true }
         result.variants.push(move part)
     }
-    if result.variants.is_empty() { fail .Invalid }
+    if promoted {
+        if positions > budget.output { fail .Limit }
+        budget.output -= positions
+    }
+    if !result.variants.is_empty() { result.nonpositional.clear() }
+    else if !parsed && result.nonpositional.is_empty() { fail .Invalid }
     // Keep dictionary order for floating point addition, regardless of
     // declaration order. The group IDs come from that same dictionary.
     result.variants.sort_unstable_by { x, y => x.field.cmp(y.field) }

@@ -1,0 +1,157 @@
+namespace tallyho
+
+test "chain records follow the frozen analyzer bytes in declaration order" {
+    let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+        field_analyzers: [FieldAnalysis { name: "x", analyzer: Analyzer {} },
+                          FieldAnalysis { name: "y", analyzer: Analyzer { shingle_width: .Some(2) } }] }
+    let legacy = encode_metadata(meta, MAX_FILE)?
+    let expected: Vec<u8> = [6, 115, 105, 109, 112, 108, 101, 0, 0, 0, 2,
+        1, 120, 6, 115, 105, 109, 112, 108, 101, 0, 0,
+        1, 121, 6, 115, 105, 109, 112, 108, 101, 0, 0, 0, 0, 0, 0, 0, 2]
+    assert directory_format(meta) == 0x108 && legacy.len() == DIRECTORY_BYTES + expected.len()
+    for i in 0..expected.len() { assert legacy[DIRECTORY_BYTES + i] == expected[i] }
+    meta.analyzer.filters = [.Lowercase, .AsciiFold, .AlphaNumOnly, .RemoveLong(150), .StopWords(["x"]), .Stem("en")]
+    meta.field_analyzers[0].analyzer.phrase_synonyms = [PhraseSynonym { words: ["a", "b"], value: "c" }]
+    let wire = directory_format(meta)
+    assert wire == 0x1108
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    let suffix: Vec<u8> = [6, 0, 1, 2, 3, 150, 1, 4, 1, 1, 120, 5, 2, 101, 110, 0,
+                           0, 1, 2, 1, 97, 1, 98, 1, 99, 0, 0]
+    legacy.push_bytes(suffix.view_of())
+    assert bytes == legacy
+    let decoded = decode_directory(bytes.view_of(), 0, wire)?
+    assert std.json.encode(decoded.analyzer) == std.json.encode(meta.analyzer)
+    assert std.json.encode(decoded.field_analyzers) == std.json.encode(meta.field_analyzers)
+    assert encode_metadata(decoded, MAX_FILE)? == bytes
+    for end in 0..bytes.len() {
+        assert (try decode_directory(bytes.view_of()[0..end], 0, wire)) is .Err(.Corrupt)
+    }
+    for wrong in [8u32, 0x108u32, 0x1008u32] {
+        assert (try decode_directory(bytes.view_of(), 0, wrong)) is .Err(.Corrupt)
+    }
+    bytes.push(0)
+    assert (try decode_directory(bytes.view_of(), 0, wire)) is .Err(.Corrupt)
+}
+
+test "chain records reject malformed tags counts strings and phrase shapes" {
+    let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+        analyzer: Analyzer { filters: [.Lowercase] } }
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    let wire = directory_format(meta)
+    assert wire == 0x1008
+    assert decode_directory(bytes.view_of(), 0, wire)?.analyzer.filters.len() == 1
+    let invalid: Vec<Vec<u8>> = [
+        [0, 0], [17, 0], [1, 6, 0], [1, 128, 0, 0], [129, 0, 0, 0],
+        [1, 3, 128, 0, 0], [1, 3, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2, 0],
+        [1, 4, 129, 8, 0], [1, 4, 1, 129, 2, 0], [1, 4, 1, 1, 255, 0],
+        [1, 5, 2, 120, 120, 0], [0, 129, 2], [0, 1, 9, 1, 97, 1, 98, 1, 99],
+        [0, 1, 1, 2, 97, 98, 2, 99, 100], [0, 1, 2, 0, 2, 97, 98, 1, 99],
+        [0, 1, 2, 1, 97, 2, 98, 99, 0], [0, 1, 2, 1, 97, 1, 98, 1, 255],
+    ]
+    for suffix in invalid {
+        let bad: Vec<u8> = []
+        bad.push_bytes(bytes.view_of()[0..bytes.len() - 3])
+        bad.push_bytes(suffix.view_of())
+        assert (try decode_directory(bad.view_of(), 0, wire)) is .Err(.Corrupt)
+    }
+    for bad in [0x1000u32, 0x1003u32, 0x1007u32, 0x1107u32, 0x1408u32, 0x100cu32, 0x3008u32] {
+        for magic in [LIST_MAGIC, SEG_MAGIC] {
+            let frame = seal_version(magic, bad, bytes.view_of(), "", MAX_FILE)?
+            assert (try check_frame(frame.view_of(), magic)) is .Err(.Unsupported)
+        }
+    }
+}
+
+test "chain guards preserve layouts and distinguish explicit overrides from defaults" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-chain")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        let a = Analyzer { phrase_synonyms: [PhraseSynonym { words: ["new", "york"], value: "ny" }] }
+        let list = Manifest { segments: [], analyzer: a.clone() }
+        assert manifest_format(list) == 0x1008
+        save_manifest(root, list)?
+        assert std.json.encode(manifest(root)?.analyzer) == std.json.encode(a)
+        list.analyzer = Analyzer {}
+        for version in [ANALYSIS_FORMAT, CAPABILITY_FORMAT, JSON_FORMAT, FAST_JSON_FORMAT] {
+            let field = SchemaField { name: "a", kind: .Text, analyzer: .Some(a.clone()) }
+            if version == CAPABILITY_FORMAT { field.fieldnorms = .Some(false) }
+            if version >= JSON_FORMAT {
+                field.kind = .Json
+                field.fast = .Some(version == FAST_JSON_FORMAT)
+            }
+            list.schema = .Some(Schema { fields: [move field,
+                SchemaField { name: "b", kind: .Text, analyzer: .Some(Analyzer {}) },
+                SchemaField { name: "c", kind: .Text }] })
+            let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+                layout: field_layout(list.schema), field_analyzers: field_declarations(list.schema) }
+            let wire = version | (if version == CAPABILITY_FORMAT { 0x1400u32 } else { 0x1000u32 })
+            assert directory_format(meta) == wire && manifest_format(list) == wire
+            let bytes = encode_metadata(meta, MAX_FILE)?
+            let decoded = decode_directory(bytes.view_of(), 0, wire)?
+            if version >= JSON_FORMAT {
+                let wrong = if version == JSON_FORMAT { 0x100bu32 } else { 0x100au32 }
+                assert (try decode_directory(bytes.view_of(), 0, wrong)) is .Err(.Corrupt)
+            }
+            assert same_layout(decoded.layout, meta.layout)
+            assert !extended_analysis(decoded.analyzer)
+            assert std.json.encode(decoded.field_analyzers) == std.json.encode(meta.field_analyzers)
+            save_manifest(root, list)?
+            let read = manifest(root)?
+            assert std.json.encode(read.schema) == std.json.encode(list.schema)
+            let raw = std.sys.Fs.read("$root/CURRENT")?
+            let end = check_frame(raw.view_of(), LIST_MAGIC)?
+            let missing = seal_version(LIST_MAGIC, wire ^ CHAIN_FORMAT, raw.view_of()[12..end], "", MAX_LIST)?
+            std.sys.Fs.write("$root/CURRENT", missing)?
+            assert (try manifest(root)) is .Err(.Corrupt)
+            let .Some(schema) = list.schema else { fail Error.Invalid }
+            schema.fields[0].analyzer = .Some(Analyzer {})
+            list.schema = .Some(move schema)
+            let plain = encode_manifest(list)?
+            let redundant = seal_version(LIST_MAGIC, wire, plain.view_of()[12..plain.len() - 4], "", MAX_LIST)?
+            std.sys.Fs.write("$root/CURRENT", redundant)?
+            assert (try manifest(root)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "empty chains preserve the legacy CURRENT frame including the checksum" {
+    let list = Manifest { segments: [1], analyzer: Analyzer { shingle_width: .Some(2) } }
+    let old = "{\"segments\":[1],\"payload\":\"\",\"analyzer\":{\"language\":\"simple\",\"synonyms\":[],\"tokenizer\":null,\"shingle_width\":2},\"schema\":null}"
+    assert encode_manifest(list)? == seal_version(LIST_MAGIC, 0x108, old, "", MAX_LIST)?
+}
+
+test "chain defaults allow position gaps only on configured fields" {
+    let meta = Metadata { generation: 1, terms: [], deletes: [],
+        analyzer: Analyzer { filters: [.StopWords(["the"])] },
+        field_analyzers: [FieldAnalysis { name: "b", analyzer: Analyzer {} }],
+        rows: [Row { id: "x", offset: 0, length: 1, compressed: false, numbers: [], tags: [],
+            lengths: [Number { name: "a", value: 1 }, Number { name: "b", value: 1 }] }],
+        extents: [[2, 1]] }
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    assert decode_directory(bytes.view_of(), 1, 0x1008)?.extents == meta.extents
+    bytes[bytes.len() - 1] = 2
+    assert (try decode_directory(bytes.view_of(), 1, 0x1008)) is .Err(.Corrupt)
+}
+
+test "chain bounds apply across stop word stages and to phrase declarations" {
+    let words = Vec.filled(512, "x")
+    let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+        analyzer: Analyzer { filters: [.StopWords(words.clone()), .StopWords(move words), .StopWords([])] } }
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    assert decode_directory(bytes.view_of(), 0, 0x1008)?.analyzer.filters.len() == 3
+    bytes[bytes.len() - 2] = 1
+    bytes.push(120)
+    bytes.push(0)
+    assert (try decode_directory(bytes.view_of(), 0, 0x1008)) is .Err(.Corrupt)
+    meta.analyzer.filters.push(.StopWords(["y"]))
+    assert (try encode_metadata(meta, MAX_FILE)) is .Err(.Limit)
+    meta.analyzer.filters = Vec.filled(17, TokenFilter.Lowercase)
+    assert (try encode_metadata(meta, MAX_FILE)) is .Err(.Limit)
+    meta.analyzer.filters = []
+    meta.analyzer.phrase_synonyms = [PhraseSynonym { words: ["a"], value: "b" }]
+    assert (try encode_metadata(meta, MAX_FILE)) is .Err(.Invalid)
+    meta.analyzer.phrase_synonyms[0].words = Vec.filled(9, "a")
+    assert (try encode_metadata(meta, MAX_FILE)) is .Err(.Limit)
+}

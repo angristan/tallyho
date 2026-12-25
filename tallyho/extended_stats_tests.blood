@@ -1,0 +1,170 @@
+namespace tallyho
+
+test "extended stats expose population aliases and configurable bounds" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 1, []), analytics_doc("b", 3, [])] })?
+    defer close(move index)
+    let request = std.json.decode<Aggregation>(r#"{"levels":[{"kind":"extended_stats","field":"n"}]}"#)?
+    let rows = aggregate(index, Query {}, request)?
+    let row = std.json.decode<Bucket>(std.json.encode(rows[0]))?
+    assert row.sum_of_squares == .Some(10.0)
+    assert row.variance_population == row.variance && row.std_deviation_population == row.std_deviation
+    let .Some(bounds) = row.std_deviation_bounds else { fail Error.Invalid }
+    assert bounds.upper == .Some(4.0) && bounds.lower == .Some(0.0)
+    assert bounds.upper_population == bounds.upper && bounds.lower_population == bounds.lower
+    assert bounds.upper_sampling == .Some(4.82842712474619)
+    assert bounds.lower_sampling == .Some(-0.8284271247461903)
+    let shards: Vec<ShardAggregation> = [
+        aggregate_shard(index, Query { allowed_ids: .Some(["a"]) }, request)?,
+        aggregate_shard(index, Query { allowed_ids: .Some(["b"]) }, request)?,
+    ]
+    let sigmas: Vec<f64> = [0.0, 1.5]
+    for sigma in sigmas {
+        request.levels[0].sigma = .Some(sigma)
+        let reduced = reduce_aggregations(shards, request)?
+        assert std.json.encode(reduced) == std.json.encode(aggregate(index, Query {}, request)?)
+        let .Some(b) = reduced[0].std_deviation_bounds else { fail Error.Invalid }
+        assert b.upper == .Some(2.0 + sigma) && b.lower == .Some(2.0 - sigma)
+        assert b.upper_sampling == .Some(2.0 + sigma * (row.std_deviation_sampling ?? 0.0))
+    }
+    assert reduce_aggregations([], request)?.is_empty()
+    request.levels[0] = Level { kind: "stats", field: "n" }
+    let plain = std.json.encode(aggregate(index, Query {}, request)?)
+    assert !plain.contains("sum_of_squares") && !plain.contains("std_deviation_bounds")
+}
+
+test "extended stats preserve finite outputs when squares or bounds overflow" {
+    let index = in_memory(Batch { documents: [
+        metric_doc("a", 0, 1.0e154)?, metric_doc("b", 0, 1.0e154)?,
+        metric_doc("c", 0, 1.0e300)?, metric_doc("d", 0, -1.0)?, metric_doc("e", 0, 1.0)?,
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "extended_stats", field: "x", numeric_type: "f64" }] }
+    let groups: Vec<Vec<str>> = [["a", "b"], ["c"]]
+    for ids in groups {
+        let rows = aggregate(index, Query { allowed_ids: .Some(ids.clone()) }, request)?
+        assert rows[0].sum_of_squares.is_none() && rows[0].variance == .Some(0.0)
+        assert !std.json.encode(rows).contains("sum_of_squares")
+        let .Some(b) = rows[0].std_deviation_bounds else { fail Error.Invalid }
+        assert b.upper == .Some(rows[0].avg) && b.lower == b.upper
+        assert b.upper_sampling.is_none() == (ids.len() == 1)
+    }
+    request.levels[0].sigma = .Some(std.f64.from_bits(0x7fef_ffff_ffff_ffff))
+    let rows = aggregate(index, Query { allowed_ids: .Some(["d", "e"]) }, request)?
+    let row = std.json.decode<Bucket>(std.json.encode(rows[0]))?
+    let .Some(b) = row.std_deviation_bounds else { fail Error.Invalid }
+    assert b.upper.is_some() && b.lower.is_some()
+    assert b.upper_sampling.is_none() && b.lower_sampling.is_none()
+    assert row.sum_of_squares == .Some(2.0)
+}
+
+test "extended stats merge JSON values before applying tree sigma" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":[1,1]}"#), json_agg_doc("b", r#"{"a.b":[3,3]}"#),
+    ] })?
+    defer close(move index)
+    let level = json_agg_level("extended_stats", .U64)
+    let tree = json_agg_root(level)
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(index, Query { allowed_ids: .Some(["a"]) }, tree)?,
+        aggregate_tree_shard(index, Query { allowed_ids: .Some(["b"]) }, tree)?,
+    ]
+    tree.specs[0].level.sigma = .Some(1.5)
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows[0].sum_of_squares == .Some(20.0) && rows[0].count == 4
+    let .Some(b) = rows[0].std_deviation_bounds else { fail Error.Invalid }
+    assert b.upper == .Some(3.5) && b.lower == .Some(0.5)
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+}
+
+test "sigma validation covers ordinary and JSON levels and tree-only kinds" {
+    let raw = empty()
+    defer close(move raw)
+    let typed = in_memory_typed(TypedBatch { schema: json_agg_schema() })?
+    defer close(move typed)
+    let ordinary = Level { kind: "extended_stats", field: "n" }
+    let json = json_agg_level("extended_stats", .I64)
+    let sigmas: Vec<f64> = [-1.0, std.f64.NAN, std.f64.INFINITY]
+    for sigma in sigmas {
+        ordinary.sigma = .Some(sigma)
+        json.sigma = .Some(sigma)
+        check_bad_json_level(raw, ordinary)?
+        check_bad_json_level(typed, json)?
+    }
+    json.kind = "stats"
+    json.sigma = .Some(0.0)
+    check_bad_json_level(typed, json)?
+    for kind in ["stats", "terms", "top_hits", "missing"] {
+        check_bad_json_level(raw, Level { kind: kind.clone(), field: "n", sigma: .Some(2.0) })?
+    }
+}
+
+test "extended stats restore tiny merged squares and omit overflowing totals" {
+    let request = Aggregation { levels: [Level { kind: "extended_stats", field: "x", numeric_type: "f64" }] }
+    let values: Vec<f64> = [1.5e-162, 1.0e154]
+    for x in values {
+        let indexes = Vec.new_linear<Index>()
+        defer indexes.drain_with { move index => close(move index) }
+        indexes.push_linear(in_memory(Batch { documents: [metric_doc("a", 0, x)?] })?)
+        indexes.push_linear(in_memory(Batch { documents: [metric_doc("b", 0, x)?] })?)
+        let shards: Vec<ShardAggregation> = [
+            aggregate_shard(indexes[0], Query {}, request)?,
+            aggregate_shard(indexes[1], Query {}, request)?,
+        ]
+        let rows = reduce_aggregations(shards, request)?
+        let combined = aggregate_tree_combined(indexes, Query {}, json_agg_root(request.levels[0]))?
+        assert rows[0].sum_of_squares == combined[0].sum_of_squares
+        assert rows[0].avg == x && rows[0].variance == .Some(0.0)
+        if x < 1.0 {
+            assert x * x == 0.0
+            assert rows[0].sum_of_squares == .Some(std.f64.from_bits(1))
+        } else {
+            assert rows[0].sum_of_squares.is_none()
+        }
+    }
+}
+
+priv fn check_square_sum(values: Vec<f64>, expected: Option<f64>) fails { Error } {
+    let docs: Vec<Document> = []
+    let left: Vec<str> = []
+    for i in 0..values.len() {
+        docs.push(metric_doc("$i", 0, values[i])?)
+        if i > 0 { left.push("$i") }
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "extended_stats", field: "x", numeric_type: "f64" }] }
+    let tree = json_agg_root(request.levels[0])
+    let a = Query { allowed_ids: .Some(move left) }
+    let b = Query { allowed_ids: .Some(["0"]) }
+    let shards: Vec<ShardAggregation> = [
+        aggregate_shard(index, a, request)?, aggregate_shard(index, b, request)?,
+    ]
+    let trees: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(index, b, tree)?, aggregate_tree_shard(index, a, tree)?,
+    ]
+    if aggregate(index, Query {}, request)?[0].sum_of_squares != expected { fail .Invalid }
+    if reduce_aggregations(shards, request)?[0].sum_of_squares != expected { fail .Invalid }
+    if reduce_aggregation_trees(trees, tree)?[0].sum_of_squares != expected { fail .Invalid }
+}
+
+test "extended stats rescale squares during collection and reduction" {
+    check_square_sum([1.0, -2.0], .Some(5.0))?
+    check_square_sum([-2.0, 1.0], .Some(5.0))?
+}
+
+test "extended stats round squares below the overflow threshold to MAX" {
+    let x = std.f64.from_bits(0x5fe0_0000_0000_0000)
+    check_square_sum([x, x, x, std.f64.from_bits(x.to_bits() - 2)], .Some(std.f64.from_bits(0x7fef_ffff_ffff_ffff)))?
+}
+
+test "extended stats omit squares above the overflow threshold" {
+    let x = std.f64.from_bits(0x5fe6_a09e_667f_3bcd)
+    check_square_sum([x, std.f64.from_bits(x.to_bits() - 1)], .None)?
+}
+
+test "extended stats round squares around half the smallest subnormal" {
+    let x = std.f64.from_bits(0x1e50_0000_0000_0000)
+    check_square_sum([x, std.f64.from_bits(x.to_bits() + 1)], .Some(std.f64.from_bits(1)))?
+    check_square_sum([x, x], .Some(0.0))?
+    check_square_sum([x, x, std.f64.from_bits(0x1bd0_0000_0000_0000)], .Some(std.f64.from_bits(1)))?
+}

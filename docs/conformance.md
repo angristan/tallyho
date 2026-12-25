@@ -16,6 +16,90 @@ import path. The worker builds an in-memory Tantivy index and runs
 Tantivy queries directly. The parent uses `th commit`, `search`, `top`
 and `aggregate` on a temporary index. Python is optional for Tallyho.
 
+## Other comparisons
+
+The following guides give the fixtures, commands and known differences
+for each part of the engine:
+
+- [Analyzers](analyzer-compatibility.md), [field overrides](field-conformance.md)
+  and [repeated text](repeated-conformance.md).
+- [Similar documents](relevance.md#comparing-similar-documents-with-tantivy)
+  from an indexed seed or supplied text.
+- [Ranked prefixes and batched fast fields](inspection-compatibility.md)
+  before and after updates, deletions and compaction.
+- [Typed fields](typed-conformance.md), [fast ranges](fast-range-conformance.md),
+  [JSON paths](json-conformance.md) and [JSON scoring](json-score-conformance.md).
+- [Aggregations](aggregation-conformance.md), [metrics](metric-conformance.md),
+  [pages per bucket](hit-pages-conformance.md) and
+  [pages with sibling metrics](aggregation-options-conformance.md).
+
+## Facet paths
+
+```sh
+python3 -ISB tests/facet_conformance.py ./th --binding "$TANTIVY_PATH"
+```
+
+The [facet comparator](../tests/facet_conformance.py) starts with
+literal component lists. It builds Tantivy facets with `Facet.from_encoded`
+and NUL separators and feeds [canonical paths](facet-collector.md#literal-components)
+to Tallyho. Across indexing, replacement and deletion, then compaction,
+it checks 27 roots in two ways: `facet-filter` and a parsed prefix. For
+each, it compares IDs and totals with a Tantivy facet term query. It also
+compares full-path `terms` counts by key. The Python binding lacks a
+facet collector, so immediate-child counts come from separate term
+queries. The test orders children by Tallyho's count and key rules.
+
+## Text record options
+
+Run the [separate comparison](../tests/record_options_conformance.py)
+with the same binary and binding:
+
+```sh
+python3 -ISB tests/record_options_conformance.py ./th --binding "$TANTIVY_PATH"
+```
+
+It tests all three [posting modes](text-options.md) with fieldnorms on
+and off, plus a field with both settings omitted. It compares live IDs,
+totals and scores after indexing, deletion and compaction. The reference
+rebuilds from surviving documents for the last comparison. Tallyho enables
+both `tantivy_stats` and `tantivy_norms`. A named field lacking positions
+must reject a multi-token phrase at `parse-index` for parsed input or
+`search` for a direct clause (`Invalid`).
+
+The comparison checks that Tantivy 0.26.2 rejects `"be"*` because the
+tokenizer produces fewer than two terms. Tallyho accepts it as a prefix.
+The comparator checks IDs and scores for this spelling and the direct
+one-token phrase prefixes against Tantivy's direct `phrase_prefix_query`.
+Each matching field contributes its boost once, even when both `bee`
+and `bear` match.
+
+To compare strict acceptance, lenient warning counts and recovered hits
+with `tantivy_phrase_prefix: true`, run the following command. Cases include
+empty phrases, stopwords, raw text and mixed field analyzers.
+
+```sh
+python3 -ISB tests/parse_prefix_conformance.py ./th --binding "$TANTIVY_PATH"
+```
+
+For ordinary regex phrases the comparator enables
+[`tantivy_regex_phrase`](scoring.md#other-contributions) and checks
+Tantivy's own scores, including repeated slots, explicit offsets and a
+boosted query. It checks Tallyho's explanations against search scores
+for regex phrases and parsed one-token prefixes. These regex cases use
+zero slop.
+
+For positive [regex phrase slop](regex-phrase.md#tantivy-slop), run:
+
+```sh
+python3 -ISB tests/regex_slop_conformance.py ./th --binding "$TANTIVY_PATH"
+```
+
+The comparator checks single-segment hit sets and scores against Tantivy
+0.26.2's `regex_phrase_query`. It recovers frequencies from Tallyho scores
+on short fields with exact norms and compares them to Tantivy explanations.
+Fixtures cover slot ordering, repeated patterns, explicit offsets, transpositions
+and repeated field values.
+
 ## Fixtures
 
 Both engines run 107 searches and five aggregations after each of three

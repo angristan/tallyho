@@ -1,0 +1,87 @@
+namespace tallyho
+
+priv fn fast_json_schema(indexed: bool) -> Schema {
+    Schema { fields: [
+        SchemaField { name: "meta", kind: .Json, multiple: true, indexed, stored: .Some(false), fast: .Some(true) },
+        SchemaField { name: "other", kind: .Json },
+        SchemaField { name: "label", kind: .Keyword },
+    ] }
+}
+
+priv fn check_json_values(index: Index, kind: FieldKind, expected: Vec<TypedValue>) fails { Error } {
+    let result = fast_json(index, "a", "meta", ["items", "a.b"], kind)?
+    assert result.present && result.has_null
+    assert std.json.encode(result.values) == std.json.encode(expected)
+}
+
+test "fast JSON preserves scalar domains, duplicates and input order across roots" {
+    for indexed in [true, false] {
+        let doc = json_query_doc("a", "{\"items\":[{\"a.b\":[null,\" Red \",false,2,-1,1.25,2],\"a.b\":\"\"},{\"a.b\":[true,18446744073709551615]}]}")
+        doc.fields.push(TypedField { name: "meta", value: .Json("{\"items\":{\"a.b\":[\" Red \",0,-2.5]}}") })
+        let index = in_memory_typed(TypedBatch { schema: fast_json_schema(indexed), documents: [move doc] })?
+        defer close(move index)
+        verify(index)?
+        assert get_typed(index, "a")?.fields.is_empty()
+        check_json_values(index, .Text, [.Text(" Red "), .Text(""), .Text(" Red ")])?
+        check_json_values(index, .Bool, [.Bool(false), .Bool(true)])?
+        check_json_values(index, .I64, [.I64(2), .I64(-1), .I64(2), .I64(0)])?
+        check_json_values(index, .U64, [.U64(2), .U64(2), .U64(std.u64.MAX), .U64(0)])?
+        check_json_values(index, .F64, [.F64(1.25), .F64(-2.5)])?
+        assert !fast_json(index, "a", "meta", ["items", "a", "b"], .Text)?.present
+    }
+}
+
+test "fast JSON distinguishes roots, empty containers, nulls and absent paths" {
+    for indexed in [true, false] {
+        let schema = fast_json_schema(indexed)
+        let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+            json_query_doc("a", "{\"\":{},\"list\":[],\"n\":null,\"flag\":false}"),
+            json_query_doc("b", "{}"), TypedDocument { id: "c" },
+        ] })?
+        defer close(move index)
+        for key in ["", "list", "flag", "n"] {
+            let item = fast_json(index, "a", "meta", [key.clone()], .Text)?
+            assert item.present && item.has_null == (key == "n") && item.values.is_empty()
+        }
+        let root = fast_json(index, "b", "meta", [], .Bool)?
+        assert root.present && !root.has_null && root.values.is_empty()
+        let absent = fast_json(index, "b", "meta", ["n"], .I64)?
+        assert !absent.present && !absent.has_null && absent.values.is_empty()
+        assert !fast_json(index, "c", "meta", [], .Text)?.present
+        assert (try fast_json(index, "missing", "meta", [], .Text)) is .Err(.Missing)
+        assert clause_ids(index, typed_fast_exists(schema, "meta")?)? == ["a", "b"]
+        assert missing_bucket(index, Query {}, "meta", .None)?.count == 1
+        assert (try clause_ids(index, Clause { kind: "exists", field: "meta" })) is .Err(.Invalid)
+        if indexed {
+            assert clause_ids(index, typed_json_exists(schema, "meta", [])?)? == ["a", "b"]
+        } else {
+            assert (try typed_json_exists(schema, "meta", [])) is .Err(.Invalid)
+            assert (try parse_typed(schema, "meta:*", ParseOptions {})) is .Err(.Invalid)
+        }
+    }
+}
+
+test "fast JSON validates selectors before lookup and refuses unqualified reads" {
+    let schema = fast_json_schema(false)
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [json_query_doc("a", "{}")] })?
+    defer close(move index)
+    for name in ["other", "label", "unknown", ""] {
+        assert (try fast_json(index, "missing", name, [], .Text)) is .Err(.Invalid)
+    }
+    let invalid: Vec<FieldKind> = [.Date, .Keyword, .Bytes, .Facet, .Ip, .Json]
+    for kind in invalid {
+        assert (try fast_json(index, "missing", "meta", [], kind)) is .Err(.Invalid)
+    }
+    assert (try fast_json(index, "missing", "meta", Vec.filled(33, ""), .Text)) is .Err(.Limit)
+    assert (try typed_fast_exists(schema, "other")) is .Err(.Invalid)
+    assert (try fast_values(index, "a", .Typed("meta"))) is .Err(.Invalid)
+    assert (try fast_stats(index, .Typed("meta"))) is .Err(.Invalid)
+    let terms = MultiTerms { fields: ["label", "meta"] }
+    assert (try multi_terms(index, Query {}, terms)) is .Err(.Invalid)
+    schema.fields[0].required = true
+    assert (try typed_document(schema, TypedDocument { id: "b" })) is .Err(.Invalid)
+    let required = in_memory_typed(TypedBatch { schema: move schema, documents: [json_query_doc("b", "{}")] })?
+    defer close(move required)
+    verify(required)?
+    assert fast_json(required, "b", "meta", [], .Text)?.present
+}

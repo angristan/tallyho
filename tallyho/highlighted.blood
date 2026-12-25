@@ -1,0 +1,194 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct HighlightField {
+    pub field: str
+    pub mode: str = "passage"
+    pub width: u64 = 160
+    pub boundary: str = "scalar"
+}
+
+@derive(std.Json)
+pub struct Highlight {
+    pub field: str
+    pub passage: Option<Passage> = .None
+    pub snippet: Option<Snippet> = .None
+}
+
+@derive(std.Json)
+pub struct HighlightedHit {
+    pub hit: Hit
+    pub highlights: Vec<Highlight>
+}
+
+@derive(std.Json)
+pub struct HighlightedPage {
+    pub generation: u64
+    pub total: u64
+    pub hits: Vec<HighlightedHit>
+}
+
+priv struct HighlightPlan {
+    analysis: AnalysisPlan
+    parts: Vec<u64> = []
+    setup: u64 = 0
+    slop: Map<u64, SlopPreview> = Map.new()
+    weights: Map<str, u64> = Map.new()
+    values: Vec<u64> = []
+}
+
+// The parent of an absent variant has kind "fields" and cannot mark tokens.
+priv fn highlight_clause(c: SearchClause, parts: Vec<u64>, i: u64) -> view SearchClause from { c } {
+    if parts.is_empty() || parts[i] >= c.variants.len() { return c }
+    c.variants[parts[i]]
+}
+
+priv fn prepare_highlight(index: Index, field: str, plan: SearchPlan, keep: Vec<bool>) -> HighlightPlan fails { Error } {
+    let result = HighlightPlan { analysis: analysis_plan(field_analyzer(index, field)?)? }
+    for j in 0..plan.clauses.len() {
+        let c = plan.clauses[j]
+        let slot: u64 = 0
+        while slot < c.variants.len() && c.variants[slot].field != field { slot += 1 }
+        result.parts.push(slot)
+        // Regex and fuzzy setup repeats per nonempty stream. Positive
+        // phrase slop has its own segment-specific cache and work charges.
+        let part = highlight_clause(c, result.parts, j)
+        if !highlightable(part, field, keep[j]) { continue }
+        if part.kind == "regex" || part.kind == "regex_phrase" {
+            result.setup += 1024 * part.words.len() + planned_words(part)
+        } else if fuzzy_kind(part.kind) {
+            result.setup += planned_words(part)
+        }
+    }
+    move result
+}
+
+priv struct HighlightBudget {
+    passage: PassageBudget = PassageBudget {}
+    records: u64 = 67_108_864
+    slots: u64 = 16_384
+    output: u64 = 8_388_608
+}
+
+priv fn highlight_charge(mut left: u64, size: u64) fails { Error } {
+    if size > left { fail .Limit }
+    left -= size
+}
+
+// Include discarded candidates, gram overlap and filter expansion even for
+// queries that select rows without a text clause.
+priv fn analysis_remaining(stream: TokenStream) -> u64 {
+    stream.candidates + stream.source_bytes + stream.output_bytes + stream.synonym_bytes + stream.filter_work
+}
+
+priv fn project_highlight(index: Index, seg: Segment, doc: Document, spec: HighlightField,
+                          plan: SearchPlan, keep: Vec<bool>, mut state: HighlightPlan,
+                          mut budget: PassageBudget) -> Highlight fails { Error } {
+    let result = Highlight { field: spec.field.clone() }
+    let winner: Option<Passage> = .None
+    let stream = analysis_stream(state.analysis)
+    let score: u64 = 0
+    for i in 0..state.values.len() {
+        let text = doc.text[state.values[i]].value
+        let before = analysis_remaining(stream)
+        let items = analyze_value(text, state.analysis, mut stream)?
+        highlight_charge(mut budget.work, before - analysis_remaining(stream))?
+        charge_highlights(items, plan, spec.field, keep, state.parts, mut budget.work)?
+        if !items.is_empty() { highlight_charge(mut budget.work, state.setup)? }
+        let marks = snippet_marks(seg, items, plan, spec.field, keep, state.parts, mut state.slop, mut budget.work)?
+        if spec.mode == "snippet" {
+            let s = render_snippet(text, items, marks, spec.width)
+            let found = !s.spans.is_empty() || (text.is_empty() && marks.contains(true))
+            if i == 0 || found {
+                s.value_index = i
+                result.snippet = .Some(move s)
+            }
+            if found { break }
+        } else {
+            let window = passage_window(index, spec.field, text, items, marks, spec.width, mut budget)?
+            if i == 0 || window.score > score {
+                score = window.score
+                winner = .Some(render_passage(spec.width, spec.boundary, text, items, marks, window, i))
+            }
+        }
+    }
+    if winner is .Some(p) {
+        p.html = snippet_html(p.text, p.spans, "<mark>", "</mark>")
+        result.passage = .Some(move p)
+    }
+    move result
+}
+
+/// Search once and render requested text fields in order for the returned hits.
+pub fn search_highlighted(index: Index, query: Query, fields: Vec<HighlightField>)
+    -> HighlightedPage fails { Error } {
+    highlighted_with_budget(index, query, fields, HighlightBudget {})?
+}
+
+priv fn highlighted_with_budget(index: Index, query: Query, fields: Vec<HighlightField>,
+                                move budget: HighlightBudget) -> HighlightedPage fails { Error } {
+    if fields.is_empty() { fail .Invalid }
+    if fields.len() > 16 { fail .Limit }
+    let slots: Map<str, u64> = Map.new()
+    for spec in fields {
+        if spec.field.len() > 1024 || spec.width > 65536 { fail .Limit }
+        if !valid_name(spec.field) || spec.width == 0 || slots.lookup(spec.field).is_some() { fail .Invalid }
+        if spec.mode != "snippet" && spec.mode != "passage" { fail .Invalid }
+        if spec.boundary != "scalar" &&
+           (spec.mode == "snippet" || (spec.boundary != "word" && spec.boundary != "sentence")) { fail .Invalid }
+        if index.schema is .Some(schema) { require_access(schema, spec.field, .StoredText)? }
+        slots.insert(spec.field.clone(), slots.len())
+    }
+    let Page { generation, total, hits } = search(index, query)?
+    let result = HighlightedPage { generation, total, hits: [] }
+    if hits.is_empty() { return move result }
+    if hits.len() > budget.slots / fields.len() { fail .Limit }
+    let plan = plan_index(index, query, 0)?
+    let keep = positive_clauses(query)?
+    let states: Vec<HighlightPlan> = []
+    for spec in fields { states.push(prepare_highlight(index, spec.field, plan, keep)?) }
+    let cache = RecordCache {}
+    let segment: u64 = 0
+    for hit in move hits {
+        let .Some(at) = locate_id(index, hit.id) else { fail .Corrupt }
+        if at.segment != segment {
+            cache = RecordCache {}
+            for state in mut states { state.slop = Map.new() }
+            segment = at.segment
+        }
+        let doc = cached_document(index.segments[segment], at.row, mut cache)?
+        highlight_charge(mut budget.records, doc.id.len() + doc.stored.len())?
+        for tag in doc.tags { highlight_charge(mut budget.records, tag.name.len() + tag.value.len())? }
+        for number in doc.numbers { highlight_charge(mut budget.records, number.name.len() + 8)? }
+        // Group interleaved values once. Charge even empty values and those
+        // after a snippet's first match, independent of selection order.
+        for j in 0..doc.text.len() {
+            let item = doc.text[j]
+            highlight_charge(mut budget.records, item.name.len() + item.value.len())?
+            highlight_charge(mut budget.passage.work, 1 + item.name.len())?
+            if slots.lookup(item.name) is .Some(slot) {
+                highlight_charge(mut budget.passage.source, item.value.len())?
+                highlight_charge(mut budget.passage.work, 1 + plan.clauses.len())?
+                states[slot].values.push(j)
+            }
+        }
+        let highlights: Vec<Highlight> = []
+        for i in 0..fields.len() {
+            budget.passage.weights = std.mem.replace(mut states[i].weights, Map.new())
+            let h = project_highlight(index, index.segments[segment], doc, fields[i], plan, keep,
+                                      mut states[i], mut budget.passage)?
+            states[i].weights = std.mem.replace(mut budget.passage.weights, Map.new())
+            states[i].values.clear()
+            highlight_charge(mut budget.output, h.field.len())?
+            if h.passage is .Some(p) {
+                highlight_charge(mut budget.output, p.text.len() + p.html.len() + 16 * p.spans.len())?
+            }
+            if h.snippet is .Some(s) {
+                highlight_charge(mut budget.output, s.text.len() + s.html.len() + 16 * s.spans.len())?
+            }
+            highlights.push(move h)
+        }
+        result.hits.push(HighlightedHit { hit: move hit, highlights: move highlights })
+    }
+    move result
+}

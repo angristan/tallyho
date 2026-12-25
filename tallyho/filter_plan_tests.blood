@@ -1,0 +1,83 @@
+namespace tallyho
+
+test "field expansion spends filter work even on discarded compound terms" {
+    let a = Analyzer { compounds: ["a"] }
+    let schema: Option<Schema> = .Some(Schema { fields: [
+        SchemaField { name: "plain", kind: .Text },
+        SchemaField { name: "split", kind: .Text, analyzer: .Some(move a) }
+    ] })
+    let q = Query { clauses: [Clause { text: "aa" }, Clause { kind: "phrase", text: "aa" }] }
+    // Each split compiles "a" (2) and inspects two one-byte prefixes.
+    let budget = VariantBudget { filter_work: 8 }
+    let plan = plan_bounded(q, 0, Analyzer {}, schema, mut budget)?
+    assert plan.clauses[0].variants.len() == 1
+    assert plan.clauses[1].variants[1].positions == [0, 1]
+    assert budget.filter_work == 0
+    let short = VariantBudget { filter_work: 7 }
+    assert (try plan_bounded(q, 0, Analyzer {}, schema, mut short)) is .Err(.Limit)
+}
+
+test "ordinary and JSON ranges and sets charge every shingle before deduplication" {
+    let a = Analyzer { shingle_width: .Some(2) }
+    let s = Schema { fields: [
+        SchemaField { name: "body", kind: .Text }, SchemaField { name: "meta", kind: .Json }
+    ] }
+    let q = Query { clauses: [
+        Clause { kind: "text_range", field: "body", lower: .Some("a b"), upper: .Some("a b") },
+        Clause { kind: "term_set", field: "body", terms: ["a b", "a b"] },
+        typed_json_text_range(s, "meta", ["x"], .Some("a b"), .Some("a b"), true, true)?,
+        typed_json_term_set(s, "meta", ["x"], ["a b", "a b"])?
+    ] }
+    let budget = VariantBudget { filter_work: 8 * 3 }
+    let plan = plan_bounded(q, 0, a, .Some(s.clone()), mut budget)?
+    assert plan.clauses[1].words == ["a b"]
+    assert budget.filter_work == 0
+    let short = VariantBudget { filter_work: 23 }
+    assert (try plan_bounded(q, 0, a, .Some(s.clone()), mut short)) is .Err(.Limit)
+    check_unbound_filter(q)?
+}
+
+test "parsing promotes ordinary compounds but keeps JSON terms single" {
+    let s = Schema { fields: [
+        SchemaField { name: "body", kind: .Text }, SchemaField { name: "meta", kind: .Json }
+    ] }
+    let a = Analyzer { compounds: ["a"] }
+    let q = Query { clauses: [Clause { field: "body", text: "aa" }] }
+    let budget = VariantBudget { mode: .Parsing, filter_work: 8 }
+    let plan = plan_bounded(q, 0, a, .Some(s.clone()), mut budget)?
+    assert plan.clauses[0].positions == [0, 1] && budget.filter_work == 4
+    let json = Query { clauses: [typed_json_term(s, "meta", ["x"], "aa")?] }
+    assert (try plan_bounded(json, 0, a, .Some(s.clone()), mut budget)) is .Err(.Invalid)
+    assert budget.filter_work == 0
+    check_unbound_filter(json)?
+}
+
+test "JSON base phrases and aggregation filters share analyzer work" {
+    let s = Schema { fields: [
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "meta", kind: .Json, analyzer: .Some(Analyzer { compounds: ["a"] }) }
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), analyzer: Analyzer { shingle_width: .Some(2) } })?
+    defer close(move index)
+    let base = Query { clauses: [typed_json_scored_phrase(s, "meta", ["x"], "aa")?] }
+    let filter = Query { clauses: [Clause { field: "body", text: "a b" }] }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "selected", level: Level { kind: "filter" }, filter: .Some(move filter) }
+    ] }
+    let plan = tree_plan(tree, index.schema, [], false)?
+    let budget = VariantBudget { filter_work: 7 }
+    let _ = tree_search(index, base, mut plan, 0, mut budget)?
+    assert budget.filter_work == 3
+    let short = VariantBudget { filter_work: 2 }
+    assert (try tree_filters(index, tree, plan, mut short)) is .Err(.Limit)
+    let _ = tree_filters(index, tree, plan, mut budget)?
+    assert budget.filter_work == 0
+}
+
+test "plain analyzers and raw terms need no filter work" {
+    let budget = VariantBudget { filter_work: 0 }
+    let q = Query { clauses: [Clause { text: "a" }, Clause { kind: "phrase", text: "a b" }] }
+    let _ = plan_bounded(q, 0, Analyzer { tokenizer: .Some(Tokenizer {}) }, .None, mut budget)?
+    let raw = Query { clauses: [Clause { kind: "raw_term", text: "aa" }] }
+    let _ = plan_bounded(raw, 0, Analyzer { compounds: ["a"] }, .None, mut budget)?
+}

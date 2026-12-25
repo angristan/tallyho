@@ -1,0 +1,164 @@
+namespace tallyho
+
+test "keyword syntax is opt in and preserves exact literals, ranges and sets" {
+    let schema = parse_fixture()
+    let options = ParseOptions { keyword_operators: true, compact_sets: true }
+    let old = parse_typed(schema, "tag:/A/ path:/art", ParseOptions {})?
+    assert old.clauses[0].kind == "tag" && old.clauses[0].text == "/A/"
+    assert old.clauses[1].kind == "tag"
+    for text in ["tag:A*", "tag:A~", "path:/art*"] {
+        assert (try parse_typed(schema, text, ParseOptions {})) is .Err(.Invalid)
+    }
+    let literals = "tag:\"/A/\" tag:\"A~2*\" tag:\"\" tag:* path:/art tag:IN [/A/ \"B*\"] tag:[/A/ TO Z]"
+    let expected = parse_typed(schema, literals, ParseOptions { compact_sets: true })?
+    let q = parse_typed(schema, literals, options)?
+    assert std.json.encode(q) == std.json.encode(expected)
+    assert q.clauses[5].kind == "tag_set"
+    let parsed = parse_typed(schema, "tag:\"A B\"* tag:/A\\/B/ tag:Été~ tag:ABC~2* path:/art* path:/*", options)?
+    let clauses: Vec<Clause> = [
+        keyword_prefix(schema, "tag", "A B")?,
+        keyword_regex(schema, "tag", "A/B")?,
+        keyword_fuzzy(schema, "tag", "Été", 1, true)?,
+        keyword_fuzzy_prefix(schema, "tag", "ABC", 2, true)?,
+        facet_prefix(schema, "path", "/art")?,
+        facet_prefix(schema, "path", "/")?,
+    ]
+    assert std.json.encode(parsed.clauses) == std.json.encode(clauses)
+    assert std.json.encode(std.json.decode<Query>(std.json.encode(parsed))?) == std.json.encode(parsed)
+    for text in ["tag:A~3", "tag:A**", "tag://", "tag:\"\"*", "path:/a~", "path:/a/*", "path:art*",
+                 "tag:IN [A*]", "tag:[A* TO Z]", "hidden:a*", "i:1*", "data:FF*"] {
+        assert (try parse_typed(schema, text, options)) is .Err(.Invalid)
+    }
+    let recovered = parse_typed_lenient(schema, "tag:É* tag:A~3 path:/art*", options)?
+    assert recovered.warnings.len() == 1 && recovered.warnings[0].offset == 8
+    assert recovered.query.clauses.len() == 2 && recovered.query.clauses[1].kind == "facet_prefix"
+    // A closing parenthesis inside a regex belongs to the pattern.
+    for bad in ["bad:(tag:/[)] a/ tag:ignored)", "bad:(tag:(/[)] a/ tag:ignored))"] {
+        let nested = parse_typed_lenient(schema, "$bad tag:kept", options)?
+        assert nested.warnings.len() == 1 && nested.query.clauses.len() == 1
+        assert nested.query.clauses[0].text == "kept"
+    }
+    let literal = parse_typed_lenient(schema, "bad:(tag:/a) title:/kept/", ParseOptions {})?
+    assert literal.query.clauses.len() == 1 && literal.query.clauses[0].text == "kept"
+}
+
+priv fn keyword_fixture() -> Index fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "tag", kind: .Keyword, multiple: true, fast: .Some(false), stored: .Some(false) },
+        SchemaField { name: "path", kind: .Facet, multiple: true, fast: .Some(false) },
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "hidden", kind: .Keyword, indexed: false, fast: .Some(true) },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "tag", value: .Keyword("Ab-CD") },
+            TypedField { name: "tag", value: .Keyword("Ab CD") },
+            TypedField { name: "tag", value: .Keyword("Été") },
+            TypedField { name: "path", value: .Facet("/art") },
+            TypedField { name: "path", value: .Facet("/art/été") },
+            TypedField { name: "title", value: .Text("Ab CD été") },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "tag", value: .Keyword("ab-cd") },
+            TypedField { name: "path", value: .Facet("/artist") },
+        ] },
+        TypedDocument { id: "c", fields: [
+            TypedField { name: "tag", value: .Keyword("") },
+            TypedField { name: "path", value: .Facet("/art/été/bleu") },
+        ] },
+        TypedDocument { id: "d" },
+    ] })?
+}
+
+test "keyword comparisons use whole original values and Unicode scalar edit costs" {
+    let index = keyword_fixture()?
+    defer close(move index)
+    let options = ParseOptions { keyword_operators: true }
+    for text in ["tag:Ab*", "tag:/Ab.CD/", "tag:Ab-DC~", "tag:Ab-C~0*", "tag:A-~1*", "tag:Été~0",
+                 "tag:Étx~", "tag:ÉxZ~2", "tag:\"Ab CD\"~0", "tag:\"\"", "tag:/Ab CD/"] {
+        let q = parse_index(index, text, options)?
+        assert count(index, q)? == 1
+        let page = search(index, q)?
+        let id = if text == "tag:\"\"" { "c" } else { "a" }
+        assert page.hits[0].score == 1.0 && page.hits[0].id == id
+    }
+    for text in ["tag:AB*", "tag:CD*", "tag:/Ab/", "tag:/CD/", "tag:Ab~1", "tag:été~0*", "tag:Ab-DC~0"] {
+        assert count(index, parse_index(index, text, options)?)? == 0
+    }
+    let swap = parse_index(index, "tag:Ab-DC~", options)?
+    swap.clauses[0].transpose = false
+    assert count(index, swap)? == 0
+    assert count(index, parse_index(index, "tag:A~*", options)?)? == 3
+    assert count(index, parse_index(index, "tag:/.*/", options)?)? == 3
+}
+
+test "facet prefix respects path components and scores once per document" {
+    let index = keyword_fixture()?
+    defer close(move index)
+    let options = ParseOptions { keyword_operators: true }
+    for path in ["/", "/art", "/art/été", "/artist", "/ar", "/art/été/bleu"] {
+        let q = parse_index(index, "path:$path*", options)?
+        let expected = facet_filter(index, "path", path)?
+        assert std.json.encode(search(index, q)?) == std.json.encode(search(index, expected)?)
+    }
+    assert count(index, parse_index(index, "path:/art", options)?)? == 1
+    assert count(index, parse_index(index, "path:/art*", options)?)? == 2
+    assert count(index, parse_index(index, "path:/*", options)?)? == 3
+}
+
+test "keyword and facet leaves share Boolean membership, boosts, filters and explanations" {
+    let index = keyword_fixture()?
+    defer close(move index)
+    let options = ParseOptions { keyword_operators: true, compact_sets: true,
+        field_boosts: [FieldBoost { field: "tag", boost: 2.0 }] }
+    let q = parse_index(index, "tag:(Ab*^3 OR /Ab.CD/) AND path:/art* AND NOT tag:IN [ab-cd]", options)?
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a" && page.hits[0].score == 9.0
+    let why = explain(index, q, "a")?
+    assert why.matched && why.score == page.hits[0].score
+    assert why.clauses[0].score == 6.0 && why.clauses[1].score == 2.0 && why.clauses[2].score == 1.0
+    assert !explain(index, q, "b")?.matched
+    let buckets = filter_buckets(index, Query {}, FilterBuckets { filters: [
+        NamedFilter { name: "selected", query: q.clone() },
+    ], other: .Some("rest") })?
+    assert buckets[0].count == 1 && buckets[1].count == 3
+    let flat = parse_index(index, "+path:/art*^0 -tag:Ab~0*", options)?
+    assert count(index, flat)? == 1 && search(index, flat)?.hits[0].id == "c"
+    let fuzzy = parse_index(index, "tag:Été~ tag:Ab~0*", options)?
+    assert snippet(index, "a", "title", fuzzy, 64)?.spans.is_empty()
+    assert snippet(index, "a", "title", q, 64)?.spans.is_empty()
+}
+
+test "keyword plans reject malformed clauses and incompatible typed fields even without hits" {
+    let schema = parse_fixture()
+    let legacy = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [] })?
+    defer close(move legacy)
+    let index = keyword_fixture()?
+    defer close(move index)
+    assert (try keyword_prefix(schema, "hidden", "a")) is .Err(.Invalid)
+    assert (try keyword_regex(schema, "title", "a")) is .Err(.Invalid)
+    assert (try keyword_fuzzy(schema, "tag", "a", 3, true)) is .Err(.Invalid)
+    assert (try facet_prefix(schema, "tag", "/a")) is .Err(.Invalid)
+    for bad in [Clause { kind: "tag_prefix", field: "path", text: "/a" },
+                Clause { kind: "tag_prefix", field: "hidden", text: "a" },
+                Clause { kind: "tag_regex", field: "title", text: ".*" },
+                Clause { kind: "tag_fuzzy", field: "missing", text: "a" },
+                Clause { kind: "facet_prefix", field: "tag", text: "/art" },
+                Clause { kind: "facet_prefix", field: "path", text: "/a//b" },
+                Clause { kind: "tag_regex", field: "tag", text: "[" },
+                Clause { kind: "tag_prefix", field: "tag", text: "a", distance: 0 },
+                Clause { kind: "tag_fuzzy_prefix", field: "tag", text: "a", distance: 3 },
+                Clause { kind: "tag_fuzzy", field: "tag", text: "a", terms: ["x"] },
+                Clause { kind: "tag_prefix", field: "tag" }, Clause { kind: "tag_regex", text: "a" }] {
+        let q = Query { clauses: [bad.clone()], limit: 0 }
+        assert (try search(legacy, q)) is .Err(.Invalid)
+        assert (try count(index, q)) is .Err(.Invalid)
+    }
+    let large = "/"
+    for _ in 0..1024 { large.push("a") }
+    assert (try facet_prefix(schema, "path", large)) is .Err(.Limit)
+    for _ in 0..64512 { large.push("a") }
+    assert (try keyword_prefix(schema, "tag", large)) is .Err(.Limit)
+    let q = Query { clauses: [Clause { kind: "tag_regex", field: "tag", text: move large }] }
+    assert (try count(legacy, q)) is .Err(.Limit)
+}

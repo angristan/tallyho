@@ -1,0 +1,98 @@
+namespace tallyho
+
+/// Encode literal components for a FacetEscaped field. An empty list denotes
+/// the root, which can be queried but cannot be stored as a value.
+pub fn encode_facet_components(components: Vec<str>) -> str fails { Error } {
+    if components.is_empty() { return "/" }
+    let path: str = ""
+    for part in components {
+        if part.is_empty() { fail .Invalid }
+        if part.len() >= 65536 - path.len() { fail .Limit }
+        path.push("/")
+        for scalar: u32 in part.chars() {
+            if scalar == 0 { fail .Invalid }
+            if scalar == '%' { path.push("%25") }
+            else if scalar == '/' { path.push("%2F") }
+            else { path.push_char(std.text.Char(scalar)) }
+            if path.len() > 65536 { fail .Limit }
+        }
+    }
+    move path
+}
+
+// Validate the stored bytes without allocating decoded components on open.
+// Inspect bytes after '%' individually: invalid input may start a multibyte
+// character there, so a two-byte substring need not end on a scalar boundary.
+priv fn escaped_path(path: str) fails { Error } {
+    if path.len() > 65536 { fail .Limit }
+    if !facet_path(path) { fail .Invalid }
+    let i: u64 = 1
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 0 { fail .Invalid }
+        if b != '%' { i += 1; continue }
+        if path.len() - i < 3 || path.byte(i + 1) != '2' { fail .Invalid }
+        let code = path.byte(i + 2)
+        if code != '5' && code != 'F' { fail .Invalid }
+        i += 3
+    }
+}
+
+/// Decode exactly once. For example, %252F spells the literal text %2F.
+pub fn decode_facet_components(path: str) -> Vec<str> fails { Error } {
+    if path == "/" { return [] }
+    escaped_path(path)?
+    let parts: Vec<str> = []
+    let start: u64 = 1
+    loop {
+        let end = path.find_from("/", start) ?? path.len()
+        parts.push(path[start..end].clone().replace("%2F", "/").replace("%25", "%"))
+        if end == path.len() { break }
+        start = end + 1
+    }
+    move parts
+}
+
+priv fn facet_component_kind(kind: FieldKind) -> bool {
+    kind is .Facet || kind is .FacetEscaped
+}
+
+priv fn check_facet_value(kind: FieldKind, value: str) fails { Error } {
+    if kind is .FacetEscaped { escaped_path(value)? }
+    else if !facet_path(value) { fail .Invalid }
+}
+
+priv fn escaped_facet_field(schema: Schema, name: str) -> bool {
+    for f in schema.fields {
+        if f.name == name { return f.kind is .FacetEscaped }
+    }
+    false
+}
+
+priv fn layout_escaped_facets(layout: Vec<FieldLayout>) -> bool {
+    for f in layout { if f.kind == "\"FacetEscaped\"" { return true } }
+    false
+}
+
+// Raw exact predicates and bounds use full encoded paths. Substring
+// matching remains a byte-level operation over a fragment of the key.
+priv fn check_facet_clause(schema: Schema, c: Clause) fails { Error } {
+    if !escaped_facet_field(schema, c.field) { return }
+    match c.kind {
+        "tag" => escaped_path(c.text)?,
+        "tag_set" => {
+            let remaining: u64 = 65536
+            for key in c.terms {
+                if key.len() > remaining { fail .Limit }
+                remaining -= key.len()
+                escaped_path(key)?
+            }
+        },
+        "tag_range" => {
+            if c.lower is .Some(lo) { escaped_path(lo)? }
+            if c.upper is .Some(hi) { escaped_path(hi)? }
+        },
+        "facet_prefix" if c.text != "/" => escaped_path(c.text)?,
+        _ => (),
+    }
+}

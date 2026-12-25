@@ -6,12 +6,15 @@ priv fn gap_width(bits: u64) -> u64 {
 }
 
 // Gaps exclude the mandatory step of one. A contiguous run costs no bits.
-priv fn pack_gaps(mut out: Vec<u8>, items: Vec<Posting>, base: u64, n: u64, width: u64) {
+priv fn pack_gaps(mut out: Vec<u8>, n: u64, width: u64, row: u64 -> u64) {
     if width == 0 { return }
     let byte: u64 = 0
     let used: u64 = 0
+    let previous = row(0)
     for i in 1..n {
-        let gap = items[base + i].row - items[base + i - 1].row - 1
+        let current = row(i)
+        let gap = current - previous - 1
+        previous = current
         let left = width
         while left > 0 {
             let take = std.num.min(left, 8 - used)
@@ -64,6 +67,18 @@ priv fn unpack_gaps(data: [u8], width: u64, count: u64, mut gaps: [u64; 128]) {
             let values = std.simd.u8x16.to_array(fields)
             for j in 0..16u64 { gaps[i + j] = values[j].to_u64() }
             i += 16
+        }
+    }
+    // Eight gaps occupy exactly width bytes. Use one bounded little-endian
+    // load where the fields straddle bytes and the vector path is ineligible.
+    if width > 0 && width < 8 && i == 0 {
+        let mask = (1u64 << width) - 1
+        let at: u64 = 0
+        while at + 8 <= data.len && i + 8 <= count {
+            let word = std.bytes.load_u64_le(data, at)
+            for j in 0..8u64 { gaps[i + j] = (word >> (j * width)) & mask }
+            at += width
+            i += 8
         }
     }
     scalar_gaps(data, width, i, count, mut gaps)

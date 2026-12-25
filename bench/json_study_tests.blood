@@ -1,0 +1,51 @@
+namespace measure
+
+test "projection study validates arguments before writing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        assert json_study([]) == 2
+        assert json_study(["json", "fixed", "fast", "hidden", "0", "1"]) == 2
+        assert json_study(["flat", "fixed", "both", "stored", "10", "0"]) == 2
+        assert json_study(["json", "other", "fast", "hidden", "10", "1"]) == 2
+    }
+}
+
+test "projection study checks fast ranges, terms, retrieval and framing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for layout in ["flat", "json"] {
+            for access in ["fast", "both"] {
+                for stored in [false, true] {
+                    let r = projection_run(layout, "varied", access, stored, 33, 3)?
+                    assert r.bytes == r.manifest + 16 + r.header + r.records + r.postings + r.fst
+                    assert r.term_p50_ns.is_some() == (access == "both")
+                }
+            }
+        }
+    }
+}
+
+test "format 11 dictionary stores each path once and each analyzed token per row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let n: u64 = 32
+        let short = projection_run("json", "short", "fast", false, n, 1)?
+        let fixed = projection_run("json", "fixed", "fast", false, n, 1)?
+        let varied = projection_run("json", "varied", "fast", false, n, 1)?
+        let both = projection_run("json", "fixed", "both", false, n, 1)?
+        // 22 extra key bytes doubled by hex once. Each additional path
+        // has 46 hex digits, one delimiter and a length byte.
+        assert fixed.header == short.header + 44
+        assert varied.header == fixed.header + 15 * 48
+        // Seven tokens add 50 bytes and widen the row length by one.
+        assert both.header == fixed.header + 51 * n
+    }
+}
+
+test "projection study checks deep and unique keys and short inline segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for keys in ["fixed", "unique", "deep"] {
+            for n in [5u64, 257] {
+                let r = projection_run("json", keys, "both", true, n, 3)?
+                assert r.documents == n && r.term_p50_ns.is_some()
+            }
+        }
+    }
+}

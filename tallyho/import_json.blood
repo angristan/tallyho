@@ -1,0 +1,132 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct JsonDocument {
+    pub id: str
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct JsonBatch {
+    pub schema: Schema
+    pub analyzer: Analyzer = Analyzer {}
+    pub documents: Vec<JsonDocument> = []
+    pub deletes: Vec<str> = []
+}
+
+/// Validate the entire batch before publishing its upserts and deletes together.
+pub fn commit_json(root: str, input: JsonBatch) -> u64 needs { std.sys.Fs } fails { Error } {
+    append_json(root, input, .None)?
+}
+
+/// Advance the source checkpoint atomically with every change in the import.
+pub fn commit_json_with_payload(root: str, input: JsonBatch, checkpoint: str)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    if checkpoint.len() > MAX_LIST / 2 { fail .Limit }
+    append_json(root, input, .Some(checkpoint.clone()))?
+}
+
+priv fn append_json(root: str, input: JsonBatch, checkpoint: Option<str>)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    if builder_json_size(input.schema) > MAX_LIST { fail .Limit }
+    let plan = projection_plan(input.schema)?
+    validate_analyzer(input.analyzer)?
+    let ids: Set<str> = Set.new()
+    for id in input.deletes {
+        if id.is_empty() || !ids.insert_str_view(id) { fail .Invalid }
+    }
+    let docs: Vec<Document> = Vec.with_capacity(input.documents.len())
+    for item in input.documents {
+        if !ids.insert_str_view(item.id) { fail .Invalid }
+        let doc = decode_json_document(input.schema, plan, item.id, item.source)?
+        docs.push(project_typed(input.schema, plan, doc)?)
+    }
+    let batch = Batch { analyzer: input.analyzer.clone(), documents: move docs, deletes: input.deletes.clone() }
+    ensure_root(root)?
+    append_configured(root, batch, checkpoint, CHUNK_BYTES, .Some(input.schema.clone()))?
+}
+
+/// Buffer one ordinary JSON object using the typed writer's schema.
+pub fn upsert_json(mut writer: Writer, id: str, source: str) fails { Error } {
+    let .Some(schema) = writer.base.schema else { fail .Invalid }
+    let doc = decode_json_document(schema, writer.projection, id, source)?
+    upsert_typed(mut writer, doc)?
+}
+
+priv fn import_json_value(kind: FieldKind, c: std.json.Cursor) -> TypedValue fails { Error, std.json.Bad } {
+    match kind {
+        .Text => .Text(c.as_str()?),
+        .Keyword => .Keyword(c.as_str()?),
+        .Facet | .FacetEscaped => .Facet(c.as_str()?),
+        .Ip => .Ip(c.as_str()?),
+        .Bytes => .Bytes(std.enc.hex_decode_vec(c.as_str()?) catch { _ => fail .Invalid }),
+        .I64 => .I64(c.as_i64()?),
+        .U64 => .U64(c.as_u64()?),
+        .F64 => .F64(c.as_f64()?),
+        .Bool => .Bool(c.as_bool()?),
+        .Date => {
+            if c.kind()? is .Number { return .Date(c.as_i64()?) }
+            let t = time_bound(c.as_str()?)?
+            if t.ns % 1_000_000 != 0 || !t.tail.is_empty() { fail .Invalid }
+            .Date(t.ns / 1_000_000)
+        },
+        .Json => {
+            if !(c.kind()? is .Object) { fail .Invalid }
+            .Json(std.bytes.to_str(c.raw()?) catch { _ => fail .Invalid })
+        },
+    }
+}
+
+priv fn import_json_item(mut doc: TypedDocument, field: SchemaField, c: std.json.Cursor,
+                         mut remaining: u64, mut names: u64) fails { Error, std.json.Bad } {
+    json_charge(mut remaining, 1)?
+    if c.kind()? is .Null { return }
+    // A single short array can repeat a long schema name thousands of times.
+    json_charge(mut names, field.name.len())?
+    let value = import_json_value(field.kind, c)?
+    doc.fields.push(TypedField { name: field.name.clone(), value: move value })
+}
+
+/// Decode one ordinary JSON object into a validated typed document. The caller supplies its ID.
+pub fn typed_json_document(schema: Schema, id: str, source: str) -> TypedDocument fails { Error } {
+    let plan = projection_plan(schema)?
+    let doc = decode_json_document(schema, plan, id, source)?
+    let _ = project_typed(schema, plan, doc)?
+    move doc
+}
+
+// Projection checks the typed domains and required fields after decoding.
+priv fn decode_json_document(schema: Schema, plan: ProjectionPlan, id: str, source: str)
+    -> TypedDocument fails { Error } {
+    if source.len() > BUILDER_DOCUMENT_LIMIT || id.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    json_preflight(source)?
+    let root = std.json.Cursor.new(source)
+    let doc = TypedDocument { id: id.clone() }
+    let seen: Set<u64> = Set.new()
+    let remaining: u64 = 65536
+    let names = BUILDER_DOCUMENT_LIMIT
+    try {
+        if !(root.kind()? is .Object) { fail Error.Invalid }
+        loop {
+            let .Some(member) = root.next_field()? else { break }
+            let i = plan.names.get(member.key_str()?) catch { _ => fail Error.Invalid }
+            let field = schema.fields[i]
+            if !field.multiple && !seen.insert(i) { fail Error.Invalid }
+            let c = member.value
+            if c.kind()? is .Array {
+                if !field.multiple { fail Error.Invalid }
+                let before = remaining
+                loop {
+                    let .Some(item) = c.next_elem()? else { break }
+                    import_json_item(mut doc, field, item, mut remaining, mut names)?
+                }
+                if remaining == before { json_charge(mut remaining, 1)? }
+            } else {
+                import_json_item(mut doc, field, c, mut remaining, mut names)?
+            }
+        }
+        if !root.at_end() { fail Error.Invalid }
+    } catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
+    move doc
+}

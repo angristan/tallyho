@@ -1,72 +1,94 @@
-# V2 implementation interfaces
+# Storage contracts: formats 1–11
 
-All modules use `namespace tallyho`. Shared public declarations are in
-`types.blood`. Use `priv` helpers. Keep existing APIs and v1 decoding unless
-stated. Tests obtaining an Index need `defer close(move index)`; tests
-building a Segment need `defer close_segment(move seg)`. Both types are
-linear. `segment_bytes(seg: Segment) -> [u8]` borrows the data section.
-`seg.version` is 1 or 2. `seg.meta` is still Metadata; `index.segments`
-is a Vec, `index.analyzer` is the common Analyzer. `search(index, query)`
-always returns an exact Page. `search_exhaustive(index,query)` is the
-reference fallback. `top_k(index,query)` returns Vec<Hit>. All three fail
-with Error. `empty()` returns an empty Index. Keep old stored JSON stable.
+Use the [public API](contracts.md) to read and update an index. This guide
+explains which versions can occur together. The [v2 design](design-v2.md)
+records the move to mapped snapshots. Format numbers describe files,
+independently of the Blood toolchain or library release.
 
-## Codec and dictionary
+## Which version will I get?
 
-- `priv fn encode_blocks(items: Vec<Posting>) -> Vec<u8> fails { Error }`
-- `priv fn decode_blocks(data: [u8], rows: u64) -> Vec<Posting> fails { Error }`
-- `priv fn block_counts(data: [u8], rows: u64) -> Vec<Frequency> fails { Error }`
-- `priv fn skip_blocks(data: [u8], rows: u64, start: u64, end: u64) -> Vec<Frequency> fails { Error }`
-  (half-open; verified slice; avoid decoding all prior blocks).
-- `priv fn block_bounds(data: [u8], rows: u64) -> Vec<BlockBound> fails { Error }`
-  BlockBound is defined by parent. Frequency is in codec.blood. Counts
-  must include `last` (last position) without decoding the position stream.
-- `priv fn encode_fst(terms: Vec<Term>) -> Vec<u8> fails { Error }`
-- `priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: str) -> Vec<u64> fails { Error }`
-  Data is just the encoded transducer. `term`, `prefix`, `fuzzy`,
-  `fuzzy_prefix` match the existing `expand` semantics. Parent implements
-  `lookup_terms(seg: Segment, field: str, word: str, kind: str) -> Vec<u64> fails { Error }`
-  including v1 dispatch and regex. Use parent `term_bytes(seg, ordinal) -> [u8] fails { Error }`
-  for checked raw posting lists.
+`CURRENT` describes the snapshot. Each `seg-<id>.th` describes its own
+encoding. Readers check both against the declarations. For new writes,
+the highest applicable feature determines the manifest. Segment selection
+uses the metadata needed to represent that feature.
 
-## Analysis, parser and query evaluation
+| Format | Manifest | Segment |
+| --- | --- | --- |
+| 1 | Legacy JSON array of generation IDs | JSON metadata, [original postings](postings.md), whole-file CRC |
+| 2 | Legacy object with segment IDs, analyzer and payload | JSON metadata, [block postings](blocks.md), [term transducer](fst.md), separate checksums |
+| 3 | Schemaless default with no explicit tokenizer | [Binary directory](format-v3.md) and compact short posting lists |
+| 4 | Schemaless with an explicit tokenizer | Position extents for [tokenizer](tokenizer.md) output |
+| 5 | Base [typed schema](schema.md), including repeated keywords and facets | Uses 3 or 4 |
+| 6 | Repeated numeric, Boolean, date, IP or byte fields | Uses 3 or 4 |
+| 7 | [Repeated text](repeated-text.md), including unindexed declarations | 7 for indexed repeated text; otherwise 3 or 4 |
+| 8 | [Per-field analysis](field-analysis.md) or a default `raw` tokenizer that emits empty strings | 8 for either feature |
+| 9 | Explicit [capabilities](field-capabilities-design.md) or [text options](text-options.md), including defaults, or `FacetEscaped` | 9 with the field layout |
+| 10 | [Registered JSON](typed-json-design.md) without fast JSON access | 10 with layout and JSON path data |
+| 11 | At least one [fast JSON field](json-fast.md) | 11 with layout and JSON path data, including fast-only projections |
 
-- `priv fn validate_analyzer(analyzer: Analyzer) fails { Error }`
-- `pub fn analyze(text: str, analyzer: Analyzer) -> Vec<str> fails { Error }`
-  Default returns exactly `tokens`. Canonicalize single-token synonyms.
-- `pub fn snippet(index: Index, id: str, field: str, query: Query, width: u64) -> Snippet fails { Error }`.
-  Snippet and Span in types. Escaped html with <mark> tags. Original
-  document via `get(index,id)?`. No filesystem access.
-- `pub fn parse(text: str) -> Query fails { Error }` preserve all v1 cases.
-  Parentheses and explicit AND/OR/NOT compile to Query.nodes. Nodes are in
-  postorder, last is root; kind `leaf`, `and`, `or`, `not`. A leaf references
-  `clause` in query.clauses. Internal `children` reference earlier nodes.
-  Do not set occur on nested leaves. NOT is unary. Slop is the maximum sum
-  of forward gaps in an ordered phrase. `regex` operates on a whole term.
-  `tag_contains` is a literal substring over a named keyword field; `tag`
-  is equality. For typed filters `query.tags` and `query.ranges` are ANDed.
-- `priv fn matches_for(index: Index, query: Query) -> Vec<Address> fails { Error }`
-  supplied by parent. Addresses have `segment` and `row`. Unpaginated.
-- `priv fn competitive(index: Index, query: Query, exact: bool) -> Option<Page> fails { Error }`
-  returns None for unsupported semantics (nested, numeric sort/filter,
-  recency, clauses other than optional exact terms, legacy segments, etc).
-  Parent calls from search and top_k. Avoid recursion. `prepare_query(query,
-  count)`, `collect_stats(index,plan)`, `field_weight`, `bm25`, `offer`,
-  `page_hits` preserve current signatures. Check analyzer default. Use <=
-  only for row endpoints, strict < threshold for score pruning. Expose
-  counters in `Execution` returned by a sibling function for tests.
+The table lists base versions. [Compound splitting or shingles](filter-tokens.md)
+on the default or any field require base 8 or later and the `0x100` flag
+on both manifest and segment versions (e.g. `0x108` on base 8). Explicit `index_option` or
+`fieldnorms` requires `0x400` on both versions, with base 9, 10 or 11.
+An [escaped facet](facet-collector.md#literal-components) requires `0x800`
+on both versions with the same base restrictions.
+[Ordered filters or phrase aliases](ordered-filters.md) require `0x1000`
+on both versions with base 8 or later. [Greedy compounds](filter-tokens.md#choosing-a-compound-rule)
+add `0x4000` alongside `0x100`. A segment using a
+[JSON path dictionary](format-v3.md#json-path-dictionary) sets `0x2000`
+on base 10 or 11. The manifest retains this guard on partial rewrites,
+independently of the [record block](record-blocks.md) flag `0x200`.
+Older readers reject unsupported extensions. See the [binary layout](format-v3.md#metadata).
 
-## Columns and aggregations
+Versions 5 and 6 exist only on manifests. For segments 3 and 4 the
+explicit tokenizer selects 4. Formats 9–11 also apply to delete-only
+segments. [Manifest selection](../tallyho/storage.blood) and
+[segment selection](../tallyho/directory.blood) enforce these distinctions.
 
-- `priv fn build_columns(rows: Vec<Row>) -> Columns` (define Columns in
-  columns.blood); `seg.columns` is set by parent on open and build.
-- `priv fn column_accepts(columns: Columns, row: u64, query: Query) -> bool`
-  checks only Query.tags and Query.ranges. `priv fn column_number(columns:
-  Columns, row:u64, name:str) -> Option<i64>`. Preserve row metadata.
-- `pub fn aggregate(index: Index, query: Query, request: Aggregation) ->
-  Vec<Bucket> fails { Error }`. Parent supplies matches_for above. Nested
-  output is flat, one Bucket per path; each path component is a string.
-  "terms" counts distinct documents per keyword value, "histogram" for i64
-  with positive interval floor, "stats" for numeric min/max/avg/sum. Missing
-  fields excluded. Equal buckets sorted by key, histogram numerically.
-  No high-cardinality runaway; enforce limits across levels.
+Appending preserves older compatible segments. Compaction rewrites live
+rows using the current encoding for the existing declarations. It can
+produce several segments. To change schema, retention or incompatible
+analysis, rebuild a separate index from the original documents.
+[Schemaless JSON](json-fields.md) uses ordinary fields. Formats 10 and 11
+keep registered JSON paths in the row projection. Both support
+[BM25 term scoring](json-lexical.md) on indexed JSON paths.
+
+## What opening checks
+
+`THCM` identifies a manifest and `THSG` a segment. A little-endian u32
+version and u32 header length precede the header, data and trailing
+little-endian CRC32. Format 1 covers all preceding bytes. From format 2,
+the footer covers the prefix and header; data ranges have separate checks.
+The manifest always has a JSON header and no data section. Segment offsets
+are relative to the data area.
+
+The reader checks framing, sizes, declarations and directory structure.
+Opening maps immutable files under a shared lease. Reads can discover
+damaged postings or records later. Run `th verify INDEX` or `verify(index)?`
+for a full scan. Checksums detect accidental damage. Keep the directory
+trusted and never edit, replace in place or truncate mapped data.
+
+## How the v2 interfaces evolved
+
+- **Postings.** The private `encode_blocks` layout uses groups of up to
+  128 rows, with frequencies separate from position deltas. `block_counts`
+  reads frequencies and final positions; `skip_blocks` selects a half-open
+  row range. `block_bounds` exposes first row, last row and maximum frequency.
+  `decode_blocks` also reads positions. `encode_list` can now select a
+  compact header. See [block layouts](blocks.md).
+- **Dictionary.** `encode_fst` maps sorted field and term pairs to ordinals.
+  `fst_expand` handles term, prefix and fuzzy lookup. Format 1 keeps the
+  sorted dictionary fallback. See [edit distance](distance.md).
+- **Ranking.** `search` and `top_k` try competitive scoring and fall back
+  to `search_exhaustive` for unsupported plans. A bound equal to the heap
+  threshold can still win on ID. Exact pages must count skipped scoring
+  candidates. See [execution](execution.md) and [nested queries](nested-execution.md).
+- **Columns and results.** Tag and numeric filters can use columns without
+  fetching stored text. [Fast fields](fast-fields.md) expose value access.
+  Aggregations return buckets with paths; [repeated values](analytics.md)
+  can put one document in several buckets. [Snippets](analysis.md) refer
+  to the original text with byte spans and escaped HTML.
+
+These codec helpers are private. Applications own the linear reader and
+any prepared transaction. See [resource cleanup](contracts.md#pin-a-reader)
+and [buffered writes](writer.md).

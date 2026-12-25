@@ -1,0 +1,51 @@
+namespace tallyho
+
+priv fn calendar_months(calendar: str) -> i64 {
+    match calendar {
+        "month" => 1,
+        "quarter" => 3,
+        "year" => 12,
+        _ => 0,
+    }
+}
+
+// Gregorian month boundaries repeat every 400 years. Reduce before
+// shifting so even the two extreme signed offsets need no wide arithmetic.
+priv fn calendar_offset(level: Level) -> i64 {
+    let scale = calendar_scale(level.calendar)
+    let period = if calendar_months(level.calendar) == 0 { scale } else { 146_097 * scale }
+    let offset = (level.offset ?? 0) % period
+    // The first Monday after the Unix epoch was day four.
+    if level.calendar == "week" { offset = (offset + 345_600_000) % period }
+    if offset < 0 { offset + period } else { offset }
+}
+
+// Use consecutive ordinals so span checks and gap filling take the same
+// path for every grid. Through weeks, the quotient is already the ordinal.
+priv fn calendar_order(units: i64, calendar: str) -> i64 {
+    let months = calendar_months(calendar)
+    if months == 0 { return units }
+    // March-based Gregorian cycles (civil_from_days). Convert back to a
+    // January-based month number before grouping quarters and years.
+    let shifted = units + 719_468
+    let era = shifted.div_floor(146_097)
+    let day = shifted - era * 146_097
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365
+    let ordinal = day - (365 * year + year / 4 - year / 100)
+    let month = (5 * ordinal + 2) / 153
+    ((era * 400 + year) * 12 + month + 2).div_floor(months)
+}
+
+// Invert calendar_order at the first day of the selected month. Floor
+// division keeps the year within its cycle even before Gregorian year zero.
+priv fn calendar_edge(order: i64, calendar: str) -> i64 {
+    let months = calendar_months(calendar)
+    if months == 0 { return order }
+    let march = order * months - 2
+    let year = march.div_floor(12)
+    let month = march - year * 12
+    let era = year.div_floor(400)
+    let local_year = year - era * 400
+    let days = local_year * 365 + local_year / 4 - local_year / 100
+    era * 146_097 + days + (153 * month + 2) / 5 - 719_468
+}

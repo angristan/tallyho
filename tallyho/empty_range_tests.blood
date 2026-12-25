@@ -1,0 +1,92 @@
+namespace tallyho
+
+priv fn declared_ranges() -> Level {
+    Level { kind: "range", field: "n", min_doc_count: .Some(0), ranges: [
+        BucketRange { key: "expensive", from_value: .Some(100) },
+        BucketRange { key: "small", to_value: .Some(10) },
+        BucketRange { key: "negative", to_value: .Some(0) },
+    ] }
+}
+
+test "declared ranges fill empty indexes in order and respect shared budgets" {
+    let index = empty()
+    defer close(move index)
+    let request = Aggregation { levels: [declared_ranges()], max_buckets: 3 }
+    let empty_rows = reduce_aggregations([], request)?
+    assert empty_rows.len() == 3 && empty_rows[0].path == ["expensive"]
+    assert empty_rows[1].path == ["small"] && empty_rows[2].path == ["negative"]
+    for row in empty_rows { assert row.count == 0 && row.min.is_none() }
+    let tree = AggregationTree { specs: [AggSpec { name: "prices", level: declared_ranges() }] }
+    let multi = MultiRequest { query: Query {}, max_buckets: 6, tree: .Some(tree.clone()),
+        aggregations: [NamedAggregation { name: "ranges", aggregation: request.clone() }] }
+    let result = multi_collect(index, multi)?
+    let rows = multi_tree_rows(result)?
+    assert std.json.encode(result.aggregations[0].buckets) == std.json.encode(empty_rows)
+    assert rows.len() == 3 && rows[0].path == ["prices", "expensive"] && rows[2].count == 0
+    assert std.json.encode(rows) == std.json.encode(reduce_aggregation_trees([], tree)?)
+    multi.max_buckets = 5
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+    request.max_buckets = 2
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+    request.levels[0].min_doc_count = .None
+    assert aggregate(index, Query {}, request)?.is_empty()
+}
+
+test "declared ranges fill after reduction and count each parent once" {
+    let left = in_memory(Batch { documents: [analytics_doc("a", -1, ["x"])] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [analytics_doc("b", 1, ["x"])] })?
+    defer close(move right)
+    let agg = Aggregation { levels: [Level { kind: "terms", field: "topic" },
+        declared_ranges(), Level { kind: "sum", field: "n" }] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, agg)?, aggregate_shard(right, Query {}, agg)?]
+    let rows = reduce_aggregations(shards, agg)?
+    assert rows.len() == 6 && rows[1].path == ["x", "expensive"] && rows[1].count == 0
+    assert rows[2].path == ["x", "small"] && rows[2].count == 2 && rows[3].sum == 0.0
+    assert rows[4].path == ["x", "negative"] && rows[4].count == 1 && rows[5].sum == -1.0
+    agg.levels[1].min_doc_count = .Some(2)
+    let filtered = reduce_aggregations(shards, agg)?
+    assert filtered.len() == 3 && filtered[1].count == 2
+    agg.levels[1].min_doc_count = .None
+    assert reduce_aggregations(shards, agg)?.len() == 5
+}
+
+test "unvisited tree ranges supply empty children only under surviving parents" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 9, ["x", "y"])] })?
+    defer close(move index)
+    let level = declared_ranges()
+    level.field = "missing"
+    let tree = AggregationTree { max_buckets: 8, specs: [
+        AggSpec { name: "topics", level: Level { kind: "terms", field: "topic", size: 1 } },
+        AggSpec { name: "ranges", parent: .Some(0), level: move level },
+        AggSpec { name: "under", parent: .Some(1), level: Level { kind: "range", field: "n",
+            min_doc_count: .Some(0), ranges: [BucketRange { key: "all" }] } },
+        AggSpec { name: "sum", parent: .Some(1), level: Level { kind: "sum", field: "n" } },
+    ] }
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    assert shard.state.groups.len() == 4
+    let rows = reduce_aggregation_trees([move shard], tree)?
+    assert rows.len() == 7 && rows[0].path == ["topics", "x"]
+    assert rows[2].path == ["topics", "x", "ranges", "expensive", "under", "all"] && rows[2].count == 0
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(index, Query {}, tree)?)
+    tree.max_buckets = 7
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+}
+
+test "zero count ranges reserve work and full paths before copying keys" {
+    let range = declared_ranges()
+    let request = Aggregation { levels: [range.clone()] }
+    let state = new_collector(request)
+    state.work = 2
+    assert (try finish_groups(mut state, request)) is .Err(.Limit)
+    assert state.groups.len() == 1
+    state.work = 3
+    state.output = "expensive".len() + "small".len() + "negative".len()
+    assert finish_groups(mut state, request)?.len() == 3
+    assert state.output == 0 && state.work == 0
+    let tree = AggregationTree { specs: [AggSpec { name: "prefix", level: move range }] }
+    let plan = tree_plan(tree, .None, [], false)?
+    state = new_collector(request)
+    state.output = 4 * "prefix".len() + "expensive".len() + "small".len() + "negative".len() - 1
+    assert (try finish_tree(mut state, plan)) is .Err(.Limit)
+}

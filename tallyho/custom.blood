@@ -7,14 +7,14 @@ priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -
     scoring.offset = 0
     scoring.limit = 1
     let plan = plan_index(index, scoring, index.count)?
-    let fields = collect_stats(index, plan)?
-    let total: u64 = 0
     let json_work = JSON_QUERY_WORK
+    let fields = ranking_stats(index, plan, mut json_work)?
+    let total: u64 = 0
     for seg in index.segments {
         let rows = match_rows(seg, scoring, plan, fields, mut json_work)?
         for i in 0..rows.len() {
             if rows[i].blocked { continue }
-            let score = checked_score(seg, i, scoring, rows[i].score)?
+            let score = checked_score(seg, i, scoring, plan, rows[i].score)?
             let item = ranked_row(seg, i, scoring, score)
             total += 1
             if !visit(item)? { return total }
@@ -23,7 +23,7 @@ priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -
     total
 }
 
-/// Visit each live match in snapshot order with its stable ID and score after decay.
+/// Visit each live match in snapshot order with its stable ID and score after decay and field weighting.
 /// Ignore pagination. Returning false stops the scan and counts that visit.
 pub fn visit_ranked(index: Index, query: Query,
                     visit: (str, f64) -> bool fails E) -> u64 fails { Error, E } {

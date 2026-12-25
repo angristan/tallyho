@@ -31,10 +31,16 @@ priv fn discard_stage(path: str) needs { std.sys.Fs } {
     let _ = (try std.sys.Fs.remove_tree(path)).ok()
 }
 
-priv fn write_chunk(path: str, batch: Batch, id: u64, schema: Option<Schema>) needs { std.sys.Fs } fails { Error } {
-    let seg = build_configured_segment(batch, 0, schema)?
+priv fn write_chunk(path: str, batch: Batch, id: u64, schema: Option<Schema>) -> bool needs { std.sys.Fs } fails { Error } {
+    write_chunk_target(path, batch, id, schema, CHUNK_BYTES)? != 0
+}
+
+priv fn write_chunk_target(path: str, batch: Batch, id: u64, schema: Option<Schema>, target: u64)
+    -> u32 needs { std.sys.Fs } fails { Error } {
+    let seg = build_configured_segment(batch, 0, schema, .Some(target))?
     defer close_segment(move seg)
     write_segment(path, id, mut seg)?
+    directory_format(seg.meta) & SEGMENT_GUARDS
 }
 
 // Treat documents followed by deletes as one sequence for bisection.
@@ -45,22 +51,25 @@ priv fn batch_part(batch: Batch, start: u64, end: u64) -> Batch {
             deletes: batch.deletes.slice(start - a, end - b) }
 }
 
-priv fn stage_chunk(path: str, batch: Batch, last: u64, schema: Option<Schema>) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn stage_chunk(path: str, batch: Batch, last: u64, schema: Option<Schema>, target: u64, mut guards: u32)
+    -> u64 needs { std.sys.Fs } fails { Error } {
     if last == std.u64.MAX { fail .Limit }
-    write_chunk(path, batch, last + 1, schema) catch {
+    let bits = write_chunk_target(path, batch, last + 1, schema, target) catch {
         e => {
             let count = batch.documents.len() + batch.deletes.len()
             if !(e is .Limit) || count < 2 { fail e }
             let mid = count / 2
-            let next = stage_chunk(path, batch_part(batch, 0, mid), last, schema)?
-            return stage_chunk(path, batch_part(batch, mid, count), next, schema)?
+            let next = stage_chunk(path, batch_part(batch, 0, mid), last, schema, target, mut guards)?
+            return stage_chunk(path, batch_part(batch, mid, count), next, schema, target, mut guards)?
         }
     }
+    guards |= bits
     last + 1
 }
 
 priv struct Chunks {
     path: str
+    guards: u32 = 0
     create: bool = false
     last: u64
     batch: Batch
@@ -70,15 +79,19 @@ priv struct Chunks {
 }
 
 priv fn flush_chunk(mut out: Chunks) needs { std.sys.Fs } fails { Error } {
-    out.last = stage_chunk(out.path, out.batch, out.last, out.schema)?
+    out.last = stage_chunk(out.path, out.batch, out.last, out.schema, out.budget, mut out.guards)?
     out.batch.documents.clear()
     out.batch.deletes.clear()
     out.used = 0
 }
 
 // A single record may exceed the target. The builder enforces hard limits.
+priv fn needs_chunk_flush(used: u64, size: u64, target: u64) -> bool {
+    used > 0 && (used >= target || size > target - used)
+}
+
 priv fn reserve_chunk(mut out: Chunks, size: u64) needs { std.sys.Fs } fails { Error } {
-    if out.used > 0 && (out.used >= out.budget || size > out.budget - out.used) {
+    if needs_chunk_flush(out.used, size, out.budget) {
         flush_chunk(mut out)?
     }
     out.used += size
@@ -120,6 +133,9 @@ priv fn install_manifest(root: str, out: Chunks, base: u64, replace: u64, checkp
     if !same_analysis(list.analyzer, out.batch.analyzer) || !same_schema(list.schema, out.schema) { fail .Invalid }
     let first = list.segments.len() - replace
     let retired = list.segments.slice(first, list.segments.len())
+    // Keep every guard until a full replacement drops all older segments.
+    if first == 0 { list.guards = 0 }
+    list.guards |= out.guards
     extend_manifest(mut list, replace, out.last, checkpoint)
     let raw = prepare_manifest(root, list, fresh)?
     for i in first..list.segments.len() {
@@ -137,7 +153,7 @@ priv fn install_manifest(root: str, out: Chunks, base: u64, replace: u64, checkp
 // Only a segment construction limit can be resolved by splitting the batch.
 priv fn append_one(root: str, batch: Batch, checkpoint: Option<str>, schema: Option<Schema>)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let seg = build_configured_segment(batch, 0, schema) catch {
+    let seg = build_configured_segment(batch, 0, schema, .Some(CHUNK_BYTES)) catch {
         e => {
             if e is .Limit && batch.documents.len() + batch.deletes.len() >= 2 { return .None }
             fail e
@@ -153,6 +169,7 @@ priv fn append_one(root: str, batch: Batch, checkpoint: Option<str>, schema: Opt
     if last == std.u64.MAX { fail .Limit }
     let id = last + 1
     list.segments.push(id)
+    list.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
     let raw = prepare_manifest(root, list, fresh)?
     write_segment(root, id, mut seg)?
     publish("$root/CURRENT", raw.view_of(), true)?

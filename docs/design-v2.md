@@ -1,4 +1,24 @@
-# Tallyho 2: mapped snapshots and a query plan
+# Format 2 design: mapped snapshots and a query plan
+
+The sections from “Constraints” onward record the original format 2
+design goals and proposed consumer integration.
+
+The current [format guide](contracts-v2.md) covers versions 1–11. Opening
+a disk index maps immutable segments; [transactions](transactions.md)
+can install several segments together. Compaction chooses the current
+encoding for the existing declarations. [Maintenance](maintenance.md)
+runs when requested by the host. Full compaction retries with a fresh
+reader if publication loses a race.
+
+Formats 10 and 11 support [token queries](json-lexical.md) on indexed
+JSON fields. Enabling [fast JSON reads](json-fast.md) on any field selects
+format 11 for the manifest and segments. Fast-only JSON preserves decoded
+strings without analyzing them.
+
+For working examples, see [reader ownership](contracts.md), [analysis](analysis.md),
+[query syntax](query.md), [execution](execution.md) and [aggregations](analytics.md).
+The consumer scenario below is design context; this workspace builds
+the library, CLI and benchmark.
 
 ## Constraints
 
@@ -13,7 +33,7 @@ Never point this code at a Tantivy index. An immutable segment must never
 be truncated or modified in place while mapped. A repository update, merge
 or recovery can only publish a new file under a fresh generation.
 
-## Format and ownership
+## Format 2 and ownership
 
 `CURRENT` is the visibility point. Keep the v1 envelope: ASCII `THCM` or
 `THSG`, little-endian u32 version, u32 JSON size, UTF-8 metadata, data,
@@ -28,7 +48,7 @@ a serialized term transducer. All offsets are relative to the data area.
 Validate that the spans partition the area exactly, with no gaps, aliasing
 or overflow. Verify an individual range before decoding it. A full integrity
 check scans all streams and stored records. Legacy v1 uses the original
-whole-file CRC and postings. A successful compaction rewrites it in v2.
+whole-file CRC and postings. The v2 writer rewrote legacy data in format 2 during compaction.
 
 A reader opens the regular files without following final symlinks, checks
 sizes, maps them read-only, closes descriptors, then releases the shared
@@ -98,9 +118,9 @@ Support term facets, signed numeric histograms, numeric summaries and
 bounded nesting. Snippets use original UTF-8 byte spans, a bounded context
 and escaped markup. Keep these APIs independent of ranking.
 
-## First consumer
+## Proposed first consumer
 
-Fast-resume keeps a separate Tallyho directory and leaves the Rust index
+In this proposal, fast-resume keeps a separate Tallyho directory and leaves the Rust index
 and version-5 cache untouched. Persist stable agent/session IDs and small
 session headers, including source markers. Scan only selected sources;
 preserve data on partial or failed scans. Under an application writer lock,
@@ -109,7 +129,7 @@ for matches and previews. Refresh swaps the reader and headers together.
 The native demo uses transient documents only. Keep the default unchanged
 until quality, peak memory and latency justify migration.
 
-## Evidence
+## Proposed validation
 
 Run an independent synthetic oracle plus the official Tantivy binding over
 the same generated documents. Compare memberships, totals, ordering where

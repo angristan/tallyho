@@ -64,6 +64,8 @@ def exercise(th, root):
 
     run("stats", reject="index or document not found")
     run("compact", reject="index or document not found")
+    run("gc", reject="index or document not found")
+    assert not root.exists()
     target_dir = root.with_name("target")
     target_dir.mkdir()
     link = root.with_name("directory-link")
@@ -175,6 +177,27 @@ def exercise(th, root):
     put(2)
     current.write_bytes(before)
     assert run("stats")["documents"] == 1
+    abandoned = root / "seg-2.th"
+    original_orphan = abandoned.read_bytes()
+    link = root / "seg-3.th"
+    link.symlink_to(abandoned)
+    scratch = root / ".txn-0"
+    scratch.mkdir()
+    staged = scratch / "seg-2.th"
+    staged.write_bytes(original_orphan)
+    current.write_bytes(before[:-1])
+    run("gc", reject="corrupt index")
+    assert abandoned.read_bytes() == original_orphan
+    current.write_bytes(before)
+    assert run("gc") == dict(generation=1, removed=[2], skipped=[3], failed=[], synced=True)
+    assert not abandoned.exists() and link.is_symlink()
+    assert staged.read_bytes() == original_orphan and current.read_bytes() == before
+    assert run("gc")["removed"] == []
+    link.unlink()
+    staged.unlink()
+    scratch.rmdir()
+    # A writer may also recover without an intervening collection.
+    abandoned.write_bytes(original_orphan)
     assert put(3)["generation"] == 2
     run("get", "2", reject=True)
     assert run("get", "3")["id"] == "3"
@@ -213,16 +236,21 @@ def exercise(th, root):
         for i in range(18):
             writes.append(pool.submit(mutate, i))
             reads.append(pool.submit(read_during_merge))
+        collections = [pool.submit(run, "gc") for _ in range(4)]
         generations = [job.result()["generation"] for job in writes]
         assert sorted(generations) == list(range(20, 38))
         for job in reads:
             job.result()
+        for job in collections:
+            report = job.result()
+            assert 19 <= report["generation"] <= 37
+            assert not report["failed"] and not report["skipped"] and report["synced"]
     run("commit", data={"deletes": ["100"]})
     assert run("compact") == {"generation": 39}
     assert [p.name for p in root.glob("seg-*.th")] == ["seg-39.th"]
     assert run("query", "common")["total"] == 18
     assert run("verify")["documents"] == 18
-    print("Recovery: framing, invalid offsets, orphan replacement, concurrent reads and writes passed")
+    print("Recovery: framing, invalid offsets, orphan collection and replacement, concurrent readers and writers passed")
 
 
 if __name__ == "__main__":

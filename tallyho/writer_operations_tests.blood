@@ -1,0 +1,109 @@
+namespace tallyho
+
+test "writer groups replace pending IDs in order and roll back together" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ops")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "keep" })?
+        delete_id(mut writer, "a")?
+        let doc = Document { id: "a", stored: "last" }
+        let before = writer_stats(writer).charged_bytes
+        apply_operations(mut writer, [])?
+        assert writer_stats(writer).charged_bytes == before
+        apply_operations(mut writer, [
+            .Upsert(Document { id: "a" }), .DeleteId("a"), .Upsert(doc.clone()),
+            .Upsert(Document { id: "b" }), .DeleteId("b"),
+        ])?
+        let pending = writer_stats(writer)
+        assert pending.pending_documents == 2 && pending.pending_deletes == 1
+        assert pending.charged_bytes == before + builder_json_size(doc)
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        assert commit_writer(mut writer)? is .Some(1)
+        apply_operations(mut writer, [.DeleteAll, .DeleteId("a")])?
+        rollback(mut writer)
+        assert !writer_stats(writer).dirty
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && get(reader, "a")?.stored == "last"
+        assert get(reader, "keep")?.id == "keep"
+    }
+}
+
+test "writer groups isolate failed resets and retain only changes after the last reset" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ops")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "base" })?
+        assert commit_writer(mut writer)? is .Some(1)
+        upsert(mut writer, Document { id: "old" })?
+        let before = writer_stats(writer).charged_bytes
+        assert (try apply_operations(mut writer, [.DeleteId("old"), .DeleteAll, .DeleteId("")])) is .Err(.Invalid)
+        assert (try apply_operations(mut writer, [.Upsert(Document { id: "" }), .DeleteAll])) is .Err(.Invalid)
+        assert (try apply_operations(mut writer, [.UpsertTyped(catalog_input("x"))])) is .Err(.Invalid)
+        assert !writer_stats(writer).reset && writer_stats(writer).charged_bytes == before
+        assert commit_writer(mut writer)? is .Some(2)
+        delete_id(mut writer, "old")?
+        apply_operations(mut writer, [.DeleteAll, .Upsert(Document { id: "lost" }), .DeleteAll, .DeleteId("x")])?
+        apply_operations(mut writer, [.Upsert(Document { id: "x", stored: "kept" })])?
+        let charge = writer_stats(writer).charged_bytes
+        let huge = Document { id: "x", stored: std.text.repeat("x", BUILDER_DOCUMENT_LIMIT) }
+        assert (try apply_operations(mut writer, [.DeleteAll, .Upsert(move huge), .DeleteAll])) is .Err(.Limit)
+        assert writer_stats(writer).reset && writer_stats(writer).charged_bytes == charge
+        assert writer_stats(writer).pending_documents == 1 && writer_stats(writer).pending_deletes == 0
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && get(reader, "old")?.id == "old"
+        assert commit_writer(mut writer)? is .Some(3)
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 1 && get(reader, "x")?.stored == "kept"
+    }
+}
+
+test "typed groups share projection and preserve pending documents on schema errors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ops")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_typed_writer(root, Analyzer {}, catalog_schema())?
+        upsert_typed(mut writer, catalog_input("a"))?
+        let charge = writer_stats(writer).charged_bytes
+        rollback(mut writer)
+        apply_operations(mut writer, [.DeleteId("a"), .UpsertTyped(catalog_input("a"))])?
+        assert writer_stats(writer).charged_bytes == charge
+        assert (try apply_operations(mut writer, [.DeleteId("a"), .UpsertTyped(TypedDocument { id: "b" })])) is .Err(.Invalid)
+        assert (try apply_operations(mut writer, [.DeleteAll, .Upsert(Document { id: "c" })])) is .Err(.Invalid)
+        assert commit_writer(mut writer)? is .Some(1)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert get(reader, "a")?.id == "a" && count(reader, parse("balloon")?)? == 1
+        verify(reader)?
+    }
+}
+
+test "writer groups enforce both caps before later resets and credit replacements" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ops")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        for i in 0..WRITER_IDS - 1 { delete_id(mut writer, "$i")? }
+        let before = writer.used
+        assert (try apply_operations(mut writer, [.DeleteId("a"), .DeleteId("b"), .DeleteAll])) is .Err(.Limit)
+        assert writer.used == before && writer.changes.len() == WRITER_IDS - 1
+        apply_operations(mut writer, [.DeleteId("a"), .DeleteId("0"), .DeleteId("a")])?
+        assert writer.changes.len() == WRITER_IDS && writer.used == before + 3
+        // Model the remaining bytes as a single charge to avoid a 64 MiB fixture.
+        writer.changes.insert("0", Change { size: WRITER_BYTES - before })
+        writer.used = WRITER_BYTES
+        assert (try apply_operations(mut writer, [.Upsert(Document { id: "a" }), .DeleteAll])) is .Err(.Limit)
+        assert writer.used == WRITER_BYTES && !writer.reset
+        apply_operations(mut writer, [.DeleteId("0"), .Upsert(Document { id: "a" }), .DeleteId("a")])?
+        assert writer.used == before + 3
+        apply_operations(mut writer, [.DeleteAll, .DeleteId("b")])?
+        assert writer.reset && writer.used == 3 && writer.changes.len() == 1
+    }
+}

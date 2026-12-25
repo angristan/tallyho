@@ -1,0 +1,309 @@
+namespace tallyho
+
+test "composite deduplicates bins and pages in per-source order" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -1, ["b", "a", "a"]),
+        analytics_doc("b", 2, ["a"]),
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "keys", level: Level { kind: "composite", size: 2 }, sources: [
+            CompositeSource { kind: "terms", field: "topic" },
+            CompositeSource { kind: "histogram", field: "n", interval: .Some(5.0), order: "desc" },
+        ] },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 3
+    assert rows[0].path == ["keys", "after_key", rows[2].path[1].clone()]
+    assert rows[1].path == ["keys", r#"["str:a","f64:0"]"#]
+    assert rows[2].path == ["keys", r#"["str:a","f64:-5"]"#]
+    tree.specs[0].after = std.json.decode<Vec<str>>(rows[0].path[2])?
+    let next = aggregate_tree(index, Query {}, tree)?
+    assert next.len() == 1 && next[0].path == ["keys", r#"["str:b","f64:-5"]"#]
+}
+
+priv fn composite_topics(size: u64) -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "keys", level: Level { kind: "composite", size }, sources: [
+            CompositeSource { kind: "terms", field: "topic", missing_bucket: true },
+        ] },
+        AggSpec { name: "total", parent: .Some(0), level: Level { kind: "sum", field: "n" } },
+    ] }
+}
+
+test "composite reduces full shard states before applying cursor size and child metrics" {
+    let indexes = Vec.new_linear<Index>()
+    defer indexes.drain_with { move index => close(move index) }
+    indexes.push_linear(in_memory(Batch { documents: [analytics_doc("a", 3, ["a", "z", "z"])] })?)
+    indexes.push_linear(in_memory(Batch { documents: [analytics_doc("b", 7, ["b", "z"])] })?)
+    let tree = composite_topics(2)
+    let shards: Vec<ShardAggregationTree> = []
+    for index in indexes { shards.push(aggregate_tree_shard(index, Query {}, tree)?) }
+    tree.specs[0].level.size = 1
+    tree.specs[0].after = ["str:c"]
+    tree.max_buckets = 7
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 3 && rows[0].path == ["keys", "after_key", r#"["str:z"]"#]
+    assert rows[1].count == 2 && rows[2].sum == 10.0 && rows[2].count == 2
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree_combined(indexes, Query {}, tree)?)
+    tree.max_buckets = 6
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+    tree.specs[0].after = ["str:z"]
+    assert reduce_aggregation_trees(shards, tree)?.is_empty()
+    tree.max_buckets = 5
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+}
+
+test "composite distinguishes absent values from empty literal and escaped tags" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 2, ["", "null:", "x\"\n", ""]),
+        analytics_doc("b", 3, []),
+    ] })?
+    defer close(move index)
+    let tree = composite_topics(10)
+    tree.specs.truncate(1)
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 4 && rows[0].path[1] == r#"["null:"]"#
+    assert rows[1].path[1] == r#"["str:"]"# && rows[1].count == 1
+    assert rows[2].path[1] == r#"["str:null:"]"#
+    assert std.json.decode<Vec<str>>(rows[3].path[1])? == ["str:x\"\n"]
+    tree.specs[0].sources[0].order = "desc"
+    tree.specs[0].after = ["null:"]
+    assert aggregate_tree(index, Query {}, tree)?.is_empty()
+    tree.specs[0].sources[0].missing_order = "first"
+    assert aggregate_tree(index, Query {}, tree)?.len() == 3
+    tree.specs[0].sources[0].missing_bucket = false
+    tree.specs[0].sources[0].missing_order = "default"
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+}
+
+test "composite multi collect charges hidden buckets child metrics and the cursor" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 3, ["a", "b"])] })?
+    defer close(move index)
+    let tree = composite_topics(1)
+    let request = MultiRequest { query: Query { limit: 0 }, tree: .Some(tree.clone()), max_buckets: 6,
+        aggregations: [sibling("total", "sum", "n")] }
+    let result = multi_collect(index, std.json.decode<MultiRequest>(std.json.encode(request))?)?
+    assert result.page.total == 1 && result.page.hits.is_empty()
+    assert std.json.encode(multi_tree_rows(result)?) == std.json.encode(aggregate_tree(index, Query {}, tree)?)
+    request.max_buckets = 5
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+}
+
+test "composite validates source and cursor shapes even without shards" {
+    let tree = composite_topics(1)
+    let source = tree.specs[0].sources[0].clone()
+    tree.specs[0].after = ["u64:18446744073709551615"]
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+    for bad in ["u64:-2", "bool:0", "dt:1", "f64:NaN", "wrong", "null:x"] {
+        tree.specs[0].after = [bad.clone()]
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    }
+    tree.specs[0].after = ["str:a", "str:b"]
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].after = []
+    let invalid: Vec<CompositeSource> = [
+        CompositeSource { kind: "histogram", field: "x" },
+        CompositeSource { kind: "histogram", field: "x", interval: .Some(0.0) },
+        CompositeSource { kind: "terms", field: "x", order: "count" },
+        CompositeSource { kind: "terms", field: "x", missing_order: "last" },
+        CompositeSource { kind: "terms", field: "x", interval: .Some(2.0) },
+        CompositeSource { kind: "date_histogram", field: "x", fixed_interval: .Some(-1) },
+        CompositeSource { kind: "date_histogram", field: "x", calendar_interval: "day" },
+        CompositeSource { kind: "date_histogram", field: "x", calendar_interval: "month", fixed_interval: .Some(1) },
+    ]
+    for bad in invalid {
+        tree.specs[0].sources = [bad.clone()]
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    }
+    tree.specs[0].sources = []
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    for _ in 0..9u64 { tree.specs[0].sources.push(source.clone()) }
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    tree.specs[0].sources.truncate(1)
+    tree.specs[0].level.size = 0
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].level = Level { kind: "terms", field: "topic" }
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}
+
+test "composite checks schema and empty shard compatibility" {
+    let unsigned = in_memory_typed(TypedBatch { schema: endpoint_schema(.U64) })?
+    defer close(move unsigned)
+    let signed = in_memory_typed(TypedBatch { schema: endpoint_schema(.I64) })?
+    defer close(move signed)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "bins", level: Level { kind: "composite", size: 2 },
+            sources: [CompositeSource { kind: "histogram", field: "port", interval: .Some(2.0) }] },
+    ] }
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(unsigned, Query {}, tree)?]
+    tree.specs[0].sources[0].interval = .Some(1.0)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree.specs[0].sources[0].interval = .Some(2.0)
+    shards.push(aggregate_tree_shard(signed, Query {}, tree)?)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree.specs[0].sources[0].field = "host"
+    assert (try aggregate_tree(signed, Query {}, tree)) is .Err(.Invalid)
+    tree.specs[0].sources[0] = CompositeSource { kind: "date_histogram", field: "port", calendar_interval: "year" }
+    assert (try aggregate_tree(signed, Query {}, tree)) is .Err(.Invalid)
+}
+
+test "composite charges every input and combination before expansion and deduplicates bins" {
+    let columns = budget_columns("n")
+    // Two tags and four numbers: -4 in one bin and 2,8,2 in the other.
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "pairs", level: Level { kind: "composite", size: 5 }, sources: [
+            CompositeSource { kind: "terms", field: "topic" },
+            CompositeSource { kind: "histogram", field: "n", interval: .Some(10.0) },
+        ] },
+        AggSpec { name: "stats", parent: .Some(0), level: Level { kind: "stats", field: "n" } },
+    ] }
+    let plan = tree_plan(tree, .None, [], false)?
+    let state = new_collector(plan.nodes[0].request)
+    state.limit = 3
+    assert (try collect_composite(mut state, plan.nodes[0], 0, columns, 0)) is .Err(.Limit)
+    assert state.pending.is_empty() && state.groups.len() == 1
+    state.limit = 4
+    state.work = 2 + 6 + 4 - 1
+    assert (try collect_composite(mut state, plan.nodes[0], 0, columns, 0)) is .Err(.Limit)
+    assert state.pending.is_empty() && state.groups.len() == 1
+    state.work = AGG_WORK
+    state.bytes = 36
+    assert (try collect_composite(mut state, plan.nodes[0], 0, columns, 0)) is .Err(.Limit)
+    assert state.pending.is_empty() && state.groups.len() == 1
+    state = new_collector(plan.nodes[0].request)
+    state.limit = 8
+    collect_tree(mut state, plan, plan.roots, 0, columns, [], [], 0, "a", TreeRank {})?
+    let rows = finish_tree(mut state, plan)?
+    assert rows.len() == 8
+    for i in [0u64, 2, 4, 6] {
+        assert rows[i].count == 1 && rows[i + 1].count == 4 && rows[i + 1].sum == 8.0
+    }
+}
+
+test "composite dates group by UTC week and month with an exclusive cursor" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("before", -1, []), analytics_doc("epoch", 0, []),
+        analytics_doc("monday", 345_600_000, []),
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "dates", level: Level { kind: "composite", size: 2 }, sources: [
+            CompositeSource { kind: "date_histogram", field: "n", calendar_interval: "week" },
+            CompositeSource { kind: "date_histogram", field: "n", calendar_interval: "month" },
+        ] },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 3 && rows[1].path[1] == r#"["dt:-259200000000000","dt:-2678400000000000"]"#
+    assert rows[2].path[1] == r#"["dt:-259200000000000","dt:0"]"#
+    tree.specs[0].after = std.json.decode<Vec<str>>(rows[0].path[2])?
+    let next = aggregate_tree(index, Query {}, tree)?
+    assert next.len() == 1 && next[0].path[1] == r#"["dt:345600000000000","dt:0"]"#
+}
+
+test "composite preserves unsigned endpoints across a typed reduction" {
+    let index = in_memory_typed(TypedBatch { schema: endpoint_schema(.U64), documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "port", value: .U64(std.u64.MAX) },
+            TypedField { name: "port", value: .U64(9) },
+            TypedField { name: "port", value: .U64(9) },
+            TypedField { name: "host", value: .Ip("192.0.2.10") },
+            TypedField { name: "host", value: .Ip("192.0.2.2") },
+        ] },
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "keys", level: Level { kind: "composite", size: 3 }, sources: [
+            CompositeSource { kind: "terms", field: "port", order: "desc" },
+            CompositeSource { kind: "terms", field: "host" },
+        ] },
+    ] }
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 4
+    assert rows[1].path[1] == r#"["u64:18446744073709551615","ip:192.0.2.2"]"#
+    assert rows[3].path[1] == r#"["u64:9","ip:192.0.2.2"]"# && rows[3].count == 1
+    tree.specs[0].after = ["u64:18446744073709551615", "ip:192.0.2.10"]
+    assert reduce_aggregation_trees(shards, tree)?.len() == 2
+    tree.specs[0].after[0] = "i64:9"
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "composite cursors and child metrics belong to each surviving parent" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["x", "y"]), analytics_doc("b", 9, ["x"]),
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "tags", level: Level { kind: "terms", field: "topic" } },
+        AggSpec { name: "bins", parent: .Some(0), level: Level { kind: "composite", size: 1 },
+            sources: [CompositeSource { kind: "histogram", field: "n", interval: .Some(5.0) }] },
+        AggSpec { name: "total", parent: .Some(1), level: Level { kind: "sum", field: "n" } },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 8
+    assert rows[1].path == ["tags", "x", "bins", "after_key", r#"["f64:0"]"#]
+    assert rows[5].path == ["tags", "y", "bins", "after_key", r#"["f64:0"]"#]
+    tree.specs[1].after = ["f64:0"]
+    let next = aggregate_tree(index, Query {}, tree)?
+    assert next.len() == 5 && next[3].sum == 9.0 && next[4].path == ["tags", "y"]
+}
+
+test "composite validation rejects misplaced options and malformed typed cursors" {
+    let index = in_memory(Batch {})?
+    defer close(move index)
+    let tree = composite_topics(2)
+    tree.specs[0].order_by = "total"
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    tree.specs[0].order_by = ""
+    tree.specs[0].level.min_doc_count = .Some(0)
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    tree.specs[0].level.min_doc_count = .None
+    tree.specs[0].level.order = "key_asc"
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    tree.specs[0].level.order = ""
+    tree.specs[0].after = ["i64:3"]
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    tree.specs[0].after = [std.text.repeat("x", 65541)]
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+    tree.specs[0].after = []
+    tree.specs[0].sources[0].kind = "geotile_grid"
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Unsupported)
+    tree.specs[0].sources[0] = CompositeSource { kind: "histogram", field: "n", interval: .Some(0.5) }
+    tree.specs[0].after = ["i64:0"]
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    tree.specs[0].after = ["f64:0"]
+    assert aggregate_tree(index, Query {}, tree)?.is_empty()
+}
+
+test "composite cursor path charges output and merged shard work shares the tree budget" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", 1, ["one"])] })?
+    defer close(move index)
+    let tree = composite_topics(1)
+    tree.specs.truncate(1)
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    shard.state.output = "keys".len() + "after_key".len() + r#"["str:one"]"#.len() - 1
+    assert (try finish_tree(mut shard.state, shard.plan)) is .Err(.Limit)
+    shard.state.work = 1
+    assert (try reduce_aggregation_trees([move shard], tree)) is .Err(.Limit)
+}
+
+test "composite rejects unrepresentable dates and ambiguous float bins" {
+    let index = in_memory(Batch { documents: [analytics_doc("a", std.i64.MIN, [])] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "keys", level: Level { kind: "composite", size: 2 },
+            sources: [CompositeSource { kind: "date_histogram", field: "n", fixed_interval: .Some(1) }] },
+    ] }
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+    tree.specs[0].sources[0] = CompositeSource { kind: "histogram", field: "n", interval: .Some(1.0) }
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+}
+
+test "composite sources reject unknown JSON options and preserve old spec encoding" {
+    let source = std.json.decode<CompositeSource>(r#"{"kind":"terms","field":"tag"}"#)?
+    assert source.order == "asc" && source.missing_order == "default"
+    assert (try std.json.decode<CompositeSource>(r#"{"kind":"terms","field":"tag","script":true}"#)) is .Err(_)
+    let encoded = std.json.encode(AggSpec { name: "tags", level: Level { kind: "terms", field: "tag" } })
+    assert !encoded.contains("sources") && !encoded.contains("after")
+}

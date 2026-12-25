@@ -1,0 +1,40 @@
+namespace tallyho
+
+test "JSON exact and single word comparisons charge every repeated long prefix" {
+    let schema = json_query_schema()
+    let analyzer = Analyzer {}
+    let prefix = std.text.repeat("a", 63)
+    let source = "{\"x\":[\"${prefix}b\",\"${prefix}b\",\"${prefix}c\"]}"
+    let row = project_json("meta", [move source], analysis_plan(analyzer)?)?
+    let fields: Vec<TypedJsonProjection> = [move row]
+    let exact = plan_json(typed_json_exact(schema, "meta", ["x"], "${prefix}c")?, analyzer)?
+    let text = plan_json(typed_json_text(schema, "meta", ["x"], "${prefix}c")?, analyzer)?
+    // One field lookup and two path comparisons precede the three
+    // 64-byte comparisons (1 + 56 each). Text also visits each string.
+    let work: u64 = 173
+    assert (try matches_json_with_budget(fields, "meta", exact, mut work)) is .Err(.Limit)
+    work = 174
+    assert matches_json_with_budget(fields, "meta", exact, mut work)?
+    assert work == 0
+    work = 176
+    assert (try matches_json_with_budget(fields, "meta", text, mut work)) is .Err(.Limit)
+    work = 177
+    assert matches_json_with_budget(fields, "meta", text, mut work)?
+    assert work == 0
+}
+
+test "JSON phrase charges long prefixes at every search depth and for equality" {
+    let analyzer = Analyzer {}
+    let prefix = std.text.repeat("a", 63)
+    let phrase = "${prefix}b ${prefix}c"
+    let row = project_json("meta", ["{\"x\":\"$phrase\"}"], analysis_plan(analyzer)?)?
+    let fields: Vec<TypedJsonProjection> = [move row]
+    let plan = plan_json(typed_json_text(json_query_schema(), "meta", ["x"], phrase)?, analyzer)?
+    // One visit, four slots, two tokens at three comparisons each, one position.
+    let budget: u64 = 3 + 1 + 4 + 2 * 3 * 57 + 1
+    let work = budget - 1
+    assert (try matches_json_with_budget(fields, "meta", plan, mut work)) is .Err(.Limit)
+    work = budget
+    assert matches_json_with_budget(fields, "meta", plan, mut work)?
+    assert work == 0
+}

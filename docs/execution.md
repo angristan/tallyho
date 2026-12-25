@@ -1,28 +1,79 @@
-# Exact disjunction execution
+# Search execution
 
-`competitive(index, query, exact)` handles one or more optional exact terms
-on a v2 snapshot with the default analyzer. Field restrictions, repeated
-terms, nonnegative boosts and pagination are supported. Other query shapes,
-filters, allowed IDs, explicit sorting, timestamp tie breaks, recency and
-legacy segments return `None` so the caller can use `search_exhaustive`.
-Invalid input and decoding errors propagate.
+`search` returns a page with an exact live total. `top_k` returns the same
+ranked hits and can skip work needed only for that total. Both try
+[posting intersection](exact-intersection.md) for two to eight required
+exact terms, then [competitive execution](../tallyho/competitive.blood)
+for eligible disjunctions. The fallback is `search_exhaustive`; `top_k`
+discards its total. Planning and decoding errors propagate.
+
+One heap spans all segments. Its capacity `k` is the smaller of the live
+document count and `offset + limit` (saturating addition). A zero limit
+or an offset at or beyond the live count sets `k` to zero and disables
+scoring. `search` still evaluates membership. For totals alone, see
+[count and ID visits](count.md). For timings, see [performance](performance.md).
+
+## Snapshot and scoring
+
+When [opening a snapshot](../tallyho/index.blood), the reader resolves
+mapped segments newest first. Tombstones and newer versions hide older
+rows with the same stable ID. The reader records a live mask per segment
+and whether physical IDs increase strictly within each mapped segment.
+In-memory builders supply their own masks.
+
+One freshly mapped segment with strictly increasing IDs and no tombstones
+can resolve IDs directly from the sorted rows. At 1,024 rows or more, the
+reader spends `8 × rows + 12` bytes on a table of row numbers. It checks up
+to four slots starting at the ID's CRC-32 modulo twice the row count. The
+reader verifies every proposed ID by full equality. An empty slot proves a
+miss because insertion always takes the first empty slot and the table
+never changes. A full window with no match falls back to binary search,
+which is also the only lookup for smaller ordered segments. All other
+snapshots build a map of live IDs to addresses. Duplicate IDs within a
+mapped segment still fail validation, even when a newer row hides them.
+
+The snapshot caches field totals and flags for segments with any or all
+rows live. A mapped v2 or v3 segment also gets a contiguous `u32` token
+count per physical row if it has at least one live row, at least 1,024
+physical rows and a nonempty dictionary whose terms all name one field.
+Missing lengths stay zero. This array supports position checks, direct
+scoring, dense scans, live frequency counts and bitmap construction.
+Later formats store position extents separately; see [blocks](blocks.md).
+
+[BM25](scoring.md) normally uses live field totals across the snapshot.
+For each scoring term, statistics collection skips fully hidden segments,
+takes dictionary `df` on all-live segments and scans frequencies against
+the live mask on partially live segments. Repeated lookups of the same
+term ordinal count once per segment. Filters leave these statistics alone.
+`tantivy_stats` uses physical rows, lengths and dictionary frequencies in
+segments with any live rows. `tantivy_norms` independently rounds the row
+length for scoring. Neither option changes visibility.
+
+## Competitive eligibility
+
+The snapshot's default analysis must be equivalent to `Analyzer {}` and
+every segment must be v2 or later. The input must contain one or more
+`term` clauses, all `should` with zero slop. Repeats, field restrictions,
+nonnegative finite boosts and pagination are supported. Nodes, explicit
+sort or tie-break fields, allowed IDs (even an empty set), tag or range
+filters and any nondefault decay setting select exhaustive execution.
+
+Each clause opens a cursor per matching field in dictionary order.
+Opening a cursor checks the entire mapped list CRC, even if all its
+blocks later lose. A live-frequency scan can check the same list earlier.
+Each segment first tries the [single-list or dense OR scan](dense.md).
+Other segments use Block-Max MaxScore, including segments with separate
+position extents. Skipped payloads rely on the immutable index and checked
+metadata. Use `verify` for full integrity checks.
 
 ## Block-Max MaxScore
 
-Each clause opens one cursor per matching field in dictionary order.
-The cursor holds block bounds and at most one decoded block of frequencies.
-`term_bytes` checks the mapped list before the planner uses its bounds.
-The collector checks block ordering, decoded counts, row endpoints, frequency
-ceilings and final positions. Skipped blocks rely on the immutable index and
-its checked metadata. Full integrity verification remains a separate operation.
+Each cursor holds block bounds and at most one decoded block of frequencies.
+A window spans at most 128 row IDs and ends before any cursor needs its
+next block. With `k > 0`, every participating list is essential until the
+heap fills. Afterward, the worst retained score is the threshold.
 
-One heap retains `offset + limit` hits (capped by the live document count)
-across all segments. BM25 uses live statistics for the entire snapshot.
-Before the heap fills, every participating list is essential. Afterward,
-the worst retained score is the threshold.
-
-A window spans at most 128 row IDs and ends before any cursor needs its next
-block. For a block with maximum frequency `f`, the BM25 term factor is at
+For a block with maximum frequency `f`, the BM25 term factor is at
 most `2.2 * f / (f + 0.3)`: the length penalty is at least 0.3 and the
 factor increases with frequency. The collector inflates this factor by
 `1 + 1e-12` before multiplying by the same nonnegative IDF and boost.
@@ -39,11 +90,11 @@ order including contributions from nonessential lists. Up to 32 candidates
 use a sparse list of offsets. Denser windows scan the membership array.
 
 Scoring stops at the last live candidate in the window. If a weak list's
-earliest possible row comes later, top-k can defer decoding that block.
+earliest possible row comes later, `top_k` can defer decoding that block.
 The cursor keeps the block for later windows where it could contribute.
 
 Exact pages separately count the live union once per row, including
-windows with no essential lists. Top-k omits this count and can jump to
+windows with no essential lists. `top_k` omits this count and can jump to
 the next block boundary or list start when every active list loses.
 It exposes only the hits. Both paths use the shared heap comparator and
 page extraction.
@@ -56,6 +107,42 @@ preserves the ordering checks and avoids a directory search with `seek_block`.
 `competitive_execution` returns the page and counters for tests.
 `decoded_blocks` and `skipped_blocks` count cursor blocks during collection;
 statistics collection can also read frequencies in segments with deletions.
-`pruned_windows` counts decisions to omit ranking, including jumps over
-multiple windows. `scored_rows`, `sparse_windows` and `dense_windows` count
-candidates and nonempty candidate windows.
+Across all competitive paths, `pruned_windows` counts decisions to omit
+ranking, including jumps over multiple windows. The counters
+`scored_rows`, `sparse_windows` and `dense_windows` count
+live candidates and nonempty candidate windows. Dense OR also increments
+`dense_windows` for each window with live hits. The single-list scan
+counts scored rows without recording sparse or dense windows.
+
+## Exhaustive execution
+
+[Exhaustive search](../tallyho/search.blood) can avoid a match record per
+row for a single required or optional clause without nodes. It chooses
+per segment, so different segments can take different paths.
+
+- **Direct scan.** A lexical clause with one planned word looks up that
+  word. No lists means zero hits. One list already has unique rows, so
+  the collector checks visibility and filters on each posting and uses
+  its checked field length and frequency for BM25 when scoring. Multiple
+  lists require the general matcher.
+- **[Bitmap union](../tallyho/term_union.blood).** A nonlexical clause
+  with a named field and no field variants can use this path for planned
+  `prefix`, `fuzzy`, `fuzzy_prefix`, `regex`, `term_set` and `text_range`.
+  The first list allocates one bit per physical row, rounded up to whole
+  `u64` words. Each expansion sets bits in the same array. The collector
+  visits set bits in row order, checks visibility and filters, and counts
+  each surviving row once. Its base score is the clause boost.
+
+With no sort, tie-break or decay field, equal bitmap scores rank by stable
+ID. In a mapped segment with strictly increasing IDs, only the first `k`
+surviving matches can enter the global heap. The collector still counts
+later matches. On all-live segments without filters or allowed IDs, it
+can count whole bitmap words with `popcount` once that cutoff is reached
+or whenever `k` is zero. Other ranking options keep the bitmap and use
+the ordinary row collector.
+
+Remaining cases use `match_rows`, which starts with visibility and filter
+checks for every row. Flat queries require every `must`, reject any `not`
+and require a `should` match only when optional clauses exist and there
+are no required clauses. Queries with nodes use the
+[nested matcher](nested-execution.md).

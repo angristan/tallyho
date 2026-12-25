@@ -2,8 +2,9 @@
 
 Run `th --help` for the command list. Commands that take a request read
 one JSON value from stdin. They write one JSON value to stdout, except for
-`postings` and `search-after`, which stream JSON Lines. Check the exit
-status before using a stream: an error can leave partial output. Errors go
+`postings`, `visit-fast-json`, `search-after` and `search-sorted-after`,
+which stream JSON Lines.
+Check the exit status before using a stream: an error can leave partial output. Errors go
 to stderr and return status 1. Input is limited to 256 MiB.
 
 Use hyphens or underscores in command names. For example, `field_stats`
@@ -51,6 +52,12 @@ and parses `red-fox` as a phrase. Both forms reject malformed syntax.
 `query` and `warnings`. The last example keeps `fox` and reports the bad
 operand at byte offset 4.
 
+On a typed index, `query-index INDEX TEXT` parses with the snapshot's
+analyzers and searches it. `parse-index INDEX` and `parse-index-lenient
+INDEX` read `{text, options?}` and return a query or a query with warnings.
+See [parsing with the index analyzer](index-parse.md) for stopwords,
+multi-token input and field-specific analysis.
+
 ## Inspect text
 
 Create a temporary index with two documents:
@@ -71,6 +78,8 @@ echo '{"field":"body"}' | th field-stats "$idx"
 echo '{"field":"body","term":"red"}' | th term-stats "$idx"
 echo '{"field":"body","prefix":"r","limit":1}' | th terms "$idx"
 echo '{"field":"body","prefix":"r","after":"red"}' | th terms "$idx"
+echo '{"field":"body","limit":1}' | th terms-with-prefix "$idx"
+echo '{"field":"body","prefix":"r","filter":{"allowed_ids":["b"]}}' | th terms-with-prefix "$idx"
 echo '{"field":"body","term":"red"}' | th postings "$idx"
 ```
 
@@ -81,7 +90,19 @@ an empty postings stream.
 
 `terms` returns an array in lexical order. The default limit is 100 and
 the maximum is 10,000. To continue, pass the last term as `after` with
-the same optional prefix. A nonempty `after` must start with the prefix.
+the same optional prefix. If supplied, `after` must start with the prefix.
+
+[`terms-with-prefix`](inspection-compatibility.md) ranks the full prefix
+by document count and breaks ties alphabetically by UTF-8 bytes.
+The first request returns `red` with two documents and three occurrences.
+Filtering to `b` gives `red` and `rose`, each with one document and one
+occurrence. `filter` can be any `Query`; its offset and limit do not
+restrict the count. Here `after` sets a lexical lower bound before ranking.
+
+Both dictionary commands count live documents by default. Add `"physical":true`
+to include deleted and superseded rows in document and occurrence counts.
+This can reveal terms unique to those rows until compaction. A supplied
+`filter`, even `{}`, always selects live matches in `terms-with-prefix`.
 
 `postings` (alias `visit-postings`) writes one live posting per line in
 snapshot order. Positions start at zero within each field:
@@ -92,6 +113,30 @@ snapshot order. Positions start at zero within each field:
 ```
 
 ## Highlight matches
+
+Use `search-highlighted` to search and render excerpts from the same
+snapshot. Pass a `query` and 1–16 distinct fields:
+
+```sh
+th search-highlighted "$idx" <<'JSON'
+{"query":{"clauses":[{"text":"fox"}]},
+ "fields":[{"field":"body","width":3}]}
+JSON
+```
+
+The page keeps the `generation`, `total` and hit order from `search`.
+Each entry in `hits` contains the original `hit` and a `highlights` array
+in request order. Here `hits[0].hit.id` is `a` and
+`hits[0].highlights[0].passage.html` is `<mark>fox</mark>`.
+
+Each field defaults to `mode: "passage"`, `width: 160` UTF-8 bytes
+(range 1–65,536) and `boundary: "scalar"`. Passages also accept `"word"`
+and `"sentence"` boundaries. Use `mode: "snippet"` for the first match.
+Each highlight includes `field`, `passage` and `snippet`. The unused
+mode is null. Both are null when the hit lacks that field. Typed indexes
+require stored, indexed text fields even when the page is empty.
+
+To render just one field by document ID:
 
 ```sh
 echo '{"id":"a","field":"body","query":{"clauses":[{"text":"fox"}]}}' | th snippet "$idx"
@@ -130,7 +175,7 @@ echo '{}' | th similar "$idx" a
 echo '{"text":[{"name":"body","value":"fox"}],"options":{"min_df":1}}' | th similar-text "$idx"
 ```
 
-Both commands return a search page. `similar` excludes the seed document,
+Both commands return a search page. By default `similar` excludes the seed document,
 so the first example returns `b`. `similar-text` leaves every document
 eligible. The second example returns `a`: only that document contains
 `fox`, so we lower the default minimum document frequency from 2 to 1.
@@ -138,6 +183,9 @@ Pass similarity options directly to `similar` or under the optional
 `options` key for `similar-text`. Use `min_word_len`, `max_word_len` and
 `exclude_terms` to filter analyzed terms. An empty seed or a seed with
 no eligible terms returns no hits. A `boost` of 0 keeps matches with zero scores.
+
+For [Tantivy-style similarity](relevance.md#comparing-similar-documents-with-tantivy),
+set `tantivy_mlt: true`. This lets an indexed seed match itself.
 
 ## Count, group and page through matches
 
@@ -147,6 +195,7 @@ echo '{"kind":"keyword","field":"team","query":{}}' | th collapse "$idx"
 echo '{"keys":[{"kind":"id","field":"","ascending":true}]}' | th search-sorted "$idx"
 echo '{"field":"team","per_group":1}' | th top-hits "$idx"
 echo '{"limit":1}' | th search-after "$idx"
+echo '{"query":{"limit":1},"keys":[{"kind":"keyword","field":"team"}]}' | th search-sorted-after "$idx"
 ```
 
 - `count` accepts a search query and returns `{"total":2}` here. Offset
@@ -159,9 +208,11 @@ echo '{"limit":1}' | th search-after "$idx"
 - [`search-sorted`](sorted.md) orders hits by up to eight keys.
   `top-hits` returns groups with a key, count and the best hits in each.
   The example returns one hit for `alpha` with a count of two.
-- `search-after` keeps one snapshot open and writes a search page per
-  line until exhausted. Each page includes `generation`, `total` and
-  `hits`. Use offset zero. `limit` sets the page size (default 10).
+- `search-after` takes a query. `search-sorted-after` takes the same
+  `keys` and optional `query` as [`search-sorted`](sorted.md#page-through-a-custom-order).
+  Both keep one snapshot open and write one JSON page per line until exhausted.
+  Each page includes `generation`, `total` and `hits`. Use offset zero.
+  `limit` sets the page size (default 10).
   Zero matches or a zero limit produces one page with empty `hits`.
   Each page rescans the matches, so small pages can be expensive.
   The cursor lasts for this invocation only.
@@ -196,15 +247,17 @@ echo '{"buckets":{"fields":["team","region"],"size":5}}' | th multi-terms "$idx"
 - [`multi-terms`](multi-terms.md) counts each distinct combination of
   2–8 fields once per document. Only document `a` has both tags, so the
   sole key is `[{"Keyword":{"value":"alpha"}},{"Keyword":{"value":"west"}}]`.
-  Schemaless indexes use tags. Typed indexes accept indexed fields
-  except `Text`. Results sort by descending count, then ascending key.
+  Schemaless indexes use tags. Typed indexes accept fast fields
+  except `Json`. Results sort by descending count, then ascending key.
   `size` defaults to 10; use 0 for all combinations.
 
 ## Compute several metrics per bucket
 
 Use [`th aggregate-tree INDEX`](aggregation-tree.md) to run named
 aggregations over the same matches. Pass `tree.specs` and an optional
-`query`. Children with the same `parent` run on the same bucket.
+`query`. `parent` is the zero-based index of an earlier spec. Siblings
+run on the same bucket. The result is a depth-first array of rows whose
+`path` pairs each spec name with its key or metric field.
 The [runnable example](aggregation-tree.md#example) computes a sum and
 an average for each topic.
 
@@ -213,13 +266,18 @@ an average for each topic.
 ```sh
 th multi-collect "$idx" <<'JSON'
 {"query":{"limit":1,"clauses":[{"text":"red"}]},
- "aggregations":[{"name":"teams","aggregation":{"levels":[{"kind":"terms","field":"team"}]}}]}
+ "aggregations":[{"name":"teams","aggregation":{"levels":[{"kind":"terms","field":"team"}]}}],
+ "tree":{"specs":[{"name":"by_team","level":{"kind":"terms","field":"team"}},
+                  {"name":"best","parent":0,"level":{"kind":"top_hits","size":1}}]}}
 JSON
 ```
 
 [`multi-collect`](multi-collect.md) returns `page` and `aggregations` from
-one search. Here `page.hits` contains one hit. Both matches contribute to
-`page.total` and to the `alpha` bucket in `aggregations[0].buckets`.
+one search, plus `tree` when requested. Here `page.hits` contains one hit.
+Both matches contribute to `page.total`, the `alpha` bucket in
+`aggregations[0].buckets` and the `best` row's count in `tree`. Supply
+`query` even for a match-all request (`{}`). The named linear aggregations
+and tree are both optional and share the request's `max_buckets` budget.
 
 ## Browse a facet tree
 
@@ -240,10 +298,18 @@ echo '{"field":"topic","path":"/books"}' | th facet-filter "$catalog" | th searc
 child. `facet-filter` produces a query for a path and all its descendants.
 Only document `1` matches `/books`.
 
+For [escaped facets](facet-collector.md#literal-components), convert
+literal components without opening an index:
+
+```sh
+echo '["a/b","100%"]' | th encode-facet   # "/a%2Fb/100%25"
+echo '"/a%2Fb/100%25"' | th decode-facet  # ["a/b","100%"]
+```
+
 ## Persist a typed batch
 
-Use a separate index for typed documents. The first `commit-typed` pins
-the [schema](schema.md) and analyzer. Supply the same schema and analyzer
+Use a separate index for typed documents. The first `commit-typed` or
+`import-json` pins the [schema](schema.md) and analyzer. Supply the same schema and analyzer
 on later batches, including deletes. The analyzer defaults to `{}`.
 
 ```sh
@@ -258,12 +324,13 @@ th get-typed "$typed" a
 echo '{"schema":{"fields":[{"name":"price","kind":"U64"}]},"text":"price:950"}' | th parse-typed
 th query-typed "$typed" 'price:950'
 echo '{"field":"price","id":"a"}' | th fast-values "$typed"
+echo '{"field":"price","ids":["a","a"]}' | th fast-field-values "$typed"
 echo '{"field":"price"}' | th fast-stats "$typed"
 echo '{"buckets":{"field":"price"}}' | th numeric-buckets "$typed"
 echo '{"aggregation":{"levels":[{"kind":"stats","field":"price"}]}}' | th typed-aggregate "$typed"
 ```
 
-`get-typed` restores the document from indexed fields or returns the
+`get-typed` restores the document from stored fields or returns the
 original document if the schema has `retain_source: true`. `typed-aggregate`
 takes the same request as `aggregate` (`aggregation` and an optional
 `query`) and resolves field types from the snapshot's schema. Here
@@ -281,11 +348,92 @@ schemaless columns. [`numeric-buckets`](numeric-buckets.md) counts
 documents per distinct value. For `F64` histograms, set `interval` and
 optionally `count_values: true` to count repeated values separately.
 
+[`fast-field-values`](fast-fields.md) reads the first numeric value for
+each ID in order. The example returns two copies of `{"U64":{"value":950}}`.
+An absent value gives `null`; an unknown or deleted ID fails the request.
+
+## Project fields for bucket winners
+
+On the typed index above, request fast values alongside the winning hits:
+
+```sh
+th aggregate-tree "$typed" <<'JSON'
+{"tree":{"specs":[
+  {"name":"best","level":{"kind":"top_hits","field":"price","size":1},
+   "docvalue_fields":["price"]}
+]}}
+JSON
+```
+
+The first row's `hits[0].id` is `a`. Its `hit_fields[0]` is
+`[{"name":"price","values":[{"U64":{"value":950}}]}]`. List up to 64
+distinct [typed fast fields](fast-fields.md) on the spec in the order
+you want them returned. Missing fields have empty `values`. Omit
+`docvalue_fields` to omit `hit_fields`. The same tree works in `multi-collect`.
+For `Json`, select a path separately as shown below.
+
+## Search and read JSON paths
+
+Pass each JSON object as a string inside `Json.value`. Indexing enables
+path queries. `fast: true` enables reads and sorting on this field and
+selects [format 11](format-v3.md). You can use fast access alone by setting
+`indexed: false`. Rebuild to change these settings on an existing index.
+
+```sh
+items=$(mktemp -d)/index
+th commit-typed "$items" <<'JSON'
+{"schema":{"fields":[{"name":"meta","kind":"Json","fast":true,"stored":false}]},
+ "documents":[
+  {"id":"a","fields":[{"name":"meta","value":{"Json":{"value":"{\"title\":\"red red red\",\"price\":[7,null,7]}"}}}]},
+  {"id":"b","fields":[{"name":"meta","value":{"Json":{"value":"{\"title\":\"red red\",\"price\":8}"}}}]},
+  {"id":"c"}]}
+JSON
+th query-index "$items" 'meta:["title"]@scored_term:"red"'
+th query-index "$items" 'meta:["title"]@scored_phrase:"red red"'
+echo '{"clauses":[{"kind":"json","field":"meta","json":{"ScoredPhrase":{"keys":["title"],"text":"red red"}}}]}' | th explain "$items" a
+```
+
+Both [scored queries](json-scoring.md) rank `a` first. The phrase has
+two overlapping starts in `a` and one in `b`. A phrase cannot cross
+strings. Use `ScoredTerm` for the first query in JSON. For constant scores
+use `@term` (`Term`) or `@text` (`Text`).
+
+```sh
+echo '{"id":"a","field":"meta","keys":["price"],"kind":"U64"}' | th fast-json "$items"
+echo '{"field":"meta","keys":["price"],"kind":"U64"}' | th fast-json-stats "$items"
+echo '{"selector":{"field":"meta","keys":["price"],"kind":"U64"}}' | th visit-fast-json "$items"
+echo '{"keys":[{"kind":"json","field":"","json":{"field":"meta","keys":["price"],"kind":"U64"}}]}' | th search-sorted "$items"
+```
+
+Each [selector](json-fast.md) names a field, literal object keys and a
+scalar kind (`Text`, `I64`, `U64`, `F64` or `Bool`). Arrays add no key.
+`fast-json` returns the `projection` shown in the first line below.
+`visit-fast-json` writes one line per live match in snapshot order,
+including absent paths. An optional `query` beside `selector` filters
+the rows. Sorting, offset and limit do not affect the stream.
+
+```jsonl
+{"id":"a","projection":{"present":true,"has_null":true,"values":[{"U64":{"value":7}},{"U64":{"value":7}}]}}
+{"id":"b","projection":{"present":true,"has_null":false,"values":[{"U64":{"value":8}}]}}
+{"id":"c","projection":{"present":false,"has_null":false,"values":[]}}
+```
+
+`fast-json-stats` covers the whole snapshot. Here `present` counts two
+documents and `has_null` counts one. The nested `values` summary reports
+`documents: 3`, `missing: 1`, `count: 3` and `cardinality: 2`. A present
+path with no scalar of the selected kind also counts toward `missing`.
+
+The [JSON sort key](sorted.md) requires an empty outer `field` and a
+nonempty path in `json.keys`. The example returns `b`, `a`, `c`: maximum
+price descending, missing last. Ascending uses the minimum. Override
+with `mode: "first"`, `"min"` or `"max"` and `missing_first: true`.
+
 ## Save a checkpoint with a batch
 
-`commit-with-payload` and `commit-typed-with-payload` publish a batch and
-a string checkpoint atomically. Use a `Batch` or `TypedBatch`, respectively,
-as the value of `batch`. All commit commands return the new `generation`.
+`commit-with-payload`, `commit-typed-with-payload` and `import-json-with-payload`
+publish a batch and a string checkpoint atomically. Set `batch` to a
+`Batch`, `TypedBatch` or [JsonBatch](import-json.md), respectively.
+All commit commands return the new `generation`.
 
 ```sh
 th commit-typed-with-payload "$typed" <<'JSON'
@@ -295,9 +443,83 @@ JSON
 th payload "$typed"
 ```
 
-`payload` returns a JSON string, initially `""`. Ordinary `commit` and
-`commit-typed` preserve the checkpoint. Pass an empty string to a
+`payload` returns a JSON string, initially `""`. `commit`, `commit-typed`
+and `import-json` preserve the checkpoint. Pass an empty string to a
 payload command to clear it.
+
+## Append independent documents
+
+`th append INDEX` accepts a nonempty batch. It prints the committed
+`generation` and an `ids` array in input order. For example, on a fresh
+index this records two separate openings and publishes checkpoint `2`:
+
+```sh
+th append "$tmp/events" <<'JSON'
+{"expected_generation":0,"payload":"2","documents":[
+  {"Plain":{"document":{"id":"","stored":"opened"}}},
+  {"Plain":{"document":{"id":"","stored":"opened"}}}
+]}
+JSON
+```
+
+Supply `analyzer` for a nondefault analyzer. For a typed index, pass
+`schema` on every call and use `Typed` with a `document` whose `id` is
+empty, or `Json` with a `source` string:
+
+```sh
+th append "$tmp/log" <<'JSON'
+{"schema":{"fields":[{"name":"action","kind":"Keyword"}]},"documents":[
+  {"Typed":{"document":{"id":"","fields":[{"name":"action","value":{"Keyword":{"value":"opened"}}}]}}},
+  {"Json":{"source":"{\"action\":\"opened\"}"}}
+]}
+JSON
+```
+
+Omitting `payload` preserves the previous checkpoint. Use the optional
+`expected_generation` to protect a read-modify-write operation. A stale
+generation or a competing commit aborts the batch. After an interrupted
+response, check the checkpoint before retrying to avoid duplicate records.
+See [generated IDs and writer limits](writer.md#append-independent-documents).
+
+## Clean up after an interrupted commit
+
+After checking the generation and checkpoint, use `th gc INDEX` on a
+trusted, dedicated index. Collection verifies every referenced segment
+and each candidate under the exclusive lock. It leaves the generation
+unchanged. Check `skipped`, `failed` and `synced` in the
+[collection report](garbage-collection.md) even when the command succeeds.
+
+## Import objects and search fast-only fields
+
+[`import-json`](import-json.md) takes one batch. Pass each object's text
+as a `source` string so repeated keys survive. A bad row rejects the entire
+batch, including deletes. The receipt gives the published generation.
+
+```sh
+maps=$(mktemp -d)/index
+th import-json "$maps" <<'JSON'
+{"schema":{"fields":[
+  {"name":"score","kind":"I64","multiple":true,"indexed":false,"fast":true},
+  {"name":"j","kind":"Json","indexed":false,"fast":true,"stored":false}]},
+ "documents":[
+  {"id":"a","source":"{\"score\":[1,9],\"j\":{\"a.b\":false}}"},
+  {"id":"b","source":"{\"score\":5,\"score\":5,\"j\":{\"a\":{\"b\":\"map\"}}}"}]}
+JSON
+th parse-index "$maps" <<'JSON' | th search "$maps"
+{"text":"score:FAST_RANGE({1 TO 9}) AND j:FAST_EXISTS([\"a\"], true)",
+ "options":{"extended_operators":true}}
+JSON
+```
+
+Only `b` matches. Its two scores of 5 count once, and `["a","b"]` is
+below `["a"]`. In `a`, both scores are excluded endpoints and `"a.b"`
+is one literal key. `query-index` and `query-typed` use default options.
+Use `parse-index` or `parse-typed` to enable [extended operators](parse-operators.md).
+
+The [synthetic import comparison](../tests/typed_import_conformance.py)
+checks per-field values and order for five documents across eight field
+kinds. The [CLI tests](../tests/cli_tools.py) also cover duplicate keys
+and rejection of a batch with a bad final row.
 
 ## Convert typed input
 
@@ -327,7 +549,9 @@ JSON
 ```
 
 `typed-filter` takes the same request as `typed-clause` and creates a
-required, zero-boost filter on a non-text field. `typed-range` also
-returns a clause. Omit `lower` or `upper` for an open end. Both
+required, zero-boost filter on a non-text field. `typed-range` returns an
+indexed range clause. `typed-fast-range` takes the same request and returns
+a [fast range clause](typed-intervals.md#fast-ranges) for a typed index.
+Omit `lower` or `upper` for an open end. Both
 `include_lower` and `include_upper` default to true. Preserve 64-bit
 integers when passing converted values between commands.

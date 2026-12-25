@@ -129,11 +129,116 @@ test "regex phrases validate all slots and offsets on empty snapshots" {
     assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
     c.positions = []
     c.tantivy_slop = true
-    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    assert count(index, Query { clauses: [c.clone()] })? == 0
+    c.slop = 1024
+    assert count(index, Query { clauses: [c.clone()] })? == 0
+    c.terms.push("c")
+    c.slop = 256
+    assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Limit)
+    c.terms = ["a", "b"]
+    c.slop = 0
     c.tantivy_slop = false
     c.field = ""
     assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
     c.field = "title"
     for _ in 2..65 { c.terms.push("x") }
     assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Limit)
+}
+
+test "regex phrase BM25 uses literal pattern df even when every slot expands" {
+    let index = in_memory(Batch { documents: [
+        search_doc("a", "red fox red fox"), search_doc("b", "red cat blue dog")
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "regex_phrase", field: "title",
+        terms: ["r.*", "f.*"], boost: 1.5 }] }
+    assert search(index, q)?.hits[0].score == 1.5
+    q.tantivy_regex_phrase = .Some(true)
+    let page = search(index, q)?
+    let expected = 1.5 * 2.0 * std.f64.ln(6.0) * 4.4 / 3.2
+    assert page.total == 1 && (page.hits[0].score - expected).abs() < 1.0e-12
+    let detail = explain(index, q, "a")?
+    assert detail.score == page.hits[0].score && detail.clauses[0].score == detail.score
+    assert top_k(index, q)?[0].score == detail.score
+    q.clauses[0].terms[0] = "red"
+    let mixed = 1.5 * (std.f64.ln(1.2) + std.f64.ln(6.0)) * 4.4 / 3.2
+    assert (search(index, q)?.hits[0].score - mixed).abs() < 1.0e-12
+    q.clauses[0].boost = 1.0e308
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try explain(index, q, "a")) is .Err(.Invalid)
+    assert count(index, q)? == 1
+}
+
+test "one-token phrase prefix scores once per matching field across spellings" {
+    let index = in_memory(Batch { documents: [Document { id: "x", text: [
+        Field { name: "title", value: "bear bee bear" }, Field { name: "body", value: "bell" }
+    ] }] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "phrase_prefix", text: "be", boost: 1.5 }] }
+    assert search(index, q)?.hits[0].score == 3.0
+    assert explain(index, q, "x")?.score == 3.0
+    q.clauses[0].field = "title"
+    assert search(index, q)?.hits[0].score == 1.5
+}
+
+test "regex slop orders by distinct matching rows and traces only consumed pairs" {
+    for extra in ["a aa b", "aa"] {
+        let index = in_memory(Batch { documents: [search_doc("1", "a a b b"), search_doc("2", extra)] })?
+        defer close(move index)
+        let q = Query { clauses: [Clause { kind: "regex_phrase", field: "title",
+            terms: ["a.*", "b.*"], slop: 1, tantivy_slop: true }] }
+        let tied = extra == "a aa b"
+        let expected = if tied { "a <mark>a</mark> <mark>b</mark> b" }
+                       else { "<mark>a</mark> <mark>a</mark> <mark>b</mark> <mark>b</mark>" }
+        assert snippet(index, "1", "title", q, 80)?.html == expected
+        assert explain(index, q, "1")?.score == 1.0
+        q.tantivy_regex_phrase = .Some(true)
+        let page = search(index, q)?
+        assert page.total == count(index, q)?
+        assert std.json.encode(page.hits) == std.json.encode(top_k(index, q)?)
+        let c = regex_phrase_case(["a.*", "b.*"])
+        c.tantivy_slop = true
+        c.slop = 1
+        let rows = regex_phrase_rows(index.segments[0], c)?
+        assert rows[0].count == (if tied { 1 } else { 2 })
+        q.clauses[0].max_expansions = .Some(2)
+        assert (try count(index, q)) is .Err(.Limit)
+        assert (try snippet(index, "1", "title", q, 80)) is .Err(.Limit)
+    }
+}
+
+test "regex slop highlights local paths with field analysis and explicit offsets" {
+    let schema = Schema { fields: [SchemaField { name: "body", kind: .Text, multiple: true,
+        analyzer: .Some(Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }) }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "split", fields: [text_value("body", "red"), text_value("body", "fox")] },
+        TypedDocument { id: "local", fields: [text_value("body", "other"), text_value("body", "Fox RED")] },
+        TypedDocument { id: "gap", fields: [text_value("body", "Red the fox")] }
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "body", kind: "regex_phrase", terms: ["r.*", "f.x"], slop: 2 }] }
+    assert !explain(index, q, "local")?.matched
+    q.clauses[0].tantivy_slop = true
+    assert count(index, q)? == 3
+    assert snippet(index, "split", "body", q, 80)?.spans.is_empty()
+    let preview = snippet(index, "local", "body", q, 80)?
+    assert preview.value_index == 1 && preview.html == "<mark>Fox</mark> <mark>RED</mark>"
+    q.clauses[0].positions = [0, 3]
+    q.clauses[0].slop = 1
+    assert snippet(index, "gap", "body", q, 80)?.html == "<mark>Red</mark> the <mark>fox</mark>"
+    q.clauses[0].slop = 0
+    assert count(index, q)? == 0
+}
+
+test "regex slop traces all matching grams and no incomplete paths" {
+    let config = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", min_gram: 1, max_gram: 3 }) }
+    let index = in_memory(Batch { analyzer: move config, documents: [search_doc("g", "abcd")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "regex_phrase", field: "title",
+        terms: ["b|bc", "a"], slop: 2, tantivy_slop: true }] }
+    assert count(index, q)? == 1
+    assert snippet(index, "g", "title", q, 10)?.html == "<mark>abc</mark>d"
+    q.clauses[0].terms.push("d")
+    q.clauses[0].slop = 1
+    assert count(index, q)? == 0 && snippet(index, "g", "title", q, 10)?.spans.is_empty()
 }

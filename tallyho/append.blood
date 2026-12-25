@@ -1,0 +1,74 @@
+namespace tallyho
+
+/// Plain and Typed inputs must have an empty ID. Keep non-unique
+/// application keys in ordinary fields. Json accepts a schema-bound object.
+@derive(std.Json)
+pub enum AppendDocument {
+    Plain { document: Document },
+    Typed { document: TypedDocument },
+    Json { source: str },
+}
+
+priv fn append_projection(writer: Writer, item: AppendDocument, id: str) -> Document fails { Error } {
+    match item {
+        .Plain(input) => {
+            if writer.base.schema.is_some() || !input.id.is_empty() { fail .Invalid }
+            if builder_json_size(input) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+            let doc = input.clone()
+            doc.id = id.clone()
+            validate_writer_upsert(writer, doc)?
+            move doc
+        },
+        .Typed(input) => {
+            let .Some(schema) = writer.base.schema else { fail .Invalid }
+            if !input.id.is_empty() { fail .Invalid }
+            if input.fields.len() > 65536 || builder_json_size(input) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+            let doc = input.clone()
+            doc.id = id.clone()
+            project_typed(schema, writer.projection, doc)?
+        },
+        .Json(source) => {
+            let .Some(schema) = writer.base.schema else { fail .Invalid }
+            let doc = decode_json_document(schema, writer.projection, id, source)?
+            project_typed(schema, writer.projection, doc)?
+        },
+    }
+}
+
+priv fn next_append_id(base: Index, writer: Writer, mut ordinal: u64) -> str fails { Error } {
+    let generation = base.generation + 1
+    loop {
+        if ordinal == std.u64.MAX { fail .Limit }
+        let candidate = "th-$generation-$ordinal"
+        ordinal += 1
+        if writer.changes.get_view(candidate).is_some() || locate_id(base, candidate).is_some() { continue }
+        return move candidate
+    }
+}
+
+/// Atomically buffer independent records and return provisional IDs in input
+/// order. None means stale. Only a successful publication makes the IDs durable.
+pub fn append_documents(mut writer: Writer, documents: Vec<AppendDocument>)
+    -> Option<Vec<str>> needs { std.sys.Fs } fails { Error } {
+    if documents.is_empty() { return .Some([]) }
+    if documents.len() > writer.limits.max_ids - writer.changes.len() { fail .Limit }
+    // Even after delete_all, do not give a new record a live base ID.
+    let raw = writer_snapshot(writer, false) catch { WriterStale { .. } => return .None, _ => ? }
+    let base = finish_index(move raw)?
+    defer close(move base)
+    if base.generation == std.u64.MAX { fail .Limit }
+    let group = WriterOverlay { changes: Map.new(), ids: writer.changes.len(), used: writer.used }
+    let ids = Vec.with_capacity<str>(documents.len())
+    // Ordinals increase across this group. Only earlier groups, manual
+    // changes (including tombstones) and the committed base can collide.
+    let ordinal = group.ids
+    for item in documents {
+        let id = next_append_id(base, writer, mut ordinal)?
+        let doc = append_projection(writer, item, id)?
+        let size = writer_document_size(writer, doc)?
+        stage_change(writer, mut group, id.clone(), Change { size, document: .Some(move doc) })?
+        ids.push(move id)
+    }
+    install_overlay(mut writer, move group)
+    .Some(move ids)
+}

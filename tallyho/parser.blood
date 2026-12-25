@@ -141,7 +141,7 @@ priv fn query_word(text: str, mut at: u64) -> str fails { Error } {
 // Schema-aware parsing leaves quoted literals to the field analyzer.
 // The simple grammar still rejects phrases with no alphanumeric words.
 @derive(Copy)
-priv enum QuotedSyntax { Simple, Analyzed }
+priv enum QuotedSyntax { Simple, Analyzed, Prefix }
 
 priv fn query_set(text: str, mut at: u64, field: str, quoted: QuotedSyntax) -> Clause fails { Error } {
     let terms: Vec<str> = []
@@ -150,7 +150,7 @@ priv fn query_set(text: str, mut at: u64, field: str, quoted: QuotedSyntax) -> C
         if terms.len() >= 256 { fail .Limit }
         let term = if query_take(text, mut at, '"') { query_quoted(text, mut at)? }
             else { query_word(text, mut at)? }
-        if quoted is .Simple && term.trim().is_empty() { fail .Invalid }
+        if !(quoted is .Analyzed) && term.trim().is_empty() { fail .Invalid }
         terms.push(move term)
         let spaced = query_space(text, mut at)
         if query_take(text, mut at, ']') { break }
@@ -224,6 +224,7 @@ priv fn query_clause(text: str, mut at: u64, field: str, punctuation: bool, quot
             if slop > 1024 { fail .Limit }
             if !prefix { prefix = query_take(text, mut at, '*') }
         }
+        if quoted is .Prefix && !prefix && tokens(phrase).is_empty() { fail .Invalid }
         let kind = if prefix { "phrase_prefix" } else { "phrase" }
         return Clause { field: field.clone(), kind, text: phrase, slop }
     }
@@ -267,12 +268,25 @@ priv fn query_clause(text: str, mut at: u64, field: str, punctuation: bool, quot
 }
 
 priv struct QueryParser {
+    atom: u64 = 0
+    offsets: Vec<u64> = []
+    prefixes: Vec<u64> = []
     query: Query = Query {}
     nested: bool = false
     options: ParseOptions
     lenient: bool
     warnings: Vec<ParseWarning> = []
     typed: TypedContext = TypedContext {}
+    // A required group can contain only negations. Preserve its role
+    // until index-aware parsing has repaired optional branches.
+    requirements: Vec<u64> = []
+}
+
+priv struct ParsedInput {
+    result: LenientQuery
+    requirements: Vec<u64>
+    offsets: Vec<u64>
+    prefixes: Vec<u64>
 }
 
 @derive(Copy)
@@ -296,6 +310,7 @@ priv fn query_join(mut p: QueryParser, kind: str, move children: Vec<u64>, minim
 }
 
 priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth: u64) -> QueryPart fails { Error } {
+    p.atom = at
     let negations: u64 = 0
     while query_keyword(text, mut at, "NOT") {
         p.nested = true
@@ -310,11 +325,15 @@ priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth
         scoped_literal(text, at, typed_parse_kind(p.typed.schema, p.typed.names, scope)?)
     let field = if inherited { "" } else { query_field(text, mut at)? }
     if field.is_empty() { field = scope.clone() }
-    let kind: FieldKind = if p.typed.enabled && !field.is_empty() {
+    // Explicit column operators can target a fast-only field.
+    let extended: Option<Clause> = if p.typed.enabled && p.options.extended_operators && !field.is_empty() {
+        extended_operand(p.typed, field, text, mut at)?
+    } else { .None }
+    let kind: FieldKind = if extended.is_none() && p.typed.enabled && !field.is_empty() {
         typed_parse_kind(p.typed.schema, p.typed.names, field)?
     } else { .Text }
     let root: u64 = 0
-    if query_take(text, mut at, '(') {
+    if extended.is_none() && query_take(text, mut at, '(') {
         if kind is .Json { fail .Invalid }
         p.nested = true
         root = query_group(text, mut at, mut p, field, depth + negations + 1)?
@@ -325,8 +344,11 @@ priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth
     } else if !(kind is .Text) {
         root = typed_configured_operand(text, mut at, mut p, field, required, excluded)?
     } else {
-        let clause = if p.typed.enabled { typed_text_clause(text, mut at, field, p)? }
-            else { query_clause(text, mut at, field, p.options.punctuation, .Simple)? }
+        let quoted = at < text.len() && text.byte(at) == '"'
+        let clause = if extended is .Some(call) { move call }
+            else if p.typed.enabled { typed_text_clause(text, mut at, field, p)? }
+            else { query_clause(text, mut at, field, p.options.punctuation,
+                if p.options.tantivy_phrase_prefix { .Prefix } else { .Simple })? }
         if depth == 0 && !excluded && negations == 0 && clause.kind == "number_range" &&
             clause.include_lower && clause.include_upper {
             p.query.ranges.push(Range { name: field.clone(), low: clause.low ?? std.i64.MIN,
@@ -336,7 +358,11 @@ priv fn query_atom(text: str, mut at: u64, mut p: QueryParser, scope: str, depth
         clause.boost = query_boost(text, mut at)?
         if required { clause.occur = "must" }
         if excluded { clause.occur = "not" }
-        root = configured_operand(mut p, move clause)?
+        if quoted && p.options.tantivy_phrase_prefix && clause.kind == "phrase_prefix" {
+            root = quoted_prefix(mut p, move clause)?
+        } else {
+            root = configured_operand(mut p, move clause)?
+        }
     }
     if excluded { negations += 1 }
     for _ in 0..negations {
@@ -376,6 +402,9 @@ priv fn query_alternatives(mut p: QueryParser, parts: Vec<QueryPart>) -> u64 fai
         if part.excluded {
             constraints.push(part.root)
         } else if part.required {
+            // Singleton groups collapse to a child whose outer role
+            // depends only on the enclosing group.
+            if parts.len() > 1 { p.requirements.push(part.root) }
             required = true
             constraints.push(part.root)
         } else {
@@ -412,8 +441,8 @@ priv fn recovery_kind(context: TypedContext, field: str) -> Option<FieldKind> {
 
 // An unknown group can contain either paths or regexes. Only accept a
 // complete regex there, so /a) cannot take the slash from title:/ok/.
-priv fn recovery_regex(text: str, start: u64, kind: Option<FieldKind>, grouped: bool) -> u64 {
-    if kind is .Some(k) && !(k is .Text) { return start }
+priv fn recovery_regex(text: str, start: u64, kind: Option<FieldKind>, grouped: bool, options: ParseOptions) -> u64 {
+    if kind is .Some(k) && !(k is .Text) && !(options.keyword_operators && k is .Keyword) { return start }
     let end = start + 1
     let parsed = try query_regex(text, mut end)
     if grouped && kind.is_none() {
@@ -426,7 +455,8 @@ priv fn recovery_regex(text: str, start: u64, kind: Option<FieldKind>, grouped: 
 
 // Resume at the next operand boundary. Keep quoted text and broken ranges
 // together so their contents cannot turn into independent search terms.
-priv fn skip_invalid_operand(text: str, start: u64, mut at: u64, context: TypedContext, scope: str, depth: u64) fails { Error } {
+priv fn skip_invalid_operand(text: str, start: u64, mut at: u64, context: TypedContext, options: ParseOptions,
+                             scope: str, depth: u64) fails { Error } {
     let typed = context.enabled
     let look = start
     while query_keyword(text, mut look, "NOT") {}
@@ -458,7 +488,7 @@ priv fn skip_invalid_operand(text: str, start: u64, mut at: u64, context: TypedC
                 else { groups[groups.len() - 1] }
             if i == text.len() { break }
             if text.byte(i) == '/' {
-                let end = recovery_regex(text, i, kind, !groups.is_empty())
+                let end = recovery_regex(text, i, kind, !groups.is_empty(), options)
                 i = if end == i { i + 1 } else { end }
                 continue
             }
@@ -507,16 +537,21 @@ priv fn next_operand(text: str, mut at: u64, mut p: QueryParser, scope: str, dep
         let clauses = p.query.clauses.len()
         let nodes = p.query.nodes.len()
         let ranges = p.query.ranges.len()
+        let requirements = p.requirements.len()
+        let prefixes = p.prefixes.len()
         let nested = p.nested
         let result = try checked_atom(text, mut at, mut p, scope, depth)
         if result is .Ok(part) { return .Some(part) }
         if result is .Err(e) && !(e is .Invalid) { fail e }
         query_warn(mut p, start, "expected a valid operand")?
         p.query.clauses.truncate(clauses)
+        p.offsets.truncate(clauses)
         p.query.nodes.truncate(nodes)
         p.query.ranges.truncate(ranges)
+        p.requirements.truncate(requirements)
+        p.prefixes.truncate(prefixes)
         p.nested = nested
-        skip_invalid_operand(text, start, mut at, p.typed, scope, depth)?
+        skip_invalid_operand(text, start, mut at, p.typed, p.options, scope, depth)?
         let _ = query_space(text, mut at)
         // Keep the pending join to the left of a discarded typed operand.
         if p.typed.enabled {
@@ -581,10 +616,12 @@ priv fn query_group(text: str, mut at: u64, mut p: QueryParser, scope: str, dept
 priv fn parse_configured(text: str, options: ParseOptions, lenient: bool) -> LenientQuery fails { Error } {
     if text.len() > 65536 { fail .Limit }
     check_parse_options(options)?
-    parse_input(text, QueryParser { options: options.clone(), lenient })?
+    let input = parse_input(text, QueryParser { options: options.clone(), lenient })?
+    check_prefixes(mut input, Schema { fields: [] }, lenient)?
+    input.result
 }
 
-priv fn parse_input(text: str, move p: QueryParser) -> LenientQuery fails { Error } {
+priv fn parse_input(text: str, move p: QueryParser) -> ParsedInput fails { Error } {
     let at: u64 = 0
     let _ = query_space(text, mut at)
     if at != text.len() {
@@ -592,6 +629,7 @@ priv fn parse_input(text: str, move p: QueryParser) -> LenientQuery fails { Erro
         if at != text.len() { fail .Invalid }
         if p.query.clauses.is_empty() && p.query.ranges.is_empty() {
             p.query.clauses.push(Clause { kind: "none" })
+            p.offsets.push(0)
         }
     }
     if p.nested {
@@ -599,7 +637,8 @@ priv fn parse_input(text: str, move p: QueryParser) -> LenientQuery fails { Erro
     } else {
         p.query.nodes.clear()
     }
-    LenientQuery { query: p.query, warnings: p.warnings }
+    ParsedInput { result: LenientQuery { query: p.query, warnings: p.warnings },
+                  requirements: p.requirements, offsets: p.offsets, prefixes: p.prefixes }
 }
 
 /// Preserve flat occurrence queries. Boolean syntax uses postorder nodes.

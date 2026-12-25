@@ -1,0 +1,166 @@
+namespace tallyho
+
+priv fn validate_tuple_level(level: Level) fails { Error } {
+    if level.json.is_some() { fail .Invalid }
+    if !level.field.is_empty() || !level.numeric_type.is_empty() || level.missing.is_some() { fail .Invalid }
+    // Reuse ordinary terms ordering, size and minimum-count validation.
+    let single = level.clone()
+    single.field = "tuple"
+    single.kind = "terms"
+    let _ = validate_aggregation(Aggregation { levels: [move single] })?
+}
+
+priv fn same_tuples(mut state: Collector, left: Vec<FastPlan>, right: Vec<FastPlan>) -> bool fails { Error } {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        charge_group(mut state, left[i].name.len())?
+        if left[i].name != right[i].name || std.json.encode(left[i].kind) != std.json.encode(right[i].kind) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tuple_plans(schema: Option<Schema>, fields: Vec<str>) -> Vec<FastPlan> fails { Error } {
+    if fields.len() < 2 { fail .Invalid }
+    if fields.len() > AGG_DEPTH_LIMIT { fail .Limit }
+    let names = Set.new<str>()
+    let plans: Vec<FastPlan> = []
+    for name in fields {
+        if name.len() > 1024 { fail .Limit }
+        inspect_field(name)?
+        if !names.insert_str_view(name) { fail .Invalid }
+        let kind: FieldKind = if schema is .Some(s) {
+            for f in s.fields {
+                if f.name == name && fast_enabled(f) && !(f.kind is .Json) { break f.kind }
+            } else { fail .Invalid }
+        } else { .Keyword }
+        plans.push(FastPlan { name: name.clone(), kind, numeric: numeric_kind(kind) })
+    }
+    move plans
+}
+
+priv fn tuple_part(kind: FieldKind, value: i64, input: MultiInput) -> str fails { Error } {
+    match kind {
+        .I64 | .Date => "$value",
+        .U64 => numeric_term_label("u64", value)?,
+        .F64 => numeric_term_label("f64", value)?,
+        .Bool => numeric_term_label("bool", value)?,
+        .Ip => {
+            let .Ip(address) = typed_key_tag(kind, input.tags.keys_view()[value.to_u64()])? else { fail .Corrupt }
+            address.clone()
+        },
+        _ => input.tags.keys_view()[value.to_u64()].clone(),
+    }
+}
+
+priv fn collect_tuples(mut state: Collector, plans: Vec<FastPlan>, parent: u64, name: str,
+                       columns: Columns, row: u64, children: bool) fails { Error } {
+    let room = tuple_capacity(mut state, plans, parent, name)?
+    let input = MultiInput { inputs: state.work, bytes: state.bytes }
+    let cap = std.num.min(room, state.work)
+    let (dimensions, product) = multi_dimensions(mut input, columns, row, plans, cap)?
+    if product == 0 { return }
+    charge_aggregation(mut state, state.work - input.inputs + product, state.bytes - input.bytes)?
+
+    // Escape each part once. Charge every occurrence, including the brackets
+    // and commas, before building the first key or visiting any child.
+    charge_aggregation(mut state, 0, product * (plans.len() + 1))?
+    let parts: Vec<Vec<str>> = []
+    for i in 0..plans.len() {
+        let labels: Vec<str> = []
+        let copies = product / dimensions[i].len()
+        for value in dimensions[i] {
+            let part = std.json.encode(tuple_part(plans[i].kind, value, input)?)
+            charge_aggregation(mut state, 0, copies * part.len())?
+            labels.push(move part)
+        }
+        parts.push(move labels)
+    }
+    collect_tuple_parts(mut state, parent, name, parts, product, children)?
+}
+
+priv fn tuple_capacity(mut state: Collector, plans: Vec<FastPlan>, parent: u64, name: str) -> u64 fails { Error } {
+    let bytes = name.len()
+    for plan in plans { bytes += plan.name.len() }
+    charge_aggregation(mut state, plans.len(), bytes)?
+    // Each distinct tuple needs either an existing child or a free bucket.
+    let room = state.limit + 1 - state.groups.len()
+    if state.groups[parent].children.lookup(name) is .Some(root) {
+        room += state.groups[root].children.len()
+    }
+    room
+}
+
+priv fn collect_tuple_parts(mut state: Collector, parent: u64, name: str, parts: Vec<Vec<str>>,
+                            product: u64, children: bool) fails { Error } {
+    let key = ""
+    for position in 0..product {
+        key.clear()
+        key.push("[")
+        let n = position
+        for labels in parts {
+            if key.len() > 1 { key.push(",") }
+            key.push(labels[n % labels.len()])
+            n /= labels.len()
+        }
+        key.push("]")
+        let slot = bucket_group(mut state, parent, name, key, 0)?
+        state.groups[slot].count += 1
+        if children { state.pending.push(slot) }
+    }
+}
+
+priv fn tuple_order(groups: Vec<Group>, parent: u64, level: Level, plans: Vec<FastPlan>) -> Vec<u64> fails { Error } {
+    let .Some(node) = groups.get_view(parent) else { fail .Invalid }
+    let order: Vec<u64> = []
+    let minimum = level.min_doc_count ?? 0
+    for i in 0..node.children.len() {
+        let slot = node.children.values_view()[i]
+        if groups[slot].count >= minimum { order.push(i) }
+    }
+    sort_tuples(groups, parent, level, plans, move order, [])?
+}
+
+// Decode once per surviving child, outside the sort comparator. IP addresses
+// use their family and network-order bytes, as in the standalone collector.
+priv fn sort_tuples(groups: Vec<Group>, parent: u64, level: Level, plans: Vec<FastPlan>,
+                    move order: Vec<u64>, metrics: Vec<Option<i64>>) -> Vec<u64> fails { Error } {
+    let .Some(node) = groups.get_view(parent) else { fail .Invalid }
+    let tags = Map.new<str, u64>()
+    let keys: Vec<Vec<i64>> = []
+    for i in order {
+        // Keep the original child indexes aligned with the metric keys.
+        while keys.len() < i { keys.push([]) }
+        let key: Vec<i64> = []
+        let parts = std.json.decode<Vec<str>>(node.children.keys_view()[i]) catch { _ => fail .Corrupt }
+        if parts.len() != plans.len() { fail .Corrupt }
+        for j in 0..plans.len() {
+            if plans[j].numeric {
+                key.push(numeric_term_literal(plans[j].kind, parts[j])?)
+            } else if plans[j].kind is .Ip {
+                key.push(tags.ensure_str(schema_ip(parts[j])?, 0).to_i64())
+            } else {
+                key.push(tags.ensure_str(parts[j], 0).to_i64())
+            }
+        }
+        keys.push(move key)
+    }
+    order.sort_unstable_by({ (a: u64, b: u64) -> Ordering =>
+        let x = groups[node.children.values_view()[a]].count
+        let y = groups[node.children.values_view()[b]].count
+        if !metrics.is_empty() {
+            let cmp = compare_keys(metrics[a], metrics[b])
+            if cmp is .Equal { compare_tuple(plans, tags, keys[a], keys[b]) } else { cmp }
+        } else if level.order == "key_desc" {
+            compare_tuple(plans, tags, keys[b], keys[a])
+        } else if level.order == "key_asc" || x == y {
+            compare_tuple(plans, tags, keys[a], keys[b])
+        } else if level.order == "count_asc" {
+            std.Ord.cmp(x, y)
+        } else {
+            std.Ord.cmp(y, x)
+        }
+    })
+    move order
+}

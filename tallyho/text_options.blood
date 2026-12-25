@@ -1,0 +1,58 @@
+namespace tallyho
+
+@derive(Copy)
+priv enum PostingMode { Position, Freq, Basic }
+
+priv fn check_index_option(option: str) fails { Error } {
+    if option != "basic" && option != "freq" && option != "position" { fail .Invalid }
+}
+
+priv fn has_text_options(field: SchemaField) -> bool {
+    field.index_option.is_some() || field.fieldnorms.is_some()
+}
+
+priv fn posting_mode(field: SchemaField) -> PostingMode {
+    if field.index_option is .Some(option) {
+        if option == "basic" { return .Basic }
+        if option == "freq" { return .Freq }
+    }
+    .Position
+}
+
+// Keep explicit defaults distinguishable from omitted declarations, just
+// like stored/fast access. The low nine bits belong to layouts 9–11.
+priv fn text_option_bits(field: SchemaField) -> u64 {
+    let bits = option_bits(field.fieldnorms) << 11
+    if field.index_option.is_some() {
+        let detail: u64 = match posting_mode(field) { .Basic => 1, .Freq => 2, .Position => 3 }
+        bits |= detail << 9
+    }
+    bits
+}
+
+priv fn layout_text_options(layout: Vec<FieldLayout>) -> bool {
+    for f in layout { if f.flags >> 9 != 0 { return true } }
+    false
+}
+
+priv fn valid_layout_flags(f: FieldLayout) -> bool {
+    if f.flags <= 511 { return true }
+    f.kind == "\"Text\"" && (f.flags & 272) == 16 && (f.flags >> 11) <= 2
+}
+
+priv fn reduced_fields(schema: Option<Schema>) -> Map<str, PostingMode> {
+    let fields = Map.new<str, PostingMode>()
+    if schema is .Some(s) {
+        for field in s.fields {
+            let mode = posting_mode(field)
+            if !(mode is .Position) { fields.insert_str_view(field.name, mode) }
+        }
+    }
+    move fields
+}
+
+@inline
+priv fn term_mode(seg: Segment, term: u64) -> PostingMode {
+    if seg.posting_modes.len() == 0 { return .Position }
+    seg.posting_modes.lookup(seg.meta.terms[term].field) ?? .Position
+}

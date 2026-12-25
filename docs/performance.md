@@ -17,7 +17,7 @@ and 4 GiB. One thread, one warm-up per query, then 101 timed searches of the
 same snapshot. Every search returns up to 100 hits and an exact total.
 Each sample times `search`, including query planning and collecting the page.
 Parsing the input string, building the index and printing results are outside
-the timed region. The benchmark checks result lengths against the warm-up.
+the timed region. The benchmark checks each total, ID and score against the warm-up.
 The independent oracle covers correctness separately.
 
 ## 2026-12-24 run

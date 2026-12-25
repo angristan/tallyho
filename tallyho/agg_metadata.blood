@@ -1,0 +1,35 @@
+namespace tallyho
+
+// The final order already excludes children below the minimum. Add those
+// counts and the sorted tail separately, so a multi-valued row can contribute
+// to several omitted buckets. An absent named map is an empty terms group.
+priv fn emit_terms_metadata(mut state: Collector, level: Level, root: Option<u64>, order: Vec<u64>,
+                            path: Vec<str>, name: str, mut output: Vec<Bucket>) fails { Error } {
+    let bytes = name.len()
+    for part in path { bytes += part.len() }
+    if state.groups.len() > state.limit || bytes > state.output { fail .Limit }
+    state.limit -= 1
+    state.output -= bytes
+    charge_group(mut state, bytes)?
+    let other: u64 = 0
+    if root is .Some(parent) {
+        let minimum = level.min_doc_count ?? 0
+        if minimum > 0 {
+            charge_aggregation(mut state, state.groups[parent].children.len(), 0)?
+            for slot in state.groups[parent].children.values_view() {
+                if state.groups[slot].count < minimum { other += state.groups[slot].count }
+            }
+        }
+        if level.size > 0 && level.size < order.len() {
+            charge_aggregation(mut state, order.len() - level.size, 0)?
+            for rank in level.size..order.len() {
+                let slot = state.groups[parent].children.values_view()[order[rank]]
+                other += state.groups[slot].count
+            }
+        }
+    }
+    let prefix = path.clone()
+    if !name.is_empty() { prefix.push(name.clone()) }
+    output.push(Bucket { path: move prefix, count: 0, sum_other_doc_count: .Some(other),
+                         doc_count_error_upper_bound: .Some(0) })
+}

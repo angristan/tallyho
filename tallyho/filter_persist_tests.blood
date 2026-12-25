@@ -1,0 +1,114 @@
+namespace tallyho
+
+test "schemaless compounds survive append and compaction with a pinned reader" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-compounds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let config = Analyzer { compounds: ["rain", "coat"] }
+        let first = Batch { analyzer: config.clone(), documents: [search_doc("a", "RAINCOAT")] }
+        assert commit(root, first)? == 1
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        assert (try open_writer(root, Analyzer {})) is .Err(.Invalid)
+        let next = Batch { analyzer: Analyzer { compounds: ["rain", "fall"] },
+                           documents: [search_doc("b", "rain coat")] }
+        assert (try commit(root, next)) is .Err(.Invalid)
+        next.analyzer = config.clone()
+        assert commit(root, next)? == 2
+        assert compact(root)? == 3
+
+        for n in 1..=2 {
+            verify(pinned)?
+            assert stats(pinned).segments == 1 && stats(pinned).documents == n
+            assert pinned.segments[0].version == 8
+            assert analyze("Raincoat", index_analyzer(pinned))? == ["rain", "coat"]
+            assert term_stats(pinned, "title", "raincoat")?.documents == 0
+            assert term_stats(pinned, "title", "coat")?.documents == n
+            for text in ["rain coat", "raincoat"] {
+                let q = Query { clauses: [Clause { field: "title", kind: "phrase", text: text.clone() }] }
+                assert search(pinned, q)?.total == n
+            }
+            if n == 1 {
+                assert (try get(pinned, "b")) is .Err(.Missing)
+                assert reload_if_changed(root, mut pinned)?
+            }
+        }
+    }
+}
+
+priv fn mixed_filter_pairs() -> Analyzer {
+    Analyzer {
+        tokenizer: .Some(Tokenizer { stopwords: ["the"] }),
+        compounds: ["rain", "coat"], synonyms: [Field { name: "coat", value: "jacket" }],
+        shingle_width: .Some(2),
+    }
+}
+
+priv fn mixed_filter_batch(id: str) -> TypedBatch {
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw", lowercase: false }) }
+    let schema = Schema { fields: [
+        SchemaField { name: "title", kind: .Text, multiple: true, analyzer: .Some(move raw) },
+        SchemaField { name: "note", kind: .Text },
+        SchemaField { name: "body", kind: .Text, multiple: true, analyzer: .Some(mixed_filter_pairs()) },
+    ] }
+    TypedBatch { schema: move schema, documents: [TypedDocument { id: id.clone(), fields: [
+        text_value("body", "Blue RAINCOAT the dry wool"), text_value("title", "Rain-Coat"),
+        text_value("note", "RAINCOAT"), text_value("body", "green hat"), text_value("title", "Dry Wool"),
+    ] }] }
+}
+
+priv fn check_mixed_filters(index: Index) fails { Error } {
+    verify(index)?
+    for seg in index.segments { assert seg.version == 8 }
+    let input = mixed_filter_batch("a")
+    assert std.json.encode(get_typed(index, "a")?) == std.json.encode(input.documents[0])
+    let vector = term_vector(index, VectorRequest { id: "a" })?
+    // The hole at 3 blocks "jacket dry"; the value separator at 6 blocks "wool green".
+    let expected: Vec<VectorTerm> = [
+        VectorTerm { field: "body", term: "blue rain", frequency: 1, positions: [0] },
+        VectorTerm { field: "body", term: "dry wool", frequency: 1, positions: [4] },
+        VectorTerm { field: "body", term: "green hat", frequency: 1, positions: [7] },
+        VectorTerm { field: "body", term: "rain jacket", frequency: 1, positions: [1] },
+        VectorTerm { field: "note", term: "raincoat", frequency: 1, positions: [0] },
+        VectorTerm { field: "title", term: "Dry Wool", frequency: 1, positions: [2] },
+        VectorTerm { field: "title", term: "Rain-Coat", frequency: 1, positions: [0] },
+    ]
+    assert vector.tokens == 7 && std.json.encode(vector.terms) == std.json.encode(expected)
+    for text in ["body:raincoat", "body:\"blue rain jacket\"", "note:raincoat", "title:\"Rain-Coat\""] {
+        assert search(index, parse_index(index, text, ParseOptions {})?)?.total == 2
+    }
+    for text in ["body:\"jacket dry\"", "body:\"wool green\"", "title:\"rain-coat\""] {
+        assert count(index, parse_index(index, text, ParseOptions {})?)? == 0
+    }
+}
+
+test "mixed filters reject incompatible writers and replay interleaved text after merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mixed-filters")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_typed(root, mixed_filter_batch("a"))? == 1
+        let next = mixed_filter_batch("b")
+        let changed = next.schema.clone()
+        let other = mixed_filter_pairs()
+        other.shingle_width = .Some(3)
+        changed.fields[2].analyzer = .Some(other.clone())
+        assert (try open_typed_writer(root, next.analyzer, changed)) is .Err(.Invalid)
+        other.shingle_width = .Some(2)
+        other.compounds = ["rain", "fall"]
+        changed.fields[2].analyzer = .Some(move other)
+        assert (try open_typed_writer(root, next.analyzer, changed)) is .Err(.Invalid)
+        assert (try open_typed_writer(root, mixed_filter_pairs(), next.schema)) is .Err(.Invalid)
+        assert commit_typed(root, next)? == 2
+        let split = open_index(root)?
+        defer close(move split)
+        assert compact(root)? == 3
+        assert stats(split).segments == 2
+        check_mixed_filters(split)?
+        let merged = open_index(root)?
+        defer close(move merged)
+        assert stats(merged).segments == 1
+        check_mixed_filters(merged)?
+    }
+}

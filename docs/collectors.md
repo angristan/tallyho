@@ -57,6 +57,10 @@ group winners, even for small pages.
 
 ## Page through ranked hits
 
+Use `pages` for the usual ranking. For multiple sort keys, including
+keywords and JSON paths, use [`sorted_pages`](sorted.md#page-through-a-custom-order).
+Both constructors pin the reader and share the same cursor API.
+
 ```blood
 let query = tallyho.Query { sort: "year", tie_break: "votes", limit: 25 }
 let cursor = tallyho.pages(move index, query)

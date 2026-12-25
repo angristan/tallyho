@@ -117,3 +117,50 @@ test "JSON directory accepts raw empty and stacked grams using the effective ana
     fields[1].groups[0].strings[0].tokens[0].position = 1
     assert (try check_json_groups(fields, schema, names, grams)) is .Err(.Corrupt)
 }
+
+test "regex ignores prefix_only on JSON replay while prefix ngrams enforce one position" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-regex")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let config = Tokenizer { kind: "regex", pattern: "[a-z]+", prefix_only: true }
+        let analyzer = Analyzer { tokenizer: .Some(config) }
+        let schema = Schema { retain_source: true, fields: [
+            SchemaField { name: "meta", kind: .Json, analyzer: .Some(analyzer) },
+        ] }
+        let batch = TypedBatch { schema: schema.clone(), documents: [json_query_doc("a", r#"{"x":"red fox"}"#)] }
+        assert commit_typed(root, batch)? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert json_query_count(index, typed_json_scored_phrase(schema, "meta", ["x"], "red fox")?)? == 1
+    }
+    let grams = Analyzer { tokenizer: .Some(Tokenizer { kind: "ngram", prefix_only: true }) }
+    let row = project_json("meta", [r#"{"x":"abcd"}"#], analysis_plan(grams)?)?
+    let budget = JsonBudget {}
+    check_json_projection(row, grams, true, mut budget)?
+    row.groups[0].strings[0].tokens[1].position = 1
+    row.groups[0].strings[0].extent = 2
+    assert (try check_json_projection(row, grams, true, mut budget)) is .Err(.Corrupt)
+}
+
+test "JSON path validation checks hex pairs, UTF-8 boundaries and nonadjacent parents" {
+    let source = r#"{"é":{"a":1,"b":2,"c":{"":3}},"z":0}"#
+    let row = project_json("meta", [source], analysis_plan(Analyzer {})?)?
+    assert json_directory_check([row.clone()])? == 1
+    let field = TypedJsonProjection { name: "meta", roots: 1 }
+    for key in ["_", "_007f", "_c280", "_f48fbfbf", "_${std.text.repeat("61", 511)}"] {
+        field.groups = [JsonGroup { path: key.clone() }]
+        assert json_directory_check([field.clone()])? == 1
+    }
+    for key in ["_7g", "_:0", "_7F", "_80", "_610080", "_c2", "_eda080", "_f4908080", "_${std.text.repeat("61", 512)}"] {
+        field.groups = [JsonGroup { path: key.clone() }]
+        assert (try json_directory_check([field.clone()])) is .Err(.Corrupt)
+    }
+    field.groups = [JsonGroup { path: "_61" }, JsonGroup { path: "_61_62" }, JsonGroup { path: "_61_63" }]
+    assert json_directory_check([field.clone()])? == 1
+    for path in ["_61_6", "_61_6_62", "_61_80", "_61_63_64", "_62_63"] {
+        field.groups[2].path = path.clone()
+        assert (try json_directory_check([field.clone()])) is .Err(.Corrupt)
+    }
+}

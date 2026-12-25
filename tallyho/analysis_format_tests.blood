@@ -1,0 +1,110 @@
+namespace tallyho
+
+test "field analyzer tuples retain their original bytes before the filter extension" {
+    let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+        field_analyzers: [FieldAnalysis { name: "x", analyzer: Analyzer {} }] }
+    let old = encode_metadata(meta, MAX_FILE)?
+    let tuple: Vec<u8> = [1, 1, 120, 6, 115, 105, 109, 112, 108, 101, 0, 0]
+    assert old.len() == DIRECTORY_BYTES + 10 + tuple.len()
+    for i in 0..tuple.len() { assert old[DIRECTORY_BYTES + 10 + i] == tuple[i] }
+    assert directory_format(meta) == 8
+    meta.field_analyzers[0].analyzer.compounds = ["sun", "rise"]
+    let wire = directory_format(meta)
+    assert storage_version(meta) == 8 && wire == 0x108
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    for i in 0..old.len() { assert bytes[i] == old[i] }
+    let decoded = decode_directory(bytes.view_of(), 0, wire)?
+    assert !filtered_analysis(decoded.analyzer)
+    assert decoded.field_analyzers[0].analyzer.compounds == ["sun", "rise"]
+    assert (try decode_directory(bytes.view_of(), 0, 8)) is .Err(.Corrupt)
+    for end in old.len()..bytes.len() {
+        assert (try decode_directory(bytes.view_of()[0..end], 0, wire)) is .Err(.Corrupt)
+    }
+    for _ in 0..4 { old.push(0) }
+    assert (try decode_directory(old.view_of(), 0, wire)) is .Err(.Corrupt)
+}
+
+test "default filters require supported frame layouts and bounded extension values" {
+    let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+        analyzer: Analyzer { shingle_width: .Some(4) } }
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    let wire = directory_format(meta)
+    assert wire == 0x108 && storage_version(meta) == 8
+    assert decode_directory(bytes.view_of(), 0, wire)?.analyzer.shingle_width == .Some(4)
+    for bad in [0x107u32, 0x10cu32, 0x408u32, 0x508u32] {
+        let frame = seal_version(SEG_MAGIC, bad, bytes.view_of(), "", MAX_FILE)?
+        assert (try check_frame(frame.view_of(), SEG_MAGIC)) is .Err(.Unsupported)
+        assert (try decode_directory(bytes.view_of(), 0, bad)) is .Err(.Unsupported)
+    }
+    for blocked in [0x208u32, 0x308u32] {
+        let frame = seal_version(SEG_MAGIC, blocked, bytes.view_of(), "", MAX_FILE)?
+        assert (try check_frame(frame.view_of(), SEG_MAGIC)) is .Err(.Corrupt)
+        assert (try decode_directory(bytes.view_of(), 0, blocked)) is .Err(.Corrupt)
+    }
+    let _ = bytes.pop()?
+    let _ = bytes.pop()?
+    let invalid: Vec<Vec<u8>> = [[0, 0], [0, 1], [0, 5], [0, 128], [0, 130, 0], [129, 8], [1, 129, 2], [1, 1, 255, 0]]
+    for suffix in invalid {
+        let bad = bytes.clone()
+        bad.push_bytes(suffix.view_of())
+        assert (try decode_directory(bad.view_of(), 0, wire)) is .Err(.Corrupt)
+    }
+}
+
+test "shingle lengths respect the effective width including unfiltered overrides" {
+    let meta = Metadata { generation: 1, terms: [], deletes: [],
+        analyzer: Analyzer { shingle_width: .Some(3) },
+        field_analyzers: [
+            FieldAnalysis { name: "b", analyzer: Analyzer { shingle_width: .Some(2) } },
+            FieldAnalysis { name: "c", analyzer: Analyzer {} },
+        ],
+        rows: [Row { id: "x", offset: 0, length: 1, compressed: false, numbers: [], tags: [],
+            lengths: [Number { name: "a", value: 2 }, Number { name: "b", value: 2 },
+                      Number { name: "c", value: 2 }, Number { name: "d", value: 0 }] }],
+        extents: [[4, 3, 2, 0]] }
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    let wire = directory_format(meta)
+    assert decode_directory(bytes.view_of(), 1, wire)?.extents == meta.extents
+    for i in 0..2 {
+        let bad = bytes.clone()
+        bad[bad.len() - 4 + i] -= 1
+        assert (try decode_directory(bad.view_of(), 1, wire)) is .Err(.Corrupt)
+    }
+}
+
+test "CURRENT requires the filter bit exactly when declared and retains the schema layout" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-filter-format")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        let a = Analyzer { shingle_width: .Some(2) }
+        let list = Manifest { segments: [], analyzer: a.clone() }
+        save_manifest(root, list)?
+        assert manifest(root)?.analyzer.shingle_width == .Some(2)
+        assert manifest_format(list) == 0x108
+        list.analyzer = Analyzer {}
+        for version in [CAPABILITY_FORMAT, JSON_FORMAT, FAST_JSON_FORMAT] {
+            let kind = if version == CAPABILITY_FORMAT { FieldKind.Text } else { FieldKind.Json }
+            let y = SchemaField { name: "y", kind, fast: .Some(version == FAST_JSON_FORMAT) }
+            let schema = Schema { fields: [SchemaField { name: "x", kind: .Text, analyzer: .Some(a.clone()) }, y.clone()] }
+            list.schema = .Some(schema.clone())
+            assert schema_version(schema) == version
+            let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+                layout: field_layout(list.schema), field_analyzers: field_declarations(list.schema) }
+            let header = encode_metadata(meta, MAX_FILE)?
+            let decoded = decode_directory(header.view_of(), 0, version | FILTER_FORMAT)?
+            assert storage_version(decoded) == version && decoded.layout.len() == 2
+            assert decoded.field_analyzers[0].analyzer.shingle_width == .Some(2)
+            save_manifest(root, list)?
+            assert manifest_format(manifest(root)?) == (version | FILTER_FORMAT)
+            let disguised = seal_version(LIST_MAGIC, version, std.json.encode(list), "", MAX_LIST)?
+            std.sys.Fs.write("$root/CURRENT", disguised)?
+            assert (try manifest(root)) is .Err(.Corrupt)
+            list.schema = .Some(Schema { fields: [move y] })
+            let redundant = seal_version(LIST_MAGIC, version | FILTER_FORMAT, std.json.encode(list), "", MAX_LIST)?
+            std.sys.Fs.write("$root/CURRENT", redundant)?
+            assert (try manifest(root)) is .Err(.Corrupt)
+        }
+    }
+}

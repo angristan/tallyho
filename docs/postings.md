@@ -1,8 +1,10 @@
 # Positional postings, format 1
 
-Each dictionary span holds one list for a `(field, term)` pair. The segment
-supplies the version, checksum, span length and row count. The caller checks
-the list's document frequency against the dictionary.
+This legacy format interleaves rows and positions. For v2 and later,
+see [posting blocks](blocks.md). Each dictionary span holds one list for
+a `(field, term)` pair. Opening a v1 file checks the segment CRC including
+the data area. The caller checks the list's physical document frequency
+against the dictionary.
 
 All integers except the bitmap width are minimal unsigned LEB128 `u64`s.
 Each byte contributes seven low bits, least significant group first. Bit 7
@@ -27,6 +29,9 @@ omits both width and row payload. For `n > 1`, read one raw width byte:
 Use the bitmap exactly when `ceil((last_row - first_row) / 8)` fits in a
 byte and is strictly smaller than the sum of the encoded gap lengths.
 Ties use gaps. The bitmap ends at the byte containing its highest set bit.
+At 255 bytes it can span at most 2,040 rows beyond the first. This
+on-disk choice is independent of the [query-time bitmap](execution.md)
+used to combine matches from several lists.
 
 After the rows, read one occurrence record per row in order. The frequency
 is positive. The first position is absolute and zero-based; the remaining
@@ -50,8 +55,15 @@ The frequency-only path scans once, appending one triple per validated row
 without reserving from an unverified count. Both paths check the final
 position against the corresponding field length in the index layer.
 
+Even a [direct ID visit](count.md) reads every position gap and builds
+the full frequency vector before its first callback. The live mask
+determines which rows can match. A single v1 segment sends the entire
+snapshot through exhaustive execution for both `search` and `top_k`.
+
 Both directions limit the encoded list to 256 MiB and require
 `8 * document_frequency + sum(frequency) <= 33,554,432`. This charges 64 bytes
 per posting plus 8 per position against a 256 MiB expansion budget. Actual
 allocator overhead varies. The encoder reports `Error.Limit` for either cap
-and `Error.Invalid` for invalid rows or positions.
+and `Error.Invalid` for invalid rows or positions. Since each posting
+needs at least one position, the expansion limit allows at most
+3,728,270 postings in one list.

@@ -1,0 +1,79 @@
+namespace tallyho
+
+test "JSON charges even discarded grams and shared source bytes across fields" {
+    let plan = analysis_plan(Analyzer { tokenizer: .Some(Tokenizer {
+        kind: "ngram", min_gram: 2, max_gram: 3, max_token_bytes: 1,
+    }) })?
+    // ab, abc, bc cost three candidates and seven bytes. All are dropped.
+    let values: Vec<str> = ["{\"x\":\"abc\"}"]
+    for limited in [JsonBudget { candidates: 5 }, JsonBudget { source_bytes: 13 }] {
+        let budget = limited
+        let first = project_json_with_budget("a", values, plan, mut budget)?
+        assert first.groups[0].strings[0].tokens.is_empty()
+        assert budget.candidates == limited.candidates - 3
+        assert budget.source_bytes == limited.source_bytes - 7
+        assert (try project_json_with_budget("b", values, plan, mut budget)) is .Err(.Limit)
+    }
+    let enough = JsonBudget { candidates: 6, source_bytes: 14 }
+    for name in ["a", "b"] { let _ = project_json_with_budget(name, values, plan, mut enough)? }
+    assert enough.candidates == 0 && enough.source_bytes == 0
+}
+
+test "JSON query budgets include short strings allocations and repeated scalar checks" {
+    let schema = json_query_schema()
+    let analyzer = Analyzer {}
+    let row = project_json("meta", ["{\"x\":[\"\",\"one\",\"red fox\",1,2,3]}"], analysis_plan(analyzer)?)?
+    let fields: Vec<TypedJsonProjection> = [move row]
+    let text = plan_json(typed_json_text(schema, "meta", ["x"], "red fox")?, analyzer)?
+    let exact = plan_json(typed_json_exact(schema, "meta", ["x"], "red fox")?, analyzer)?
+    let range = plan_json(typed_json_equal(schema, "meta", ["x"], .I64(3))?, analyzer)?
+    // Three lookup units, three visits, four temporary slots, two binary
+    // searches (three comparisons each) and a single positional test.
+    let work: u64 = 17
+    assert matches_json_with_budget(fields, "meta", text, mut work)?
+    assert work == 0
+    work = 16
+    assert (try matches_json_with_budget(fields, "meta", text, mut work)) is .Err(.Limit)
+    for plan in [move exact, move range] {
+        work = 5
+        assert (try matches_json_with_budget(fields, "meta", plan, mut work)) is .Err(.Limit)
+        work = 6
+        assert matches_json_with_budget(fields, "meta", plan, mut work)?
+        assert work == 0
+    }
+}
+
+test "JSON numeric varints respect both projected and encoded document limits" {
+    let schema = json_query_schema()
+    let names = schema_lookup(schema)?
+    let plans = compile_analysis(Analyzer {}, field_declarations(.Some(schema.clone())))?
+    let array = std.text.repeat("-4.0,", 3499)
+    let input = TypedBatch { schema: schema.clone(), documents: [json_query_doc("a", "{\"x\":[${array}-4.0]}")] }
+    let doc = typed_projection(input)?.documents[0]
+    let packed: Vec<u8> = []
+    let _ = json_row(schema, names, plans, doc, 0, mut packed)?
+    assert packed.len() > 35000
+    let size = BUILDER_DOCUMENT_LIMIT - packed.len()
+    let _ = json_row(schema, names, plans, doc, size, mut packed)?
+    assert (try json_row(schema, names, plans, doc, size + 1, mut packed)) is .Err(.Limit)
+}
+
+test "optional JSON in memory permits multiple documents larger than one transaction chunk together" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-size")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [SchemaField { name: "meta", kind: .Json }] }
+        let pad = std.text.repeat("x", 8 * 1024 * 1024)
+        let input = TypedBatch { schema: schema.clone(), documents: [
+            TypedDocument { id: "a", stored: pad.clone() },
+            TypedDocument { id: "b", stored: move pad },
+        ] }
+        let index = in_memory_typed(input)?
+        defer close(move index)
+        assert stats(index).documents == 2 && stats(index).segments == 1
+        assert json_query_count(index, typed_json_exists(schema, "meta", [])?)? == 0
+        assert commit_typed(root, input)? == 2
+        assert pin_stats(root)?.documents == 2
+    }
+}

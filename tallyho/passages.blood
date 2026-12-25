@@ -6,6 +6,7 @@ pub struct PassageRequest {
     pub field: str
     pub query: Query
     pub width: u64 = 160
+    pub boundary: str = "scalar"
     pub open: str = "<mark>"
     pub close: str = "</mark>"
 }
@@ -95,10 +96,10 @@ priv fn passage_window(index: Index, field: str, text: str, items: Vec<Token>, m
     best
 }
 
-priv fn render_passage(request: PassageRequest, text: str, items: Vec<Token>, marks: Vec<bool>,
+priv fn render_passage(width: u64, boundary: str, text: str, items: Vec<Token>, marks: Vec<bool>,
                        best: PassageWindow, value_index: u64) -> Passage {
     let start = best.start
-    let end = text.floor_char_boundary(std.num.min(text.len(), start + request.width))
+    let end = text.floor_char_boundary(std.num.min(text.len(), start + width))
     let spans: Vec<Span> = []
     for i in 0..items.len() {
         let item = items[i]
@@ -111,6 +112,20 @@ priv fn render_passage(request: PassageRequest, text: str, items: Vec<Token>, ma
             spans.push(Span { start: item.start - start, end: item.end - start })
         }
     }
+    if boundary != "scalar" && !spans.is_empty() {
+        let first = start + spans[0].start
+        let last = start + spans[spans.len() - 1].end
+        if passage_bounds(text, first, last, width, boundary) is .Some(bounds) {
+            // The score sweep already chose the earliest possible start.
+            let shift = bounds.start - start
+            for span in mut spans {
+                span.start -= shift
+                span.end -= shift
+            }
+            start = bounds.start
+            end = bounds.end
+        }
+    }
     let excerpt = text[start..end].clone()
     Passage { value_index, start, end, text: move excerpt, html: "", spans: move spans,
         score: best.score.to_f64() / 1000000.0 }
@@ -120,9 +135,12 @@ priv fn render_passage(request: PassageRequest, text: str, items: Vec<Token>, ma
 pub fn best_passage(index: Index, request: PassageRequest) -> Passage fails { Error } {
     inspect_field(request.field)?
     if request.width == 0 { fail .Invalid }
+    if request.boundary != "scalar" && request.boundary != "word" && request.boundary != "sentence" {
+        fail .Invalid
+    }
     if request.width > 65536 || request.open.len() > 64 || request.close.len() > 64 { fail .Limit }
     let plan = highlight_plan(index, request.query, request.field)?
-    let .Some(at) = index.locations.lookup(request.id) else { fail .Missing }
+    let .Some(at) = locate_id(index, request.id) else { fail .Missing }
     let doc = stored_document(index.segments[at.segment], at.row)?
     passage_values(index, index.segments[at.segment], doc, request, plan, PassageBudget {})?
 }
@@ -130,6 +148,7 @@ pub fn best_passage(index: Index, request: PassageRequest) -> Passage fails { Er
 priv fn passage_values(index: Index, seg: Segment, doc: Document, request: PassageRequest,
                        plan: SearchPlan, move budget: PassageBudget) -> Passage fails { Error } {
     let keep = positive_clauses(request.query)?
+    let cache = Map.new<u64, SlopPreview>()
     let analysis = analysis_plan(field_analyzer(index, request.field)?)?
     let stream = analysis_stream(analysis)
     let winner: Option<Passage> = .None
@@ -140,12 +159,12 @@ priv fn passage_values(index: Index, seg: Segment, doc: Document, request: Passa
         if item.value.len() > budget.source { fail .Limit }
         budget.source -= item.value.len()
         let items = analyze_value(item.value, analysis, mut stream)?
-        charge_highlights(items, plan, request.field, mut budget.work)?
-        let marks = snippet_marks(seg, items, plan, request.field, keep)?
+        charge_highlights(items, plan, request.field, keep, [], mut budget.work)?
+        let marks = snippet_marks(seg, items, plan, request.field, keep, [], mut cache, mut budget.work)?
         let window = passage_window(index, request.field, item.value, items, marks, request.width, mut budget)?
         if value_index == 0 || window.score > score {
             score = window.score
-            winner = .Some(render_passage(request, item.value, items, marks, window, value_index))
+            winner = .Some(render_passage(request.width, request.boundary, item.value, items, marks, window, value_index))
         }
         value_index += 1
     }

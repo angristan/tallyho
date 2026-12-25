@@ -1,0 +1,43 @@
+namespace tallyho
+
+test "German Snowball normalizes sharp s and umlauts without expanding digraphs" {
+    assert german_snowball("") == ""
+    assert german_snowball("ß") == "ss"
+    assert german_snowball("größer") == "gross"
+    assert german_snowball("bäume") == "baum"
+    assert german_snowball("raeume") == "raeum"
+    assert german_snowball("äußerlich") == "auss"
+    assert german_snowball("猫𐐀häuser") == "猫𐐀haus"
+    assert german_snowball("aueauen") == "aueau"
+}
+
+test "German Snowball observes the R1 minimum and s and st restrictions" {
+    assert german_snowball("abes") == "abes"
+    assert german_snowball("erlebnisse") == "erlebnis"
+    assert german_snowball("abbrs") == "abbr"
+    assert german_snowball("abbrst") == "abbrst"
+    assert german_snowball("abbst") == "abbst"
+    assert german_snowball("abbbst") == "abbb"
+    assert german_snowball("schnellsten") == "schnell"
+}
+
+test "German Snowball measures R2 before raising R1 and strips secondary endings" {
+    assert german_snowball("ababig") == "abab"
+    assert german_snowball("ababigung") == "abab"
+    assert german_snowball("ababeigung") == "ababeig"
+    assert german_snowball("ababeisch") == "ababeisch"
+    assert german_snowball("ababerlich") == "abab"
+    assert german_snowball("ababenheit") == "abab"
+    assert german_snowball("abablichkeit") == "abab"
+    assert german_snowball("geschwindigkeit") == "geschwind"
+}
+
+test "German Snowball respects pre-stemming case and retains source byte ranges" {
+    let words = analyze("Häuser Straßen", Analyzer { language: "de_snowball" })?
+    assert words.len() == 2 && words[0] == "haus" && words[1] == "strass"
+    let config = Tokenizer { kind: "whitespace", language: "de_snowball", lowercase: false }
+    let items = tokenize("HÄUSER Straße UY", config)?
+    assert items.len() == 3 && items[0].text == "HÄuSER"
+    assert items[1].text == "Strass" && items[1].start == 8 && items[1].end == 15
+    assert items[2].text == "uy"
+}

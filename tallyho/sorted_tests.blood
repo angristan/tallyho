@@ -52,7 +52,7 @@ test "sorted keys validate before scanning and decode JSON defaults" {
     assert keys[0].kind == "number" && !keys[0].ascending && !keys[0].missing_first
     assert keys[0].mode == ""
     for key in [SortKey { field: "n", mode: "FIRST" }, SortKey { field: "n", mode: "avg" },
-                SortKey { field: "t", kind: "keyword", mode: "min" },
+                SortKey { field: "t", kind: "keyword", mode: "avg" },
                 SortKey { field: "", kind: "score", mode: "first" },
                 SortKey { field: "", kind: "id", mode: "max" }] {
         assert (try search_sorted(index, Query { limit: 0 }, [key.clone()])) is .Err(.Invalid)
@@ -165,4 +165,66 @@ test "nonfinite scores fail even when sorting by ID" {
     query.nodes[0].boost = 1.0e308
     query.clauses[0].boost = 1.0e308
     assert (try search_sorted(index, query, [SortKey { field: "", kind: "id" }])) is .Err(.Invalid)
+}
+
+priv fn sort_string_doc(id: str, values: Vec<str>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone() }
+    for value in values {
+        doc.fields.push(TypedField { name: "tag", value: .Keyword(value.clone()) })
+        doc.fields.push(text_value("title", value))
+    }
+    move doc
+}
+
+test "keyword and fast text modes retain source order across pages and shard reduction" {
+    let schema = Schema { fields: [
+        SchemaField { name: "tag", kind: .Keyword, multiple: true },
+        SchemaField { name: "title", kind: .Text, multiple: true, fast: .Some(true) },
+    ] }
+    let left = TypedBatch { schema: schema.clone(), documents: [
+        sort_string_doc("a", ["z", "a", "z"]), sort_string_doc("b", ["b", "x"]),
+        sort_string_doc("c", []),
+    ] }
+    let right = TypedBatch { schema: schema.clone(), documents: [
+        sort_string_doc("d", ["m"]), sort_string_doc("e", ["", "c"]), sort_string_doc("f", ["b"]),
+    ] }
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory_typed(left)?)
+    shards.push_linear(in_memory_typed(right)?)
+    for doc in move right.documents { left.documents.push(move doc) }
+    let index = in_memory_typed(left)?
+    defer close(move index)
+    for name in ["tag", "title"] {
+        let keys: Vec<SortKey> = [SortKey { field: name.clone(), kind: "keyword", mode: "first", ascending: true },
+                                  SortKey { field: "", kind: "id" }]
+        assert sorted_ids(index, Query {}, keys)? == ["e", "f", "b", "d", "a", "c"]
+        keys[0].ascending = false
+        assert sorted_ids(index, Query {}, keys)? == ["a", "d", "f", "b", "e", "c"]
+        keys[0].missing_first = true
+        assert sorted_ids(index, Query {}, keys)? == ["c", "a", "d", "f", "b", "e"]
+        for mode in ["first", "min", "max", ""] {
+            keys[0].mode = mode.clone()
+            for asc in [true, false] {
+                keys[0].ascending = asc
+                let tree = combined_hits(3)
+                tree.specs[0].hit_offset = .Some(1)
+                tree.specs[0].hit_sort = keys.clone()
+                let expected = search_sorted(index, Query { offset: 1, limit: 3 }, keys)?
+                let combined = aggregate_tree_combined(shards, Query {}, tree)?
+                assert std.json.encode(bucket_hits(combined[0])?) == std.json.encode(expected.hits)
+                let partial = aggregate_tree_shard(shards[0], Query {}, tree)?
+                tree.specs[0].hit_sort[0].mode = "min"
+                if mode != "min" {
+                    assert (try reduce_aggregation_trees([move partial], tree)) is .Err(.Invalid)
+                }
+                check_sorted_cursor(in_memory_typed(left)?, Query { limit: 2 }, keys)?
+            }
+        }
+        keys[0].mode = "min"
+        assert sorted_ids(index, Query {}, keys)? == ["c", "d", "f", "b", "a", "e"]
+        keys[0].mode = "max"
+        keys[0].ascending = true
+        assert sorted_ids(index, Query {}, keys)? == ["c", "f", "e", "d", "b", "a"]
+    }
 }

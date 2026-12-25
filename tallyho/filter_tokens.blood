@@ -23,6 +23,11 @@ pub fn shingles(items: Vec<Token>, width: u64, preserve_original: bool) -> Vec<T
     if width < 2 || width > 4 { fail .Invalid }
     check_linear_tokens(items)?
     let stream = TokenStream {}
+    shingle_tokens(items, width, preserve_original, mut stream)?
+}
+
+priv fn shingle_tokens(items: Vec<Token>, width: u64, preserve_original: bool,
+                       mut stream: TokenStream) -> Vec<Token> fails { Error } {
     for i in 0..items.len() {
         let first = items[i]
         if preserve_original { filter_emit(mut stream, first.clone())? }
@@ -30,6 +35,9 @@ pub fn shingles(items: Vec<Token>, width: u64, preserve_original: bool) -> Vec<T
         let last = items[i + width - 1]
         // Strictly increasing positions make this enough to detect any gap.
         if last.position - first.position != width - 1 { continue }
+        let length = width - 1
+        for j in i..i + width { length += items[j].text.len() }
+        if length > stream.output_bytes || stream.candidates == 0 { fail .Limit }
         let word = first.text.clone()
         for j in i + 1..i + width {
             word.push(" ")
@@ -40,7 +48,7 @@ pub fn shingles(items: Vec<Token>, width: u64, preserve_original: bool) -> Vec<T
             position: first.position, position_length: width,
         })?
     }
-    stream.output
+    std.mem.take(mut stream.output)
 }
 
 // next[i] ends the longest word at i whose suffix also has a complete split.
@@ -65,38 +73,91 @@ priv fn compound_path(word: str, words: Set<str>, longest: u64, mut work: u64) -
     next
 }
 
-pub fn split_compounds(source: str, items: Vec<Token>, dictionary: Vec<str>, preserve_original: bool) -> Vec<Token> fails { Error } {
-    if source.len() > BUILDER_DOCUMENT_LIMIT || dictionary.len() > 1024 { fail .Limit }
-    if dictionary.is_empty() { fail .Invalid }
-    let config = Tokenizer {}
+// Commit to the longest prefix before inspecting its suffix. Keep the
+// tentative path private until the entire token has matched.
+priv fn greedy_path(word: str, plan: CompoundPlan, mut work: u64) -> Vec<u64> fails { Error } {
+    let next: Vec<u64> = []
+    for i in 0..=word.len() { next.push(0) }
+    let start: u64 = 0
+    while start < word.len() {
+        let end = std.num.min(start + plan.longest, word.len())
+        while end > start {
+            if work < end - start { fail .Limit }
+            work -= end - start
+            if word.is_char_boundary(end) && plan.words.contains(word[start..end]) { break }
+            end -= 1
+        }
+        if end == start || (start == 0 && end == word.len()) { return [0] }
+        next[start] = end
+        start = end
+    }
+    next
+}
+
+priv struct CompoundPlan {
+    greedy: bool
+    words: Set<str>
+    longest: u64
+}
+
+priv fn compile_compounds(dictionary: Vec<str>, config: Tokenizer, greedy: bool) -> CompoundPlan fails { Error } {
+    if dictionary.len() > 1024 { fail .Limit }
+    if dictionary.is_empty() || config.ascii_folding || config.language != "simple" { fail .Invalid }
     let words = Set.new<str>()
     let longest: u64 = 0
     for entry in dictionary {
         if entry.is_empty() { fail .Invalid }
         if entry.len() > 256 { fail .Limit }
-        let key = normalize_token(entry, 0, entry.len(), config)
+        let key = if greedy { entry.clone() } else { normalize_token(entry, 0, entry.len(), config) }
         longest = std.num.max(longest, key.len())
         let _ = words.insert(move key)
     }
+    CompoundPlan { words: move words, longest, greedy }
+}
+
+pub fn split_compounds(source: str, items: Vec<Token>, dictionary: Vec<str>, preserve_original: bool) -> Vec<Token> fails { Error } {
+    if source.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    let plan = compile_compounds(dictionary, Tokenizer {}, false)?
     check_linear_tokens(items)?
     let stream = TokenStream {}
+    compound_tokens(source, items, plan, if preserve_original { .Preserve } else { .Replace }, mut stream)?
+}
+
+@derive(Copy)
+priv enum CompoundMode { Replace, Preserve, Indexed }
+
+// Indexed input has already been normalized, charged and checked by the
+// tokenizer. Replacement partitions the same spelling without adding bytes.
+priv fn compound_tokens(source: str, items: Vec<Token>, plan: CompoundPlan, mode: CompoundMode,
+                        mut stream: TokenStream) -> Vec<Token> fails { Error } {
+    let config = Tokenizer {}
     let shift: u64 = 0
-    let work = BUILDER_DOCUMENT_LIMIT
     for t in items {
         if t.end > source.len() || !source.is_char_boundary(t.start) || !source.is_char_boundary(t.end) { fail .Invalid }
         if t.position > std.u64.MAX - shift { fail .Limit }
         let position = t.position + shift
-        let word = normalize_token(source, t.start, t.end, config)
-        if word != t.text && source[t.start..t.end] != t.text { fail .Invalid }
+        let word = if mode is .Indexed {
+            // Refund this token before charging the replacement parts.
+            stream.candidates += 1
+            stream.output_bytes += t.text.len()
+            t.text.clone()
+        } else {
+            let normalized = normalize_token(source, t.start, t.end, config)
+            if normalized != t.text && source[t.start..t.end] != t.text { fail .Invalid }
+            move normalized
+        }
         let next: Vec<u64> = [0]
-        if word.len() <= 256 { next = compound_path(word, words, longest, mut work)? }
+        if word.len() <= 256 {
+            next = if plan.greedy { greedy_path(word, plan, mut stream.filter_work)? }
+                else { compound_path(word, plan.words, plan.longest, mut stream.filter_work)? }
+        }
         let at: u64 = 0
         let count: u64 = 0
         while next[at] != 0 {
             count += 1
             at = next[at]
         }
-        if count == 0 || preserve_original {
+        if count == 0 || mode is .Preserve {
             let original = t.clone()
             original.position = position
             if count > 0 { original.position_length = count }
@@ -120,5 +181,5 @@ pub fn split_compounds(source: str, items: Vec<Token>, dictionary: Vec<str>, pre
             at = end
         }
     }
-    stream.output
+    std.mem.take(mut stream.output)
 }

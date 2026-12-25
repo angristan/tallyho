@@ -1,0 +1,139 @@
+namespace tallyho
+
+priv fn budget_columns(field: str) -> Columns {
+    let row = Row { id: "a", lengths: [], offset: 0, length: 0, compressed: false, numbers: [],
+        tags: [Field { name: "topic", value: "x" }, Field { name: "topic", value: "y" }] }
+    for n in [2i64, -4, 8, 2] { row.numbers.push(Number { name: field.clone(), value: n }) }
+    build_columns([move row])
+}
+
+test "explicit top hits charge one value scan per spec across both parents" {
+    let tree = hit_tree()
+    tree.specs[1].level.field = "n"
+    tree.specs[1].level.order = "asc"
+    tree.specs.push(AggSpec { name: "high", parent: .Some(0),
+        level: Level { kind: "top_hits", field: "n", order: "desc", size: 1 } })
+    let plan = tree_plan(tree, .None, [], false)?
+    let columns = budget_columns("n")
+    // One terms lookup, two keys, four leaf/offer pairs and two four-value scans.
+    let work: u64 = 1 + 2 + 4 * 2 + 2 * 4
+    let state = new_collector(plan.nodes[0].request)
+    state.work = work
+    collect_tree(mut state, plan, plan.roots, 0, columns, [], [], 0, "a", TreeRank {})?
+    assert state.work == 0
+    assert state.selectors[1].value is .Some(low) && low == 3
+    assert state.selectors[2].value is .Some(high) && high == 8
+    let rows = finish_tree(mut state, plan)?
+    assert rows.len() == 6
+    for i in [1u64, 2, 4, 5] { assert bucket_hits(rows[i])?[0].id == "a" }
+    let short = new_collector(plan.nodes[0].request)
+    short.work = work - 1
+    assert (try collect_tree(mut short, plan, plan.roots, 0, columns, [], [], 0, "a", TreeRank {})) is .Err(.Limit)
+}
+
+priv fn selector_segments() -> Index fails { Error } {
+    let index = empty()
+    errdefer close(move index)
+    index.segments.push_linear(build_segment(Batch { documents: [analytics_doc("a", 1, ["x", "y"])] }, 1)?)
+    index.segments.push_linear(build_segment(Batch { documents: [analytics_doc("z", 9, ["x", "y"])] }, 2)?)
+    move index
+}
+
+test "explicit top hits refresh the selector when row zero repeats in another segment" {
+    let index = finish_index(selector_segments()?)?
+    defer close(move index)
+    let tree = hit_tree()
+    tree.specs[1].level.field = "n"
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 4
+    for i in [1u64, 3] {
+        let hits = bucket_hits(rows[i])?
+        assert hits.len() == 2 && hits[0].id == "z" && hits[1].id == "a"
+    }
+}
+
+test "zero size top hits still reject incompatible explicit selector types" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .I64 }] }
+    let integers = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move integers)
+    schema.fields[0].kind = .Date
+    let dates = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move dates)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "best", level: Level { kind: "top_hits", field: "n", size: 0 } },
+    ] }
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(integers, Query {}, tree)?, aggregate_tree_shard(dates, Query {}, tree)?,
+    ]
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "bucket lookups charge the spec name even when the bucket already exists" {
+    let state = new_collector(Aggregation { levels: [Level { kind: "terms", field: "topic" }] })
+    let name = std.text.repeat("s", 256)
+    state.bytes = 3 * name.len() - 1
+    let first = bucket_group(mut state, 0, name, "x", 0)?
+    assert bucket_group(mut state, 0, name, "x", 0)? == first
+    assert (try bucket_group(mut state, 0, name, "y", 0)) is .Err(.Limit)
+}
+
+test "numeric metrics charge field and spec lookups once while counting repeated samples" {
+    let field = std.text.repeat("n", 256)
+    let name = std.text.repeat("s", 128)
+    let columns = budget_columns(field)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: name.clone(), level: Level { kind: "sum", field: field.clone() } },
+    ] }
+    let plan = tree_plan(tree, .None, [], false)?
+    let state = new_collector(plan.nodes[0].request)
+    // Column lookup, metric key and spec name, regardless of sample count.
+    state.bytes = 2 * field.len() + name.len()
+    state.work = 1 + 4
+    collect_tree(mut state, plan, plan.roots, 0, columns, [], [], 0, "a", TreeRank {})?
+    assert state.bytes == 0 && state.work == 0
+    let rows = finish_tree(mut state, plan)?
+    assert rows.len() == 1 && rows[0].count == 4 && rows[0].sum == 8.0
+}
+
+test "text metrics charge each field lookup for stored values and empty substitutes" {
+    let field = std.text.repeat("s", 256)
+    let name = std.text.repeat("m", 128)
+    let row = Row { id: "a", lengths: [], offset: 0, length: 0, compressed: false, numbers: [],
+        tags: [Field { name: field.clone(), value: "x" }] }
+    let columns = build_columns([row.clone()])
+    let empty_columns = budget_columns("other")
+    for kind in ["cardinality", "value_count"] {
+        let tree = AggregationTree { specs: [AggSpec { name: name.clone(),
+            level: Level { kind: kind.clone(), field: field.clone(), missing: .Some("") } }] }
+        let plan = tree_plan(tree, .None, [], false)?
+        let state = new_collector(plan.nodes[0].request)
+        let bytes = 2 * field.len() + name.len()
+        state.bytes = bytes
+        collect_tree(mut state, plan, plan.roots, 0, empty_columns, [], [], 0, "a", TreeRank {})?
+        assert state.bytes == 0
+        // Stored value_count also scans the tag name to retain duplicates.
+        state.bytes = bytes + 1
+        if kind == "value_count" { state.bytes += field.len() }
+        collect_tree(mut state, plan, plan.roots, 0, columns, [], row.tags, 0, "a", TreeRank {})?
+        assert state.bytes == 0
+        state.bytes = bytes - 1
+        assert (try collect_tree(mut state, plan, plan.roots, 0, empty_columns, [], [], 0, "a", TreeRank {})) is .Err(.Limit)
+    }
+}
+
+test "JSON text metrics charge the selector and metric field on every visit" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":["x","x"]}"#), json_agg_doc("b", "{}"),
+    ] })?
+    defer close(move index)
+    let seg = index.segments[0]
+    for kind in ["cardinality", "value_count"] {
+        let level = json_agg_level(kind, .Text)
+        level.missing = .Some("")
+        let plan = aggregation_plan(index.schema, Aggregation { levels: [move level] })?
+        let state = new_collector(plan.request)
+        state.bytes = 2 * (1 + 7 + 1) + 2
+        for row in 0..2 { collect_groups(mut state, plan, 0, 0, seg.columns, seg.meta.json_rows, [], row)? }
+        assert state.bytes == 0
+    }
+}

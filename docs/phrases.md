@@ -17,6 +17,19 @@ For `[0, 2]`, `red x fox` matches exactly and `red fox` is too close even with
 positive ordered slop. See [Tantivy slop](slop.md) for the optional
 alternative.
 
+For [indexed JSON strings](json-lexical.md), set the offsets on the
+enclosing clause for either `Text` or `ScoredPhrase`. For example:
+
+```json
+{"field":"meta","kind":"json","positions":[0,2],"json":{"Text":{"keys":["a"],"text":"red fox"}}}
+```
+
+With ordinary word tokenization this matches `{"a":"red x fox"}`.
+By default each string starts its own sequence, so `{"a":["red","fox"]}` misses
+even with slop. Set [`tantivy_json_positions`](json-lexical.md#positions-across-strings)
+to true for the example to match both rows. JSON checks positions in
+the projected strings. The block lists below apply to ordinary text fields.
+
 ## Ordered matching
 
 For version 2 and later, `phrase_counts_at` opens one [block list](blocks.md)
@@ -65,4 +78,5 @@ field, including starts followed by a different suffix.
 `regex_phrase` requires a field and 2–64 whole-term patterns in `terms`.
 Each slot combines matching posting lists and deduplicates positions.
 The matcher allows 1,024 expansions across slots per segment, counting
-repeated patterns separately. A match earns the clause boost once.
+repeated patterns separately. By default a match earns the clause boost
+once. See [regex phrase scoring](scoring.md#other-contributions) for BM25.

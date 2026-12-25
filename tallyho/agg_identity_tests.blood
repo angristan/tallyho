@@ -1,0 +1,110 @@
+namespace tallyho
+
+priv fn identity_filter(q: Query) -> AggregationTree {
+    AggregationTree { specs: [AggSpec { name: "selected", level: Level { kind: "filter" }, filter: .Some(q.clone()) }] }
+}
+
+priv fn identity_rejected(a: Index, b: Index, q: Query, tree: AggregationTree) -> bool fails { Error } {
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(a, q, tree)?, aggregate_tree_shard(b, q, tree)?]
+    (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "empty shards compare text analysis for filters and ranked queries only" {
+    let a = empty()
+    defer close(move a)
+    let b = in_memory(Batch { analyzer: Analyzer { language: "en" } })?
+    defer close(move b)
+    let q = Query { clauses: [Clause { field: "title", text: "running" }] }
+    assert identity_rejected(a, b, Query {}, identity_filter(q))?
+    let hits = AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size: 1 } }] }
+    assert identity_rejected(a, b, q, hits)?
+    hits.specs[0].level.size = 0
+    assert !identity_rejected(a, b, q, hits)?
+    assert !identity_rejected(a, b, q, identity_filter(Query {}))?
+}
+
+test "effective analysis compares normalized synonyms and stops while ignoring unrelated fields" {
+    let first = Analyzer { language: "en", synonyms: [Field { name: "NYC", value: "city" }],
+        tokenizer: .Some(Tokenizer { stopwords: ["the", "of"] }) }
+    let second = Analyzer { synonyms: [Field { name: "nyc", value: "CITY" }],
+        tokenizer: .Some(Tokenizer { language: "en", max_gram: 5, stopwords: ["OF", "The", "the"] }) }
+    assert same_analysis(first, second)
+    let a = in_memory_typed(TypedBatch { analyzer: first.clone(),
+        schema: Schema { fields: [SchemaField { name: "title", kind: .Text }] } })?
+    defer close(move a)
+    let schema = Schema { fields: [
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "title", kind: .Text, analyzer: .Some(second.clone()) },
+    ] }
+    let b = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move b)
+    let q = Query { clauses: [Clause { field: "title", text: "NYC" }], allowed_ids: .Some(["a"]) }
+    let tree = AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size: 1 } }] }
+    let left = aggregate_tree_shard(a, q, tree)?
+    q.allowed_ids = .Some(["b"])
+    let right = aggregate_tree_shard(b, q, tree)?
+    assert reduce_aggregation_trees([move left, move right], tree)?.is_empty()
+    let named = AggregationTree { specs: [AggSpec { name: "many", level: Level { kind: "filters" },
+        filters: [NamedFilter { name: "all", query: Query {} }, NamedFilter { name: "title", query: q.clone() }] }] }
+    assert !identity_rejected(a, b, Query {}, named)?
+    schema.fields[1].analyzer = .None
+    let c = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move c)
+    assert identity_rejected(b, c, Query {}, named)?
+    q.clauses[0].field = ""
+    assert identity_rejected(a, b, Query {}, identity_filter(q))?
+    assert identity_rejected(b, c, Query {}, identity_filter(q))?
+}
+
+test "empty trees distinguish numeric key encodings and generated missing predicates" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .I64 }] }
+    let a = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move a)
+    schema.fields[0].kind = .U64
+    let b = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move b)
+    let range = Query { ranges: [Range { name: "n", low: 0, high: 1 }] }
+    assert identity_rejected(a, b, Query {}, identity_filter(range))?
+    let set = Query { clauses: [Clause { kind: "number_set", field: "n", numbers: [1] }] }
+    assert identity_rejected(a, b, Query {}, identity_filter(set))?
+    schema.fields[0] = SchemaField { name: "n", kind: .I64, indexed: false, fast: .Some(true) }
+    let fast = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move fast)
+    schema.fields[0] = SchemaField { name: "n", kind: .Json }
+    let json = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move json)
+    let missing = AggregationTree { specs: [AggSpec { name: "missing", level: Level { kind: "missing", field: "n" } }] }
+    assert identity_rejected(a, fast, Query {}, missing)?
+    assert identity_rejected(a, json, Query {}, missing)?
+    let fast_json = in_memory_typed(TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "n", kind: .Json, indexed: false, fast: .Some(true) },
+    ] } })?
+    defer close(move fast_json)
+    assert identity_rejected(json, fast_json, Query {}, missing)?
+    schema.fields[0].analyzer = .Some(Analyzer { language: "en" })
+    let other = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move other)
+    assert !identity_rejected(json, other, Query {}, missing)?
+    let text = Query { clauses: [Clause { kind: "json", field: "n",
+        json: .Some(.Term { keys: ["key"], text: "running" }) }] }
+    assert identity_rejected(json, other, Query {}, identity_filter(text))?
+}
+
+test "fieldless predicates share one default and charge comparison bytes and work" {
+    let schema = Schema { fields: [] }
+    for i in 0..32u64 { schema.fields.push(SchemaField { name: "field$i", kind: .Text }) }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "one" }, Clause { text: "two" }] }
+    let tree = identity_filter(q)
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    assert shard.identity.fields.len() == 32 && shard.identity.analysis.len() == 1
+    let state = new_collector(shard.plan.nodes[0].request)
+    state.work = 32
+    assert (try check_tree_identity(mut state, shard.identity, shard.identity)) is .Err(.Limit)
+    state.work = AGG_WORK
+    state.bytes = shard.identity.analysis[0].len() - 1
+    assert (try check_tree_identity(mut state, shard.identity, shard.identity)) is .Err(.Limit)
+    let remaining: u64 = 1
+    assert (try tree_analysis(mut shard.state, Analyzer {}, mut remaining)) is .Err(.Limit)
+}

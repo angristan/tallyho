@@ -14,6 +14,14 @@ priv fn corpus(size: u64) -> tallyho.Batch {
     tallyho.Batch { documents: move docs }
 }
 
+priv fn same_ranking(a: Vec<tallyho.Hit>, b: Vec<tallyho.Hit>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].score != b[i].score { return false }
+    }
+    true
+}
+
 priv fn run(size: u64) needs { std.sys.Stdio } fails { tallyho.Error } {
     let batch = corpus(size)
     let start = std.perf.now_ns()
@@ -31,7 +39,7 @@ priv fn run(size: u64) needs { std.sys.Stdio } fails { tallyho.Error } {
             let begin = std.perf.now_ns()
             let page = tallyho.search(index, q)?
             samples.push(std.perf.now_ns() - begin)
-            if page.total != expected.total || page.hits.len() != expected.hits.len() { fail .Corrupt }
+            if page.total != expected.total || !same_ranking(page.hits, expected.hits) { fail .Corrupt }
         }
         samples.sort()
         std.sys.Stdio.eprintln("$text total=${expected.total} p50_ns=${samples[50]} p95_ns=${samples[95]} p99_ns=${samples[99]}")
@@ -48,6 +56,8 @@ priv struct Request {
 priv struct Timing {
     total: Option<u64>
     hits: Vec<tallyho.Hit>
+    first_ns: u64
+    first_cold: bool
     p50_ns: u64
     p95_ns: u64
     p99_ns: u64
@@ -62,32 +72,40 @@ priv struct Report {
     top_k: Vec<Timing> = []
 }
 
-priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exact: bool) -> Timing fails { tallyho.Error } {
+priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exact: bool,
+                      first_cold: bool = false, exhaustive: bool = false) -> Timing fails { tallyho.Error } {
     let total: Option<u64> = .None
+    let first_ns: u64 = 0
     let hits: Vec<tallyho.Hit> = if exact {
-        let page = tallyho.search(index, q)?
+        let begin = std.perf.now_ns()
+        let page = if exhaustive { tallyho.search_exhaustive(index, q)? } else { tallyho.search(index, q)? }
+        first_ns = std.perf.now_ns() - begin
         total = .Some(page.total)
         std.mem.take(mut page.hits)
     } else {
-        tallyho.top_k(index, q)?
+        let begin = std.perf.now_ns()
+        let found = tallyho.top_k(index, q)?
+        first_ns = std.perf.now_ns() - begin
+        move found
     }
     let samples: Vec<u64> = Vec.with_capacity(repeats)
     for _ in 0..repeats {
         if exact {
             let begin = std.perf.now_ns()
-            let page = tallyho.search(index, q)?
+            let page = if exhaustive { tallyho.search_exhaustive(index, q)? } else { tallyho.search(index, q)? }
             samples.push(std.perf.now_ns() - begin)
-            if total != .Some(page.total) || page.hits.len() != hits.len() { fail .Corrupt }
+            if total != .Some(page.total) || !same_ranking(page.hits, hits) { fail .Corrupt }
         } else {
             let begin = std.perf.now_ns()
             let found = tallyho.top_k(index, q)?
             samples.push(std.perf.now_ns() - begin)
-            if found.len() != hits.len() { fail .Corrupt }
+            if !same_ranking(found, hits) { fail .Corrupt }
         }
     }
     samples.sort()
     Timing {
         total: move total, hits: move hits,
+        first_ns: first_ns, first_cold: first_cold,
         p50_ns: samples[(50 * repeats - 1) / 100],
         p95_ns: samples[(95 * repeats - 1) / 100],
         p99_ns: samples[(99 * repeats - 1) / 100]
@@ -109,8 +127,9 @@ priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyh
     let stats = tallyho.stats(index)
     let report = Report { open_ns: elapsed, segments: stats.segments, documents: stats.documents }
     for q in request.queries {
-        report.exact.push(measure_query(index, q, request.repeats, true)?)
-        report.top_k.push(measure_query(index, q, request.repeats, false)?)
+        let cold = report.exact.is_empty()
+        report.exact.push(measure_query(index, q, request.repeats, true, cold)?)
+        report.top_k.push(measure_query(index, q, request.repeats, false, false)?)
     }
     let response = std.json.encode(report)
     std.sys.Stdio.write_out("$response\n") catch { e => fail tallyho.Error.Io }
@@ -119,6 +138,18 @@ priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyh
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "--nested" {
+            return nested(args.slice(1, args.len()))
+        }
+        if !args.is_empty() && args[0] == "--json-study" {
+            return json_study(args.slice(1, args.len()))
+        }
+        if !args.is_empty() && args[0] == "--text-options" {
+            return text_options(args.slice(1, args.len()))
+        }
+        if !args.is_empty() && args[0] == "--store" {
+            return store(args.slice(1, args.len()))
+        }
         if !args.is_empty() && args[0] == "--lifecycle" {
             return lifecycle(args.slice(1, args.len()))
         }

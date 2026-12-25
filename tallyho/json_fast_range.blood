@@ -1,0 +1,28 @@
+namespace tallyho
+
+priv fn json_fast_range_clause(schema: Schema, name: str, keys: Vec<str>) -> Clause fails { Error } {
+    validate_schema(schema)?
+    require_access(schema, name, .FastJson)?
+    let _ = json_path(keys)?
+    Clause { field: name.clone(), kind: "json" }
+}
+
+/// Match one fast JSON value in the endpoints' shared numeric or Boolean domain.
+pub fn typed_json_fast_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
+                             upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let c = json_fast_range_clause(schema, name, keys)?
+    let _ = json_bounds(lower, upper, include_lower, include_upper)?
+    c.json = .Some(.FastRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                                include_lower, include_upper })
+    move c
+}
+
+/// Compare fast JSON numbers across signed, unsigned and binary64 projections.
+pub fn typed_json_fast_number_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
+                                    upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let c = json_fast_range_clause(schema, name, keys)?
+    let _ = json_number_bounds(lower, upper)?
+    c.json = .Some(.FastNumberRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                                      include_lower, include_upper })
+    move c
+}

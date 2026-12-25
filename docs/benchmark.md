@@ -58,9 +58,17 @@ length encoding and scoring can also change rank.
   may be warm. The driver never flushes it.
 - `runs[].queries` gives nearest-rank p50, p95 and p99 in nanoseconds.
   Each reader reuses one snapshot. For each query it runs exact first,
-  then top-k without a count. Each mode gets one warm-up before the timed
-  repetitions. The driver decodes structured requests and constructs
-  Tantivy query objects outside the timer.
+  then top-k without a count. `first_ns` measures each mode’s first call
+  separately. Only the subsequent `repeats` calls contribute to percentiles.
+  `first_cold` is true only for the first exact query (`rare_term`): the
+  reader has yet to run a search. Even the first top-k call follows an
+  exact search for the same query. This flag says nothing about the OS
+  page cache. The driver reports `null` for both fields with older readers
+  that omit them.
+- Outside the timer, both current readers check each repetition against
+  the first call: every ID (Tantivy document address) and score in rank
+  order, plus the total for exact searches. The driver also decodes
+  requests and constructs Tantivy query objects outside the timer.
 - This compares Tallyho's Blood API with `Searcher.search` through Python.
   The latter includes binding overhead and returns document addresses;
   fetching stored IDs and accessing Python hit lists happen outside the
@@ -78,8 +86,11 @@ JSON
 ```
 
 The response includes `open_ns`, `documents`, `segments` and parallel
-`exact` and `top_k` arrays in input order. Each entry contains the warm-up
-hits with IDs and scores and the three latency percentiles. Only `exact`
-reports a numeric total. Requests are limited to 1 MiB and 1–100,000
-repetitions. The original [in-memory benchmark](performance.md) still uses
-`./bench-th 10000` or `./bench-th 100000`.
+`exact` and `top_k` arrays in input order. Each entry contains `first_ns`,
+`first_cold`, the first call’s hits with IDs and scores, and the three warm
+latency percentiles. Only `exact` reports a numeric total. Requests are
+limited to 1 MiB and 1–100,000 repetitions.
+
+Use `./bench-th 10000` or `./bench-th 100000` for the
+[in-memory benchmark](performance.md). For nested exact, fuzzy and path
+queries, run the [session search benchmark](nested-execution.md#reproduce-the-session-search-benchmark).

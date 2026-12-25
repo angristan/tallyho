@@ -114,7 +114,7 @@ test "numeric terms ignore deleted rows and unreadable stored records" {
         let offset = {
             let clean = open_index(root)?
             defer close(move clean)
-            let at = clean.locations.get("live")?
+            let at = fast_location(clean, "live")?
             clean.segments[at.segment].start + clean.segments[at.segment].meta.rows[at.row].offset
         }
         let bytes = std.sys.Fs.read("$root/seg-1.th")?
@@ -246,10 +246,10 @@ test "empty histograms validate bounds and generate canonical zero" {
     for bounds in [NumericBounds { min: -inf, max: 0.0 }, NumericBounds { min: 0.0, max: inf },
                    NumericBounds { min: nan, max: 1.0 }, NumericBounds { min: 0.0, max: nan },
                    NumericBounds { min: 0.25, max: 0.125 }] {
-        r.extended_bounds = .Some(bounds.clone())
+        r.extended_bounds = .Some(bounds)
         assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
         r.extended_bounds = .None
-        r.hard_bounds = .Some(bounds.clone())
+        r.hard_bounds = .Some(bounds)
         assert (try numeric_buckets(index, Query {}, r)) is .Err(.Invalid)
         r.hard_bounds = .None
     }

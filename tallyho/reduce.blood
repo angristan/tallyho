@@ -2,7 +2,7 @@ namespace tallyho
 
 /// An in-memory, untrimmed aggregation. Keep one per disjoint shard.
 pub struct ShardAggregation {
-    priv request: Aggregation
+    priv plan: AggregationPlan
     priv state: Collector
     priv from_schema: bool
 }
@@ -12,27 +12,31 @@ priv fn new_collector(request: Aggregation) -> Collector {
 }
 
 pub fn aggregate_shard(index: Index, query: Query, request: Aggregation) -> ShardAggregation fails { Error } {
-    if index.schema is .Some(schema) {
-        return collect_shard(index, query, typed_aggregation(schema, request)?)?
-    }
-    validate_aggregation(request)?
-    collect_shard(index, query, request)?
-}
-
-priv fn collect_shard(index: Index, query: Query, request: Aggregation) -> ShardAggregation fails { Error } {
-    let state = new_collector(request)
+    let agg = aggregation_plan(index.schema, request)?
+    let state = new_collector(agg.request)
     let plan = plan_index(index, query, 0)?
     let fields = Map.new<str, FieldStats>()
-    let json_work = JSON_QUERY_WORK
-    for s in 0..index.segments.len() {
-        let rows = match_rows(index.segments[s], query, plan, fields, mut json_work)?
+    for seg in index.segments {
+        let rows = match_rows(seg, query, plan, fields, mut state.json_work)?
         for row in 0..rows.len() {
             if !rows[row].blocked {
-                collect_groups(mut state, request.levels, 0, 0, index.segments[s].columns, row)?
+                collect_groups(mut state, agg, 0, 0, seg.columns, seg.meta.json_rows, seg.meta.rows[row].tags, row)?
             }
         }
     }
-    ShardAggregation { request: request.clone(), state: move state, from_schema: index.schema.is_some() }
+    ShardAggregation { plan: move agg, state: move state, from_schema: index.schema.is_some() }
+}
+
+priv fn same_json_selector(mut state: Collector, left: Option<JsonFastField>, right: Option<JsonFastField>)
+    -> bool fails { Error } {
+    if left is .Some(x) {
+        let .Some(y) = right else { return false }
+        let size = x.field.len()
+        for key in x.keys { size += key.len() }
+        charge_aggregation(mut state, 1 + x.keys.len(), size)?
+        if x.field != y.field || x.keys != y.keys || std.json.encode(x.kind) != std.json.encode(y.kind) { return false }
+    } else if right.is_some() { return false }
+    true
 }
 
 priv fn same_levels(mut state: Collector, a: Aggregation, b: Aggregation) -> bool fails { Error } {
@@ -40,10 +44,12 @@ priv fn same_levels(mut state: Collector, a: Aggregation, b: Aggregation) -> boo
     for i in 0..a.levels.len() {
         let .Some(left) = a.levels.get_view(i) else { return false }
         let .Some(right) = b.levels.get_view(i) else { return false }
+        if !same_json_selector(mut state, left.json, right.json)? { return false }
         let bytes = left.kind.len() + left.field.len() + left.prefix.len() + left.calendar.len() + left.numeric_type.len()
         if left.missing is .Some(key) { bytes += key.len() }
         charge_aggregation(mut state, 1 + left.percentiles.len(), bytes + left.percentiles.len() * 8)?
-        if left.numeric_type != right.numeric_type && !(signed_metric(left.numeric_type) && signed_metric(right.numeric_type)) {
+        if left.numeric_type != right.numeric_type &&
+           (left.kind == "terms" || left.kind == "value_count" || !signed_metric(left.numeric_type) || !signed_metric(right.numeric_type)) {
             return false
         }
         if left.calendar != right.calendar || left.ranges.len() != right.ranges.len() ||
@@ -61,12 +67,14 @@ priv fn same_levels(mut state: Collector, a: Aggregation, b: Aggregation) -> boo
         for j in 0..left.percentiles.len() {
             if left.percentiles[j] != right.percentiles[j] { return false }
         }
-        // Order, minimum count, extensions and size affect only the final output.
+        // Like max_buckets, max_values is enforced independently at reduction.
+        // Sigma, order, minimum count, extensions and size affect only the final output.
+        if (left.tantivy_metrics ?? false) != (right.tantivy_metrics ?? false) { return false }
         if left.kind != right.kind || left.field != right.field || left.missing != right.missing ||
-           left.prefix != right.prefix || left.interval != right.interval {
+           left.prefix != right.prefix || left.interval != right.interval || left.count_values != right.count_values {
             return false
         }
-        if (left.kind == "histogram" || left.kind == "date_histogram") && !same_grid(left, right) { return false }
+        if (left.kind == "histogram" || left.kind == "date_histogram") && !same_grid(left, right)? { return false }
     }
     true
 }
@@ -78,10 +86,13 @@ priv fn combine_moments(mut target: Group, source: Group, number: str) {
         target.scale = source.scale
         target.mean = source.mean
         target.m2 = source.m2
+        target.squares = source.squares
         return
     }
     rescale_moments(mut target, source.scale)
     let ratio = source.scale / target.scale
+    let factor = ratio * ratio
+    add_square(mut target.squares, source.squares.sum * factor, source.squares.correction * factor)
     let delta = metric_delta(source.origin, target.origin, number, target.scale) + source.mean * ratio - target.mean
     let weight = source.count.to_f64() / (target.count + source.count).to_f64()
     target.mean += delta * weight
@@ -109,12 +120,12 @@ priv fn merge_child(mut target: Collector, parent: u64, key: str, child: Group, 
     if level.kind == "cardinality" || level.kind == "numeric_cardinality" {
         for value in child.children.keys_view() {
             charge_group(mut target, value.len())?
-            remember_distinct(mut target, slot, value)?
+            remember_distinct(mut target, slot, value, level)?
         }
     } else {
         if level.kind == "extended_stats" { combine_moments(mut target.groups[slot], child, level.numeric_type) }
         if level.kind == "percentiles" {
-            reserve_samples(mut target, slot, child.count, level.percentiles.len())?
+            reserve_samples(mut target, slot, child.count, level)?
             for value in child.samples { target.groups[slot].samples.push(value) }
         }
         combine_totals(mut target.groups[slot], child)
@@ -135,7 +146,10 @@ priv fn merge_children(mut target: Collector, parent: u64, source: Vec<Group>, r
 }
 
 // One bound identifies the type. validate_levels checks every bound against it.
-priv fn empty_reduction_type(level: Level) -> str {
+priv fn empty_reduction_type(level: Level) -> str fails { Error } {
+    if level.json is .Some(selector) { return level_number(selector.kind, level)? }
+    if level.numeric_type.len() > 32 { fail .Limit }
+    if level.numeric_type.is_empty() && level.interval_f64.is_some() { return "f64" }
     if level.numeric_type.is_empty() && (level.hard_bounds_u64.is_some() || level.extended_bounds_u64.is_some()) {
         return "u64"
     }
@@ -153,33 +167,40 @@ pub fn reduce_aggregations(shards: Vec<ShardAggregation>, request: Aggregation) 
     if shards.len() > AGG_BUCKET_LIMIT || request.levels.len() > AGG_DEPTH_LIMIT { fail .Limit }
     if shards.is_empty() {
         let types: Vec<str> = []
-        for level in request.levels { types.push(empty_reduction_type(level)) }
-        return reduce_resolved(shards, resolve_levels(request, types)?)?
+        for level in request.levels { types.push(empty_reduction_type(level)?) }
+        return reduce_resolved(shards, resolve_levels(request, types)?, [])?
     }
     for shard in shards {
         if !shard.from_schema { continue }
-        if request.levels.len() != shard.request.levels.len() { fail .Invalid }
+        if request.levels.len() != shard.plan.request.levels.len() { fail .Invalid }
         let types: Vec<str> = []
         for i in 0..request.levels.len() {
-            if request.levels[i].numeric_type.is_empty() {
-                types.push(shard.request.levels[i].numeric_type.clone())
+            if infer_level_type(request.levels[i], shard.plan.request.levels[i].numeric_type) {
+                types.push(shard.plan.request.levels[i].numeric_type.clone())
             } else {
+                if request.levels[i].numeric_type.len() > 32 { fail .Limit }
                 types.push(request.levels[i].numeric_type.clone())
             }
         }
-        return reduce_resolved(shards, resolve_levels(request, types)?)?
+        return reduce_resolved(shards, resolve_levels(request, types)?, shard.plan.sources)?
     }
-    validate_aggregation(request)?
-    reduce_resolved(shards, request)?
+    let _ = validate_aggregation(request)?
+    reduce_resolved(shards, request, [])?
 }
 
-priv fn reduce_resolved(shards: Vec<ShardAggregation>, request: Aggregation) -> Vec<Bucket> fails { Error } {
+priv fn reduce_resolved(shards: Vec<ShardAggregation>, request: Aggregation, sources: Vec<LevelSource>)
+    -> Vec<Bucket> fails { Error } {
     let state = new_collector(request)
     for shard in shards {
-        if !same_levels(mut state, request, shard.request)? { fail .Invalid }
+        if !same_levels(mut state, request, shard.plan.request)? { fail .Invalid }
+        for i in 0..sources.len() {
+            if (shard.from_schema || request.levels[i].kind == "value_count") &&
+               sources[i].declared != shard.plan.sources[i].declared { fail .Invalid }
+        }
         // Charge original visits, even when many rows collapsed into one bucket.
         // This also bounds both halves of every merged signed sum.
         charge_aggregation(mut state, AGG_WORK - shard.state.work, AGG_BYTES - shard.state.bytes)?
+        json_charge(mut state.json_work, JSON_QUERY_WORK - shard.state.json_work)?
         if shard.state.groups[0].children.is_empty() { continue }
         merge_children(mut state, 0, shard.state.groups, 0, request.levels, 0)?
     }

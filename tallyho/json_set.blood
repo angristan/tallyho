@@ -1,0 +1,53 @@
+namespace tallyho
+
+// Keep just the next live row from each distinct spelling, in snapshot
+// order. Small sets never allocate a bitmap proportional to segment size.
+@derive(Copy)
+priv struct JsonHead { row: u32, slot: u64, offset: u64 }
+
+impl Ord for JsonHead {
+    fn cmp(a: Self, b: Self) -> Ordering { b.row.cmp(a.row) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn scan_json_set(lists: JsonPostings, name: str, plan: JsonPlan, only: Option<u64>,
+                      mut work: u64, visit: (u64, u64) -> bool fails E) -> bool fails { Error, E } {
+    json_charge(mut work, 2 + name.len() + plan.path.len())?
+    let .Some(field) = lists.fields.get_view(name) else { return true }
+    let .Some(group) = field.paths.get_view(plan.path) else { return true }
+    let values = group.terms.values_view()
+    let heads: Vec<JsonHead> = []
+    for word in plan.words {
+        json_charge(mut work, 1 + word.len())?
+        let .Some(slot) = group.terms.index_of_str_opt(word) else { continue }
+        let hits = values[slot].hits.view_of()
+        if hits.len == 0 { continue }
+        if only is .Some(target) {
+            // Explanations need one membership test, independent of TF.
+            if json_seek(values[slot], target, mut work)?.is_some() { return visit(target, 1)? }
+        } else {
+            json_charge(mut work, 1)?
+            heads.push(JsonHead { slot, offset: 0, row: hits[0].row })
+        }
+    }
+    let heap = std.BinaryHeap.from_vec(move heads)
+    let last = std.u64.MAX
+    while heap.peek_view() is .Some(head) {
+        // Charge before emitting or advancing, even for an overlapping row.
+        json_charge(mut work, 1 + (64 - heap.len().leading_zeros()))?
+        let row = head.row.to_u64()
+        if row != last {
+            if !visit(row, 1)? { return false }
+            last = row
+        }
+        let slot = head.slot
+        let offset = head.offset + 1
+        let hits = values[slot].hits.view_of()
+        if offset == hits.len {
+            let _ = heap.pop()
+        } else {
+            let _ = heap.replace_top(JsonHead { slot, offset, row: hits[offset].row })
+        }
+    }
+    true
+}

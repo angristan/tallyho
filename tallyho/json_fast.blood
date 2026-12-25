@@ -1,0 +1,96 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct JsonFastValues {
+    pub present: bool = false
+    pub has_null: bool = false
+    pub values: Vec<TypedValue> = []
+}
+
+@derive(std.Json)
+pub struct JsonFastField {
+    pub field: str
+    pub keys: Vec<str>
+    pub kind: FieldKind
+}
+
+priv fn checked_json_fast_path(schema: Option<Schema>, field: str, keys: Vec<str>, kind: FieldKind)
+    -> str fails { Error } {
+    inspect_field(field)?
+    let .Some(s) = schema else { fail .Invalid }
+    require_access(s, field, .FastJson)?
+    if !(kind is .Text || kind is .I64 || kind is .U64 || kind is .F64 || kind is .Bool) { fail .Invalid }
+    if keys.is_empty() { return "" }
+    json_path(keys)?
+}
+
+priv fn json_fast_path(schema: Option<Schema>, selector: JsonFastField) -> str fails { Error } {
+    checked_json_fast_path(schema, selector.field, selector.keys, selector.kind)?
+}
+
+priv enum JsonFastLocation { Missing, Root, Group { field: u64, slot: u64 } }
+
+priv fn json_fast_lookup(fields: Vec<TypedJsonProjection>, name: str, path: str, mut work: u64)
+    -> JsonFastLocation fails { Error } {
+    json_charge(mut work, 1)?
+    for i in 0..fields.len() {
+        json_charge(mut work, json_comparison_work(fields[i].name))?
+        if fields[i].name != name { continue }
+        if path.is_empty() {
+            if fields[i].roots != 0 { return .Root }
+            return .Missing
+        }
+        let .Some(slot) = json_query_group(fields[i], path, mut work)? else { return .Missing }
+        return .Group { field: i, slot }
+    }
+    .Missing
+}
+
+// Called only for a validated non-text selector.
+priv fn json_fast_keys(group: JsonGroup, kind: FieldKind) -> view Vec<i64> from { group } {
+    match kind {
+        .I64 => group.signed,
+        .U64 => group.unsigned,
+        .F64 => group.floats,
+        _ => group.booleans,
+    }
+}
+
+priv fn json_fast_numbers(keys: Vec<i64>, kind: FieldKind, mut work: u64) -> Vec<TypedValue> fails { Error } {
+    json_charge(mut work, keys.len())?
+    let values: Vec<TypedValue> = Vec.with_capacity(keys.len())
+    for key in keys { values.push(typed_key_number(kind, key)?) }
+    move values
+}
+
+priv fn json_fast_group(group: JsonGroup, kind: FieldKind, mut work: u64) -> JsonFastValues fails { Error } {
+    let values = if kind is .Text {
+        json_charge(mut work, group.strings.len())?
+        let strings: Vec<TypedValue> = Vec.with_capacity(group.strings.len())
+        for item in group.strings {
+            json_charge(mut work, item.value.len())?
+            strings.push(.Text(item.value.clone()))
+        }
+        move strings
+    } else { json_fast_numbers(json_fast_keys(group, kind), kind, mut work)? }
+    JsonFastValues { present: true, has_null: group.has_null, values: move values }
+}
+
+priv fn json_fast_row(fields: Vec<TypedJsonProjection>, name: str, path: str, kind: FieldKind, mut work: u64)
+    -> JsonFastValues fails { Error } {
+    match json_fast_lookup(fields, name, path, mut work)? {
+        .Missing => JsonFastValues {},
+        .Root => JsonFastValues { present: true },
+        .Group { field, slot } => json_fast_group(fields[field].groups[slot], kind, mut work)?,
+    }
+}
+
+/// Read one scalar domain in source order. Empty keys select the object root.
+/// Presence and null markers are independent of the requested domain.
+pub fn fast_json(index: Index, id: str, field: str, keys: Vec<str>, kind: FieldKind)
+    -> JsonFastValues fails { Error } {
+    let path = checked_json_fast_path(index.schema, field, keys, kind)?
+    let at = fast_location(index, id)?
+    let work = JSON_QUERY_WORK
+    json_fast_row(index.segments[at.segment].meta.json_rows[at.row], field, path, kind, mut work)?
+}

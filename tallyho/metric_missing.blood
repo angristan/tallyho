@@ -1,0 +1,81 @@
+namespace tallyho
+
+priv fn validate_metric_mode(level: Level) fails { Error } {
+    if level.max_values is .Some(limit) {
+        let base = match level.kind {
+            "cardinality" | "numeric_cardinality" => AGG_DISTINCT,
+            "percentiles" => AGG_SAMPLES,
+            _ => fail .Invalid,
+        }
+        if limit == 0 { fail .Invalid }
+        if limit > 2 * base { fail .Limit }
+    }
+    if level.tantivy_metrics.is_some() && level.kind != "extended_stats" &&
+       level.kind != "value_count" && level.kind != "cardinality" && level.kind != "numeric_cardinality" {
+        fail .Invalid
+    }
+}
+
+priv fn emits_zero_count(level: Level) -> bool {
+    level.kind == "value_count" || (level.kind == "cardinality" && level.tantivy_metrics == .Some(true))
+}
+
+// Untyped numeric metrics default to signed keys. Untyped terms,
+// cardinality and value_count without a numeric type use tags instead.
+priv fn metric_literal_kind(number: str) -> FieldKind fails { Error } {
+    if number.is_empty() { return .I64 }
+    numeric_term_kind(number)?
+}
+
+// Every metric lookup hashes the field again, including repeated visits.
+priv fn metric_group(mut state: Collector, parent: u64, name: str, field: str) -> u64 fails { Error } {
+    charge_aggregation(mut state, 0, field.len())?
+    bucket_group(mut state, parent, name, field, 0)?
+}
+
+priv fn missing_number(mut state: Collector, level: Level, source: LevelSource, field: str, parent: u64, name: str,
+                       visit: u64, children: bool) fails { Error } {
+    let .Some(text) = level.missing else { return }
+    charge_aggregation(mut state, 0, text.len())?
+    let .Some(value) = source.missing_key else { fail .Invalid }
+    if level.kind == "terms" {
+        numeric_term_slot(mut state, level, parent, name, value, visit, children)?
+        return
+    }
+    if level.json.is_some() { json_charge(mut state.json_work, 1)? }
+    let metric = metric_group(mut state, parent, name, field)?
+    collect_metric_number(mut state, level, metric, value)?
+}
+
+// Stored and substituted samples share all work, distinct and sample limits.
+priv fn collect_metric_number(mut state: Collector, level: Level, metric: u64, value: i64) fails { Error } {
+    if level.kind == "numeric_cardinality" {
+        let key = "$value"
+        charge_group(mut state, key.len())?
+        remember_distinct(mut state, metric, key, level)?
+        return
+    }
+    charge_group(mut state, 0)?
+    if level.kind == "percentiles" { reserve_samples(mut state, metric, 1, level)? }
+    state.groups[metric].count += 1
+    if level.kind == "value_count" { return }
+    if level.kind == "percentiles" {
+        state.groups[metric].samples.push(value)
+    } else {
+        record_number(mut state.groups[metric], value, level.numeric_type)
+        if level.kind == "extended_stats" { record_moment(mut state.groups[metric], value, level.numeric_type) }
+    }
+}
+
+priv fn missing_text_metric(mut state: Collector, level: Level, field: str, parent: u64, name: str) fails { Error } {
+    let .Some(key) = level.missing else { return }
+    if level.json.is_some() { json_charge(mut state.json_work, 1 + key.len())? }
+    charge_group(mut state, key.len())?
+    if level.tantivy_metrics == .Some(true) { return }
+    let slot = metric_group(mut state, parent, name, field)?
+    if level.kind == "cardinality" {
+        remember_distinct(mut state, slot, key, level)?
+    } else {
+        state.groups[slot].count += 1
+    }
+}

@@ -1,0 +1,21 @@
+namespace measure
+
+test "nested benchmark checks both matchers and all three picker branches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        assert nested([]) == 2
+        assert nested(["255", "1"]) == 2
+        assert nested(["512", "0"]) == 2
+        assert nested(["100001", "1"]) == 2
+        assert nested(["512", "10001"]) == 2
+        let r = nested_run(512, 2)?
+        assert r.documents == 512 && r.segments == 1 && r.queries.len() == 8
+        let totals: Vec<u64> = [8, 0, 511, 511, 512, 509, 512, 5]
+        for i in 0..totals.len() {
+            let item = r.queries[i]
+            assert item.search.total == .Some(totals[i]) && item.exhaustive.total == item.search.total
+            assert item.search.hits.len() == std.num.min(totals[i], 20)
+            assert item.search.first_cold == (i == 0) && !item.exhaustive.first_cold
+            assert same_ranking(item.search.hits, item.exhaustive.hits)
+        }
+    }
+}

@@ -7,19 +7,30 @@ priv fn regex_phrase_matcher(pattern: str) -> regex.Matcher fails { Error } {
 }
 
 // Charge each slot before opening posting lists, including repeated patterns.
-priv fn regex_phrase_terms(seg: Segment, clause: SearchClause) -> Vec<Vec<u64>> fails { Error } {
-    let begin = seg.meta.terms.view_of().partition_point { t => std.text.cmp(t.field, clause.field) is .Less }
-    let remaining: u64 = 1024
-    let work: u64 = 16_777_216
-    let bytes = POSTING_BYTES
+priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 = 16_777_216,
+                           word_bytes: u64 = POSTING_BYTES) -> Vec<Vec<u64>> fails { Error } {
+    let dictionary = seg.meta.terms.view_of()
+    let begin = dictionary.partition_point { t => std.text.cmp(t.field, clause.field) is .Less }
+    let rest = dictionary[begin..dictionary.len()]
+    let count = rest.partition_point { t => t.field == clause.field }
+    let group = rest[0..count]
+    let remaining = std.num.min(clause.max_expansions, 1024)
+    let work = candidates
+    let bytes = word_bytes
     let units = POSTING_UNITS
     let slots: Vec<Vec<u64>> = []
     for pattern in clause.words {
         let matcher = regex_phrase_matcher(pattern)?
+        // The same whole-term matcher and conservative prefix rules apply
+        // to each slot. Only charge candidates actually tested by the regex.
+        let prefix = regex_prefix(pattern)
+        let first = if prefix.is_empty() { 0u64 } else {
+            group.partition_point { t => std.text.cmp(t.word, prefix) is .Less }
+        }
         let terms: Vec<u64> = []
-        for i in begin..seg.meta.terms.len() {
-            let term = seg.meta.terms[i]
-            if term.field != clause.field { break }
+        for i in first..count {
+            let term = group[i]
+            if !prefix.is_empty() && !term.word.starts_with(prefix) { break }
             if work == 0 || term.word.len() > bytes { fail .Limit }
             work -= 1
             bytes -= term.word.len()
@@ -30,7 +41,7 @@ priv fn regex_phrase_terms(seg: Segment, clause: SearchClause) -> Vec<Vec<u64>> 
             let cost = term.df * (POSTING_COST + 1) + term.length
             if cost > units { fail .Limit }
             units -= cost
-            terms.push(i)
+            terms.push(begin + i)
         }
         if terms.is_empty() { return [] }
         slots.push(move terms)
@@ -65,6 +76,11 @@ priv fn regex_phrase_rows(seg: Segment, clause: SearchClause) -> Vec<Frequency> 
     if clause.words.is_empty() { fail .Invalid }
     let slots = regex_phrase_terms(seg, clause)?
     if slots.is_empty() { return [] }
+    if clause.tantivy_slop && clause.slop > 0 {
+        let lists: Vec<SlopList> = []
+        let order = regex_slop_order(seg, clause, slots, true, mut lists)?
+        return slop_lists(mut lists, order, clause.slop)?
+    }
     let hits = regex_phrase_union(seg, slots[0])?
     let ends: Vec<Vec<u64>> = []
     if clause.slop > 0 {
@@ -125,6 +141,62 @@ priv fn regex_phrase_marks(items: Vec<Token>, clause: SearchClause, mut marks: V
                 if matchers[k].matches(items[i].text) { marks[i] = true }
                 i += 1
             }
+        }
+    }
+}
+
+// A row containing several spellings counts once toward the slot's df.
+// Previews cache just the order, then reconstruct positions per stored value.
+priv fn regex_slop_order(seg: Segment, clause: SearchClause, slots: Vec<Vec<u64>>,
+                         retain: bool, mut lists: Vec<SlopList>) -> Vec<SlopWord> fails { Error } {
+    if slots.is_empty() { return [] }
+    if slots.len() < 2 { fail .Invalid }
+    let last = phrase_at(clause.positions, slots.len() - 1)
+    let order: Vec<SlopWord> = []
+    for k in 0..slots.len() {
+        let hits = regex_phrase_union(seg, slots[k])?
+        order.push(SlopWord { slot: k, shift: last - phrase_at(clause.positions, k), df: hits.len() })
+        if retain { lists.push(SlopList { hits: move hits }) }
+    }
+    order.sort_by { a, b => a.df.cmp(b.df) }
+    order
+}
+
+priv fn regex_slop_marks(order: Vec<SlopWord>, items: Vec<Token>, clause: SearchClause,
+                         mut marks: Vec<bool>, mut work: u64) fails { Error } {
+    if order.is_empty() { return }
+    let lists: Vec<SlopList> = []
+    // Trace one group per (slot, position). Other slots may match different
+    // grams at the same position, so keep their token indices separate.
+    let starts: Vec<u64> = []
+    let indices: Vec<u64> = []
+    for pattern in clause.words {
+        slop_charge(mut work, items.len())?
+        let matcher = regex_phrase_matcher(pattern)?
+        let positions: Vec<u64> = []
+        let tokens: Vec<u64> = []
+        for i in 0..items.len() {
+            if !matcher.matches(items[i].text) { continue }
+            if indices.len() >= SLOP_POINTS { fail .Limit }
+            let pos = items[i].position
+            if positions.is_empty() || positions[positions.len() - 1] != pos {
+                tokens.push(starts.len())
+                starts.push(indices.len())
+                positions.push(pos)
+            }
+            indices.push(i)
+        }
+        if positions.is_empty() { return }
+        lists.push(SlopList { hits: [Posting { row: 0, positions: move positions }], tokens: move tokens })
+    }
+    let trace = SlopTrace { enabled: true, matched: Vec.filled(starts.len(), false) }
+    let left: Vec<SlopPoint> = []
+    let next: Vec<SlopPoint> = []
+    let _ = slop_row(lists, order, clause.slop, mut left, mut next, mut work, mut trace)?
+    starts.push(indices.len())
+    for i in 0..trace.matched.len() {
+        if trace.matched[i] {
+            for j in starts[i]..starts[i + 1] { marks[indices[j]] = true }
         }
     }
 }

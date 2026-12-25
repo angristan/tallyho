@@ -1,0 +1,80 @@
+namespace tallyho
+
+priv fn ranking_stats(index: Index, plan: SearchPlan, mut work: u64) -> Map<str, FieldStats> fails { Error } {
+    let fields = collect_stats(index, plan)?
+    if plan.needs_exact_stats { add_exact_stats(index, plan, mut fields, mut work)? }
+    if plan.needs_json_stats {
+        collect_json_stats(index, plan, mut fields, mut work)?
+        finish_json_stats(plan, mut fields, mut work)?
+    }
+    move fields
+}
+
+// Disjoint keys let the normal BM25 weight calculation serve both text
+// and JSON without exposing JSON paths to unqualified text queries.
+priv fn collect_json_stats(index: Index, plan: SearchPlan, mut fields: Map<str, FieldStats>,
+                           mut work: u64) fails { Error } {
+    for clause in plan.clauses {
+        if !clause.lexical || clause.boost == 0.0 { continue }
+        let .Some(json) = clause.json else { continue }
+        let .Some(info) = index.json_totals.get_view(clause.field) else { fail .Corrupt }
+        let slot = fields.ensure_str(json.score_field, FieldStats { frequency: Map.new() })
+        let stats = fields.values_view_mut()
+        stats[slot].documents = if plan.tantivy_stats { index.physical_rows } else { info.documents }
+        stats[slot].length = if plan.tantivy_stats { info.physical_length } else { info.length }
+        for word in json.words {
+            if stats[slot].frequency.contains(word) { continue }
+            let df: u64 = 0
+            for seg in index.segments {
+                if seg.has_live { df += json_term_df(seg, clause.field, json.path, word, plan.tantivy_stats, mut work)? }
+            }
+            stats[slot].frequency.insert_str_view(word, df)
+        }
+    }
+}
+
+priv fn finish_json_stats(plan: SearchPlan, mut fields: Map<str, FieldStats>, mut work: u64) fails { Error } {
+    for clause in plan.clauses {
+        if !clause.lexical || clause.boost == 0.0 { continue }
+        let .Some(json) = clause.json else { continue }
+        let .Some(slot) = fields.index_of_str_opt(json.score_field) else { fail .Corrupt }
+        let stats = fields.values_view_mut()
+        // DF is shared by path, but each clause scores its own full
+        // sequence (including repeats), once across all segments.
+        let words = json_scoring_words(json)
+        for word in words { json_charge(mut work, 1 + word.len())? }
+        let weight = if stats[slot].documents == 0 { Weight {} } else { stats_weight(stats[slot], words)? }
+        stats[slot].json_weights.insert(clause.json_ordinal, weight)
+    }
+}
+
+priv fn json_scoring_words(json: JsonPlan) -> [str] {
+    if !json.phrase_words.is_empty() { return json.phrase_words.view_of() }
+    json.words.view_of()
+}
+
+priv fn json_term_weight(fields: Map<str, FieldStats>, clause: SearchClause, json: JsonPlan) -> Weight fails { Error } {
+    if clause.boost == 0.0 || !clause.lexical { return Weight {} }
+    let .Some(stats) = fields.get_view(json.score_field) else { fail .Corrupt }
+    let .Some(weight) = stats.json_weights.lookup(clause.json_ordinal) else { fail .Corrupt }
+    weight
+}
+
+// Token and phrase scans emit at most one frequency per live document.
+priv fn single_json_term(seg: Segment, clause: SearchClause, json: JsonPlan, query: Query, plan: SearchPlan,
+                         fields: Map<str, FieldStats>, mut heap: std.BinaryHeap<Ranked>,
+                         mut work: u64) -> u64 fails { Error } {
+    let weight = json_term_weight(fields, clause, json)?
+    let scored = clause.lexical && clause.boost > 0.0
+    let total: u64 = 0
+    let _ = scan_json_term(seg, clause.field, json, .None, scored, mut work) { row, tf =>
+        if !allowed(seg, row, query, plan) { return true }
+        total += 1
+        if plan.k != 0 {
+            let score = if scored { bm25_length(weight, 1, tf)? * clause.boost } else { clause.boost }
+            offer_row(mut heap, plan, seg, row, query, score)?
+        }
+        true
+    }?
+    total
+}

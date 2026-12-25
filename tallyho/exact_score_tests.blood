@@ -1,0 +1,291 @@
+namespace tallyho
+
+priv fn scalar_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "n", kind: .I64, multiple: true },
+        SchemaField { name: "k", kind: .Keyword, multiple: true },
+        SchemaField { name: "body", kind: .Text },
+    ] }
+}
+
+priv fn scalar_row(id: str, values: Vec<i64>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone(), fields: [TypedField { name: "body", value: .Text("fox") }] }
+    for n in values {
+        doc.fields.push(TypedField { name: "n", value: .I64(n) })
+        doc.fields.push(TypedField { name: "k", value: .Keyword(if n == 1 { "Red" } else { "red" }) })
+    }
+    move doc
+}
+
+priv fn scalar_batch() -> TypedBatch {
+    TypedBatch { schema: scalar_schema(), documents: [
+        scalar_row("a", [1]), scalar_row("b", [1, 1]), scalar_row("c", [1, 2]),
+        scalar_row("d", [1, 1, 1, 2]), scalar_row("e", []), scalar_row("f", [3]),
+    ] }
+}
+
+// Independent counts: one term occurrence for BM25, including for duplicate keys.
+priv fn scalar_expected(n: u64, df: u64, values: u64, dl: u64) -> f64 {
+    std.f64.ln((n.to_f64() + 1.0) / (df.to_f64() + 0.5)) * 2.2 /
+        (1.3 + 0.9 * dl.to_f64() * n.to_f64() / values.to_f64())
+}
+
+priv fn scalar_near(actual: f64, expected: f64) {
+    assert (actual - expected).abs() < 1e-12
+}
+
+test "exact numeric and raw Keyword lengths include repeated values and exclude missing live fields" {
+    let input = scalar_batch()
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    for physical in [false, true] {
+        let n: u64 = if physical { 6 } else { 5 }
+        let q = Query { clauses: [typed_scored_term(input.schema, "n", .I64(1))?], tantivy_stats: physical }
+        let page = search(index, q)?
+        assert page.total == 4 && count(index, q)? == 4
+        for hit in page.hits { scalar_near(hit.score, scalar_expected(n, 4, 10, 1)) }
+        assert !explain(index, q, "e")?.matched
+        q.clauses[0] = typed_scored_term(input.schema, "k", .Keyword("Red"))?
+        let keywords = search(index, q)?
+        assert keywords.total == 4
+        let lengths: Vec<u64> = [1, 2, 2, 4]
+        let ids: Vec<str> = ["a", "b", "c", "d"]
+        for i in 0..4 {
+            let hit = keywords.hits[i]
+            assert hit.id == ids[i]
+            scalar_near(hit.score, scalar_expected(n, 4, 10, lengths[i]))
+            let detail = explain(index, q, hit.id)?
+            assert detail.score == hit.score && detail.clauses[0].words == ["Red"]
+        }
+        q.clauses[0] = typed_scored_term(input.schema, "k", .Keyword("RED"))?
+        assert search(index, q)?.total == 0
+    }
+}
+
+test "typed parser distinguishes literal equality from closed ranges, sets and keyword expansions" {
+    let s = scalar_schema()
+    let opts = ParseOptions { score_exact: true, keyword_operators: true }
+    let index = in_memory_typed(scalar_batch())?
+    defer close(move index)
+    let q = parse_index(index, "n:1 k:\"Red\"", opts)?
+    assert q.clauses[0].kind == "scored_number" && q.clauses[0].numbers == [1]
+    assert q.clauses[1].kind == "scored_tag" && q.clauses[1].text == "Red"
+    assert std.json.encode(q) == std.json.encode(parse_typed(s, "n:1 k:Red", opts)?)
+    assert std.json.encode(parse_index_lenient(index, "n:1 k:Red", opts)?.query) == std.json.encode(q)
+    let defaults = parse_typed(s, "n:1 k:Red", ParseOptions {})?
+    assert defaults.clauses[0].kind == "number_range" && defaults.clauses[1].kind == "tag"
+    assert search(index, defaults)?.hits[0].score == 2.0
+    for literal in ["n:[1 TO 1]", "k:[Red TO Red]", "n:IN [1]", "k:Re*", "k:Red~0"] {
+        let page = search(index, parse_index(index, literal, opts)?)?
+        assert page.total == 4
+        for hit in page.hits { assert hit.score == 1.0 }
+    }
+    opts.compact_sets = true
+    let set = parse_index(index, "n:IN [1 2]", opts)?
+    assert set.clauses[0].kind == "number_set" && search(index, set)?.hits[0].score == 1.0
+    let filter = Query { clauses: [typed_filter(s, "n", .I64(1))?] }
+    assert search(index, filter)?.hits[0].score == 0.0
+    let closed = typed_range(s, "n", .Some(.I64(1)), .Some(.I64(1)), true, true)?
+    assert search(index, Query { clauses: [move closed] })?.hits[0].score == 1.0
+}
+
+test "exact typed terms use schema encodings and require an indexed scalar even on empty snapshots" {
+    let s = catalog_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [catalog_input("a")] })?
+    defer close(move index)
+    let opts = ParseOptions { score_exact: true }
+    let q = parse_typed(s, "debt:-9223372036854775808 amount:18446744073709551615 rating:-2.25 active:true date:-1 address:192.0.2.1 ip:2001:db8::1 data:00FEFF label:blue", opts)?
+    assert q.clauses.len() == 9
+    let detail = explain(index, q, "a")?
+    for part in detail.clauses {
+        assert part.matched
+        scalar_near(part.score, scalar_expected(1, 1, 1, 1))
+    }
+    assert parse_typed(s, "category:/art/print", opts)?.clauses[0].kind == "tag"
+    assert (try typed_scored_term(s, "category", .Facet("/art/print"))) is .Err(.Invalid)
+    assert (try typed_scored_term(s, "name", .Text("red"))) is .Err(.Invalid)
+    assert (try typed_scored_term(s, "amount", .I64(1))) is .Err(.Invalid)
+    let raw = empty()
+    defer close(move raw)
+    assert (try search(raw, q)) is .Err(.Invalid)
+    let schema = scalar_schema()
+    schema.fields.push(SchemaField { name: "hidden", kind: .Keyword, indexed: false, fast: .Some(true) })
+    let blank = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move blank)
+    assert (try typed_scored_term(schema, "hidden", .Keyword("x"))) is .Err(.Invalid)
+    for bad in [Clause { kind: "scored_tag", field: "hidden" }, Clause { kind: "scored_tag", field: "n" },
+                Clause { kind: "scored_number", field: "n" }, Clause { kind: "scored_number", field: "n", numbers: [1, 2] },
+                Clause { kind: "scored_number", field: "n", numbers: [1], low: .Some(1) },
+                Clause { kind: "scored_number", field: "body", numbers: [1] }] {
+        assert (try search(blank, Query { clauses: [bad.clone()], limit: 0 })) is .Err(.Invalid)
+    }
+}
+
+test "rare and common numbers add to text with boosts, repeated terms, filters and explanations" {
+    let index = in_memory_typed(scalar_batch())?
+    defer close(move index)
+    let q = parse_index(index, "body:fox n:1 n:3^2 n:1", ParseOptions { score_exact: true })?
+    let page = search(index, q)?
+    assert page.total == 6 && page.hits[0].id == "f" && page.hits[5].id == "e"
+    let text = scalar_expected(6, 6, 6, 1)
+    let common = scalar_expected(5, 4, 10, 1)
+    let rare = scalar_expected(5, 1, 10, 1)
+    scalar_near(page.hits[0].score, text + 2.0 * rare)
+    scalar_near(page.hits[1].score, text + 2.0 * common)
+    scalar_near(page.hits[5].score, text)
+    assert std.json.encode(top_k(index, q)?) == std.json.encode(page.hits)
+    assert std.json.encode(search_exhaustive(index, q)?) == std.json.encode(page)
+    q.allowed_ids = .Some(["a"])
+    q.limit = 0
+    assert count(index, q)? == 1 && search(index, q)?.hits.is_empty()
+    let detail = explain(index, q, "a")?
+    assert detail.matched && !detail.clauses[2].matched && detail.clauses[2].score == 0.0
+    scalar_near(detail.clauses[1].score, common)
+    scalar_near(detail.score, text + 2.0 * common)
+    q.limit = 1
+    assert search(index, q)?.hits[0].score == detail.score
+}
+
+test "exact terms share global statistics across shards with missing fields and zero DF" {
+    let input = scalar_batch()
+    let all = in_memory_typed(input)?
+    defer close(move all)
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory_typed(TypedBatch { schema: input.schema.clone() })?)
+    for doc in input.documents {
+        shards.push_linear(in_memory_typed(TypedBatch { schema: input.schema.clone(), documents: [doc.clone()] })?)
+    }
+    let q = parse_index(all, "(n:1 OR k:Red) OR (body:fox AND n:3)", ParseOptions { score_exact: true })?
+    for physical in [false, true] {
+        q.tantivy_stats = physical
+        q.limit = 2
+        check_combined(shards, all, q)?
+        q.limit = 0
+        check_combined(shards, all, q)?
+    }
+}
+
+test "physical exact statistics retain replaced and deleted rows only in partially live segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-exact")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let s = scalar_schema()
+        assert commit_typed(root, TypedBatch { schema: s.clone(), documents: [scalar_row("dead", [1, 1])] })? == 1
+        assert commit_typed(root, TypedBatch { schema: s.clone(), documents: [
+            scalar_row("a", [1]), scalar_row("b", [1, 1]), scalar_row("c", [1, 2])] })? == 2
+        assert commit_typed(root, TypedBatch { schema: s.clone(), deletes: ["dead", "c"],
+            documents: [scalar_row("b", [2]), scalar_row("d", [])] })? == 3
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.count == 3 && index.physical_rows == 5
+        let opts = ParseOptions { score_exact: true }
+        for source in ["n:1", "k:Red"] {
+            let q = parse_index(index, source, opts)?
+            let live = search(index, q)?
+            assert live.total == 1 && live.hits[0].id == "a"
+            scalar_near(live.hits[0].score, scalar_expected(2, 1, 2, 1))
+            q.tantivy_stats = true
+            scalar_near(explain(index, q, "a")?.score, scalar_expected(5, 3, 6, 1))
+        }
+        assert compact(root)? == 4
+        let q = parse_index(index, "n:1", opts)?
+        q.tantivy_stats = true
+        scalar_near(search(index, q)?.hits[0].score, scalar_expected(5, 3, 6, 1))
+        assert reload_if_changed(root, mut index)?
+        scalar_near(search(index, q)?.hits[0].score, scalar_expected(3, 1, 2, 1))
+        q.tantivy_stats = false
+        scalar_near(search(index, q)?.hits[0].score, scalar_expected(2, 1, 2, 1))
+    }
+}
+
+test "raw Keyword norms can use Tantivy quantization, including on an unstored field" {
+    let schema = scalar_schema()
+    schema.fields[1].stored = .Some(false)
+    schema.fields[1].fast = .Some(false)
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        scalar_row("long", Vec.filled<i64>(43, 1)), scalar_row("other", [2]),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [typed_scored_term(schema, "k", .Keyword("Red"))?] }
+    scalar_near(search(index, q)?.hits[0].score, scalar_expected(2, 1, 44, 43))
+    q.tantivy_norms = true
+    scalar_near(search(index, q)?.hits[0].score, scalar_expected(2, 1, 44, 42))
+}
+
+test "exact stats and matching share work limits; inactive leaves skip stats" {
+    let index = in_memory_typed(scalar_batch())?
+    defer close(move index)
+    let q = parse_index(index, "n:1", ParseOptions { score_exact: true })?
+    let plan = plan_index(index, q, index.count)?
+    // One segment, six rows and ten values. A second pass matches the live rows.
+    let work: u64 = 16
+    assert (try ranking_stats(index, plan, mut work)) is .Err(.Limit)
+    work = 32
+    let stats = ranking_stats(index, plan, mut work)?
+    assert work == 15
+    assert (try match_rows(index.segments[0], q, plan, stats, mut work)) is .Err(.Limit)
+    work = 16
+    let _ = match_rows(index.segments[0], q, plan, stats, mut work)?
+    assert work == 0
+    q.limit = 0
+    assert !plan_index(index, q, index.count)?.needs_exact_stats
+    q.limit = 1
+    q.clauses[0].occur = "not"
+    assert !plan_index(index, q, index.count)?.needs_exact_stats
+    assert count(index, q)? == 2
+    q.clauses[0].occur = "should"
+    q.clauses[0].boost = 0.0
+    assert !plan_index(index, q, index.count)?.needs_exact_stats
+    assert search(index, q)?.hits[0].score == 0.0
+    q.clauses[0].boost = 1.0
+    q.nodes = [Node { kind: "leaf" }, Node { kind: "constant", children: [0], boost: 3.0 }]
+    assert !plan_index(index, q, index.count)?.needs_exact_stats
+    assert search(index, q)?.hits[0].score == 3.0
+}
+
+test "exact terms share additive scoring with JSON and text without sharing DF" {
+    let schema = json_collector_schema()
+    let index = json_collector_index(false)?
+    defer close(move index)
+    let q = Query { clauses: [
+        typed_scored_term(schema, "team", .Keyword("shared"))?,
+        typed_json_scored_term(schema, "meta", ["x"], "red")?,
+        Clause { field: "body", text: "red" },
+    ] }
+    let detail = explain(index, q, "a")?
+    let team = scalar_expected(5, 3, 5, 1)
+    let json = scalar_expected(5, 4, 11, 1)
+    let body = scalar_expected(5, 5, 5, 1)
+    scalar_near(detail.clauses[0].score, team)
+    scalar_near(detail.clauses[1].score, json)
+    scalar_near(detail.clauses[2].score, body)
+    scalar_near(detail.score, team + json + body)
+    let mixed = multi_collect(index, MultiRequest { query: q.clone() })?
+    assert std.json.encode(mixed.page) == std.json.encode(search(index, q)?)
+}
+
+test "exact terms enforce clause, key, work and combined statistics limits" {
+    let schema = scalar_schema()
+    let large = std.text.repeat("x", 65536)
+    let doc = TypedDocument { id: "large", fields: [TypedField { name: "k", value: .Keyword(large.clone()) }] }
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory_typed(TypedBatch { schema: schema.clone(), documents: [move doc] })?)
+    let term = typed_scored_term(schema, "k", .Keyword(large.clone()))?
+    let q = Query { clauses: [term.clone()] }
+    assert search(shards[0], q)?.total == 1
+    let plan = plan_index(shards[0], q, 1)?
+    let bytes: u64 = 255
+    let work = JSON_QUERY_WORK
+    assert (try combined_stats(shards, plan, mut work, mut bytes)) is .Err(.Limit)
+    assert (try typed_scored_term(schema, "k", .Keyword(std.text.repeat("x", 65537)))) is .Err(.Limit)
+    // 80 clauses fit the input cap. Comparing the large key twice per clause exhausts work.
+    for _ in 1..80 { q.clauses.push(term.clone()) }
+    assert count(shards[0], q)? == 1
+    assert (try search(shards[0], q)) is .Err(.Limit)
+    q.clauses.clear()
+    for _ in 0..257 { q.clauses.push(Clause { kind: "scored_number", field: "n", numbers: [1] }) }
+    assert (try count(shards[0], q)) is .Err(.Limit)
+}

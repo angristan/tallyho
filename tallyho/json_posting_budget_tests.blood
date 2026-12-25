@@ -1,0 +1,190 @@
+namespace tallyho
+
+test "JSON posting work includes missing rows and tokenless strings but skips fast-only groups" {
+    let doc = json_query_doc("a", r#"{"x":"fast only"}"#)
+    doc.fields.push(TypedField { name: "other", value: .Json(r#"{"x":"red red","y":["","!"]}"#) })
+    let index = in_memory_typed(TypedBatch { schema: fast_json_schema(false), documents: [
+        move doc, TypedDocument { id: "missing" },
+    ] })?
+    defer close(move index)
+    // Two rows, both field names, two indexed groups, three strings,
+    // one encoded path (_78) and two tokens. Only one hit is retained.
+    let work: u64 = 2 + 5 + 6 + 2 + 3 + 4 + 8
+    let bytes: u64 = 517 + 515 + 259 + 16
+    let budget = JsonPostingBudget { bytes, work }
+    let .Some(cache) = build_json_postings(index.segments[0], index.json_totals, mut budget) else { fail Error.Invalid }
+    assert budget.bytes == 0 && budget.work == 0
+    assert cache.fields.len() == 1 && cache.fields.contains("other")
+    budget = JsonPostingBudget { bytes, work: work - 1 }
+    assert build_json_postings(index.segments[0], index.json_totals, mut budget).is_none()
+    assert budget.bytes == bytes && budget.work == 0
+    budget = JsonPostingBudget { bytes: bytes - 1, work }
+    assert build_json_postings(index.segments[0], index.json_totals, mut budget).is_none()
+    assert budget.bytes == bytes - 1
+}
+
+test "failed JSON posting build refunds storage but spends work before the next segment" {
+    let large = json_collector_index(false)?
+    defer close(move large)
+    let small = in_memory_typed(TypedBatch { schema: json_collector_schema(), documents: [
+        json_query_doc("old", r#"{"x":"red"}"#),
+    ] })?
+    defer close(move small)
+    // One field, path, term and hit. The second row repeats red twice;
+    // its first token exhausts storage after 16 + 16 work units.
+    let bytes: u64 = 516 + 515 + 259 + 16
+    let budget = JsonPostingBudget { bytes, work: 48 }
+    assert build_json_postings(large.segments[0], large.json_totals, mut budget).is_none()
+    assert budget.bytes == bytes && budget.work == 16
+    assert build_json_postings(small.segments[0], small.json_totals, mut budget).is_some()
+    assert budget.bytes == 0 && budget.work == 0
+}
+
+priv fn json_budget_index(fallback: bool) -> Index fails { Error } {
+    let schema = json_collector_schema()
+    let batch = TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("gone", r#"{"x":"red red"}"#),
+        json_query_doc("miss", r#"{"x":"fox"}"#),
+        json_query_doc("a", r#"{"x":"red"}"#),
+        json_query_doc("b", r#"{"x":"red red"}"#),
+        json_query_doc("c", r#"{"x":["red red","red"]}"#),
+        json_query_doc("d", r#"{"x":"red"}"#),
+        json_query_doc("e", r#"{"x":"red"}"#),
+    ] }
+    let segment = build_configured_segment(typed_projection(batch)?, 1, .Some(schema.clone()), .None)?
+    // In-memory segments supply their visibility mask before finish_index.
+    segment.live[0] = false
+    let base = empty()
+    base.schema = .Some(move schema)
+    base.generation = 1
+    base.segments.push_linear(move segment)
+    let index = finish_index(move base)?
+    errdefer close(move index)
+    if index.segments[0].json_postings.is_none() { fail .Invalid }
+    if fallback { index.segments[0].json_postings = .None }
+    move index
+}
+
+priv fn check_json_budget_stats(index: Index, query: Query, fallback: bool) fails { Error } {
+    let plan = plan_index(index, query, index.count)?
+    let .Some(json) = plan.clauses[0].json else { fail .Invalid }
+    // Lookup: three keys plus their bytes. Fallback: seven rows, then
+    // field, path, first string and first token for each eligible row.
+    let physical = query.tantivy_stats
+    let documents: u64 = if physical { 7 } else { 6 }
+    // One scoring occurrence plus the three bytes of "red".
+    let cost: u64 = 4 + (if fallback { 7 + 8 * documents } else { 13 })
+    let work = cost - 1
+    assert (try ranking_stats(index, plan, mut work)) is .Err(.Limit)
+    work = cost
+    let fields = ranking_stats(index, plan, mut work)?
+    assert work == 0
+    let .Some(stats) = fields.get_view(json.score_field) else { fail .Invalid }
+    assert stats.documents == documents
+    assert stats.frequency.lookup("red") == .Some(documents - 1)
+    assert stats.length == (if physical { 11 } else { 9 })
+}
+
+test "JSON exact term DF counts each eligible row once before ID filters" {
+    for fallback in [false, true] {
+        let index = json_budget_index(fallback)?
+        defer close(move index)
+        let query = json_collector_query()?
+        for physical in [false, true] {
+            query.tantivy_stats = physical
+            check_json_budget_stats(index, query, fallback)?
+        }
+    }
+}
+
+priv fn check_json_budget_explanation(index: Index, query: Query, fallback: bool) fails { Error } {
+    let plan = plan_index(index, query, index.count)?
+    let work = JSON_QUERY_WORK
+    let fields = ranking_stats(index, plan, mut work)?
+    // Five live hits: a binary seek costs four units. Scanning c alone
+    // costs one row, three lookup units, two strings and three tokens.
+    let seek: u64 = if fallback { 18 } else { 13 + 4 }
+    work = seek - 1
+    assert (try explain_segment(index.segments[0], 4, query, plan, fields, index.generation, mut work)) is .Err(.Limit)
+    work = seek
+    let detail = explain_segment(index.segments[0], 4, query, plan, fields, index.generation, mut work)?
+    assert work == 0 && detail.matched && detail.id == "c"
+    let page = search(index, query)?
+    assert page.total == 2 && page.hits[0].id == "c" && page.hits[1].id == "b"
+    assert detail.score == page.hits[0].score && detail.score > page.hits[1].score
+}
+
+test "JSON exact term charges before visiting hits and counts all live occurrences" {
+    for fallback in [false, true] {
+        let index = json_budget_index(fallback)?
+        defer close(move index)
+        let query = json_collector_query()?
+        let plan = plan_index(index, query, index.count)?
+        let .Some(json) = plan.clauses[0].json else { fail Error.Invalid }
+        // Seven rows, six field/path lookups, seven strings, nine tokens.
+        let cost: u64 = if fallback { 7 + 18 + 7 + 36 } else { 13 + 5 }
+        for short in [true, false] {
+            let work = cost
+            if short { work -= 1 }
+            let counts: Vec<u64> = []
+            let result = try scan_json_term(index.segments[0], "meta", json, .None, true, mut work) { row, tf =>
+                assert row == counts.len() + 2
+                counts.push(tf)
+                true
+            }
+            if short {
+                assert result is .Err(.Limit) && counts == [1, 2, 3, 1]
+            } else {
+                assert result is .Ok(true) && counts == [1, 2, 3, 1, 1] && work == 0
+            }
+        }
+    }
+}
+
+test "JSON exact term explanation seeks one row and filtered ID visits stop early" {
+    for fallback in [false, true] {
+        let index = json_budget_index(fallback)?
+        defer close(move index)
+        let query = json_collector_query()?
+        query.allowed_ids = .Some(["gone", "miss", "b", "c"])
+        check_count_ids(index, query, ["b", "c"])?
+        let ids: Vec<str> = []
+        let n = visit_ids(index, query) { id => ids.push(id.clone()); false }?
+        assert n == 1 && ids == ["b"]
+        check_json_budget_explanation(index, query, fallback)?
+    }
+}
+
+test "JSON shares path frequencies but caches each scored sequence once including missing phrases" {
+    let schema = json_collector_schema()
+    let index = json_collector_index(false)?
+    defer close(move index)
+    let q = Query { clauses: [
+        typed_json_scored_phrase(schema, "meta", ["x"], "red red")?,
+        typed_json_scored_phrase(schema, "meta", ["x"], "red fox")?,
+        typed_json_scored_term(schema, "meta", ["x"], "red")?,
+    ] }
+    let plan = plan_index(index, q, index.count)?
+    // Two distinct DF lookups, five scoring occurrences including repeats.
+    let cost: u64 = 2 * 13 + 5 * 4
+    let work = cost - 1
+    assert (try ranking_stats(index, plan, mut work)) is .Err(.Limit)
+    work = cost
+    let fields = ranking_stats(index, plan, mut work)?
+    assert work == 0 && fields.len() == 1
+    assert (try match_rows(index.segments[0], q, plan, fields, mut work)) is .Err(.Limit)
+    // Neither matching nor explaining should consult DF again.
+    let cached = fields.values_view_mut()
+    cached[0].frequency = Map.new()
+    work = JSON_QUERY_WORK
+    let rows = match_rows(index.segments[0], q, plan, fields, mut work)?
+    let detail = explain_segment(index.segments[0], 1, q, plan, fields, index.generation, mut work)?
+    assert detail.matched && detail.score == rows[1].score
+    assert detail.clauses[0].words == ["red", "red"]
+    assert (detail.clauses[0].score - expected_json_score(5, 11, [4, 4], 1)).abs() < 1e-12
+    assert !detail.clauses[1].matched
+    assert (detail.clauses[2].score - expected_json_score(5, 11, [4], 2)).abs() < 1e-12
+    assert detail.score == explain(index, q, "b")?.score
+    work = 0
+    assert ranking_stats(index, plan_index(index, q, 0)?, mut work)?.is_empty()
+}

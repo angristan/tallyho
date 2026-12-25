@@ -6,7 +6,7 @@ priv fn similarity_exclusions(options: Similarity) -> Set<str> fails { Error } {
        options.min_df > options.max_df || options.min_word_len > options.max_word_len ||
        !options.boost.is_finite() || options.boost < 0.0 { fail .Invalid }
     for field in options.fields {
-        if field.len() > 256 { fail .Limit }
+        if field.len() > 1024 { fail .Limit }
         if !valid_name(field) { fail .Invalid }
     }
     let excluded = Set.new<str>()
@@ -21,6 +21,7 @@ priv fn similarity_exclusions(options: Similarity) -> Set<str> fails { Error } {
 }
 
 priv fn similar_length(word: str, options: Similarity) -> bool {
+    if options.tantivy_mlt { return word.len() >= options.min_word_len && word.len() <= options.max_word_len }
     if word.is_empty() { return options.min_word_len == 0 }
     if options.min_word_len <= 1 && options.max_word_len >= word.len() { return true }
     let length: u64 = 0
@@ -39,7 +40,7 @@ priv fn external_vector(index: Index, text: Vec<Field>, fields: Vec<str>) -> Ter
     if text.len() > 262144 { fail .Limit }
     for i in 0..text.len() {
         let field = text[i]
-        if field.name.len() > 256 { fail .Limit }
+        if field.name.len() > 1024 { fail .Limit }
         if !valid_name(field.name) { fail .Invalid }
         if !fields.is_empty() && !fields.contains(field.name) { continue }
         check_access(index.schema, field.name, .TextIndex)?

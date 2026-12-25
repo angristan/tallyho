@@ -52,7 +52,7 @@ test "v2 vector unpacking matches scalar on complete groups and tails" {
         }
         let bytes = compare_blocks(items, row)?
         assert bytes[44].to_u64() == width
-        for n in 15..128u64 {
+        for n in 0..128u64 {
             let packed = bytes.view_of()[45..(45 + (n * width + 7) / 8)]
             let a: [u64; 128] = [0; 128]
             let b: [u64; 128] = [0; 128]
@@ -61,6 +61,46 @@ test "v2 vector unpacking matches scalar on complete groups and tails" {
             for i in 0..n { assert a[i] == b[i] }
         }
     }
+}
+
+test "one-byte counts at the narrow gap and u32 dispatch boundaries" {
+    let high = std.u32.MAX.to_u64()
+    for last in [high, high + 1] {
+        for width in [16u64, 17] {
+            let step = 1u64 << width
+            let items: Vec<Posting> = []
+            for i in 0..128u64 {
+                items.push(Posting { row: last - (127 - i) * step, positions: [0, 127] })
+            }
+            let data = compare_blocks(items, last + 1)?
+            let table = open_blocks(data.view_of(), last + 1)?
+            let f = block_frame(data.view_of(), table, 0)?
+            assert f.n == 128 && data[f.start].to_u64() == width
+            let pairs = f.pos - 2 * f.n
+            for offset in [0u64, 63, 64, 127] {
+                for k in 0..2u64 {
+                    let bad = data.clone()
+                    bad[pairs + 2 * offset + k] |= 128
+                    assert (try block_counts(bad.view_of(), last + 1)) is .Err(.Corrupt)
+                }
+            }
+            let out: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+            let bad = f
+            bad.bound.first += 1
+            assert (try frame_counts(data.view_of(), bad, mut out)) is .Err(.Corrupt)
+            bad.bound.first -= 2
+            assert (try frame_counts(data.view_of(), bad, mut out)) is .Err(.Corrupt)
+            bad = f
+            bad.occurrences += 1
+            assert (try frame_counts(data.view_of(), bad, mut out)) is .Err(.Corrupt)
+            bad = f
+            bad.bound.max_tf += 1
+            assert (try frame_counts(data.view_of(), bad, mut out)) is .Err(.Corrupt)
+        }
+    }
+    let singleton = encode_blocks([Posting { row: high, positions: [0] }])?
+    singleton[44] = 1
+    assert (try block_counts(singleton.view_of(), high + 1)) is .Err(.Corrupt)
 }
 
 test "v2 seek crosses sparse groups and reads only intersecting payloads" {

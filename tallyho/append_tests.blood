@@ -1,0 +1,161 @@
+namespace tallyho
+
+priv fn independent_event(label: str) -> AppendDocument {
+    .Plain(Document { id: "", tags: [Field { name: "key", value: "shared" }], stored: label.clone() })
+}
+
+test "append keeps equal application keys independent through checkpoint, delete and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-append")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        let .Some(ids) = append_documents(mut writer, [independent_event("first"), independent_event("second")])?
+            else { fail Error.Invalid }
+        assert ids.len() == 2 && ids[0] != ids[1]
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        let .Some(more) = append_documents(mut writer, [independent_event("second")])? else { fail Error.Invalid }
+        assert more.len() == 1 && !ids.contains(more[0])
+        assert commit_checkpoint(mut writer, "through-3")? is .Some(1)
+        let old = open_index(root)?
+        defer close(move old)
+        let q = Query { clauses: [Clause { kind: "tag", field: "key", text: "shared" }] }
+        assert count(old, q)? == 3 && get(old, ids[0])?.stored == "first"
+        assert get(old, ids[1])?.stored == "second" && get(old, more[0])?.stored == "second"
+        delete_id(mut writer, ids[0])?
+        assert commit_writer(mut writer)? is .Some(2)
+        assert compact(root)? == 3
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert payload(fresh) == "through-3" && count(fresh, q)? == 2
+        assert get(fresh, ids[1])?.stored == "second" && get(fresh, more[0])?.stored == "second"
+        assert (try get(fresh, ids[0])) is .Err(.Missing)
+        assert count(old, q)? == 3 && get(old, ids[0])?.id == ids[0]
+        verify(fresh)?
+    }
+}
+
+test "append skips explicit committed and pending identities including tombstones and resets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-append")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..32 { batch.documents.push(Document { id: "th-2-$i", stored: "manual" }) }
+        assert commit(root, batch)? == 1
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "th-2-32", stored: "pending" })?
+        delete_id(mut writer, "th-2-33")?
+        let .Some(ids) = append_documents(mut writer, [independent_event("first"), independent_event("second")])?
+            else { fail Error.Invalid }
+        assert ids[0] == "th-2-34" && ids[1] == "th-2-35"
+        let .Some(next) = append_documents(mut writer, [independent_event("third")])? else { fail Error.Invalid }
+        assert next[0] == "th-2-36"
+        assert commit_writer(mut writer)? is .Some(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 36 && get(reader, "th-2-32")?.stored == "pending"
+        assert get(reader, "th-2-4")?.stored == "manual" && get(reader, next[0])?.stored == "third"
+        assert (try get(reader, "th-2-33")) is .Err(.Missing)
+        upsert(mut writer, Document { id: "th-4-0" })?
+        assert commit_writer(mut writer)? is .Some(3)
+        delete_all(mut writer)
+        let .Some(last) = append_documents(mut writer, [independent_event("fresh")])? else { fail Error.Invalid }
+        assert last[0] != "th-4-0" && writer_stats(writer).reset
+        assert commit_writer(mut writer)? is .Some(4) && reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 1 && get(reader, last[0])?.stored == "fresh"
+        verify(reader)?
+    }
+}
+
+test "append provisional IDs cannot replace the winning commit on a stale writer or prepared publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-append")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let a = open_writer(root, Analyzer {})?
+        let b = open_writer(root, Analyzer {})?
+        let .Some(first) = append_documents(mut a, [independent_event("winner")])? else { fail Error.Invalid }
+        let .Some(loser) = append_documents(mut b, [independent_event("loser")])? else { fail Error.Invalid }
+        assert first[0] == loser[0]
+        let staged = prepare(b, .Some("wrong"))?
+        let win = commit_checkpoint(mut a, "right") catch { e => { abort_prepared(move staged); fail e } }
+        let stale = publish_prepared(move staged)?
+        assert win is .Some(1) && stale.is_none() && commit_writer(mut b)?.is_none()
+        assert append_documents(mut b, [independent_event("retry")])?.is_none()
+        assert writer_stats(b).pending_documents == 1 && writer_payload(b).is_empty()
+        assert rollback_and_reload(mut b)? == 1 && writer_payload(b) == "right"
+        let .Some(retry) = append_documents(mut b, [independent_event("retry")])? else { fail Error.Invalid }
+        assert retry[0] != first[0] && commit_writer(mut b)? is .Some(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "right" && get(reader, first[0])?.stored == "winner"
+        assert get(reader, retry[0])?.stored == "retry"
+    }
+}
+
+test "append groups share limits, preserve the previous buffer on error and support rollback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-append")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer_with_limits(root, Analyzer {}, WriterLimits { max_ids: 3, max_bytes: 512 })?
+        upsert(mut writer, Document { id: "explicit" })?
+        let used = writer_stats(writer).charged_bytes
+        let ok = independent_event("ok")
+        let bad = AppendDocument.Plain(Document { id: "explicit" })
+        assert (try append_documents(mut writer, [ok.clone(), move bad])) is .Err(.Invalid)
+        assert (try append_documents(mut writer, [.Typed(TypedDocument { id: "" })])) is .Err(.Invalid)
+        assert (try append_documents(mut writer, [.Json("{}")])) is .Err(.Invalid)
+        assert (try append_documents(mut writer, [ok.clone(), ok.clone(), ok.clone()])) is .Err(.Limit)
+        let large = independent_event(std.text.repeat("x", 512))
+        assert (try append_documents(mut writer, [ok.clone(), move large])) is .Err(.Limit)
+        assert writer_stats(writer).charged_bytes == used && writer_stats(writer).pending_documents == 1
+        let .Some(none) = append_documents(mut writer, [])? else { fail Error.Invalid }
+        assert none.is_empty()
+        let .Some(ids) = append_documents(mut writer, [ok.clone()])? else { fail Error.Invalid }
+        assert writer_stats(writer).pending_documents == 2
+        rollback(mut writer)
+        assert !writer_stats(writer).dirty && !std.sys.Fs.exists("$root/CURRENT")?
+        upsert(mut writer, Document { id: ids[0].clone() })?
+        let .Some(after) = append_documents(mut writer, [move ok])? else { fail Error.Invalid }
+        assert after[0] != ids[0]
+        assert commit_writer(mut writer)? is .Some(1)
+        assert pin_stats(root)?.documents == 2
+    }
+}
+
+test "append projects typed and JSON rows before ordered query deletes and segment splitting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-append")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [SchemaField { name: "key", kind: .Keyword, required: true },
+                                       SchemaField { name: "meta", kind: .Json }], retain_source: true }
+        let writer = open_typed_writer_with_limits(root, Analyzer {}, schema, WriterLimits { target_segment_bytes: 1 })?
+        let typed = AppendDocument.Typed(TypedDocument { id: "", fields: [
+            TypedField { name: "key", value: .Keyword("blue") },
+            TypedField { name: "meta", value: .Json("{\"colour\":\"blue\"}") }] })
+        let json = AppendDocument.Json("{\"key\":\"blue\",\"meta\":{\"colour\":\"blue\"}}")
+        assert (try append_documents(mut writer, [typed.clone(), .Json("{}")])) is .Err(.Invalid)
+        assert (try append_documents(mut writer, [json.clone(), .Json("[]")])) is .Err(.Invalid)
+        assert (try append_documents(mut writer, [json.clone(), independent_event("wrong")])) is .Err(.Invalid)
+        assert (try append_documents(mut writer, [.Typed(TypedDocument { id: "bad" })])) is .Err(.Invalid)
+        assert !writer_stats(writer).dirty
+        let q = Query { clauses: [typed_clause(schema, "key", .Keyword("blue"))?] }
+        let .Some(before) = append_documents(mut writer, [typed.clone(), json.clone()])? else { fail Error.Invalid }
+        assert delete_query_pending(mut writer, q)? is .Some(2)
+        let .Some(ids) = append_documents(mut writer, [move typed, move json])? else { fail Error.Invalid }
+        assert !before.contains(ids[0]) && !before.contains(ids[1])
+        assert commit_checkpoint(mut writer, "four")? is .Some(4)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert count(reader, q)? == 2 && payload(reader) == "four"
+        let path = Query { clauses: [typed_json_term(schema, "meta", ["colour"], "blue")?] }
+        assert count(reader, path)? == 2
+        assert compact(root)? == 5 && reload_if_changed(root, mut reader)?
+        for id in ids { assert get_typed(reader, id)?.id == id }
+        assert count(reader, path)? == 2 && stats(reader).segments == 1
+        verify(reader)?
+    }
+}

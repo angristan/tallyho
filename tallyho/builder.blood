@@ -13,6 +13,22 @@ priv fn builder_json_size<T: std.Json>(value: T) -> u64 {
     size
 }
 
+// Size the logical projection. In a selective record the directory's
+// fast string is also the indexed string. Drop its duplicate text entry
+// and the corresponding comma, retaining the [] when none are left.
+priv fn projected_size(doc: Document, shared: Set<str>) -> u64 {
+    let size = builder_json_size(doc)
+    if shared.len() == 0 || doc.text.is_empty() { return size }
+    let kept = doc.text.len()
+    for field in doc.text {
+        if !shared.contains(field.name) { continue }
+        kept -= 1
+        size -= builder_json_size(field)
+        if kept != 0 { size -= 1 }
+    }
+    size
+}
+
 priv fn builder_valid_fields(doc: Document, repeated: RepeatedFields) -> bool {
     let single: Set<str> = Set.new()
     for field in doc.text {
@@ -40,7 +56,7 @@ priv fn builder_validate(batch: Batch, schema: Option<Schema>) -> Vec<u64> fails
         if doc.id.is_empty() || !ids.insert_str_view(doc.id) || !builder_valid_fields(doc, repeated) {
             fail .Invalid
         }
-        let size = builder_json_size(doc)
+        let size = projected_size(doc, repeated.fast_text)
         if size > BUILDER_DOCUMENT_LIMIT { fail .Limit }
         sizes.push(size)
     }
@@ -48,13 +64,15 @@ priv fn builder_validate(batch: Batch, schema: Option<Schema>) -> Vec<u64> fails
 }
 
 priv fn token_extent(items: Vec<Token>) -> u64 {
-    if items.is_empty() { 0 } else { items[items.len() - 1].position + 1 }
+    if items.is_empty() { return 0 }
+    let last = items[items.len() - 1]
+    last.position + last.position_length
 }
 
 priv fn builder_collect(field: Field, analyzer: Analyzer, base: u64, mut extents: Vec<u64>,
                         mut positions: Map<str, Vec<u64>>) -> Number fails { Error } {
     let count: u64 = 0
-    if analyzer.tokenizer.is_some() {
+    if configured_analysis(analyzer) {
         let items = analyze_tokens(field.value, analyzer)?
         count = items.len()
         extents.push(token_extent(items))
@@ -99,65 +117,52 @@ priv fn builder_dictionary(move lists: Map<(str, str), Vec<Posting>>, mut data: 
     for pair in move entries {
         let (key, items) = move pair
         let (field, word) = move key
-        terms.push(builder_write_term(move field, move word, items, mut data)?)
+        let encoded = encode_list(items)?
+        terms.push(builder_write_term(move field, move word, items.len(), encoded.view_of(), mut data)?)
     }
     terms
 }
 
-priv fn builder_write_term(move field: str, move word: str, items: Vec<Posting>, mut data: Vec<u8>) -> Term fails { Error } {
-    let encoded = encode_list(items)?
+priv fn builder_write_term(move field: str, move word: str, df: u64, encoded: [u8],
+                           mut data: Vec<u8>) -> Term fails { Error } {
     let offset = data.len()
     builder_append(mut data, encoded)?
     Term {
-        field: move field, word: move word, offset, length: encoded.len(), df: items.len(), crc: std.hash.crc32(encoded.view_of())
+        field: move field, word: move word, offset, length: encoded.len, df, crc: std.hash.crc32(encoded)
     }
 }
 
-priv fn builder_packed_dictionary(move lists: Map<str, Map<str, Vec<u64>>>, mut data: Vec<u8>) -> Vec<Term> fails { Error } {
+priv fn builder_packed_dictionary(move lists: Map<str, Map<str, Vec<u64>>>, modes: Map<str, PostingMode>,
+                                  mut data: Vec<u8>) -> Vec<Term> fails { Error } {
     let fields = lists.into_entries()
     fields.sort_unstable_by { a, b => std.Ord.cmp(a.0, b.0) }
     let total: u64 = 0
     for pair in fields { total += pair.1.len() }
     let terms: Vec<Term> = Vec.with_capacity(total)
-    let items: Vec<Posting> = []
-    let spare: Vec<Vec<u64>> = []
+    let encoded: Vec<u8> = []
     for pair in move fields {
         let (field, words) = move pair
+        let mode = modes.lookup(field) ?? .Position
         let entries = words.into_entries()
         entries.sort_unstable_by { a, b => std.Ord.cmp(a.0, b.0) }
         for entry in move entries {
             let (word, hits) = move entry
-            // Charge all positions before allocating the first row.
-            if hits.len() > POSTING_UNITS { fail .Limit }
-            let max_rows = (POSTING_UNITS - hits.len()) / POSTING_COST
-            for hit in hits {
-                let row = hit >> 32
-                if items.is_empty() || items[items.len() - 1].row != row {
-                    if items.len() == max_rows { fail .Limit }
-                    let positions = spare.try_pop() ?? []
-                    items.push(Posting { row, positions: move positions })
-                }
-                let last = items.len() - 1
-                items[last].positions.push(hit & 0xffff_ffff)
+            let df = if mode is .Position {
+                encode_positions(hits, mut encoded)?
+            } else {
+                encode_reduced(hits, mode, mut encoded)?
+                hits.len()
             }
-            terms.push(builder_write_term(field.clone(), move word, items, mut data)?)
-            // Bound the cache even when a very frequent term comes first.
-            while spare.len() < 4096 && !items.is_empty() {
-                let posting = items.pop() catch { std.NotFound { .. } => fail .Invalid }
-                let Posting { positions, .. } = move posting
-                if positions.len() <= 64 {
-                    positions.clear()
-                    spare.push(move positions)
-                }
-            }
-            items.clear()
+            terms.push(builder_write_term(field.clone(), move word, df, encoded.view_of(), mut data)?)
         }
     }
     terms
 }
 
+priv const RECORD_GZIP_MIN: u64 = 512
+
 priv fn builder_store(mut data: Vec<u8>, record: [u8]) -> bool fails { Error } {
-    if record.len() >= 512 {
+    if record.len() >= RECORD_GZIP_MIN {
         let packed = std.compress.gzip.compress(record)
         if packed.len() < record.len() {
             builder_append(mut data, packed)?
@@ -169,10 +174,11 @@ priv fn builder_store(mut data: Vec<u8>, record: [u8]) -> bool fails { Error } {
 }
 
 priv fn build_segment(batch: Batch, generation: u64) -> Segment fails { Error } {
-    build_configured_segment(batch, generation, .None)?
+    build_configured_segment(batch, generation, .None, .None)?
 }
 
-priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<Schema>) -> Segment fails { Error } {
+priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<Schema>,
+                                 chunk_target: Option<u64>) -> Segment fails { Error } {
     let declarations = field_declarations(schema)
     let plans = compile_analysis(batch.analyzer, declarations)?
     let layout = field_layout(schema)
@@ -180,10 +186,11 @@ priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<S
     let repeated = repeated_fields(schema)
     let multi_text = repeated.text.len() != 0
     let sizes = builder_validate(batch, schema)?
-    let json_rows = build_json_rows(batch, schema, plans, sizes)?
+    let json_rows = build_json_rows(batch, schema, plans, sizes, chunk_target)?
     // Each row needs at least one stored byte; positions fit in the 16 MiB document.
     if batch.documents.len() > BUILDER_SEGMENT_LIMIT { fail .Limit }
     let lists: Map<str, Map<str, Vec<u64>>> = Map.new()
+    let modes = reduced_fields(schema)
     let rows: Vec<Row> = Vec.with_capacity(batch.documents.len())
     let extents: Vec<Vec<u64>> = []
     let value_order: Vec<Vec<u64>> = []
@@ -192,7 +199,7 @@ priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<S
         let lengths: Vec<Number> = Vec.with_capacity(fields_hint)
         let bounds: Vec<u64> = []
         if multi_text {
-            value_order.push(build_text_values(doc, rows.len(), plans, mut lists, mut lengths, mut bounds)?)
+            value_order.push(build_text_values(doc, rows.len(), plans, modes, mut lists, mut lengths, mut bounds)?)
         } else {
             for field in doc.text {
                 let slot = lists.ensure_str(field.name, Map.new())
@@ -203,10 +210,7 @@ priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<S
                     let items = analyze_value(field.value, plan, mut stream)?
                     lengths.push(Number { name: field.name.clone(), value: items.len().to_i64() })
                     bounds.push(token_extent(items))
-                    for item in move items {
-                        let Token { text, position, .. } = move item
-                        fields[slot].push_entry(move text, (rows.len() << 32) | position)
-                    }
+                    collect_tokens(move items, rows.len(), field.name, modes, mut fields[slot])
                 } else {
                     lengths.push(builder_collect(field, batch.analyzer, rows.len() << 32, mut bounds, mut fields[slot])?)
                 }
@@ -220,32 +224,24 @@ priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<S
     }
 
     let data: Vec<u8> = []
-    let terms = builder_packed_dictionary(move lists, mut data)?
-    let scratch: Vec<u8> = []
-    for i in 0..rows.len() {
-        if layout.is_empty() { encode_record(batch.documents[i], mut scratch) }
-        else { encode_selective_record(batch.documents[i], repeated.fast_text, mut scratch) }
-        let offset = data.len()
-        rows[i].compressed = builder_store(mut data, scratch.view_of())?
-        rows[i].offset = offset
-        rows[i].length = data.len() - offset
-        let crc = record_crc(rows[i].id, data.view_of()[offset..data.len()])
-        rows[i].crc = crc
-    }
+    let terms = builder_packed_dictionary(move lists, modes, mut data)?
+    let blocks = store_records(batch, !layout.is_empty(), repeated.fast_text, mut rows, mut data, WRITE_RECORD_BLOCKS)?
 
     let fst: Vec<u8> = if terms.is_empty() { [] } else { encode_fst(terms)? }
     builder_append(mut data, fst.view_of())?
     let columns = build_columns(rows)
     let live: Vec<bool> = Vec.filled(rows.len(), true)
     let meta = Metadata {
-        json_rows: move json_rows,
+        json_rows: move json_rows, record_blocks: move blocks,
         generation, analyzer: batch.analyzer.clone(), fst_length: fst.len(), fst_crc: std.hash.crc32(fst.view_of()),
         rows: move rows, terms: move terms, deletes: batch.deletes.clone(), extents: move extents,
         multi_text, value_order: move value_order, field_analyzers: move declarations, layout: move layout
     }
-    let directory = encode_metadata(meta, BUILDER_SEGMENT_LIMIT - data.len())?
+    let paths = json_path_plan(meta.json_rows)
+    meta.path_ids = paths.len() != 0
+    let directory = encode_directory(meta, BUILDER_SEGMENT_LIMIT - data.len(), paths)?
     Segment { version: storage_version(meta), directory: move directory, start: 0, size: data.len(), map: std.ReadMap.empty(),
-              columns: move columns, meta: move meta, data: move data, live: move live }
+              posting_modes: move modes, columns: move columns, meta: move meta, data: move data, live: move live }
 }
 
 priv fn builder_matches_row(doc: Document, row: Row) -> bool {
@@ -271,7 +267,17 @@ priv fn builder_matches_row(doc: Document, row: Row) -> bool {
 }
 
 priv fn stored_document(seg: Segment, row: u64) -> Document fails { Error } {
+    let cache = RecordCache {}
+    cached_document(seg, row, mut cache)?
+}
+
+priv fn cached_document(seg: Segment, row: u64, mut cache: RecordCache) -> Document fails { Error } {
     let .Some(info) = seg.meta.rows.get_view(row) else { fail .Corrupt }
+    if !seg.meta.record_blocks.is_empty() {
+        if record_block(seg.meta.record_blocks, row, cache) is .Some(block) {
+            return block_document(seg, row, block, mut cache)?
+        }
+    }
     let data = segment_bytes(seg)
     if info.length == 0 || info.length > BUILDER_DOCUMENT_LIMIT ||
         info.offset > data.len() || info.length > data.len() - info.offset {

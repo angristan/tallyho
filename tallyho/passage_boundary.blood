@@ -1,0 +1,86 @@
+namespace tallyho
+
+// Keep the narrowest run of sentences enclosing every scored token.
+// A pending terminator absorbs adjacent punctuation and closing quotes.
+priv fn passage_sentences(text: str, first: u64, last: u64, width: u64) -> Option<Span> {
+    let start: u64 = 0
+    let end: u64 = 0
+    let pending = false
+    let fresh = true
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let after = at + next.len
+        let scalar = text[at..after]
+        if std.text.is_whitespace(next.c) {
+            if pending || scalar == "\n" || scalar == "\r" || scalar == "\u{2028}" || scalar == "\u{2029}" {
+                fresh = true
+                pending = false
+            }
+        } else {
+            let terminal = match scalar {
+                "." | "!" | "?" | "…" | "。" | "！" | "？" | "؟" | "।" => true,
+                _ => false,
+            }
+            let closing = match scalar {
+                "\"" | "'" | ")" | "]" | "}" | "”" | "’" | "»" | "」" | "』" => true,
+                _ => false,
+            }
+            if fresh || (pending && !terminal && !closing) {
+                if end >= last { break }
+                if at <= first { start = at }
+            }
+            fresh = false
+            pending = terminal || (pending && closing)
+            end = after
+            if end > first + width { return .None }
+        }
+        at = after
+    }
+    if end < last || end - start > width { return .None }
+    .Some(Span { start, end })
+}
+
+// Reserve room for the rest of the final word before choosing the earliest
+// feasible word start. Then fill the remaining space with complete words.
+priv fn passage_words(text: str, first: u64, last: u64, width: u64) -> Option<Span> {
+    let end = last
+    while end < text.len() {
+        let next = std.text.decode_char(text, end)
+        if std.text.is_whitespace(next.c) { break }
+        end += next.len
+        if end - first > width { return .None }
+    }
+    let start = end - std.num.min(end, width)
+    while !text.is_char_boundary(start) { start += 1 }
+    let gap = start == 0
+    if start > 0 {
+        let prev = text.floor_char_boundary(start - 1)
+        gap = std.text.is_whitespace(std.text.decode_char(text, prev).c)
+    }
+    while start <= first {
+        let next = std.text.decode_char(text, start)
+        let space = std.text.is_whitespace(next.c)
+        if gap && !space { break }
+        gap = space
+        start += next.len
+    }
+    if start > first { return .None }
+    let at = end
+    let word_end = end
+    while at < text.len() && at <= start + width {
+        let next = std.text.decode_char(text, at)
+        at += next.len
+        if std.text.is_whitespace(next.c) { end = word_end }
+        else { word_end = at }
+    }
+    if at == text.len() && at <= start + width { end = word_end }
+    .Some(Span { start, end })
+}
+
+priv fn passage_bounds(text: str, first: u64, last: u64, width: u64, boundary: str) -> Option<Span> {
+    if boundary == "sentence" {
+        if passage_sentences(text, first, last, width) is .Some(bounds) { return .Some(bounds) }
+    }
+    passage_words(text, first, last, width)
+}

@@ -1,0 +1,82 @@
+namespace tallyho
+
+// Order magnitudes by (whole, tail). Beyond u64, the positive tail
+// places every such float above MAX and preserves their relative order.
+@derive(Copy)
+priv struct JsonNumber {
+    negative: bool = false
+    whole: u64
+    tail: f64 = 0.0
+}
+
+priv fn json_number_parts(value: TypedValue) -> JsonNumber fails { Error } {
+    match value {
+        .I64(n) => JsonNumber { negative: n < 0, whole: n.unsigned_abs() },
+        .U64(n) => JsonNumber { whole: n },
+        .F64(x) if x.is_finite() => {
+            let a = x.abs()
+            if a >= 18446744073709551616.0 {
+                return JsonNumber { negative: x < 0.0, whole: std.u64.MAX, tail: a }
+            }
+            // Truncating a binary64 leaves an exactly representable integer,
+            // even above 2^53. Never convert an input integer to binary64.
+            let whole = a.to_u64()
+            JsonNumber { negative: x < 0.0, whole, tail: a - whole.to_f64() }
+        },
+        _ => fail .Invalid,
+    }
+}
+
+priv fn json_number_less(a: JsonNumber, b: JsonNumber) -> bool {
+    if a.negative != b.negative { return a.negative }
+    if a.whole != b.whole { return (a.whole < b.whole) != a.negative }
+    if a.negative { return a.tail > b.tail }
+    a.tail < b.tail
+}
+
+@derive(Copy)
+priv struct JsonNumberBounds {
+    low: Option<JsonNumber> = .None
+    high: Option<JsonNumber> = .None
+}
+
+priv fn json_number_bounds(lower: Option<TypedValue>, upper: Option<TypedValue>) -> JsonNumberBounds fails { Error } {
+    if lower.is_none() && upper.is_none() { fail .Invalid }
+    let bounds = JsonNumberBounds {}
+    if lower is .Some(v) { bounds.low = .Some(json_number_parts(v)?) }
+    if upper is .Some(v) { bounds.high = .Some(json_number_parts(v)?) }
+    if bounds.low is .Some(lo) && bounds.high is .Some(hi) && json_number_less(hi, lo) { fail .Invalid }
+    bounds
+}
+
+pub fn typed_json_number_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
+                               upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let c = json_field_clause(schema, name, keys, false)?
+    let _ = json_number_bounds(lower, upper)?
+    c.json = .Some(.NumberRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                                  include_lower, include_upper })
+    move c
+}
+
+pub fn typed_json_number(schema: Schema, name: str, keys: Vec<str>, value: TypedValue) -> Clause fails { Error } {
+    typed_json_number_range(schema, name, keys, .Some(value.clone()), .Some(value.clone()), true, true)?
+}
+
+priv fn json_number_matches(values: Vec<i64>, kind: FieldKind, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
+    for key in values {
+        json_charge(mut work, 1)?
+        // Small unsigned keys duplicate entries in the signed stream.
+        if kind is .U64 && key < 0 { continue }
+        let n = json_number_parts(typed_key_number(kind, key)?)?
+        if plan.numbers.low is .Some(lo) {
+            if plan.include_lower && json_number_less(n, lo) { continue }
+            if !plan.include_lower && !json_number_less(lo, n) { continue }
+        }
+        if plan.numbers.high is .Some(hi) {
+            if plan.include_upper && json_number_less(hi, n) { continue }
+            if !plan.include_upper && !json_number_less(n, hi) { continue }
+        }
+        return true
+    }
+    false
+}

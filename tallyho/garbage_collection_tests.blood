@@ -1,0 +1,135 @@
+namespace tallyho
+
+test "collection accepts only canonical positive segment names" {
+    for name in ["seg-0.th", "seg-01.th", "seg-+2.th", "seg-18446744073709551616.th",
+                 "seg-.th", "seg-1.th.bak", ".txn-0/seg-2.th", "seg-٣.th", "SEG-1.th"] {
+        assert garbage_id(name) is .None
+    }
+    assert garbage_id("seg-18446744073709551615.th") is .Some(18446744073709551615)
+}
+
+test "collection preserves old maps, live prefix, user files and unverified candidates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-gc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = Batch { documents: [Document { id: "x", stored: "old" }] }
+        assert commit(root, Batch { deletes: ["z"] })? == 1
+        assert commit(root, batch)? == 2
+        let old = open_index(root)?
+        defer close(move old)
+        assert commit_with_payload(root, Batch { deletes: ["x"] }, "three")? == 3
+        // Simulate durable suffix replacement with retirement interrupted.
+        save_manifest(root, Manifest { segments: [1, 3], payload: "three" })?
+        let original = std.sys.Fs.read("$root/seg-2.th")?
+        std.sys.Fs.write("$root/seg-02.th", original)?
+        std.sys.Fs.write("$root/seg-4.th", original)?
+        let junk = Vec.filled(32, 65u8)
+        std.sys.Fs.write("$root/seg-5.th", junk)?
+        std.sys.Fs.make_dir_all("$root/seg-6.th/child")?
+        let result = garbage_collect_files(root)?
+        assert result.generation == 3 && result.synced && result.failed.is_empty()
+        assert result.removed.len() == 1 && result.removed[0] == 2
+        assert result.skipped.len() == 3 && result.skipped[0] == 4 && result.skipped[2] == 6
+        assert !std.sys.Fs.exists("$root/seg-2.th")?
+        assert std.sys.Fs.read("$root/seg-02.th")? == original
+        assert std.sys.Fs.read("$root/seg-4.th")? == original
+        assert std.sys.Fs.exists("$root/seg-5.th")? && std.sys.Fs.exists("$root/seg-6.th/child")?
+        assert get(old, "x")?.stored == "old"
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).segments == 2 && payload(current) == "three"
+        assert garbage_collect_files(root)?.removed.is_empty()
+    }
+}
+
+test "missing or corrupt CURRENT and corrupt stored bytes prevent collection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-gc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = Batch { documents: [Document { id: "x", stored: "value" }] }
+        assert commit(root, batch)? == 1
+        let _ = write_chunk(root, batch, 2, .None)?
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        std.sys.Fs.remove("$root/CURRENT")?
+        assert (try garbage_collect_files(root)) is .Err(.Missing)
+        std.sys.Fs.write("$root/CURRENT", Vec.filled(24, 0u8))?
+        assert (try garbage_collect_files(root)) is .Err(.Corrupt)
+        std.sys.Fs.write("$root/CURRENT", raw)?
+        let bytes = std.sys.Fs.read("$root/seg-1.th")?
+        let at = bytes.len() - 5
+        bytes[at] ^= 1
+        std.sys.Fs.write("$root/seg-1.th", bytes)?
+        let readable = open_index(root)?
+        defer close(move readable)
+        assert (try garbage_collect_files(root)) is .Err(.Corrupt)
+        assert std.sys.Fs.exists("$root/seg-2.th")?
+    }
+}
+
+test "partial first install is collectible while a prepared retry owns the same IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-gc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "a" })?
+        upsert(mut writer, Document { id: "b" })?
+        let tx = prepare_writer_budget(writer, .None, 1)?
+        std.sys.Fs.remove("$root/.txn-0/seg-2.th") catch {
+            e => { abort_prepared(move tx); fail e }
+        }
+        assert (try publish_prepared(move tx)) is .Err(.Io)
+        let retry = prepare_writer_budget(writer, .None, 1)?
+        let report = garbage_collect_files(root) catch {
+            e => { abort_prepared(move retry); fail e }
+        }
+        assert publish_prepared(move retry)? is .Some(2)
+        assert report.generation == 0 && report.removed.len() == 1 && report.removed[0] == 1
+        assert garbage_collect_files(root)?.removed.is_empty()
+        assert pin_stats(root)?.documents == 2
+    }
+}
+
+test "collection skips symlinks to valid segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-gc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = Batch { deletes: ["x"] }
+        assert commit(root, batch)? == 1
+        let _ = write_chunk(root, batch, 2, .None)?
+        std.sys.Fs.rename("$root/seg-2.th", "$root/keep")?
+        std.sys.Fs.symlink("keep", "$root/seg-2.th")?
+        let report = garbage_collect_files(root)?
+        assert report.removed.is_empty() && report.skipped.len() == 1
+        assert std.sys.Fs.exists("$root/seg-2.th")?
+    }
+}
+
+test "uncertain publication needs a successful directory sync before retirement" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let root = "/index"
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "old" })?
+        assert commit_checkpoint(mut writer, "before")? is .Some(1)
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "new" })?
+        // As in writer_install_tests: fail the sync after CURRENT moves.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 18, space: 0 })
+        assert (try commit_checkpoint(mut writer, "after")) is .Err(.Uncertain)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 19, space: 0 })
+        assert (try garbage_collect_files(root)) is .Err(.Io)
+        assert std.sys.Fs.exists("$root/seg-1.th")?
+        // Allow the barrier but fail the post-unlink sync.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 21, space: 0 })
+        let report = garbage_collect_files(root)?
+        assert report.generation == 2 && !report.synced
+        assert report.removed.len() == 1 && report.removed[0] == 1
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        assert std.sys.Fs.exists("$root/seg-2.th")?
+        let roundtrip = std.json.decode<GarbageCollection>(std.json.encode(report))?
+        assert !roundtrip.synced && roundtrip.removed[0] == 1
+    }
+}

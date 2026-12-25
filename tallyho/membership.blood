@@ -1,0 +1,66 @@
+namespace tallyho
+
+// Leave single-list streaming and its block-level early stop alone.
+priv fn bitmap_membership(query: Query, plan: SearchPlan) -> bool {
+    if !query.nodes.is_empty() || plan.clauses.len() < 2 { return false }
+    for clause in plan.clauses {
+        if clause.json.is_some() || !clause.variants.is_empty() || clause.words.len() != 1 { return false }
+        match clause.kind {
+            "term" | "prefix" | "regex" | "fuzzy" | "fuzzy_prefix" => (),
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn mark_members(seg: Segment, clause: SearchClause, mut marks: Vec<u64>) fails { Error } {
+    for term in clause_terms(seg, clause)? { mark_term_rows(seg, term, mut marks)? }
+}
+
+priv fn visit_members(index: Index, query: Query, plan: SearchPlan, count_only: bool,
+                      visit: str -> bool) -> u64 fails { Error } {
+    let total: u64 = 0
+    let filtered = query.allowed_ids.is_some() || !query.tags.is_empty() || !query.ranges.is_empty()
+    for seg in index.segments {
+        let n = seg.meta.rows.len()
+        let pages = (n + 63) / 64
+        let union = plan.required == 0 && plan.optional
+        let hits = Vec.filled<u64>(pages, if union { 0 } else { std.u64.MAX })
+        let excluded: Vec<u64> = []
+        let scratch: Vec<u64> = []
+        // Scan every clause in plan order before callbacks, including optional
+        // lists that cannot change membership and lists after an empty intersection.
+        for clause in plan.clauses {
+            if clause.occur is .Prohibited {
+                mark_members(seg, clause, mut excluded)?
+            } else if clause.occur is .Optional {
+                if union { mark_members(seg, clause, mut hits)? }
+                else { mark_members(seg, clause, mut scratch)? }
+            } else {
+                // A required clause can match through several fields or spellings.
+                for word in mut scratch { word = 0 }
+                mark_members(seg, clause, mut scratch)?
+                for p in 0..pages {
+                    hits[p] &= if scratch.is_empty() { 0 } else { scratch[p] }
+                }
+            }
+        }
+        if n % 64 != 0 { hits[pages - 1] &= (1u64 << (n % 64)) - 1 }
+        for p in 0..pages {
+            let bits = hits[p]
+            if !excluded.is_empty() { bits &= std.u64.MAX ^ excluded[p] }
+            if count_only && seg.all_live && !filtered {
+                total += bits.popcount()
+                continue
+            }
+            while bits != 0 {
+                let i = p * 64 + bits.trailing_zeros()
+                bits &= bits - 1
+                if !allowed(seg, i, query, plan) { continue }
+                total += 1
+                if !count_only && !visit(seg.meta.rows[i].id) { return total }
+            }
+        }
+    }
+    total
+}

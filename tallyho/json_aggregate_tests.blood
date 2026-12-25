@@ -1,0 +1,123 @@
+namespace tallyho
+
+priv fn json_agg_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "j", kind: .Json, multiple: true, indexed: false, stored: .Some(false), fast: .Some(true) },
+    ] }
+}
+
+priv fn json_agg_doc(id: str, raw: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [TypedField { name: "j", value: .Json(raw.clone()) }] }
+}
+
+priv fn json_agg_level(kind: str, domain: FieldKind) -> Level {
+    Level { kind: kind.clone(), json: .Some(JsonFastField { field: "j", keys: ["a.b"], kind: domain }) }
+}
+
+test "JSON terms preserve raw strings and deduplicate across roots within each scalar domain" {
+    let a = json_agg_doc("a", r#"{"a.b":["","Red Fox",true,true,7,null],"a":{"b":"nested"}}"#)
+    a.fields.push(TypedField { name: "j", value: .Json(r#"{"a.b":["Red Fox",false,7]}"#) })
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        move a, json_agg_doc("b", r#"{"a.b":["red fox",true]}"#),
+        json_agg_doc("c", r#"{"a.b":null}"#), json_agg_doc("d", r#"{"a.b":[]}"#), TypedDocument { id: "e" },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [json_agg_level("terms", .Text)] }
+    request.levels[0].order = "key_asc"
+    let text = aggregate(index, Query {}, request)?
+    assert text.len() == 3 && text[0].path == [""] && text[0].count == 1
+    assert text[1].path == ["Red Fox"] && text[1].count == 1 && text[2].path == ["red fox"]
+    request.levels[0] = json_agg_level("cardinality", .Text)
+    assert aggregate(index, Query {}, request)?[0].count == 3
+    request.levels[0] = json_agg_level("terms", .Bool)
+    let flags = aggregate(index, Query {}, request)?
+    assert flags.len() == 2 && flags[0].path == ["true"] && flags[0].count == 2
+    assert flags[1].path == ["false"] && flags[1].count == 1
+    request.levels[0] = json_agg_level("numeric_cardinality", .Bool)
+    assert aggregate(index, Query {}, request)?[0].count == 2
+    request.levels[0] = json_agg_level("count", .Bool)
+    assert aggregate(index, Query {}, request)?[0].count == 4
+    request.levels[0] = json_agg_level("terms", .I64)
+    request.levels[0].missing = .Some("-1")
+    let numbers = aggregate(index, Query {}, request)?
+    assert numbers.len() == 2 && numbers[0].path == ["-1"] && numbers[0].count == 4
+    assert numbers[1].path == ["7"] && numbers[1].count == 1
+}
+
+test "JSON integer selectors overlap only on representable values and keep exact extrema" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":[-9223372036854775808,0,9223372036854775807,18446744073709551614,18446744073709551615,1.5]}"#),
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [json_agg_level("stats", .I64)] }
+    let signed = aggregate(index, Query {}, request)?
+    assert signed[0].count == 3 && signed[0].min == .Some(std.i64.MIN) && signed[0].max == .Some(std.i64.MAX)
+    request.levels[0] = json_agg_level("stats", .U64)
+    let unsigned = aggregate(index, Query {}, request)?
+    assert unsigned[0].count == 4 && unsigned[0].min_u64 == .Some(0) && unsigned[0].max_u64 == .Some(std.u64.MAX)
+    request.levels[0] = json_agg_level("terms", .U64)
+    request.levels[0].order = "key_desc"
+    let terms = aggregate(index, Query {}, request)?
+    assert terms.len() == 4 && terms[0].path == ["18446744073709551615"] && terms[1].path == ["18446744073709551614"]
+}
+
+test "JSON histogram and range children see every sample once per selected membership" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":[0.25,0.25,0.5,1,1,1.5]}"#),
+    ] })?
+    defer close(move index)
+    let histogram = json_agg_level("histogram", .I64)
+    histogram.interval = 10
+    let range = json_agg_level("range", .F64)
+    range.ranges = [BucketRange { key: "small", to_f64: .Some(0.5) }]
+    for level in [histogram, range] {
+        let request = Aggregation { levels: [level.clone(), json_agg_level("stats", .F64)] }
+        let docs = aggregate(index, Query {}, request)?
+        assert docs.len() == 2 && docs[0].count == 1 && docs[1].count == 4 && docs[1].sum == 2.5
+        request.levels[0].count_values = true
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 2 && rows[0].count == 2 && rows[1].count == 8 && rows[1].sum == 5.0
+    }
+}
+
+test "JSON child sums order filtered terms globally across shards and survive compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-agg")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_typed(root, TypedBatch { schema: json_agg_schema(), documents: [
+            json_agg_doc("a", r#"{"a.b":["shared","shared",6]}"#), json_agg_doc("b", r#"{"a.b":["left",9]}"#),
+            json_agg_doc("gone", r#"{"a.b":["obsolete",99]}"#),
+        ] })? == 1
+        assert commit_typed(root, TypedBatch { schema: json_agg_schema(), deletes: ["gone"], documents: [
+            json_agg_doc("c", r#"{"a.b":["shared",6]}"#), json_agg_doc("d", r#"{"a.b":["right",9]}"#),
+            json_agg_doc("e", r#"{"a.b":["excluded",100]}"#),
+        ] })? == 2
+        let index = open_index(root)?
+        defer close(move index)
+        let tree = AggregationTree { specs: [
+            AggSpec { name: "selected", level: Level { kind: "filter" },
+                filter: .Some(Query { allowed_ids: .Some(["a", "b", "c", "d", "gone"]) }) },
+            AggSpec { name: "tags", parent: .Some(0), order_by: "total", level: json_agg_level("terms", .Text) },
+            AggSpec { name: "total", parent: .Some(1), level: json_agg_level("sum", .I64) },
+        ] }
+        tree.specs[1].level.size = 1
+        let shards: Vec<ShardAggregationTree> = [
+            aggregate_tree_shard(index, Query { allowed_ids: .Some(["a", "b"]) }, tree)?,
+            aggregate_tree_shard(index, Query { allowed_ids: .Some(["c", "d", "e"]) }, tree)?,
+        ]
+        let rows = reduce_aggregation_trees(shards, tree)?
+        assert rows.len() == 3 && rows[0].count == 4 && rows[1].count == 2
+        assert rows[2].path == ["selected", "match", "tags", "shared", "total", "j"] && rows[2].sum == 12.0
+        assert std.json.encode(rows) == std.json.encode(aggregate_tree(index, Query {}, tree)?)
+        assert compact(root)? == 3
+        assert reload_if_changed(root, mut index)?
+        let result = multi_collect(index, MultiRequest { query: Query { limit: 0 }, tree: .Some(move tree),
+            aggregations: [NamedAggregation { name: "all", aggregation: Aggregation { levels: [json_agg_level("stats", .I64)] } }],
+        })?
+        assert result.page.total == 5 && result.page.hits.is_empty()
+        assert std.json.encode(result.tree) == std.json.encode(rows)
+        let stats = result.aggregations[0].buckets[0]
+        assert stats.path == ["j"] && stats.count == 5 && stats.sum == 130.0
+    }
+}

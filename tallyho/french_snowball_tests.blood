@@ -1,0 +1,50 @@
+namespace tallyho
+
+test "French Snowball distinguishes overlapping suffixes and region boundaries" {
+    assert french_snowball("chevaux") == "cheval"
+    assert french_snowball("eaux") == "eau"
+    assert french_snowball("aux") == "aux"
+    assert french_snowball("bateaux") == "bateau"
+    assert french_snowball("éducatrices") == "éduc"
+    assert french_snowball("heureusement") == "heureux"
+    assert french_snowball("rapidement") == "rapid"
+    assert french_snowball("finissements") == "fin"
+    assert french_snowball("collections") == "collect"
+    assert french_snowball("nations") == "nation"
+}
+
+test "French Snowball marks glides and handles both verb classes" {
+    assert french_snowball("finissions") == "fin"
+    assert french_snowball("finiront") == "fin"
+    assert french_snowball("mangeaient") == "mang"
+    assert french_snowball("chanteriez") == "chant"
+    assert french_snowball("chantent") == "chantent"
+    assert french_snowball("commençaient") == "commenc"
+    assert french_snowball("payer") == "pai"
+    assert french_snowball("quitter") == "quitt"
+    assert french_snowball("parler") == "parl"
+    assert french_snowball("coller") == "coll"
+    assert french_snowball("taper") == "tap"
+}
+
+test "French Snowball residual endings, undoubling and accents" {
+    assert french_snowball("chats") == "chat"
+    assert french_snowball("études") == "étud"
+    assert french_snowball("garçons") == "garçon"
+    assert french_snowball("créées") == "cré"
+    assert french_snowball("belles") == "bel"
+    assert french_snowball("soleils") == "soleil"
+    assert french_snowball("près") == "pres"
+    assert french_snowball("élèves") == "élev"
+}
+
+test "French Snowball preserves short words and arbitrary Unicode scalars" {
+    for word in ["", "a", "s", "à", "été", "où", "œ", "猫", "𐐀", "á", "yier"] {
+        assert french_snowball(word) == word
+    }
+    assert french_snowball("IYU") == "iyu"
+    assert french_snowball("gue") == "gu"
+    assert french_snowball("yée") == "yé"
+    assert french_snowball("yyaux") == "yyal"
+    assert french_snowball("猫𐐀chats") == "猫𐐀chat"
+}

@@ -1,0 +1,125 @@
+namespace tallyho
+
+test "compound terms promote to phrases and retain source case and offsets" {
+    let analyzer = Analyzer { compounds: ["ra", "incoat", "rainc", "rain", "coat"],
+        tokenizer: .Some(Tokenizer { lowercase: false }) }
+    let source = "raincoat Raincoat raincoats"
+    let schema = Schema { fields: [SchemaField { name: "title", kind: .Text }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, analyzer: analyzer.clone(), documents: [
+        TypedDocument { id: "a", fields: [text_value("title", source)] },
+        TypedDocument { id: "b", fields: [text_value("title", "rain blue coat")] },
+    ] })?
+    defer close(move index)
+    verify(index)?
+    assert analyze(source, analyzer)? == ["rain", "coat", "Raincoat", "raincoats"]
+    let q = parse_index(index, "title:raincoat", ParseOptions {})?
+    assert q.clauses[0].kind == "phrase"
+    check_count_ids(index, q, ["a"])?
+    let part = parse_index(index, "title:coat", ParseOptions {})?
+    assert snippet(index, "a", "title", part, 64)?.html == "rain<mark>coat</mark> Raincoat raincoats"
+    assert count(index, Query { clauses: [Clause { kind: "raw_term", text: "raincoat" }] })? == 0
+}
+
+test "shingles alone skip stopword gaps and count only complete windows" {
+    for width in 2..=4 {
+        let analyzer = Analyzer { shingle_width: .Some(width),
+            tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+        let source = "A B C D the E F G H"
+        let items = analyze_tokens(source, analyzer)?
+        let half = 5 - width
+        assert items.len() == 2 * half && items[0].position_length == width
+        assert items[half].position == 5 && items[half].start == 12
+        let index = in_memory(Batch { analyzer: analyzer.clone(), documents: [search_doc("a", source)] })?
+        defer close(move index)
+        verify(index)?
+        assert field_stats(index, "title")?.tokens == 2 * half
+        let phrase = Query { clauses: [Clause { kind: "phrase", text: source.clone() }] }
+        assert count(index, phrase)? == 1
+        assert count(index, Query { clauses: [Clause { kind: "raw_term", text: "a" }] })? == 0
+    }
+}
+
+priv fn filtered_analyzer() -> Analyzer {
+    Analyzer { compounds: ["rain", "coat", "sale"], shingle_width: .Some(2),
+        synonyms: [Field { name: "coat", value: "jacket" }] }
+}
+
+priv fn filtered_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "body", kind: .Text, multiple: true, analyzer: .Some(filtered_analyzer()) },
+        SchemaField { name: "meta", kind: .Json, fast: .Some(true), stored: .Some(false),
+            analyzer: .Some(filtered_analyzer()) },
+    ] }
+}
+
+priv fn filtered_doc(id: str, second: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [
+        text_value("body", "Raincoat"), text_value("title", "Raincoat"),
+        text_value("body", second),
+        TypedField { name: "meta", value: .Json("{\"x\":[\"Raincoat\",\"$second\"]}") },
+    ] }
+}
+
+priv fn check_filtered_snapshot(index: Index, docs: u64) fails { Error } {
+    verify(index)?
+    assert field_stats(index, "body")?.tokens == 3 + (docs - 1) * 2
+    let vector = term_vector(index, VectorRequest { id: "a", fields: ["body"] })?
+    assert vector.tokens == 3 && vector.terms.len() == 2
+    assert vector.terms[0].term == "jacket sale" && vector.terms[0].positions == [4]
+    assert vector.terms[1].term == "rain jacket" && vector.terms[1].positions == [0, 3]
+    let opts = ParseOptions {}
+    assert count(index, parse_index(index, "title:raincoat", opts)?)? == docs
+    assert count(index, parse_index(index, "body:raincoat", opts)?)? == docs
+    let raw = Query { clauses: [Clause { kind: "raw_term", field: "body", text: "raincoat" }] }
+    assert count(index, raw)? == 0
+    let q = parse_index(index, "body:raincoatsale", opts)?
+    assert q.clauses[0].kind == "phrase"
+    check_count_ids(index, q, ["a"])?
+    let preview = snippet(index, "a", "body", q, 64)?
+    assert preview.value_index == 1 && preview.html == "<mark>Raincoat, SALE</mark>!"
+    let scored = parse_index(index, r#"meta:["x"]@scored_phrase:"rain jacket sale""#, opts)?
+    let page = search(index, scored)?
+    assert page.total == 1 && page.hits[0].id == "a" && page.hits[0].score > 0.0
+    let detail = explain(index, scored, "a")?
+    assert detail.score == page.hits[0].score && detail.clauses[0].words == ["rain jacket", "jacket sale"]
+    let fast = fast_json(index, "a", "meta", ["x"], .Text)?
+    assert fast.values.len() == 2
+    assert fast.values[0] is .Text("Raincoat")
+    assert fast.values[1] is .Text("Raincoat, SALE!")
+}
+
+test "filtered text and registered JSON keep value boundaries across append and merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-filtered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = filtered_schema()
+        let first = TypedBatch { schema: schema.clone(), documents: [filtered_doc("a", "Raincoat, SALE!")] }
+        assert commit_typed(root, first)? == 1
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let changed = schema.clone()
+        let wider = filtered_analyzer()
+        wider.shingle_width = .Some(3)
+        changed.fields[1].analyzer = .Some(move wider)
+        assert (try open_typed_writer(root, Analyzer {}, changed)) is .Err(.Invalid)
+        changed = schema.clone()
+        let fewer = filtered_analyzer()
+        fewer.compounds = ["rain", "coat"]
+        changed.fields[2].analyzer = .Some(move fewer)
+        assert (try open_typed_writer(root, Analyzer {}, changed)) is .Err(.Invalid)
+        // Both shingles exist in b, but only in separate values.
+        let next = TypedBatch { schema: schema.clone(), documents: [filtered_doc("b", "Coat sale")] }
+        assert commit_typed(root, next)? == 2
+        let appended = open_index(root)?
+        defer close(move appended)
+        check_filtered_snapshot(appended, 2)?
+        assert merge_latest(root, 2)? is .Some(3)
+        let merged = open_index(root)?
+        defer close(move merged)
+        assert stats(merged).segments == 1
+        check_filtered_snapshot(merged, 2)?
+        check_filtered_snapshot(pinned, 1)?
+    }
+}

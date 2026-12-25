@@ -131,39 +131,99 @@ priv fn direct_minimum(query: Query, plan: SearchPlan, rows: u64) -> Option<u64>
     if root.kind == "and" { .Some(n) } else { .Some(root.minimum) }
 }
 
-// An exact term in one field already visits each row once, in order.
+// Allow ranked execution to keep a dictionary expansion when it switches
+// to the dense row accumulator partway through a tree.
+priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms: Vec<u64>,
+                         fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>,
+                         remaining: u64) -> Vec<LeafHit> fails { Error } {
+    let list: Vec<LeafHit> = []
+    if terms.is_empty() { return list }
+    if terms.len() == 1 {
+        let t = seg.meta.terms[terms[0]]
+        let weight = if clause.lexical && clause.boost > 0.0 { clause_weight(fields, t.field, clause)? } else { Weight {} }
+        // Highly selective filters can discard the entire physical list.
+        list = Vec.with_capacity(std.num.min(4096, std.num.min(remaining, t.df)))
+        let exceeded = false
+        let _ = scan_frequencies(seg, terms[0], .None) { item =>
+            let r = item.row
+            if rows[r].blocked { return true }
+            let score = if !clause.lexical { clause.boost } else if clause.boost > 0.0 {
+                bm25_length(weight, item.length, item.count)? * clause.boost
+            } else { 0.0 }
+            rows[r].last_clause = ordinal
+            if list.len() == remaining { exceeded = true }
+            else { list.push(LeafHit { row: r, score }) }
+            true
+        }?
+        if exceeded { fail .Limit }
+        return move list
+    }
+    // Match scan_clause's dictionary order. The first spelling in
+    // each field contributes once; different fields add in that order.
+    // scan_frequencies already validated the length used for BM25.
+    let marks = Vec.filled<u64>((rows.len() + 63) / 64, 0)
+    let group = terms[0]
+    for term in terms {
+        let field = seg.meta.terms[term].field
+        if field != seg.meta.terms[group].field { group = term }
+        let weight = if clause.lexical && clause.boost > 0.0 {
+            clause_weight(fields, field, clause)?
+        } else { Weight {} }
+        let _ = scan_frequencies(seg, term, .None) { item =>
+            let r = item.row
+            if rows[r].blocked { return true }
+            if rows[r].last_clause != ordinal {
+                rows[r].last_clause = ordinal
+                let bit: u64 = 1 << (r % 64)
+                marks[r / 64] |= bit
+            } else if rows[r].last_field == group { return true }
+            rows[r].last_field = group
+            if clause.boost > 0.0 {
+                let score = if clause.lexical { bm25_length(weight, item.length, item.count)? } else { 1.0 }
+                rows[r].score += score * clause.boost
+            }
+            true
+        }?
+    }
+    // Validate every posting before enforcing the pair cap.
+    for page in 0..marks.len() {
+        let bits = marks[page]
+        while bits != 0 {
+            let r = page * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            if list.len() == remaining { fail .Limit }
+            list.push(LeafHit { row: r, score: rows[r].score })
+            rows[r].score = 0.0
+        }
+    }
+    return move list
+}
+
+// A single posting list already visits each row once, in order.
 // Keep the row marker for reuse of the all-miss result below.
 priv fn nested_hits(seg: Segment, clause: SearchClause, ordinal: u64,
                     fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>,
                     remaining: u64, mut json_work: u64) -> Vec<LeafHit> fails { Error } {
     let list: Vec<LeafHit> = []
     if clause.kind == "none" { return list }
-    if clause.kind == "term" && clause.words.len() == 1 {
+    if clause.words.len() == 1 && (clause.kind == "term" || clause.kind == "prefix" ||
+       fuzzy_kind(clause.kind) || clause.kind == "regex") {
         let terms = clause_terms(seg, clause)?
-        if terms.is_empty() { return list }
-        if terms.len() == 1 {
-            let t = seg.meta.terms[terms[0]]
-            let weight = if clause.boost > 0.0 { field_weight(fields, t.field, clause.words)? } else { Weight {} }
-            // Highly selective filters can discard the entire physical list.
-            list = Vec.with_capacity(std.num.min(4096, std.num.min(remaining, t.df)))
-            let exceeded = false
-            let _ = scan_frequencies(seg, terms[0], .None) { item =>
-                let r = item.row
-                if rows[r].blocked { return true }
-                let score = if clause.boost > 0.0 {
-                    bm25_length(weight, item.length, item.count)? * clause.boost
-                } else { 0.0 }
-                rows[r].last_clause = ordinal
-                if list.len() == remaining { exceeded = true }
-                else { list.push(LeafHit { row: r, score }) }
-                true
-            }?
-            if exceeded { fail .Limit }
-            return move list
-        }
+        return nested_term_hits(seg, clause, ordinal, terms, fields, mut rows, remaining)?
     }
-    // Unordered expansions and multi-field scores use the ordinary clause
-    // accumulator, followed by one sequential gather.
+    // Tag columns visit each matching row once in row order, even when
+    // several values in that row contain the requested substring.
+    if clause.kind == "tag_contains" {
+        let exceeded = false
+        scan_clause(seg, clause, fields, .None, mut json_work) { r, _group, _field, _weight, _count =>
+            if rows[r].blocked { return }
+            rows[r].last_clause = ordinal
+            if list.len() == remaining { exceeded = true }
+            else { list.push(LeafHit { row: r, score: clause.boost }) }
+        }?
+        if exceeded { fail .Limit }
+        return move list
+    }
     apply_clause(seg, clause, ordinal, fields, mut rows, mut json_work)?
     for r in 0..rows.len() {
         if rows[r].optional == 0 { continue }

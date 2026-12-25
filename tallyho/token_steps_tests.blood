@@ -1,0 +1,175 @@
+namespace tallyho
+
+test "ordered token filters use current UTF-8 bytes and keep source positions" {
+    let a = Analyzer { tokenizer: .Some(Tokenizer { kind: "whitespace", lowercase: false }),
+        filters: [.AsciiFold, .Lowercase, .AlphaNumOnly, .StopWords(["and"]), .RemoveLong(4)] }
+    let items = analyze_tokens("Œ and CAT bad! cats １２３", a)?
+    assert items.len() == 3 && items[0].text == "oe" && items[0].end == 2
+    assert items[1].text == "cat" && items[1].position == 2
+    assert items[2].text == "123" && items[2].position == 5
+}
+
+test "ordered filters preserve original raw tokens and empty values" {
+    let a = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw", lowercase: false }),
+        filters: [.AlphaNumOnly] }
+    assert analyze("", a)? == [""]
+    assert analyze("café", a)?.is_empty()
+    assert analyze("a_b", a)?.is_empty()
+    assert analyze("A0", a)? == ["A0"]
+    a.filters = [.RemoveLong(0)]
+    assert analyze("", a)?.is_empty()
+    a.filters = [.RemoveLong(3)]
+    assert analyze("é", a)? == ["é"] && analyze("猫", a)?.is_empty()
+    a.filters = [.Lowercase]
+    assert analyze("İ", a)? == ["i̇"]
+    a.filters = [.AsciiFold, .Lowercase]
+    assert analyze("İ", a)? == ["i"]
+}
+
+priv fn city_aliases() -> Analyzer {
+    Analyzer { filters: [.AsciiFold, .StopWords(["and", "of"])],
+        synonyms: [Field { name: "olde", value: "new" }],
+        phrase_synonyms: [
+            PhraseSynonym { words: ["New", "York"], value: "NY" },
+            PhraseSynonym { words: ["NEW", "York", "City"], value: "NYC" },
+            PhraseSynonym { words: ["ny", "state"], value: "nys" },
+        ] }
+}
+
+test "leftmost longest phrase aliases preserve gaps and byte spans without cascading" {
+    let a = city_aliases()
+    let items = analyze_tokens("OĹDE York City and New York state New of York", a)?
+    assert items.len() == 5
+    assert items[0].text == "nyc" && items[0].start == 0 && items[0].end == 15
+    assert items[1].text == "ny" && items[1].position == 2 && items[1].position_length == 1
+    assert items[2].text == "state" && items[2].position == 3
+    assert items[3].text == "new" && items[4].text == "york" && items[4].position == 6
+    a.shingle_width = .Some(2)
+    assert analyze("New York City hall and New York state", a)? == ["nyc hall", "ny state"]
+    a.filters = []
+    a.compounds = ["new", "york"]
+    assert analyze("NewYork city hall", a)? == ["nyc hall"]
+}
+
+test "stage order changes literal stops and stemming while grams keep stacked positions" {
+    let a = Analyzer { tokenizer: .Some(Tokenizer { lowercase: false }),
+        filters: [.StopWords(["running"]), .Lowercase, .Stem("en")] }
+    assert analyze("RUNNING running", a)? == ["run"]
+    a.filters = [.Lowercase, .StopWords(["running"]), .Stem("en")]
+    assert analyze("RUNNING running", a)?.is_empty()
+    a.tokenizer = .Some(Tokenizer { kind: "edge_ngram", min_gram: 3, max_gram: 4 })
+    a.filters = [.Stem("en")]
+    let items = analyze_tokens("a cats", a)?
+    assert items.len() == 1 && items[0].position == 1 && items[0].text == "cat"
+    assert position_width(a) == 2
+}
+
+test "effective phrase and ordered stage identity agrees with shard reduction" {
+    let a = city_aliases()
+    let b = city_aliases()
+    b.tokenizer = .Some(Tokenizer {})
+    b.filters = [.AsciiFold, .StopWords(["of", "and", "of"])]
+    b.phrase_synonyms.push(PhraseSynonym { words: ["olde", "YORK"], value: "ny" })
+    b.phrase_synonyms.reverse()
+    let left = in_memory(Batch { analyzer: a.clone() })?
+    defer close(move left)
+    let tree = identity_filter(Query { clauses: [Clause { field: "title", text: "elsewhere" }] })
+    for i in 0..3 {
+        let other = b.clone()
+        if i == 1 { other.filters.reverse() }
+        if i == 2 { other.phrase_synonyms[1].value = "different" }
+        assert same_analysis(a, other) == (i == 0)
+        let right = in_memory(Batch { analyzer: move other })?
+        defer close(move right)
+        assert identity_rejected(left, right, Query {}, tree)? == (i != 0)
+    }
+}
+
+test "phrase replacements survive indexing query replay and highlighting with independent text values" {
+    let a = city_aliases()
+    let index = in_memory_typed(TypedBatch { schema: text_values_schema(), analyzer: a.clone(),
+        documents: [
+            TypedDocument { id: "x", fields: [text_value("body", "Olde York City hall")] },
+            TypedDocument { id: "y", fields: [text_value("body", "New"), text_value("body", "York City hall")] },
+            TypedDocument { id: "z", fields: [text_value("body", "New and York City hall")] },
+        ] })?
+    defer close(move index)
+    verify(index)?
+    let q = Query { clauses: [Clause { kind: "phrase", field: "body", text: "New York City hall" }] }
+    assert count(index, q)? == 1
+    let alias = Query { clauses: [Clause { field: "body", text: "nyc" }] }
+    assert count(index, alias)? == 1
+    assert snippet(index, "x", "body", alias, 80)?.html == "<mark>Olde York City</mark> hall"
+}
+
+test "phrase and filter work accumulates across values JSON strings and field alternatives" {
+    let a = Analyzer { filters: [.Lowercase], phrase_synonyms: [PhraseSynonym { words: ["a", "b"], value: "x" }] }
+    let plan = analysis_plan(a)?
+    // Two lowercase operations, two trie probes and one replacement byte.
+    let cursor = TextCursor { stream: TokenStream { filter_work: 17 } }
+    assert next_text(mut cursor, "a b", plan)?[0].text == "x"
+    assert cursor.stream.filter_work == 8
+    assert (try next_text(mut cursor, "a b", plan)) is .Err(.Limit)
+    let roots: Vec<str> = [r#"{"items":["a","b","a b"]}"#]
+    let budget = JsonBudget { filter_work: 17 }
+    let out = project_json_with_budget("data", roots, plan, mut budget)?
+    assert budget.filter_work == 0
+    assert out.groups[0].strings[0].tokens[0].text == "a"
+    assert out.groups[0].strings[1].tokens[0].text == "b"
+    assert out.groups[0].strings[2].tokens[0].text == "x"
+    budget = JsonBudget { filter_work: 16 }
+    assert (try project_json_with_budget("data", roots, plan, mut budget)) is .Err(.Limit)
+
+    let schema: Option<Schema> = .Some(Schema { fields: [
+        SchemaField { name: "left", kind: .Text, analyzer: .Some(a.clone()) },
+        SchemaField { name: "right", kind: .Text, analyzer: .Some(a.clone()) }
+    ] })
+    let q = Query { clauses: [Clause { text: "a b" }] }
+    // Normalizing each of a, b and x costs two source units, two for
+    // lowercase and one normalized byte. Compile once per alternative.
+    let cost = registry_cost(a)? + 15 + 9
+    let exact = VariantBudget { filter_work: cost * 2 }
+    let _ = plan_bounded(q, 0, Analyzer {}, schema, mut exact)?
+    assert exact.filter_work == 0
+    let short = VariantBudget { filter_work: cost * 2 - 1 }
+    assert (try plan_bounded(q, 0, Analyzer {}, schema, mut short)) is .Err(.Limit)
+}
+
+test "phrase declarations reject ambiguous streams conflicts and excessive declared work" {
+    for kind in ["ngram", "edge_ngram", "raw", "raw_nonempty"] {
+        let a = city_aliases()
+        a.tokenizer = .Some(Tokenizer { kind: kind.clone() })
+        assert (try validate_analyzer(a)) is .Err(.Invalid)
+    }
+    for rule in [
+        PhraseSynonym { words: ["new"], value: "x" },
+        PhraseSynonym { words: ["new", "and"], value: "x" },
+        PhraseSynonym { words: ["new", "york"], value: "two words" },
+        PhraseSynonym { words: ["new", "york"], value: "" },
+        PhraseSynonym { words: ["olde", "YÓRK"], value: "conflict" }
+    ] {
+        let a = city_aliases()
+        a.phrase_synonyms.push(rule.clone())
+        assert (try validate_analyzer(a)) is .Err(.Invalid)
+    }
+    let a = city_aliases()
+    a.compounds = ["a"]
+    assert (try validate_analyzer(a)) is .Err(.Invalid)
+    a.compounds = []
+    a.filters = [.Stem("simple")]
+    assert (try validate_analyzer(a)) is .Err(.Invalid)
+    for _ in 0..16 { a.filters.push(.Lowercase) }
+    assert (try validate_analyzer(a)) is .Err(.Limit)
+    let words: Vec<str> = []
+    for _ in 0..1024 { words.push("a") }
+    a.filters = [.StopWords(move words), .StopWords(["a"])]
+    assert (try validate_analyzer(a)) is .Err(.Limit)
+    a.filters = []
+    a.phrase_synonyms = [PhraseSynonym { words: ["a","b","c","d","e","f","g","h"], value: "x" }]
+    assert analyze("a b c d e f g h", a)? == ["x"]
+    a.phrase_synonyms[0].words.push("i")
+    assert (try validate_analyzer(a)) is .Err(.Limit)
+    a.phrase_synonyms = []
+    for _ in 0..257 { a.phrase_synonyms.push(PhraseSynonym { words: ["a", "b"], value: "x" }) }
+    assert (try validate_analyzer(a)) is .Err(.Limit)
+}

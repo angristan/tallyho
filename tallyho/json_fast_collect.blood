@@ -1,0 +1,107 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct JsonFastStats {
+    pub values: FastStats = FastStats {}
+    pub present: u64 = 0
+    pub has_null: u64 = 0
+}
+
+/// Visit live matches in snapshot order, including absent paths. Returning
+/// false stops the scan and includes that callback in the returned count.
+pub fn visit_fast_json(index: Index, query: Query, selector: JsonFastField,
+                       visit: (str, JsonFastValues) -> bool) -> u64 fails { Error } {
+    let work = JSON_QUERY_WORK
+    visit_fast_json_with_budget(index, query, selector, mut work, visit)?
+}
+
+priv fn visit_fast_json_with_budget(index: Index, query: Query, selector: JsonFastField, mut json_work: u64,
+                                   visit: (str, JsonFastValues) -> bool) -> u64 fails { Error } {
+    let path = json_fast_path(index.schema, selector)?
+    let search_plan = plan_index(index, query, 0)?
+    let fields = Map.new<str, FieldStats>()
+    let total: u64 = 0
+    for seg in index.segments {
+        let rows: Vec<RowMatch> = []
+        if !query.clauses.is_empty() || !query.nodes.is_empty() {
+            rows = match_rows(seg, query, search_plan, fields, mut json_work)?
+        }
+        for i in 0..seg.live.len() {
+            if rows.is_empty() {
+                if !allowed(seg, i, query, search_plan) { continue }
+            } else if rows[i].blocked { continue }
+            let values = json_fast_row(seg.meta.json_rows[i], selector.field, path, selector.kind, mut json_work)?
+            total += 1
+            if !visit(seg.meta.rows[i].id, values) { return total }
+        }
+    }
+    total
+}
+
+/// Summarize all live rows. values.missing includes absent paths and
+/// present paths without a scalar in the selected domain.
+pub fn fast_json_stats(index: Index, selector: JsonFastField) -> JsonFastStats fails { Error } {
+    let work = JSON_QUERY_WORK
+    fast_json_stats_with_budget(index, selector, mut work)?
+}
+
+priv fn fast_json_stats_with_budget(index: Index, selector: JsonFastField, mut work: u64)
+    -> JsonFastStats fails { Error } {
+    let path = json_fast_path(index.schema, selector)?
+    let result = JsonFastStats { values: FastStats { documents: index.count, missing: index.count } }
+    let numbers = Set.new<i64>()
+    let strings = Map.new<str, u64>()
+    let low = std.i64.MAX
+    let high = std.i64.MIN
+    let first: u64 = 0
+    let last: u64 = 0
+    for seg in index.segments {
+        for i in 0..seg.live.len() {
+            if !seg.live[i] { continue }
+            let fields = seg.meta.json_rows[i]
+            let location = json_fast_lookup(fields, selector.field, path, mut work)?
+            if location is .Missing { continue }
+            result.present += 1
+            let .Group { field, slot } = location else { continue }
+            let group = fields[field].groups[slot]
+            if group.has_null { result.has_null += 1 }
+            let count: u64 = 0
+            if selector.kind is .Text {
+                count = group.strings.len()
+                for item in group.strings {
+                    let key = item.value
+                    json_charge(mut work, 1 + key.len())?
+                    if strings.contains(key) { continue }
+                    if strings.len() >= AGG_BUCKET_LIMIT { fail .Limit }
+                    let ordinal = strings.ensure_str(key, 0)
+                    if key < strings.keys_view()[first] { first = ordinal }
+                    if key > strings.keys_view()[last] { last = ordinal }
+                }
+            } else {
+                let keys = json_fast_keys(group, selector.kind)
+                count = keys.len()
+                json_charge(mut work, count)?
+                for j in 0..count {
+                    let key = keys[j]
+                    let _ = numbers.insert(key)
+                    if numbers.len() > AGG_BUCKET_LIMIT { fail .Limit }
+                    low = std.num.min(low, key)
+                    high = std.num.max(high, key)
+                }
+            }
+            if count == 0 { continue }
+            result.values.missing -= 1
+            result.values.count += count
+            result.values.max_per_document = std.num.max(result.values.max_per_document, count)
+        }
+    }
+    result.values.cardinality = numbers.len() + strings.len()
+    if numbers.len() > 0 {
+        result.values.min = .Some(typed_key_number(selector.kind, low)?)
+        result.values.max = .Some(typed_key_number(selector.kind, high)?)
+    } else if strings.len() > 0 {
+        result.values.min = .Some(.Text(strings.keys_view()[first].clone()))
+        result.values.max = .Some(.Text(strings.keys_view()[last].clone()))
+    }
+    move result
+}

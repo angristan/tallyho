@@ -1,0 +1,183 @@
+namespace measure
+
+@derive(Copy, std.Json)
+priv struct Digest {
+    body_bytes: u64 = 0
+    crc32: u32 = 0
+}
+
+@derive(std.Json)
+priv struct StoreReport {
+    mode: str
+    documents: u64
+    segments: u64
+    count: u64
+    repeats: u64 = 1
+    seed: u64 = 0
+    elapsed_ns: u64 = 0
+    digest: Digest = Digest {}
+}
+
+priv fn fixture_id(i: u64) -> str {
+    let digits = "$i"
+    "d${std.text.repeat("0", 8 - digits.len())}$digits"
+}
+
+priv fn consume(mut digest: Digest, id: str, doc: tallyho.Document) fails { tallyho.Error } {
+    if doc.id != id || doc.text.len() != 1 || doc.text[0].name != "body" ||
+        !doc.tags.is_empty() || !doc.numbers.is_empty() || !doc.stored.is_empty() { fail .Corrupt }
+    digest.body_bytes += doc.text[0].value.len()
+    digest.crc32 = std.hash.crc32_from(std.hash.crc32_from(digest.crc32, id), doc.text[0].value)
+}
+
+priv fn check_digest(a: Digest, b: Digest) fails { tallyho.Error } {
+    if a.body_bytes != b.body_bytes || a.crc32 != b.crc32 { fail .Corrupt }
+}
+
+priv fn schedule(n: u64, count: u64, seed: u64) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(count)
+    let state = seed
+    for i in 0..count {
+        // Park-Miller, with zero reserved for sequential reads.
+        state = (state * 48271) % 2147483647
+        keys.push(fixture_id(if seed == 0 { i % n } else { state % n }))
+    }
+    move keys
+}
+
+priv fn fetch(index: tallyho.Index, keys: Vec<str>) -> Digest fails { tallyho.Error } {
+    let digest = Digest {}
+    for id in keys { consume(mut digest, id, tallyho.get(index, id)?)? }
+    digest
+}
+
+priv fn store_reads(root: str, mode: str, count: u64, repeats: u64, seed: u64)
+    -> StoreReport needs { std.sys.Fs } fails { tallyho.Error } {
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let stats = tallyho.stats(index)
+    let n = stats.documents
+    if n == 0 || n > 1000000 { fail .Limit }
+    let report = StoreReport {
+        mode: mode.clone(), documents: n, segments: stats.segments, count, repeats, seed
+    }
+    if mode == "verify" {
+        report.count = n
+        tallyho.verify(index)?
+        let start = std.perf.now_ns()
+        for _ in 0..repeats { tallyho.verify(index)? }
+        report.elapsed_ns = std.perf.now_ns() - start
+        report.digest = fetch(index, schedule(n, n, 0))?
+    } else {
+        let keys = schedule(n, count, seed)
+        report.digest = fetch(index, keys)?
+        for _ in 0..repeats {
+            let start = std.perf.now_ns()
+            let actual = fetch(index, keys)?
+            report.elapsed_ns += std.perf.now_ns() - start
+            check_digest(report.digest, actual)?
+        }
+    }
+    move report
+}
+
+priv fn snapshot_digest(root: str) -> StoreReport needs { std.sys.Fs } fails { tallyho.Error } {
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let stats = tallyho.stats(index)
+    let n = stats.documents
+    if n == 0 || n > 1000000 { fail .Limit }
+    StoreReport {
+        mode: "compact", documents: n, segments: stats.segments, count: n,
+        digest: fetch(index, schedule(n, n, 0))?
+    }
+}
+
+priv fn store_compact(root: str) -> StoreReport needs { std.sys.Fs } fails { tallyho.Error } {
+    let before = snapshot_digest(root)?
+    let start = std.perf.now_ns()
+    let _ = tallyho.compact(root)?
+    let elapsed = std.perf.now_ns() - start
+    let after = snapshot_digest(root)?
+    if after.documents != before.documents { fail .Corrupt }
+    check_digest(before.digest, after.digest)?
+    after.elapsed_ns = elapsed
+    move after
+}
+
+priv fn store_write(root: str, size: u64, move input: tallyho.Batch)
+    -> StoreReport needs { std.sys.Fs } fails { tallyho.Error } {
+    let n = input.documents.len()
+    if n == 0 || n > 1000000 || !input.deletes.is_empty() { fail .Invalid }
+    if (std.sys.Fs.exists(root) catch { e => fail .Io }) { fail .Invalid }
+    let report = StoreReport { mode: "write", documents: n, segments: 0, count: n }
+    for i in 0..n { consume(mut report.digest, fixture_id(i), input.documents[i])? }
+    let batch = tallyho.Batch { analyzer: input.analyzer.clone() }
+    let docs = std.mem.take(mut input.documents)
+    let seen: u64 = 0
+    for doc in move docs {
+        batch.documents.push(move doc)
+        seen += 1
+        if batch.documents.len() == size || seen == n {
+            let start = std.perf.now_ns()
+            let _ = tallyho.commit(root, batch)?
+            report.elapsed_ns += std.perf.now_ns() - start
+            batch.documents.clear()
+        }
+    }
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let stats = tallyho.stats(index)
+    if stats.documents != n { fail .Corrupt }
+    report.segments = stats.segments
+    move report
+}
+
+priv fn store_batch() -> tallyho.Batch needs { std.sys.Stdio } fails { tallyho.Error } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
+        if buf.len() > 268435456 { fail .Limit }
+    }
+    let raw = buf.to_str() catch { e => fail tallyho.Error.Invalid }
+    std.json.decode<tallyho.Batch>(raw) catch { e => fail tallyho.Error.Invalid }
+}
+
+priv fn positive(s: str, limit: u64) -> u64 fails { tallyho.Error } {
+    let n = (try std.num.parse_u64(s)).ok() ?? 0
+    if n == 0 || n > limit { fail .Invalid }
+    n
+}
+
+priv fn store_run(args: Vec<str>) -> StoreReport needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+    if args.len() < 2 || args[1].is_empty() { fail .Invalid }
+    let root = args[1]
+    match args[0] {
+        "write" if args.len() == 3 => store_write(root, positive(args[2], 1000000)?, store_batch()?)?,
+        "compact" if args.len() == 2 => store_compact(root)?,
+        "verify" if args.len() == 3 => store_reads(root, "verify", 0, positive(args[2], 100000)?, 0)?,
+        "sequential" if args.len() == 4 => store_reads(root, "sequential", positive(args[2], 1000000)?, positive(args[3], 100000)?, 0)?,
+        "random" if args.len() == 5 => store_reads(root, "random", positive(args[2], 1000000)?, positive(args[3], 100000)?, positive(args[4], 2147483646)?)?,
+        _ => fail .Invalid,
+    }
+}
+
+pub fn store(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let report = store_run(args) catch {
+        e => {
+            let reason = match e {
+                .Invalid => return 2,
+                .Corrupt => "corrupt index or unexpected fixture",
+                .Unsupported => "unsupported index",
+                .Limit => "size limit exceeded",
+                .Io => "I/O failure",
+                .Missing => "missing index or document",
+                .Uncertain => "publication outcome uncertain",
+            }
+            std.sys.Stdio.eprintln("store: $reason")
+            return 1
+        }
+    }
+    let output = std.json.encode(report)
+    std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

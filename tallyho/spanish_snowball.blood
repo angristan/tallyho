@@ -1,0 +1,181 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct SpanishRegions {
+    rv: u64
+    r1: u64
+    r2: u64
+}
+
+priv fn spanish_vowel(c: u32) -> bool {
+    // Includes á é í ó ú ü. The tokenizer controls casing.
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' ||
+    c == 225 || c == 233 || c == 237 || c == 243 || c == 250 || c == 252
+}
+
+// Scan by scalar, recording byte offsets for suffix comparisons. R1 and R2
+// begin after successive vowel-to-consonant transitions.
+priv fn spanish_regions(word: str) -> SpanishRegions {
+    let r = SpanishRegions { rv: word.len(), r1: word.len(), r2: word.len() }
+    let at: u64 = 0
+    let index: u64 = 0
+    let first = false
+    let second = false
+    let previous = false
+    for c: u32 in word.chars() {
+        at += std.text.scalar_len(word.byte(at))
+        let vowel = spanish_vowel(c)
+        if previous && !vowel {
+            if r.r1 == word.len() { r.r1 = at }
+            else if r.r2 == word.len() { r.r2 = at }
+        }
+        if index == 0 { first = vowel }
+        else if index == 1 { second = vowel }
+        else if r.rv == word.len() {
+            if (!second && vowel) || (second && (!first || !vowel)) { r.rv = at }
+        }
+        previous = vowel
+        index += 1
+    }
+    r
+}
+
+priv fn spanish_pronoun(word: str, rv: u64) -> str {
+    for pronoun in ["selas", "selos", "sela", "selo", "las", "les", "los", "nos", "la", "le", "lo", "me", "se"] {
+        if !word.ends_with(pronoun) { continue }
+        let base = word[0..word.len() - pronoun.len()]
+        for ending in ["ando", "iendo", "ar", "er", "ir", "yendo", "ándo", "iéndo", "ár", "ér", "ír"] {
+            if !base.ends_with(ending) { continue }
+            let at = base.len() - ending.len()
+            if at < rv || (ending == "yendo" && !base.ends_with("uyendo")) { break }
+            let plain = match ending {
+                "ándo" => "ando",
+                "iéndo" => "iendo",
+                "ár" => "ar",
+                "ér" => "er",
+                "ír" => "ir",
+                _ => ending,
+            }
+            return "${base[0..at]}$plain"
+        }
+        break
+    }
+    word.clone()
+}
+
+priv fn spanish_drop(mut word: str, suffix: str, boundary: u64) -> bool {
+    if !word.ends_with(suffix) || word.len() - suffix.len() < boundary { return false }
+    word = word[0..word.len() - suffix.len()].clone()
+    true
+}
+
+// Test the longest matching suffix before applying its region restriction.
+priv fn spanish_standard(mut word: str, r: SpanishRegions) -> bool {
+    let suffixes: [str; 46] = [
+        "amientos", "imientos", "amiento", "imiento", "aciones", "adores", "adoras",
+        "ancias", "logías", "uciones", "encias", "amente", "idades", "anzas",
+        "ismos", "ables", "ibles", "istas", "adora", "ación", "antes", "ancia",
+        "logía", "ución", "encia", "mente", "anza", "icos", "icas", "ismo",
+        "able", "ible", "ista", "osos", "osas", "ador", "ante", "idad", "ivas",
+        "ivos", "ico", "ica", "oso", "osa", "iva", "ivo"
+    ]
+    for suffix in suffixes {
+        if !word.ends_with(suffix) { continue }
+        let boundary = if suffix == "amente" { r.r1 } else { r.r2 }
+        if !spanish_drop(mut word, suffix, boundary) { return false }
+        match suffix {
+            "ador" | "adora" | "adores" | "adoras" | "ación" | "aciones" |
+            "ante" | "antes" | "ancia" | "ancias" => {
+                let _ = spanish_drop(mut word, "ic", r.r2)
+            },
+            "logía" | "logías" => word.push("log"),
+            "ución" | "uciones" => word.push("u"),
+            "encia" | "encias" => word.push("ente"),
+            "amente" => {
+                if spanish_drop(mut word, "iv", r.r2) {
+                    let _ = spanish_drop(mut word, "at", r.r2)
+                } else {
+                    for extra in ["os", "ic", "ad"] {
+                        if spanish_drop(mut word, extra, r.r2) { break }
+                    }
+                }
+            },
+            "mente" => {
+                for extra in ["ante", "able", "ible"] {
+                    if spanish_drop(mut word, extra, r.r2) { break }
+                }
+            },
+            "idad" | "idades" => {
+                for extra in ["abil", "ic", "iv"] {
+                    if spanish_drop(mut word, extra, r.r2) { break }
+                }
+            },
+            "ivo" | "iva" | "ivos" | "ivas" => {
+                let _ = spanish_drop(mut word, "at", r.r2)
+            },
+            _ => (),
+        }
+        return true
+    }
+    false
+}
+
+priv fn spanish_verb(mut word: str, rv: u64) {
+    for ending in ["yeron", "yendo", "yamos", "yais", "yan", "yen", "yas", "yes", "ya", "ye", "yo", "yó"] {
+        if !word.ends_with(ending) { continue }
+        let at = word.len() - ending.len()
+        if at >= rv && at > 0 && word.byte(at - 1) == 'u' {
+            word = word[0..at].clone()
+            return
+        }
+        break
+    }
+    // Here RV limits the search itself: shorter matches remain eligible.
+    let endings: [str; 96] = [
+        "aríamos", "eríamos", "iríamos", "iéramos", "iésemos", "aríais", "eríais", "iríais",
+        "aremos", "eremos", "iremos", "arían", "erían", "irían", "arías", "erías", "irías",
+        "aréis", "eréis", "iréis", "arás", "erás", "irás", "arán", "erán", "irán",
+        "aría", "ería", "iría", "aré", "eré", "iré", "ará", "erá", "irá",
+        "ábamos", "áramos", "ásemos", "asteis", "isteis", "iesen", "ieran", "iendo",
+        "ieron", "ierais", "ieseis", "ieras", "ieses", "abais", "arais", "aseis",
+        "íamos", "iese", "iera", "aban", "aran", "asen", "aron", "ando",
+        "abas", "adas", "idas", "aras", "ases", "íais", "ados", "idos", "amos",
+        "imos", "emos", "aste", "iste", "aba", "ada", "ida", "ara", "ase", "ían",
+        "ado", "ido", "ías", "áis", "éis", "ía", "ad", "ed", "id", "an", "ió",
+        "ar", "er", "ir", "as", "ís", "en", "es"
+    ]
+    for ending in endings {
+        if !spanish_drop(mut word, ending, rv) { continue }
+        if (ending == "en" || ending == "es" || ending == "éis" || ending == "emos") &&
+            word.ends_with("gu") {
+            // Unlike residual e/é, this rule may remove u just before RV.
+            let _ = spanish_drop(mut word, "u", 0)
+        }
+        return
+    }
+}
+
+priv fn spanish_snowball(word: str) -> str {
+    let r = spanish_regions(word)
+    let stem = spanish_pronoun(word, r.rv)
+    if !spanish_standard(mut stem, r) { spanish_verb(mut stem, r.rv) }
+    for ending in ["os", "a", "o", "á", "í", "ó", "e", "é"] {
+        if !spanish_drop(mut stem, ending, r.rv) { continue }
+        if (ending == "e" || ending == "é") && stem.ends_with("gu") {
+            let _ = spanish_drop(mut stem, "u", r.rv)
+        }
+        break
+    }
+    let result: str = ""
+    for c: u32 in stem.chars() {
+        match c {
+            225 => result.push("a"),
+            233 => result.push("e"),
+            237 => result.push("i"),
+            243 => result.push("o"),
+            250 => result.push("u"),
+            _ => result.push_char(std.text.Char(c)),
+        }
+    }
+    result
+}

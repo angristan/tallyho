@@ -1,0 +1,89 @@
+namespace tallyho
+
+priv fn snowball_snapshot(index: Index) fails { Error } {
+    verify(index)?
+    let vec = term_vector(index, VectorRequest { id: "page" })?
+    let expected: Vec<VectorTerm> = [
+        VectorTerm { field: "english", term: "run", frequency: 2, positions: [0, 3] },
+        VectorTerm { field: "english", term: "sky", frequency: 1, positions: [1] },
+        VectorTerm { field: "french", term: "cheval", frequency: 1, positions: [0] },
+        VectorTerm { field: "french", term: "rapid", frequency: 1, positions: [1] },
+        VectorTerm { field: "german", term: "haus", frequency: 1, positions: [1] },
+        VectorTerm { field: "german", term: "strass", frequency: 1, positions: [3] },
+        VectorTerm { field: "spanish", term: "niñ", frequency: 1, positions: [1] },
+        VectorTerm { field: "spanish", term: "pingüin", frequency: 1, positions: [3] },
+    ]
+    assert vec.tokens == 9 && std.json.encode(vec.terms) == std.json.encode(expected)
+    let query = Query { clauses: [Clause { kind: "phrase", text: "run sky" }] }
+    assert search(index, query)?.total == 1
+    assert snippet(index, "page", "english", query, 100)?.html == "<mark>Jogging</mark> <mark>skies</mark>"
+    query.clauses[0].text = "cheval rapide"
+    assert search(index, query)?.total == 1
+    assert snippet(index, "page", "french", query, 100)?.html == "<mark>Chevaux</mark> <mark>rapidement</mark>"
+    query.clauses[0].text = "Haus und Straße"
+    assert count(index, query)? == 1
+    assert snippet(index, "page", "german", query, 100)?.html == "Die <mark>Häuser</mark> und <mark>Straßen</mark>"
+    query.clauses[0].field = "spanish"
+    assert count(index, query)? == 0
+    query.clauses[0].text = "niño y pingüino"
+    assert count(index, query)? == 1
+    assert snippet(index, "page", "spanish", query, 100)?.html == "Los <mark>niños</mark> y <mark>pingüinos</mark>"
+    query.clauses[0].text = "niño pingüino"
+    assert count(index, query)? == 0
+}
+
+test "Snowball declarations replay through synonyms repeated values field queries and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-snow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let en = Analyzer { language: "en_snowball", synonyms: [Field { name: "jogs", value: "runs" }] }
+        let fr = Analyzer { tokenizer: .Some(Tokenizer { language: "fr_snowball" }) }
+        let de = Analyzer { language: "de_snowball", tokenizer: .Some(with_stopwords(Tokenizer {}, "de")?) }
+        let es = Analyzer { tokenizer: .Some(with_stopwords(Tokenizer { language: "es_snowball" }, "es")?) }
+        let schema = Schema { fields: [
+            SchemaField { name: "english", kind: .Text, multiple: true },
+            SchemaField { name: "french", kind: .Text, analyzer: .Some(move fr) },
+            SchemaField { name: "german", kind: .Text, analyzer: .Some(de.clone()) },
+            SchemaField { name: "spanish", kind: .Text, analyzer: .Some(es.clone()) },
+        ] }
+        let input = TypedBatch { analyzer: move en, schema: move schema, documents: [
+            TypedDocument { id: "page", fields: [
+                text_value("english", "Jogging skies"), text_value("french", "Chevaux rapidement"),
+                text_value("english", "running"),
+                text_value("german", "Die Häuser und Straßen"), text_value("spanish", "Los niños y pingüinos"),
+            ] },
+        ] }
+        assert commit_typed(root, input)? == 1
+        let first = open_index(root)?
+        defer close(move first)
+        snowball_snapshot(first)?
+        input.documents = [TypedDocument { id: "other", fields: [text_value("english", "bird")] }]
+        input.analyzer.language = "en"
+        assert (try commit_typed(root, input)) is .Err(.Invalid)
+        input.analyzer.language = "en_snowball"
+        input.schema.fields[2].analyzer = .Some(move es)
+        assert (try commit_typed(root, input)) is .Err(.Invalid)
+        input.schema.fields[2].analyzer = .Some(move de)
+        assert commit_typed(root, input)? == 2
+        assert compact(root)? == 3
+        let merged = open_index(root)?
+        defer close(move merged)
+        snowball_snapshot(merged)?
+        snowball_snapshot(first)?
+    }
+}
+
+test "Snowball filters keep byte boundaries, conflict checks and old light stemming" {
+    assert analyze("skies", Analyzer { language: "en" })? == ["sky"]
+    assert analyze("dying", Analyzer { language: "en" })? == ["dying"]
+    assert analyze("dying", Analyzer { language: "en_snowball" })? == ["die"]
+    let french = Analyzer { language: "fr_snowball", tokenizer: .Some(Tokenizer { stopwords: ["les"] }) }
+    let tokens = analyze_tokens("LES études", french)?
+    assert tokens.len() == 1 && tokens[0].text == "étud"
+    assert tokens[0].start == 4 && tokens[0].end == 11 && tokens[0].position == 1
+    french.tokenizer = .Some(Tokenizer { language: "fr" })
+    assert (try validate_analyzer(french)) is .Err(.Invalid)
+    let conflict = Analyzer { language: "es_snowball", tokenizer: .Some(Tokenizer { language: "de_snowball" }) }
+    assert (try validate_analyzer(conflict)) is .Err(.Invalid)
+}

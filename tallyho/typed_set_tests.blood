@@ -1,0 +1,127 @@
+namespace tallyho
+
+test "compact typed sets encode scalar keys and round trip without changing text sets" {
+    let schema = parse_fixture()
+    let options = ParseOptions { compact_sets: true }
+    let text = "tag:IN [\"\" \"A B\"] path:IN [/a] ip:IN [::1] data:IN [00FF] i:IN [-1] u:IN [18446744073709551615] x:IN [-0.0 0] ok:IN [true] when:IN [1970-01-01T00:00:00Z] title:IN [red blue]"
+    let q = parse_typed(schema, text, options)?
+    let expected: Vec<Clause> = [
+        typed_set(schema, "tag", [.Keyword(""), .Keyword("A B")])?,
+        typed_set(schema, "path", [.Facet("/a")])?,
+        typed_set(schema, "ip", [.Ip("0:0:0:0:0:0:0:1")])?,
+        typed_set(schema, "data", [.Bytes([0, 255])])?,
+        typed_set(schema, "i", [.I64(-1)])?,
+        typed_set(schema, "u", [.U64(std.u64.MAX)])?,
+        typed_set(schema, "x", [.F64(0.0), .F64(0.0)])?,
+        typed_set(schema, "ok", [.Bool(true)])?,
+        typed_set(schema, "when", [.Date(0)])?,
+        Clause { kind: "term_set", field: "title", terms: ["red", "blue"] },
+    ]
+    assert q.nodes.is_empty() && std.json.encode(q.clauses) == std.json.encode(expected)
+    assert q.clauses[3].kind == "tag_set" && q.clauses[3].terms[0] == "00ff"
+    assert q.clauses[5].kind == "number_set" && q.clauses[5].numbers[0] == std.i64.MAX
+    assert !std.json.encode(q.clauses[0]).contains("numbers")
+    assert std.json.encode(std.json.decode<Query>(std.json.encode(q))?) == std.json.encode(q)
+    assert (try typed_set(schema, "i", [])) is .Err(.Invalid)
+    assert (try typed_set(schema, "i", [.I64(1), .Date(1)])) is .Err(.Invalid)
+    assert (try typed_set(schema, "title", [.Text("a")])) is .Err(.Invalid)
+    assert (try typed_set(schema, "hidden", [.Keyword("a")])) is .Err(.Invalid)
+}
+
+test "compact sets score once across matching values and retain Boolean membership" {
+    let schema = Schema { fields: [
+        SchemaField { name: "tag", kind: .Keyword, multiple: true, fast: .Some(false) },
+        SchemaField { name: "n", kind: .I64, multiple: true, fast: .Some(false) },
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "hidden", kind: .I64, indexed: false, fast: .Some(true) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "tag", value: .Keyword("red") },
+            TypedField { name: "tag", value: .Keyword("blue") },
+            TypedField { name: "n", value: .I64(-3) },
+            TypedField { name: "n", value: .I64(8) },
+            TypedField { name: "title", value: .Text("red blue") },
+        ] },
+        TypedDocument { id: "b", fields: [TypedField { name: "n", value: .I64(0) }] },
+        TypedDocument { id: "c" },
+    ] })?
+    defer close(move index)
+    let options = ParseOptions { compact_sets: true, field_boosts: [FieldBoost { field: "tag", boost: 2.0 }] }
+    let expanded = options.clone()
+    expanded.compact_sets = false
+    for text in ["(tag:IN [red blue red]^3)^4 AND n:IN [8 -3 8]", "+n:IN [8] tag:IN [red]",
+                 "-n:IN [0]", "n:(IN [8] OR IN [0]) AND NOT tag:IN [blue]"] {
+        let q = parse_typed(schema, text, options)?
+        let page = search(index, q)?
+        assert std.json.encode(page) == std.json.encode(search(index, parse_typed(schema, text, expanded)?)?)
+        assert count(index, q)? == page.total
+    }
+    let query = parse_typed(schema, "tag:IN [blue red blue]^3 n:IN [8 -3 8]", options)?
+    let why = explain(index, query, "a")?
+    assert why.matched && why.score == 7.0 && why.clauses.len() == 2
+    assert why.clauses[0].score == 6.0 && why.clauses[1].score == 1.0
+    assert snippet(index, "a", "title", query, 32)?.spans.is_empty()
+    let buckets = filter_buckets(index, Query {}, FilterBuckets { filters: [
+        NamedFilter { name: "selected", query: query.clone() },
+    ], other: .Some("rest") })?
+    assert buckets[0].count == 1 && buckets[1].count == 2
+    for bad in [Clause { kind: "tag_set", field: "title", terms: ["red"] },
+                Clause { kind: "number_set", field: "tag", numbers: [1] },
+                Clause { kind: "number_set", field: "hidden", numbers: [1] }] {
+        assert (try search(index, Query { clauses: [bad.clone()], limit: 0 })) is .Err(.Invalid)
+    }
+}
+
+test "raw sets validate payloads and keep legacy selectors" {
+    let index = in_memory(Batch { documents: [Document { id: "a",
+        numbers: [Number { name: "n", value: -5 }], tags: [Field { name: "tag", value: "A" }] }] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { kind: "number_set", field: "n", numbers: [9, -5], occur: "must", boost: 0.0 },
+        Clause { kind: "tag_set", field: "tag", terms: ["a", "A"] },
+    ] }
+    assert search(index, q)?.hits[0].score == 1.0
+    let missing = Query { clauses: [Clause { kind: "number_set", field: "unknown", numbers: [1] }] }
+    assert count(index, missing)? == 0
+    let legacy = in_memory_typed(TypedBatch { schema: parse_fixture(), documents: [] })?
+    defer close(move legacy)
+    assert count(legacy, missing)? == 0
+    for c in [Clause { kind: "number_set", field: "n" }, Clause { kind: "tag_set", field: "tag" },
+              Clause { kind: "number_set", numbers: [1] }, Clause { kind: "all", numbers: [1] },
+              Clause { kind: "tag_set", field: "tag", terms: ["x"], numbers: [1] },
+              Clause { kind: "number_set", field: "n", numbers: [1], terms: ["x"] },
+              Clause { kind: "number_set", field: "n", numbers: [1], low: .Some(0) },
+              Clause { kind: "tag_set", field: "tag", terms: ["x"], text: "x" }] {
+        assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid)
+    }
+    let large = ""
+    for _ in 0..32769 { large.push("a") }
+    for c in [Clause { kind: "number_set", field: "n", numbers: Vec.filled<i64>(1025, 1) },
+              Clause { kind: "tag_set", field: "tag", terms: [large.clone(), large.clone()] }] {
+        assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Limit)
+    }
+}
+
+test "compact set recovery discards malformed operands and enforces limits before deduplication" {
+    let s = parse_fixture()
+    let options = ParseOptions { compact_sets: true }
+    let text = "i:IN ["
+    for _ in 0..1024 { text.push("1 ") }
+    let full = parse_typed(s, "${text}] tag:IN [a]", options)?
+    assert full.clauses.len() == 2 && full.clauses[0].numbers.len() == 1024
+    assert (try parse_typed(s, "${text}]", ParseOptions {})) is .Err(.Limit)
+    assert (try parse_typed(s, "${text}1]", options)) is .Err(.Limit)
+    assert (try parse_typed_lenient(s, "${text}1]", options)) is .Err(.Limit)
+    let many = ""
+    for _ in 0..256 { many.push("i:IN [1] ") }
+    assert parse_typed(s, many, options)?.clauses.len() == 256
+    assert (try parse_typed(s, "${many}i:IN [1]", options)) is .Err(.Limit)
+    for bad in ["i:IN []", "tag:IN [a,b]", "ip:IN [::1 bad]", "i:IN [1 2]^oops"] {
+        let input = "tag:猫 $bad ok:true"
+        assert (try parse_typed(s, input, options)) is .Err(.Invalid)
+        let recovered = parse_typed_lenient(s, input, options)?
+        assert recovered.warnings.len() == 1 && recovered.warnings[0].offset == "tag:猫 ".len()
+        assert std.json.encode(recovered.query) == std.json.encode(parse_typed(s, "tag:猫 ok:true", options)?)
+    }
+}

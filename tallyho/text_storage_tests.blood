@@ -1,0 +1,214 @@
+namespace tallyho
+
+test "reduced posting lists preserve row gaps, skip bounds and long frequencies at block boundaries" {
+    let rows = std.u32.MAX.to_u64()
+    let items: Vec<Posting> = []
+    for n in [1u64, 2, 127, 128, 129, 255, 256, 257, 2048, 2050] {
+        for i in items.len()..n {
+            let p = Posting { row: 3 + i * i, positions: [0, 3, 5] }
+            if i % 127 == 0 { for j in 6..265u64 { p.positions.push(j) } }
+            items.push(move p)
+        }
+        let positional = encode_list(items)?
+        let freq = encode_list_mode(items, .Freq)?
+        let basic = encode_list_mode(items, .Basic)?
+        assert basic.len() < freq.len() && freq.len() < positional.len()
+        for mode in [PostingMode.Freq, .Basic] {
+            let encoded = if mode is .Freq { freq.view_of() } else { basic.view_of() }
+            let table = open_blocks_mode(encoded, rows, mode)?
+            assert table.df == n && table.small.is_some() == (n <= 128)
+            let found = block_counts_mode(encoded, rows, mode)?
+            assert found.len() == n
+            for i in 0..n {
+                let expected = if mode is .Freq { items[i].positions.len() } else { 1u64 }
+                assert found[i].row == items[i].row && found[i].count == expected && found[i].last == 0
+                assert seek_block(encoded, table, items[i].row)? == i / 128
+            }
+            assert seek_block(encoded, table, items[n - 1].row + 1)? == table.blocks
+            let wrong = if mode is .Freq { PostingMode.Basic } else { PostingMode.Freq }
+            assert (try block_counts_mode(encoded, rows, wrong)) is .Err(.Corrupt)
+            assert (try block_counts_mode(positional.view_of(), rows, mode)) is .Err(.Corrupt)
+            assert (try decode_blocks(encoded, rows)) is .Err(.Corrupt)
+            assert (try block_counts_mode(encoded, items[n - 1].row, mode)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "reduced lists reject truncated streams, invalid headers, noncanonical gaps and trailing positions" {
+    let items: Vec<Posting> = []
+    for n in [1u64, 2, 128, 129] {
+        for i in items.len()..n { items.push(Posting { row: 3 * i, positions: [1, 2] }) }
+        for mode in [PostingMode.Freq, .Basic] {
+            let encoded = encode_list_mode(items, mode)?
+            let rows = 3 * n
+            for end in 0..encoded.len() {
+                assert (try block_counts_mode(encoded.view_of()[0..end], rows, mode)) is .Err(.Corrupt)
+            }
+            let t = open_blocks_mode(encoded.view_of(), rows, mode)?
+            let f = block_frame(encoded.view_of(), t, 0)?
+            let broken = encoded.clone()
+            broken[f.start] = 65
+            assert (try block_counts_mode(broken.view_of(), rows, mode)) is .Err(.Corrupt)
+            if mode is .Freq {
+                broken = encoded.clone()
+                broken[f.end - 1] = 0
+                assert (try block_counts_mode(broken.view_of(), rows, mode)) is .Err(.Corrupt)
+            }
+            if n > 128 {
+                broken = encoded.clone()
+                broken.put_u32_le(t.headers + 20, (f.end - 1).to_u32())
+                assert (try block_counts_mode(broken.view_of(), rows, mode)) is .Err(.Corrupt)
+                broken = encoded.clone()
+                broken.put_u32_le(t.headers + 28, (f.occurrences + 1).to_u32())
+                assert (try block_counts_mode(broken.view_of(), rows, mode)) is .Err(.Corrupt)
+            }
+            encoded.push(0)
+            assert (try block_counts_mode(encoded.view_of(), rows, mode)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "positionless frequency and inspection validate counts against the actual row length" {
+    let idx = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [detail_doc("x", "red red")] })?
+    defer close(move idx)
+    let term = lookup_terms(idx.segments[0], "f", "red", "term")?[0]
+    let offset = idx.segments[0].meta.terms[term].offset
+    let length = idx.segments[0].meta.terms[term].length
+    let original = term_bytes(idx.segments[0], term)?
+    assert original.len == 7 && original[4] == 2 && original[6] == 2
+    idx.segments[0].data[offset + 4] = 3
+    idx.segments[0].data[offset + length - 1] = 3
+    assert (try verify(idx)) is .Err(.Corrupt)
+    assert (try term_stats(idx, "f", "red")) is .Err(.Corrupt)
+    assert (try search(idx, Query { clauses: [Clause { field: "f", text: "red" }] })) is .Err(.Corrupt)
+    idx.segments[0].data[offset + 4] = 2
+    idx.segments[0].data[offset + length - 1] = 2
+    verify(idx)?
+    idx.segments[0].data[offset + 1] = 84
+    assert (try verify(idx)) is .Err(.Corrupt)
+    assert (try frequencies(idx.segments[0], term)) is .Err(.Corrupt)
+}
+
+test "text recording declarations guard empty segments and compose with JSON and analyzer extensions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-text-options")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        for base in [CAPABILITY_FORMAT, JSON_FORMAT, FAST_JSON_FORMAT] {
+            let schema = detail_schema()
+            if base != CAPABILITY_FORMAT {
+                schema.fields.push(SchemaField { name: "meta", kind: .Json, fast: .Some(base == FAST_JSON_FORMAT) })
+            }
+            schema.fields[0].analyzer = .Some(Analyzer { shingle_width: .Some(2) })
+            let list = Manifest { segments: [], schema: .Some(schema.clone()) }
+            let wire = base | FILTER_FORMAT | TEXT_OPTIONS_FORMAT
+            assert manifest_format(list) == wire && segment_format(wire | RECORD_FORMAT)? == base
+            let meta = Metadata { generation: 1, rows: [], terms: [], deletes: ["x"],
+                layout: field_layout(list.schema), field_analyzers: field_declarations(list.schema) }
+            let bytes = encode_metadata(meta, MAX_FILE)?
+            assert directory_format(meta) == wire
+            let decoded = decode_directory(bytes.view_of(), 0, wire)?
+            assert same_layout(decoded.layout, meta.layout)
+            assert (try decode_directory(bytes.view_of(), 0, wire ^ TEXT_OPTIONS_FORMAT)) is .Err(.Corrupt)
+            save_manifest(root, list)?
+            assert manifest_format(manifest(root)?) == wire
+            let forged = seal_version(LIST_MAGIC, wire ^ TEXT_OPTIONS_FORMAT, std.json.encode(list), "", MAX_LIST)?
+            std.sys.Fs.write("$root/CURRENT", forged)?
+            assert (try manifest(root)) is .Err(.Corrupt)
+            let flags = meta.layout[0].flags
+            for invalid in [flags ^ 16, flags | 256, flags | (3 << 11), flags | (1 << 14)] {
+                meta.layout[0].flags = invalid
+                let damaged = encode_metadata(meta, MAX_FILE)?
+                assert (try decode_directory(damaged.view_of(), 0, wire)) is .Err(.Corrupt)
+            }
+        }
+        for base in 0..9u32 { assert (try base_format(base | TEXT_OPTIONS_FORMAT)) is .Err(.Unsupported) }
+    }
+}
+
+test "mixed text modes persist through deletion, checkpoint publication, reload and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-text-options")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = detail_schema()
+        let batch = TypedBatch { schema: schema.clone(), documents: [
+            detail_doc("a", "red red red"), detail_doc("b", "red fox"), detail_doc("c", "blue"),
+        ] }
+        assert commit_typed_with_payload(root, batch, "before")? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        let q = Query { clauses: [Clause { field: "b", text: "red" }] }
+        assert term_stats(index, "b", "red")?.occurrences == 2
+        assert term_stats(index, "f", "red")?.occurrences == 4
+        for path in ["$root/CURRENT", "$root/seg-1.th"] {
+            let bytes = std.sys.Fs.read(path)?
+            assert std.bytes.load_u32_le(bytes.view_of(), 4) == (CAPABILITY_FORMAT | TEXT_OPTIONS_FORMAT)
+        }
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        let invalid = Query { clauses: [Clause { kind: "phrase", field: "f", text: "red fox" }] }
+        assert (try delete_query(mut writer, invalid)) is .Err(.Invalid)
+        upsert_typed(mut writer, detail_doc("b", "green red"))?
+        upsert_typed(mut writer, detail_doc("d", "blue green"))?
+        assert (try delete_query_pending(mut writer, invalid)) is .Err(.Invalid)
+        assert writer_stats(writer).pending_documents == 2
+        assert delete_query_pending(mut writer, Query { clauses: [Clause { field: "f", text: "blue" }] })? is .Some(2)
+        assert commit_checkpoint(mut writer, "after")? is .Some(2)
+        assert index.payload == "before" && count(index, q)? == 2
+        assert reload_if_changed(root, mut index)? && index.payload == "after"
+        verify(index)?
+        assert index.count == 2 && term_stats(index, "f", "red")?.occurrences == 4
+        assert field_stats(index, "b")?.tokens == 5 && field_stats(index, "f")?.tokens == 5
+        let before = search(index, q)?
+        assert compact(root)? == 3
+        assert reload_if_changed(root, mut index)? && index.segments.len() == 1
+        verify(index)?
+        assert index.payload == "after" && same_schema(index.schema, .Some(schema.clone()))
+        assert std.json.encode(search(index, q)?.hits) == std.json.encode(before.hits)
+        assert term_stats(index, "b", "red")?.occurrences == 2
+        assert term_stats(index, "f", "red")?.occurrences == 4
+        assert term_vector(index, VectorRequest { id: "a", fields: ["b"] })?.tokens == 3
+        let bytes = std.sys.Fs.read("$root/CURRENT")?
+        for change in 0..4 {
+            let wrong = schema.clone()
+            match change {
+                0 => wrong.fields[0].index_option = .Some("freq"),
+                1 => wrong.fields[1].fieldnorms = .None,
+                2 => wrong.fields[2].index_option = .None,
+                _ => wrong.fields[3].fieldnorms = .Some(true),
+            }
+            assert (try commit_typed(root, TypedBatch { schema: wrong.clone() })) is .Err(.Invalid)
+            assert std.sys.Fs.read("$root/CURRENT")? == bytes
+            let list = manifest(root)?
+            list.schema = .Some(move wrong)
+            save_manifest(root, list)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            std.sys.Fs.write("$root/CURRENT", bytes)?
+        }
+    }
+}
+
+test "text option shard identity covers ranked and filtered fields even on empty shards" {
+    let schema = detail_schema()
+    let a = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move a)
+    let hits = AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size: 2 } }] }
+    let q = Query { clauses: [Clause { field: "f", text: "red" }] }
+    let unrelated = Query { clauses: [Clause { field: "i", text: "red" }] }
+    for change in 0..3 {
+        let other = schema.clone()
+        match change {
+            0 => other.fields[1].index_option = .Some("basic"),
+            1 => other.fields[1].fieldnorms = .Some(true),
+            _ => other.fields[1].fieldnorms = .None,
+        }
+        let b = in_memory_typed(TypedBatch { schema: move other })?
+        defer close(move b)
+        assert identity_rejected(a, b, q, hits)?
+        assert identity_rejected(a, b, Query {}, identity_filter(q))?
+        assert identity_rejected(a, b, Query { clauses: [Clause { text: "red" }] }, hits)?
+        assert !identity_rejected(a, b, unrelated, hits)?
+    }
+}

@@ -1,0 +1,156 @@
+namespace tallyho
+
+priv fn occurrence_metric(field: str) -> Level {
+    Level { kind: "value_count", field: field.clone() }
+}
+
+test "value_count counts exact FAST inputs including duplicate tags and repeated text" {
+    let schema = occurrence_schema()
+    let doc = occurrence_doc()
+    for f in [
+        SchemaField { name: "text", kind: .Text, multiple: true, fast: .Some(true) },
+        SchemaField { name: "data", kind: .Bytes, multiple: true },
+        SchemaField { name: "ip", kind: .Ip, multiple: true },
+        SchemaField { name: "flag", kind: .Bool, multiple: true },
+        SchemaField { name: "when", kind: .Date, multiple: true },
+        SchemaField { name: "n", kind: .I64, multiple: true },
+        SchemaField { name: "u", kind: .U64, multiple: true },
+        SchemaField { name: "x", kind: .F64, multiple: true },
+    ] { schema.fields.push(f.clone()) }
+    for _i in 0..2 {
+        doc.fields.push(TypedField { name: "text", value: .Text("Red apple") })
+        doc.fields.push(TypedField { name: "data", value: .Bytes([0, 255]) })
+        doc.fields.push(TypedField { name: "ip", value: .Ip("::1") })
+        doc.fields.push(TypedField { name: "flag", value: .Bool(false) })
+        doc.fields.push(TypedField { name: "when", value: .Date(0) })
+        doc.fields.push(TypedField { name: "n", value: .I64(-1) })
+        doc.fields.push(TypedField { name: "u", value: .U64(std.u64.MAX) })
+        doc.fields.push(TypedField { name: "x", value: .F64(1.5) })
+    }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc, TypedDocument { id: "y" }] })?
+    defer close(move index)
+    for name in ["key", "path", "text", "data", "ip", "flag", "when", "n", "u", "x", "absent"] {
+        let request = Aggregation { levels: [occurrence_metric(name)] }
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 1 && rows[0].path == [name.clone()]
+        assert rows[0].count == fast_values(index, "x", .TypedOccurrences(name.clone()))?.len()
+        assert rows[0].sum == 0.0 && rows[0].min.is_none()
+        let shards: Vec<ShardAggregation> = [
+            aggregate_shard(index, Query { allowed_ids: .Some(["x"]) }, request)?,
+            aggregate_shard(index, Query { allowed_ids: .Some(["y"]) }, request)?,
+        ]
+        assert std.json.encode(reduce_aggregations(shards, request)?) == std.json.encode(rows)
+    }
+    for name in ["hidden", "unknown", "json"] {
+        assert (try aggregate(index, Query {}, Aggregation { levels: [occurrence_metric(name)] })) is .Err(.Invalid)
+    }
+    let old = Aggregation { levels: [Level { kind: "count", field: "n" }] }
+    assert aggregate(index, Query { allowed_ids: .Some(["y"]) }, old)?.is_empty()
+    old.levels[0].field = "key"
+    assert (try aggregate(index, Query {}, old)) is .Err(.Invalid)
+}
+
+test "value_count orders missing at zero and sums children across shards before trimming" {
+    let index = in_memory_typed(TypedBatch { schema: occurrence_schema(), documents: [
+        occurrence_doc(), TypedDocument { id: "y" },
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "key", value: .Keyword("z") },
+            TypedField { name: "path", value: .Facet("/a") },
+        ] },
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "keys", order_by: "values", order_direction: "asc",
+            level: Level { kind: "terms", field: "key", missing: .Some("missing") } },
+        AggSpec { name: "values", parent: .Some(0), level: occurrence_metric("path") },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 6 && rows[0].path == ["keys", "missing"] && rows[1].count == 0
+    assert rows[2].count == 1 && rows[3].count == 3 && rows[4].count == 2 && rows[5].count == 4
+    tree.specs[0].level.size = 1
+    tree.specs[0].order_direction = "desc"
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(index, Query { allowed_ids: .Some(["x"]) }, tree)?,
+        aggregate_tree_shard(index, Query { allowed_ids: .Some(["a", "y"]) }, tree)?,
+    ]
+    let reduced = reduce_aggregation_trees(shards, tree)?
+    assert reduced.len() == 2 && reduced[1].path == ["keys", "z", "values", "path"] && reduced[1].count == 4
+    let multi = MultiRequest { query: Query { limit: 0 }, tree: .Some(tree.clone()), aggregations: [
+        NamedAggregation { name: "total", aggregation: Aggregation { levels: [occurrence_metric("key")] } },
+    ] }
+    let result = multi_collect(index, multi)?
+    assert result.page.total == 3 && result.aggregations[0].buckets[0].count == 4
+    assert std.json.encode(result.tree) == std.json.encode(reduced)
+    multi.max_buckets = 5
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+}
+
+test "value_count uses JSON exact paths and selected scalar domains even for empty reductions" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":["x","x","",true,1,1,null],"a":{"b":"nested"}}"#),
+    ] })?
+    defer close(move index)
+    let kinds: Vec<FieldKind> = [.Text, .I64, .Bool]
+    for kind in kinds {
+        let level = json_agg_level("value_count", kind)
+        let request = Aggregation { levels: [level.clone()] }
+        let expected: u64 = if kind is .Text { 3 } else if kind is .Bool { 1 } else { 2 }
+        assert aggregate(index, Query {}, request)?[0].count == expected
+        let tree = AggregationTree { specs: [AggSpec { name: "total", level: level.clone() }] }
+        let rows = reduce_aggregation_trees([], tree)?
+        assert rows.len() == 1 && rows[0].count == 0 && rows[0].path == ["total", "j"]
+        let shard = aggregate_tree_shard(index, Query {}, tree)?
+        assert reduce_aggregation_trees([move shard], tree)?[0].count == expected
+    }
+}
+
+test "value_count checks declared kinds on empty shards and budgets every tag visit" {
+    let left = in_memory_typed(TypedBatch { schema: occurrence_schema(), documents: [occurrence_doc()] })?
+    defer close(move left)
+    let schema = occurrence_schema()
+    schema.fields[0].kind = .Bytes
+    let right = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move right)
+    let request = Aggregation { levels: [occurrence_metric("key")] }
+    let q = Query { allowed_ids: .Some(["none"]) }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(left, q, request)?, aggregate_shard(right, q, request)?]
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    let tree = AggregationTree { specs: [AggSpec { name: "v", level: occurrence_metric("key") }] }
+    let parts: Vec<ShardAggregationTree> = [aggregate_tree_shard(left, q, tree)?, aggregate_tree_shard(right, q, tree)?]
+    assert (try reduce_aggregation_trees(parts, tree)) is .Err(.Invalid)
+    let plan = aggregation_plan(left.schema, request)?
+    let seg = left.segments[0]
+    let state = new_collector(request)
+    state.work = 6
+    assert (try collect_groups(mut state, plan, 0, 0, seg.columns, [], seg.meta.rows[0].tags, 0)) is .Err(.Limit)
+    let short = new_collector(request)
+    short.bytes = 3 + 3 * 3 + 3 * 4 + 1
+    assert (try collect_groups(mut short, plan, 0, 0, seg.columns, [], seg.meta.rows[0].tags, 0)) is .Err(.Limit)
+    request.levels[0].numeric_type = "i64"
+    request.levels[0].missing = .Some("x")
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+}
+
+test "value_count shares limits with linear parents and standalone filters" {
+    let index = in_memory(Batch { documents: [fast_doc("a", std.i64.MIN), Document { id: "b" }] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "t", missing: .Some("missing"), order: "key_asc" },
+        Level { kind: "value_count", field: "n", numeric_type: "i64" },
+    ] }
+    let rows = aggregate(index, Query {}, request)?
+    assert rows.len() == 8 && rows[5].path == ["missing", "n"] && rows[5].count == 0
+    assert rows[6].path == ["z"] && rows[6].count == 1 && rows[7].count == 1
+    request.levels[1].numeric_type = "f64"
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    request.levels[1].numeric_type = "i64"
+    request.max_buckets = 7
+    assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+    let filters = FilterBuckets { filters: [
+        NamedFilter { name: "all", query: Query {} },
+    ], other: .Some("rest"), nested: .Some(Aggregation { levels: [occurrence_metric("t")] }) }
+    let result = filter_buckets(index, Query {}, filters)?
+    assert result[0].buckets[0].count == 4 && result[1].buckets[0].count == 0
+    filters.max_buckets = 3
+    assert (try filter_buckets(index, Query {}, filters)) is .Err(.Limit)
+}

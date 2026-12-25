@@ -1,0 +1,59 @@
+namespace tallyho
+
+// JSON metrics use the registered field as their path suffix, just like
+// ordinary columns. The decoded keys and scalar domain identify the input.
+priv fn collect_json_level(mut state: Collector, level: Level, selector: JsonFastField, source: LevelSource,
+                          parent: u64, name: str, fields: Vec<TypedJsonProjection>, visit: u64,
+                          children: bool) fails { Error } {
+    charge_group(mut state, selector.field.len() + source.path.len())?
+    let location = json_fast_lookup(fields, selector.field, source.path, mut state.json_work)?
+    if location is .Group { field, slot } {
+        let group = fields[field].groups[slot]
+        if !(selector.kind is .Text) {
+            let values = json_fast_keys(group, selector.kind)
+            json_charge(mut state.json_work, values.len())?
+            collect_numbers(mut state, level, source, selector.field, parent, name, visit, children, values.len()) { i =>
+                values[i]
+            }?
+            return
+        }
+        if level.kind == "value_count" && !group.strings.is_empty() {
+            for item in group.strings {
+                json_charge(mut state.json_work, 1 + item.value.len())?
+                charge_group(mut state, item.value.len())?
+            }
+            let slot = metric_group(mut state, parent, name, selector.field)?
+            state.groups[slot].count += group.strings.len()
+            return
+        }
+        if !group.strings.is_empty() {
+            let metric: u64 = 0
+            if level.kind == "cardinality" {
+                metric = metric_group(mut state, parent, name, selector.field)?
+            }
+            for item in group.strings {
+                json_charge(mut state.json_work, 1 + item.value.len())?
+                if level.kind == "cardinality" {
+                    charge_group(mut state, item.value.len())?
+                    remember_distinct(mut state, metric, item.value, level)?
+                } else {
+                    let .Some(bucket) = tag_bucket(mut state, level, parent, name, item.value)? else { fail .Invalid }
+                    if enter_bucket(mut state.groups[bucket], visit) && children { state.pending.push(bucket) }
+                }
+            }
+            return
+        }
+    }
+    // Both an absent path and an empty selection in this domain are missing.
+    if selector.kind is .Text {
+        if level.kind != "terms" {
+            missing_text_metric(mut state, level, selector.field, parent, name)?
+            return
+        }
+        if missing_term_slot(mut state, parent, name, level)? is .Some(bucket) {
+            if enter_bucket(mut state.groups[bucket], visit) && children { state.pending.push(bucket) }
+        }
+    } else {
+        missing_number(mut state, level, source, selector.field, parent, name, visit, children)?
+    }
+}

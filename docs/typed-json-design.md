@@ -1,109 +1,174 @@
-# Registered JSON fields
+# Registered JSON fields (formats 10 and 11)
 
-**Proposal.** Register one `.Json` field per object source. Give it one analyzer and one set of field options. Store a private typed projection of its paths in each segment. Paths never become physical schema fields. A new key or a change of type in a later document needs no schema update.
-
-Start with sorted path groups per row and a constant score per matching predicate. This costs a lookup per candidate row even for rare terms. It keeps phrase boundaries, range checks and compaction simple. Measure that cost before adding segment-wide postings.
-
-## Public contract
-
-Proposed Blood usage:
+Declare a `Json` field to query paths without declaring every key. Pass
+one complete JSON object as a string per occurrence. Use a [typed
+index](typed-index.md); the [schemaless JSON helpers](json-fields.md)
+use a different representation. To migrate, reindex the original objects.
 
 ```blood
-let schema = tallyho.Schema { retain_source: true, fields: [
+let schema = tallyho.Schema { fields: [
     tallyho.SchemaField { name: "meta", kind: .Json, required: true },
-    tallyho.SchemaField { name: "json_p", kind: .Keyword },
 ] }
 let doc = tallyho.TypedDocument { id: "p1", fields: [
     tallyho.TypedField { name: "meta", value: .Json(
         "{\"items\":[{\"price\":12,\"name\":\"red fox\"},{\"price\":\"12\"}]}"
     ) },
 ] }
+let index = tallyho.in_memory_typed(tallyho.TypedBatch {
+    schema: schema.clone(), documents: [move doc],
+})?
+defer tallyho.close(move index)
 let price = tallyho.typed_json_range(schema, "meta", ["items", "price"],
     .Some(.I64(10)), .Some(.I64(20)), true, false)?
 let label = tallyho.typed_json_exact(schema, "meta", ["items", "price"], "12")?
+price.occur = "must"
+label.occur = "must"
+assert tallyho.count(index, tallyho.Query { clauses: [move price, move label] })? == 1
 ```
 
-Add `FieldKind.Json` and `TypedValue.Json { value: str }` with the usual `std.Json` derives. The wire payload is a string containing one complete JSON object. Preserve its bytes, including whitespace, duplicate keys and number spelling, whenever stored. Keep `TypedDocument.stored` independent. Accept `{}`. Reject scalar and array roots, trailing data and mismatched variants. `required` and `multiple` count root occurrences, even empty objects. Internal arrays and duplicate members may repeat regardless of `multiple`.
+Both predicates match, each in a different array element. Arrays add no
+path component. Tallyho combines occurrences across array elements,
+duplicate members and repeated roots. Separate predicates cannot enforce
+a same-object join. One range still requires one value satisfying both
+bounds: `[4,12]` misses `[5 TO 10]`.
 
-Use `TypedBatch`, typed writers and typed snapshots. Keep [the existing helpers](json-fields.md) unchanged for schemaless users. Reject JSON declarations in the public `typed_document` conversion to ordinary `Document`: that type has nowhere to carry the private projection. Split the internal projection out of `project_typed` and use it in batch, writer, replay and retained-source checks. Reject generic `typed_clause`, `typed_filter` and `typed_range` on JSON. Reindex original objects to migrate existing helper indexes.
+## Paths and predicates
 
-### Path predicates
+For indexed fields, pass `(schema, name, keys, …)` to each helper. The result is one `Clause`
+with `kind: "json"`, the registered field name and a `JsonPredicate` in
+`json`. The same predicates work in [parse_typed](typed-parse.md):
 
-Each helper takes `(schema, name, keys, …)` and returns **one** `Clause` with the usual occurrence and boost defaults. `keys` is a `Vec<str>` of decoded, case-sensitive UTF-8 keys. No splitting, normalization, wildcard interpretation or numeric array subscripts. `["a.b"]`, `["a","b"]`, `[""]` and `[]` are distinct. Only existence accepts `[]` (root presence).
-
-| Helper | Remaining arguments | Match |
+| Helper and remaining arguments | Query | Matches |
 | --- | --- | --- |
-| `typed_json_exists` | none | A member is present, including `null`, `[]` and `{}`. |
-| `typed_json_null` | none | At least one null at this path, including an array element. |
-| `typed_json_exact` | `value: str` | Whole decoded string, including case, whitespace and empty strings. |
-| `typed_json_text` | `text: str` | One analyzed phrase within one string; one token also works. |
-| `typed_json_equal` | `value: TypedValue` | Numeric or Boolean equality in the requested domain. |
-| `typed_json_range` | `lower, upper: Option<TypedValue>`, two inclusion flags | One value satisfies both bounds. Require at least one bound, one domain and ascending order. |
+| `typed_json_exists` with `keys: []` | `meta:*` | Any root, including `{}` |
+| `typed_json_exists` | `meta:["items"]@exists` | Member present, including `null`, `[]` or `{}` |
+| `typed_json_null` | `meta:["x"]@null` | At least one null, including in an array |
+| `typed_json_exact(value)` | `meta:["items","price"]@exact:"12"` | Whole decoded string, including case and whitespace |
+| `typed_json_text(text)` | `meta:["items","name"]@text:"red fox"~2` | Analyzed phrase within one string, here with slop 2 |
+| `typed_json_equal(value)` | `meta:["ok"]@bool:true` | Equality in one scalar domain |
+| `typed_json_range(lower, upper, include_lower, include_upper)` | `meta:["items","price"]@i64:[10 TO 20}` | Integer at least 10 and below 20 |
+| `typed_json_number(value)` | `meta:["items","price"]@number:12` | Numeric equality across integer and floating-point domains |
+| `typed_json_number_range(lower, upper, include_lower, include_upper)` | `meta:["items","price"]@number:[10 TO 12.5}` | Numeric range with mixed endpoints |
 
-Visit every member and array element in source order. Arrays consume depth but add no key. Combine all occurrences of the same path across repeated roots. Separate predicates can match different elements: the example matches both `price` and `label`. There is no same-object join. Missing paths and absent domains yield zero matches. Unknown fields, unindexed roots and unsupported operators fail validation.
+Keys are decoded, case-sensitive strings. `["a.b"]`, `["a","b"]` and
+`[""]` address different members. Among these predicates, only root existence accepts
+an empty vector; use `meta:*` in query text. There are no wildcard keys or array
+subscripts. The key list uses JSON escapes (`"\u0061"` means `"a"`);
+`@text` and `@exact` require quoted operands and use query escapes.
+Boolean groups, signs and boosts work normally. Lenient parsing
+reports malformed operands at their original byte offsets. Limits remain
+fatal.
 
-Follow `json_number` in `tallyho/json_fields.blood`. Read the number lexeme before conversion. A negative integer must fit `i64`; a nonnegative one must fit `u64`. Emit both integer keys wherever representable, including `-0`. A decimal point or exponent selects finite `f64` with binary rounding. Reuse `schema_key` for ordered signed keys, zero normalization and `false < true`. Keep the domain alongside each key. Never infer dates or coerce strings. Thus `[12,"12",12.0,true,null,{"x":1}]` supports integer, string, float, Boolean and null queries at one path plus a child `x`. The first value never determines the type of later values.
+`@text` uses the root's [analyzer](field-analysis.md) or the snapshot
+default. Unless you opt in, positions restart for each string, even across duplicate keys.
+In this mode no slop or explicit gap can join `["red","fox"]` into `"red fox"`.
+Exact matching bypasses analysis and accepts `""`.
+Each clause above scores once per matching document
+with weight 1 before boost, regardless of frequency.
 
-### Query representation and parser
+Use [JSON token predicates](json-lexical.md) for term, prefix, fuzzy,
+regex, term set and lexical range queries over analyzed strings.
+For [BM25 ranking](json-scoring.md), replace `@term` with `@scored_term`
+or `@text` with `@scored_phrase`. Each pair matches the same documents.
 
-Add an optional `json` payload to `Clause` (omitted by default), with `kind: "json"`, `field` set to the registered name, and a tagged predicate carrying keys and typed operands. Use a closed enum for the operations above. Allow ordinary occurrence and boost, and slop only for text. Reject conflicting generic fields, bounds, term lists and raw positions. Validate deserialized clauses against the pinned schema in `plan_index` even when helpers were bypassed or the index is empty. Reject JSON clauses on schemaless indexes. Reject ordinary field predicates directed at a JSON root; route root existence explicitly. Keep paths out of unqualified search, default/fuzzy fields, generic tag and term enumeration, snippets, sorting and aggregations.
+Only `Text` and `ScoredPhrase` accept `Clause.positions`, `slop` and
+`tantivy_slop` among JSON predicates. Use [explicit offsets](phrases.md#query-positions)
+to replace analyzer gaps, or [Tantivy slop](slop.md) to allow matches
+such as `fox red` for `red fox` at slop 2. To span strings at one path, set
+[`Clause.tantivy_json_positions`](json-lexical.md#positions-across-strings)
+to `.Some(true)` on either phrase predicate.
 
-Support the structured API first. Until parser support lands, reject JSON operands in `parse_typed` and issue normal operand warnings in lenient mode. Then add this explicit syntax:
+## Scalar domains
 
-```text
-meta:* AND meta:["items","price"]@i64:[10 TO 20}
-meta:["items","price"]@exact:"12"
-meta:["items","name"]@text:"red fox"~2
-meta:["a.b","","a\"b","a\\b"]@exists
-meta:["flags"]@bool:true OR meta:["flags"]@null
-```
+The source spelling selects the domain for each value independently.
+A path may contain all of these types at once:
 
-After `query_field` consumes `meta:`, dispatch by schema kind. Parse a bounded JSON array of strings and track its precise end before reading `@`. Only the key list uses JSON escapes (`\u0061` equals `a`); quoted operands use existing query escapes. Require nonempty lists here. `@exists` and `@null` take no operand. Require quoted operands for `@exact` and `@text`. Use `@i64`, `@u64`, `@f64`, `@bool` for equality and ranges, reusing typed literal readers and open `*` bounds. Reject implicit types, dotted shorthand, sets, field-scoped JSON groups and path wildcards. Ordinary Boolean groups, signs and boosts still work.
+- Integer literals must fit `i64` if negative or `u64` otherwise. Tallyho
+  indexes every representable integer domain: `12` and `-0` match both
+  `@i64` and `@u64`; `-1` matches only `@i64`.
+- A decimal point or exponent selects finite `@f64`, with binary rounding.
+  `12.0` and `12e0` match `@f64:12` and miss `@i64:12`. Both zeros compare
+  equal within the domain.
+- `@bool` orders `false` before `true`. Strings stay strings, including
+  `"12"` and date strings.
 
-Share one reader between `typed_rewrite`/`typed_collect` and `typed_configured_operand` in `tallyho/typed_parse.blood`. Preserve the existing placeholder-to-leaf mapping, consume the whole path predicate before parsing boosts and apply the root boost once. Lenient recovery must skip a malformed operand as a unit, respecting quotes and brackets, and warn at its original byte offset. Consume the remainder if no safe boundary exists. Resource limits remain fatal. Never feed untrusted keys back into query text.
+Supply `.I64`, `.U64`, `.F64` or `.Bool` to `typed_json_equal` and `typed_json_range`.
+Use `Option<TypedValue>` for bounds, with `.None` for an open end.
+Supply at least one bound, use the same domain and put the lower bound
+first. Query syntax also accepts `@u64:>=3`, `@f64:<1e2` and open ends
+such as `@i64:{3 TO *]`. Missing paths and absent domains give no matches.
 
-## Projection and execution
+Use [`@number`](json-number.md) to compare numeric domains together.
+`12`, `12.0` and `1.2e1` all match `@number:12`; `"12"` does not.
+The comparison preserves integer precision against the parsed binary64
+value. It reads the existing projection without reindexing.
 
-1. **Separate namespaces.** Carry a private companion to each ordinary projected row through staging, segment splitting and publication. Key entries by `(schema ordinal, encoded path, domain)`. Reuse `json_child`'s `_` plus lowercase hex per decoded key; the empty byte sequence denotes the root. This is injective even for NUL, empty keys and separator characters. Store the path once per group. No generated name enters `Document.text`, tags, numbers, `RepeatedFields`, or the ordinary field dictionary. A user can declare `json_p`, `json_t0_61` or any other valid name. Two JSON roots with identical paths remain independent.
-2. **Build a sorted row.** Record root occurrence counts separately. Emit presence per member, null markers, ordered scalar keys, exact strings and analyzed string occurrences. Sort by root, path bytes, domain and original occurrence ordinal. Deduplicate presence and null markers after charging for them. Use bounded vectors and sorting or a keyed map for hostile keys. Never serialize hash iteration order. Store local row offsets and framed lengths so a lookup can binary-search groups and scan only the selected values.
-3. **Analyze by root.** Allow `SchemaField.analyzer` on indexed JSON. Compile once with `field_declarations` and `compile_analysis`; resolve `plan_slot` using the registered name. Use the same override or manifest default in `field_analyzer`, planning, replay and verification. Include overrides in `same_schema` using `same_analysis`. Analyze the query once per leaf, even for an unseen path. Keep `plan_fields` expansion limited to indexed `.Text`; a JSON override alone must not change unqualified queries. Exact keys, paths and scalar values bypass analysis.
-4. **Preserve boundaries.** Reuse `analyze_value` with a shared `TokenStream` budget per document and root, in input order. Save each string's own ordered `(position, token)` sequence, length and extent, including zero-token occurrences. Keep local offsets, stopword holes and stacked tokens. `next_text` in `tallyho/text_values.blood` adds a gap that slop or analyzed offsets can cross. Run the phrase matcher separately per string, resetting all state, including between duplicate keys and repeated roots. Reuse ordinary phrase analysis and position validation (1–1,024 query tokens); reject unsupported token sequences consistently. The 17th string is valid within the shared limits.
-5. **Execute one leaf.** Compile to a private `SearchClause` variant. In `scan_clause`, resolve the group for each eligible row, short-circuit on the first match and call `record_match` once with unit score before boost. Respect visibility, Boolean polarity and `only`. Use the same predicate for count, search, explain, filters and collectors. Exclude JSON from posting-only shortcuts until equivalent. No BM25 or per-occurrence score accumulation in this version. Bound phrase work with ordered position lists and a shared comparison counter; avoid enumerating token combinations.
+## Storage and execution
 
-## Storage, recovery and options
+`Json` defaults to indexed, stored and `fast: false`. A JSON field selects
+[format 10](format-v3.md) unless any JSON field enables fast access, which
+selects 11 for the whole index. Each field keeps its own
+[capabilities](field-capabilities-design.md). `required` and `multiple`
+count supplied objects. `{}` counts as one. All modes reject scalar and
+array roots, trailing data and malformed escapes.
 
-Flattened values cannot recover array grouping, duplicate member order, empty containers or original spelling. Store the original object for retrieval. Never synthesize JSON from paths.
+| `indexed` | `fast` | Row projection and access |
+| --- | --- | --- |
+| true | false | Path predicates, including `meta:*`; strings carry analyzed tokens and positions |
+| false | true | [Read by ID and path](json-fast.md) with `fast_json` or `th fast-json`; strings skip analysis |
+| true | true | Both operations share one analyzed projection |
+| false | false | Stored only; enable `stored` explicitly or set `retain_source`. No projection |
 
-- **Current schema:** require `retain_source: true` for JSON, including indexed fields. `get_typed` returns the retained typed input. Extend `retained_source` to reproject and compare the private row as well as ordinary fields. Preserve source order across all names.
-- **Independent options:** use the separately defined effective `stored`, `indexed` and `fast` flags. Stored-only validates the object and keeps source without path entries. Indexed-only keeps the searchable projection and omits the object from typed retrieval. Stored plus indexed does both. Reject `fast: true` for JSON in v1; a mixed path has no single column type or reduction rule. Reject a field with no enabled capability. Follow the common source-retention policy; if full retention promises every field, reject conflicting `stored: false` settings. Never silently enable retention. Exact indexed strings can expose content even when retrieval is disabled.
-- **Rewrites:** keep root counts for every enabled JSON field. When source exists, rebuild and compare on retrieval, verification and live-row merge. For indexed-only rows, copy validated projection slices during compaction, remapping row IDs; do not round-trip through `get_typed`. Verification can check structure and reanalyze exact strings in original ordinal order, but cannot prove equivalence to discarded source.
+Each [projected field](../tallyho/json_projection.blood) has a root count
+and sorted path groups with presence, nulls, scalar keys and decoded strings
+in source order. `typed_fast_exists(schema, "meta")` tests a fast root.
+[Missing buckets](missing.md) count absent indexed or fast roots. Ordinary
+`exists`, `typed_clause`, `typed_filter` and `typed_range` reject JSON.
 
-Introduce a new manifest feature version for any JSON declaration and a matching segment version for the private section, including empty and delete-only segments. Coordinate version allocation with field options. Compute the maximum required feature version across declarations and defaults; replace early returns and equality checks in `storage.blood` that would let analyzer selection mask JSON. Preserve prior layouts for existing indexes. Bind the section to segment integrity checks and the publication lease, including staged writers and recovery. No path catalog in the manifest.
+Search and fast reads use the projection without fetching stored records.
+Terms, phrases and term sets can use [snapshot postings](json-lexical.md#snapshot-postings).
+Paths stay outside the ordinary term dictionary, unqualified search and
+snippets. A fast field supports [sorting](sorted.md) and
+[aggregation](json-fast.md#aggregate-an-exact-path) by exact path and
+scalar domain. Repeated paths may share a [segment dictionary](format-v3.md#json-path-dictionary).
+This changes the on-disk projection size without changing query syntax.
 
-On open, extend `check_schema_rows` with structural checks independent of stored reads: row counts and offsets, declared JSON ordinals, root multiplicity and requiredness, indexed permissions, canonical paths and parent presence, sorted unique groups, legal domain keys, exact/text occurrence correspondence, position order, tokenizer width and extents. Check lengths against remaining bytes before allocating or slicing. Reject projection without a root and unexpected or missing sections. `verify` checks even superseded rows. Report damaged data as `.Corrupt` and unknown versions as `.Unsupported`.
+`get_typed` returns stored objects with original whitespace, duplicate keys
+and number spelling. `get` places them in `text`. `retain_source: true`
+keeps the full typed document and requires every field to be stored.
+With retention off, `stored: .Some(false)` hides a field from both fetches,
+but **private records still contain every JSON object**. Both fetches,
+live merges and `verify` [replay the source](../tallyho/json_index.blood)
+and compare the packed projection, using pinned analyzers for indexed
+strings. A mismatch gives `Error.Corrupt`. Verification includes superseded rows.
 
-## Resource limits and failures
+## Limits
 
-Proposed initial ceilings, inclusive. Keep lower existing analyzer, writer and file limits.
+[Projection budgets](../tallyho/json_projection.blood) apply across all
+JSON fields and repeated roots in one document. Exceeding a budget gives
+`Error.Limit`.
 
-| Scope | Ceiling |
+| Scope | Limit |
 | --- | --- |
-| Typed document, all JSON roots combined | 1 MiB source; 4,096 visited values including roots, containers and array elements |
-| One traversal | 32 steps below root, counting array elements; 1,024 encoded path bytes |
-| One value | 65,536 decoded string bytes; 256 number literal bytes |
-| Document expansion | 65,536 ordinary plus projected occurrences before deduplication; 16 MiB combined ordinary projection and private encoded row; 262,144 emitted JSON tokens |
-| Query | 65,536 parser input bytes; 256 expanded leaves, depth 32, 1,024 nodes; share `VariantBudget` input/output ceilings of 16 MiB each across ordinary variants and JSON |
-| Execution | 10 million JSON phrase position comparisons per request across rows, segments and leaves; fail the request on exhaustion |
-| Persistence | Existing 16 MiB typed input, 1 MiB framed manifest and 256 MiB framed segment caps |
+| Source | 1 MiB and 4,096 visited values, counting roots, containers and array elements |
+| Path | 32 steps below the root, including array steps; 1,024 encoded bytes (one separator per key plus two hex digits per UTF-8 byte) |
+| Scalar | 65,536 decoded string bytes; 256 bytes per number literal |
+| Document | 16 MiB for the logical document plus JSON projection; 65,536 occurrences including ordinary fields, roots and projection entries before deduplication |
+| String analysis | 262,144 candidates and 262,144 emitted tokens; separate 16 MiB limits for candidate spans, output and synonym replacements |
+| Projection scratch space | 16 MiB shared by sort events and candidate capacity |
+| Query | 65,536 parser input bytes; 256 clauses; 65,536 bytes per exact or text operand |
+| Query planning | 16 MiB each for input and output, shared with field variants; up to 1,024 analyzed tokens per phrase |
+| Phrase slop | Up to 1,024; with `tantivy_slop` and three or more analyzed tokens, up to 255 |
+| JSON statistics, weights and matching | 10 million work units shared across clauses, segments and strings in a scan |
 
-Check source lengths before copying, encoding or parsing. Use `std.json.Cursor` for strict validation and ordered traversal, as in `json_document`. Require one object and end of input. Confirm cursor skipping is depth-bounded before using `skip_value` or child extraction on hostile input; otherwise preflight nesting with a bounded quote/escape-aware byte scan. Enforce depth before descending. Check key length before hex expansion. Reject malformed escapes, invalid Unicode, integer overflow and nonfinite numbers. Apply source validation even when indexing is disabled.
+Presence markers, both encodings of a shared integer and both string
+representations consume occurrence budget. [Shared text](builder.md) counts
+once per occurrence. The builder checks the logical document plus the
+estimated projection and again with the nonempty packed projection.
+Numeric keys cost eight bytes in the estimate and can take ten when packed.
+See [transaction chunking](transactions.md#building-segments) for the
+separate multi-document target.
 
-Charge each marker, both integer encodings, both string representations and each copied path before insertion. Charge token bytes, position records, headers and temporary sort entries incrementally, with a separate 16 MiB scratch budget per document. Pass remaining limits into token emission so synonyms and ngrams cannot allocate a full allowance per value. Use checked arithmetic and subtraction from remaining budgets. Include private bytes in batch staging and split estimates. Stream or flush bounded segment buffers. Apply equivalent checks to direct API requests, parser expansion and disk decoding. Never truncate values, paths or query results. Return `.Invalid` for malformed input or unsupported combinations and `.Limit` for explicit budget failures. Stage a complete row before changing writer state; a rejected batch publishes nothing.
-
-## Implementation and test plan
-
-1. **Projection oracle.** Extract shared cursor and numeric routines without changing `json_document`. Compare both implementations on overlapping inputs. Test two roots, colliding ordinary names, duplicate and escaped keys, NUL, empty paths, nested arrays, empty containers, mixed domains, integer extrema, `-0`, exponents and float overflow. Check byte-identical projections on repeated builds.
-2. **Registered writes and reads.** Exercise required and repeated roots, mismatched variants, every option combination, payload preservation and exact source bytes. Compare memory, disk, staged writes, replacements, deletes, pinned readers, recovery and compaction. Reject schema and analyzer drift, including empty generations. Confirm old indexes still open.
-3. **Execution.** Compare against a direct traversal oracle. `[4,12]` misses `[5 TO 10]` but satisfies separate lower and upper predicates. `["red","fox"]` misses `"red fox"` with slop and `"red the fox"` with a stopword gap. Test 17 strings, fully filtered strings, raw empty tokens, synonyms, stacked ngrams, repeated roots and two different root analyzers. Compare search, count, explanation and collector results before and after merge. Check ordinary unqualified scores remain unchanged.
-4. **Parser and abuse.** Compare helper, serialized clause, strict and lenient parser results. Cover escaped quotes, `]`, `@`, fake Boolean operators inside keys, unknown roots, invalid domains, malformed operands and UTF-8 warning offsets. Test each budget at and just above its boundary, including aggregate limits across many small roots, deeply nested invalid input, long shared paths, synonym expansion and costly phrases. Assert unchanged writer state and generation after failure.
-5. **Persistence and cost.** Mutate checksummed fixtures with recomputed checksums to exercise semantic validation: forged ordinals, lengths, missing parents, bad numeric keys, crossed string boundaries and source disagreement. Measure rare and common predicates, wide objects and large arrays in release builds. Record bytes per row, peak build memory and query latency before deciding whether to add path postings.
+Discarded and overlapping grams count toward candidate and span limits.
+During search, exact and scalar predicates charge each value inspected.
+See [query work](json-lexical.md#query-work) for token and phrase costs.

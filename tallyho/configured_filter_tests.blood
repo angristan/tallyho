@@ -1,0 +1,139 @@
+namespace tallyho
+
+test "shards compare effective compound sets and shingle widths even for unaffected phrases" {
+    let a = Analyzer { compounds: ["Sun", "RISE", "sun"], shingle_width: .Some(2) }
+    let b = Analyzer { compounds: ["rise", "sun"], shingle_width: .Some(2), tokenizer: .Some(Tokenizer {}) }
+    let left = in_memory(Batch { analyzer: a.clone() })?
+    defer close(move left)
+    let tree = identity_filter(Query { clauses: [Clause { kind: "phrase", field: "title", text: "one two three four" }] })
+    for i in 0..3 {
+        let other = b.clone()
+        if i == 1 { other.shingle_width = .Some(3) }
+        if i == 2 { other.compounds = ["set", "sun"] }
+        assert same_analysis(a, other) == (i == 0)
+        let right = in_memory(Batch { analyzer: move other })?
+        defer close(move right)
+        if i == 0 {
+            let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(left, Query {}, tree)?, aggregate_tree_shard(right, Query {}, tree)?]
+            let _ = reduce_aggregation_trees(shards, tree)?
+        } else {
+            assert identity_rejected(left, right, Query {}, tree)?
+        }
+    }
+}
+
+priv fn configured_budget_plan() -> AnalysisPlan fails { Error } {
+    // "aa" costs two replacement candidates, two one-byte probes and seven
+    // bytes for the joined synonym spellings. Only one token survives.
+    analysis_plan(Analyzer { compounds: ["a"], shingle_width: .Some(2),
+        synonyms: [Field { name: "a", value: "bee" }] })?
+}
+
+test "repeated text values share replacement candidates and joined synonym bytes" {
+    let plan = configured_budget_plan()?
+    for stream in [TokenStream { candidates: 4, filter_work: 18 },
+                   TokenStream { candidates: 3, filter_work: 18 },
+                   TokenStream { candidates: 4, filter_work: 17 }] {
+        let cursor = TextCursor { stream: stream.clone() }
+        let first = next_text(mut cursor, "aa", plan)?
+        assert first.len() == 1 && first[0].text == "bee bee"
+        assert cursor.stream.candidates == stream.candidates - 2
+        assert cursor.stream.filter_work == stream.filter_work - 9
+        if stream.candidates == 4 && stream.filter_work == 18 {
+            let second = next_text(mut cursor, "aa", plan)?
+            assert second[0].position == 3 && cursor.extent == 5
+            assert cursor.stream.candidates == 0 && cursor.stream.filter_work == 0
+        } else {
+            assert (try next_text(mut cursor, "aa", plan)) is .Err(.Limit)
+        }
+    }
+}
+
+test "JSON roots and declarations share compound and shingle budgets" {
+    let plan = configured_budget_plan()?
+    let roots: Vec<str> = [r#"{"x":"aa"}"#, r#"{"x":"aa"}"#]
+    let budget = JsonBudget { candidates: 6, filter_work: 27 }
+    let first = project_json_with_budget("a", [roots[0].clone()], plan, mut budget)?
+    assert first.groups[0].strings[0].extent == 2
+    assert budget.candidates == 4 && budget.filter_work == 18
+    let short = budget
+    short.candidates -= 1
+    assert (try project_json_with_budget("b", roots, plan, mut short)) is .Err(.Limit)
+    short = budget
+    short.filter_work -= 1
+    assert (try project_json_with_budget("b", roots, plan, mut short)) is .Err(.Limit)
+    let second = project_json_with_budget("b", roots, plan, mut budget)?
+    assert second.roots == 2 && second.groups[0].strings.len() == 2
+    assert second.groups[0].strings[1].tokens[0].text == "bee bee"
+    assert budget.candidates == 0 && budget.filter_work == 0
+}
+
+test "configured compounds map expanding and shrinking lowercase scalars to source bytes" {
+    let a = Analyzer { compounds: ["ⱥ", "k", "tea"] }
+    let items = analyze_tokens("!ȺKTea", a)?
+    assert items.len() == 3
+    assert items[0].text == "ⱥ" && items[0].start == 1 && items[0].end == 3
+    assert items[1].text == "k" && items[1].start == 3 && items[1].end == 6
+    assert items[2].text == "tea" && items[2].start == 6 && items[2].end == 9
+    a.shingle_width = .Some(2)
+    let pairs = analyze_tokens("!ȺKTea", a)?
+    assert pairs.len() == 2 && pairs[0].start == 1 && pairs[0].end == 6
+    assert pairs[1].start == 3 && pairs[1].end == 9
+}
+
+test "regex and whitespace preserve case and punctuation through split aliases and shingles" {
+    let a = Analyzer { compounds: ["Sun", "Rise"], shingle_width: .Some(2),
+        synonyms: [Field { name: "Rise", value: "Dawn" }],
+        tokenizer: .Some(Tokenizer { kind: "regex", pattern: "[A-Za-z]+", lowercase: false }) }
+    let text = "SunRise! sunrise"
+    assert analyze(text, a)? == ["Sun Dawn", "Dawn sunrise"]
+    a.tokenizer = .Some(Tokenizer { kind: "whitespace", lowercase: false })
+    assert analyze(text, a)? == ["SunRise! sunrise"]
+    assert analyze("SunRise sunrise", a)? == ["Sun Dawn", "Dawn sunrise"]
+    let other = a.clone()
+    other.compounds = ["sun", "rise"]
+    assert !same_analysis(a, other)
+}
+
+test "configured filters reject nonlinear and raw streams and restrict compounds before stemming or folding" {
+    for kind in ["ngram", "edge_ngram", "raw", "raw_nonempty"] {
+        let a = Analyzer { tokenizer: .Some(Tokenizer { kind: kind.clone() }) }
+        validate_analyzer(a)?
+        a.compounds = ["a"]
+        assert (try validate_analyzer(a)) is .Err(.Invalid)
+        a.compounds = []
+        a.shingle_width = .Some(2)
+        assert (try validate_analyzer(a)) is .Err(.Invalid)
+    }
+    for a in [Analyzer { language: "en" }, Analyzer { tokenizer: .Some(Tokenizer { language: "en" }) },
+              Analyzer { tokenizer: .Some(Tokenizer { ascii_folding: true }) }] {
+        let filtered = a.clone()
+        filtered.shingle_width = .Some(2)
+        if a.tokenizer is .Some(config) && config.ascii_folding {
+            assert analyze("café noir", filtered)? == ["cafe noir"]
+        } else {
+            assert analyze("cats dogs", filtered)? == ["cat dog"]
+        }
+        filtered.compounds = ["a"]
+        assert (try validate_analyzer(filtered)) is .Err(.Invalid)
+    }
+}
+
+test "posting starts inside the field must also fit the effective shingle end" {
+    let schema = Schema { fields: [
+        SchemaField { name: "default", kind: .Text },
+        SchemaField { name: "wide", kind: .Text, analyzer: .Some(Analyzer { shingle_width: .Some(4) }) },
+        SchemaField { name: "plain", kind: .Text, analyzer: .Some(Analyzer {}) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, analyzer: Analyzer { shingle_width: .Some(2) },
+        documents: [TypedDocument { id: "x", fields: [
+            text_value("default", "a b c d"), text_value("wide", "a b c d"), text_value("plain", "a b c d"),
+        ] }] })?
+    defer close(move index)
+    let seg = index.segments[0]
+    assert checked_length(seg, 0, "default", 2, 1)? == 3
+    assert (try checked_length(seg, 0, "default", 3, 1)) is .Err(.Corrupt)
+    assert checked_length(seg, 0, "wide", 0, 1)? == 1
+    assert (try checked_length(seg, 0, "wide", 1, 1)) is .Err(.Corrupt)
+    assert checked_length(seg, 0, "plain", 3, 1)? == 4
+}

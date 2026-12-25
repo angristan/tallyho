@@ -1,0 +1,75 @@
+namespace tallyho
+
+test "JSON number equality spans numeric domains and preserves explicit selectors" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", "{\"x\":[1,1.0,1e0]}"),
+        json_query_doc("b", "{\"x\":1}"),
+        json_query_doc("c", "{\"x\":1.0}"),
+        json_query_doc("d", "{\"x\":[true,\"1\",null,0,2.0]}"),
+    ] })?
+    defer close(move index)
+    for literal in ["1", "1.0", "1e0", "{0 TO 2.0}"] {
+        let q = parse_typed(schema, "meta:[\"x\"]@number:$literal", ParseOptions {})?
+        check_count_ids(index, q, ["a", "b", "c"])?
+    }
+    let c = typed_json_number(schema, "meta", ["x"], .I64(1))?
+    c.boost = 3.0
+    let q = Query { clauses: [std.json.decode<Clause>(std.json.encode(c))?] }
+    assert explain(index, q, "a")?.score == 3.0
+    for op in ["i64", "u64", "f64"] {
+        assert count(index, parse_typed(schema, "meta:[\"x\"]@$op:1", ParseOptions {})?)? == 2
+    }
+}
+
+test "JSON numbers compare exact integer neighbors and finite float extremes" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", "{\"x\":9007199254740992.0}"),
+        json_query_doc("b", "{\"x\":9007199254740993}"),
+        json_query_doc("c", "{\"x\":9223372036854775808}"),
+        json_query_doc("d", "{\"x\":18446744073709551615}"),
+        json_query_doc("e", "{\"x\":18446744073709551616.0}"),
+        json_query_doc("f", "{\"x\":-9223372036854775808}"),
+        json_query_doc("g", "{\"x\":-0.5}"),
+        json_query_doc("h", "{\"x\":-0.0}"),
+    ] })?
+    defer close(move index)
+    let between = typed_json_number_range(schema, "meta", ["x"], .Some(.F64(9007199254740992.0)),
+                                          .Some(.I64(std.i64.MAX)), false, true)?
+    check_count_ids(index, Query { clauses: [between] }, ["b"])?
+    check_count_ids(index, Query { clauses: [typed_json_number(schema, "meta", ["x"], .F64(9223372036854775808.0))?] }, ["c"])?
+    check_count_ids(index, Query { clauses: [typed_json_number(schema, "meta", ["x"], .F64(-9223372036854775808.0))?] }, ["f"])?
+    check_count_ids(index, parse_typed(schema, "meta:[\"x\"]@number:>18446744073709551615", ParseOptions {})?, ["e"])?
+    check_count_ids(index, parse_typed(schema, "meta:[\"x\"]@number:[-1 TO 0}", ParseOptions {})?, ["g"])?
+    check_count_ids(index, parse_typed(schema, "meta:[\"x\"]@number:0", ParseOptions {})?, ["h"])?
+    let ordered: Vec<TypedValue> = [.F64(-1e300), .I64(std.i64.MIN), .I64(-9007199254740993),
+        .F64(-9007199254740992.0), .F64(-0.5), .U64(0), .F64(std.f64.from_bits(1)),
+        .F64(0.5), .I64(std.i64.MAX), .F64(9223372036854775808.0), .U64(std.u64.MAX),
+        .F64(18446744073709551616.0), .F64(1e300)]
+    for i in 0..ordered.len() {
+        for j in 0..ordered.len() {
+            assert json_number_less(json_number_parts(ordered[i])?, json_number_parts(ordered[j])?) == (i < j)
+        }
+    }
+}
+
+test "JSON number ranges validate parsed, helper and direct bounds" {
+    let s = json_query_schema()
+    check_json_parse("meta:[\"x\"]@number:[-2 TO 3e0}", .NumberRange { keys: ["x"],
+        lower: .Some(.I64(-2)), upper: .Some(.F64(3.0)), include_lower: true, include_upper: false })?
+    for bad in ["true", "NaN", "1e999", "01", "1x", "18446744073709551616", "-9223372036854775809",
+                "[* TO *]", "[9007199254740993 TO 9007199254740992.0]"] {
+        assert (try parse_typed(s, "meta:[\"x\"]@number:$bad", ParseOptions {})) is .Err(.Invalid)
+    }
+    let long = std.text.repeat("1", 257)
+    assert (try parse_typed_lenient(s, "meta:[\"x\"]@number:$long", ParseOptions {})) is .Err(.Limit)
+    assert (try typed_json_number_range(s, "meta", ["x"], .None, .None, true, true)) is .Err(.Invalid)
+    let invalid: Vec<TypedValue> = [.Bool(true), .Date(1), .F64(std.f64.from_bits(0x7ff0000000000000))]
+    for bad in invalid {
+        assert (try typed_json_number(s, "meta", ["x"], bad)) is .Err(.Invalid)
+        let c = Clause { field: "meta", kind: "json", json: .Some(.NumberRange { keys: ["x"],
+            lower: .Some(bad.clone()), upper: .None, include_lower: true, include_upper: true }) }
+        assert (try plan_json(c, Analyzer {})) is .Err(.Invalid)
+    }
+}

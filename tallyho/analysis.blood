@@ -47,9 +47,21 @@ priv fn french_stem(word: str) -> str {
     base.clone()
 }
 
+priv fn supported_language(language: str) -> bool {
+    language == "simple" || language == "en" || language == "fr" ||
+        language == "en_snowball" || language == "fr_snowball" ||
+        language == "de_snowball" || language == "es_snowball" ||
+        language == "it_snowball"
+}
+
 priv fn stem_word(word: str, language: str) -> str {
     if language == "en" { return english_stem(word) }
     if language == "fr" { return french_stem(word) }
+    if language == "en_snowball" { return english_snowball(word) }
+    if language == "fr_snowball" { return french_snowball(word) }
+    if language == "de_snowball" { return german_snowball(word) }
+    if language == "es_snowball" { return spanish_snowball(word) }
+    if language == "it_snowball" { return italian_snowball(word) }
     word.clone()
 }
 
@@ -62,17 +74,32 @@ priv fn effective_tokenizer(analyzer: Analyzer) -> Tokenizer fails { Error } {
     move config
 }
 
-priv fn synonym_word(text: str, plan: TokenPlan) -> str fails { Error } {
+priv fn synonym_word(text: str, plan: TokenPlan, mut work: u64) -> str fails { Error } {
     if text.is_empty() { fail .Invalid }
     if text.len() > 256 { fail .Limit }
-    let stream = TokenStream {}
+    let stream = TokenStream { filter_work: work }
     let words = token_stream(text, plan, mut stream)?
+    work = stream.filter_work
     if words.len() != 1 { fail .Invalid }
     words[0].text.clone()
 }
 
 priv fn raw_empty(analyzer: Analyzer) -> bool {
     analyzer.tokenizer is .Some(config) && config.kind == "raw"
+}
+
+priv fn greedy_compounds(a: Analyzer) -> bool { a.tantivy_compounds ?? false }
+
+priv fn filtered_analysis(analyzer: Analyzer) -> bool {
+    greedy_compounds(analyzer) || !analyzer.compounds.is_empty() || analyzer.shingle_width.is_some()
+}
+
+priv fn configured_analysis(analyzer: Analyzer) -> bool {
+    analyzer.tokenizer.is_some() || filtered_analysis(analyzer) || extended_analysis(analyzer)
+}
+
+priv fn extended_analysis(a: Analyzer) -> bool {
+    !a.filters.is_empty() || !a.phrase_synonyms.is_empty()
 }
 
 // Before format 8 the on-disk name "raw" meant "drop empty values".
@@ -100,18 +127,41 @@ priv struct AnalysisPlan {
     tokens: TokenPlan
     aliases: Map<str, str>
     configured: bool
+    compounds: Option<CompoundPlan> = .None
+    phrases: PhraseAliases = PhraseAliases {}
+    shingle_width: Option<u64> = .None
 }
 
 priv fn analysis_plan(analyzer: Analyzer) -> AnalysisPlan fails { Error } {
-    if analyzer.language != "simple" && analyzer.language != "en" && analyzer.language != "fr" {
-        fail .Invalid
+    let work: u64 = 16_777_216
+    bounded_analysis_plan(analyzer, mut work)?
+}
+
+priv fn bounded_analysis_plan(analyzer: Analyzer, mut work: u64) -> AnalysisPlan fails { Error } {
+    if extended_analysis(analyzer) {
+        json_charge(mut work, registry_cost(analyzer)?)?
     }
+    if !supported_language(analyzer.language) { fail .Invalid }
     if analyzer.synonyms.len() > 256 { fail .Limit }
     let plan = token_plan(effective_tokenizer(analyzer)?)?
+    plan.steps = compile_steps(analyzer.filters)?
+    if greedy_compounds(analyzer) && analyzer.compounds.is_empty() { fail .Invalid }
+    if !plan.steps.is_empty() && !analyzer.compounds.is_empty() { fail .Invalid }
+    // Multi-token filters consume a linear stream with nonempty source spans.
+    // A configured analyzer emits replacements only: no stacked alternatives.
+    if filtered_analysis(analyzer) || !analyzer.phrase_synonyms.is_empty() {
+        let kind = plan.tokenizer.kind
+        if gram_kind(kind) || kind == "raw" || kind == "raw_nonempty" { fail .Invalid }
+        if analyzer.shingle_width is .Some(width) && (width < 2 || width > 4) { fail .Invalid }
+    }
+    let compounds: Option<CompoundPlan> = .None
+    if !analyzer.compounds.is_empty() {
+        compounds = .Some(compile_compounds(analyzer.compounds, plan.tokenizer, greedy_compounds(analyzer))?)
+    }
     let aliases: Map<str, str> = Map.new()
     for pair in analyzer.synonyms {
-        let source = synonym_word(pair.name, plan)?
-        let target = synonym_word(pair.value, plan)?
+        let source = synonym_word(pair.name, plan, mut work)?
+        let target = synonym_word(pair.value, plan, mut work)?
         if source == target { continue }
         if aliases.get_view(source) is .Some(previous) {
             if previous != target { fail .Invalid }
@@ -125,7 +175,13 @@ priv fn analysis_plan(analyzer: Analyzer) -> AnalysisPlan fails { Error } {
             if aliases.contains(target) { fail .Invalid }
         }
     }
-    AnalysisPlan { tokens: move plan, aliases: move aliases, configured: analyzer.tokenizer.is_some() }
+    let result = AnalysisPlan { tokens: move plan, aliases: move aliases, configured: configured_analysis(analyzer),
+                                compounds: move compounds, shingle_width: analyzer.shingle_width }
+    if !analyzer.phrase_synonyms.is_empty() {
+        let phrases = phrase_aliases(analyzer.phrase_synonyms, result, mut work)?
+        result.phrases = move phrases
+    }
+    move result
 }
 
 priv fn synonym_map(analyzer: Analyzer) -> Map<str, str> fails { Error } {
@@ -137,7 +193,7 @@ priv fn validate_analyzer(analyzer: Analyzer) fails { Error } {
     let _ = analysis_plan(analyzer)?
 }
 
-/// The indexed spelling, original byte span and pre-filter position of each token.
+/// The indexed spelling, original byte span and position of each token.
 pub fn analyze_tokens(text: str, analyzer: Analyzer) -> Vec<Token> fails { Error } {
     let plan = analysis_plan(analyzer)?
     let stream = analysis_stream(plan)
@@ -151,21 +207,42 @@ priv fn analysis_stream(plan: AnalysisPlan) -> TokenStream {
         else { TokenStream { candidates: BUILDER_DOCUMENT_LIMIT, output_bytes: 2 * BUILDER_DOCUMENT_LIMIT } }
 }
 
-priv fn analyze_value(text: str, plan: AnalysisPlan, mut stream: TokenStream) -> Vec<Token> fails { Error } {
-    let config = plan.tokens.tokenizer
+priv fn analyze_prefix(text: str, plan: AnalysisPlan, mut stream: TokenStream) -> Vec<Token> fails { Error } {
     let items = token_stream(text, plan.tokens, mut stream)?
+    if plan.compounds is .Some(dictionary) {
+        items = compound_tokens(text, items, dictionary, .Indexed, mut stream)?
+    }
     if plan.aliases.len() != 0 {
         for item in mut items {
             if plan.aliases.get_view(item.text) is .Some(target) {
-                if target.len() > stream.synonym_bytes { fail .Limit }
-                stream.synonym_bytes -= target.len()
+                json_charge(mut stream.synonym_bytes, target.len())?
+                if !plan.tokens.steps.is_empty() || !plan.phrases.rules.is_empty() {
+                    json_charge(mut stream.filter_work, target.len())?
+                }
                 item.text = target.to_owned()
             }
         }
     }
+    move items
+}
+
+priv fn analyze_value(text: str, plan: AnalysisPlan, mut stream: TokenStream) -> Vec<Token> fails { Error } {
+    let config = plan.tokens.tokenizer
+    let items = analyze_prefix(text, plan, mut stream)?
+    if !plan.phrases.rules.is_empty() {
+        items = replace_phrases(move items, plan.phrases, mut stream)?
+    }
+    if plan.shingle_width is .Some(width) {
+        // A window replaces its first token. Position and candidate bounds
+        // were paid before filtering; charge joined bytes, including spaces.
+        let windows = TokenStream { output_bytes: stream.filter_work, candidates: items.len() }
+        let grams = shingle_tokens(items, width, false, mut windows)?
+        stream.filter_work = windows.output_bytes
+        return move grams
+    }
     // Folding, stemming and synonyms can give overlapping grams the same
     // spelling. Posting positions for a given spelling must increase strictly.
-    if config.kind == "ngram" && config.min_gram != config.max_gram {
+    if gram_kind(config.kind) && config.min_gram != config.max_gram {
         let seen = Set.new<str>()
         let position: u64 = 0
         items.retain { item =>
@@ -179,16 +256,36 @@ priv fn analyze_value(text: str, plan: AnalysisPlan, mut stream: TokenStream) ->
     items
 }
 
-pub fn analyze(text: str, analyzer: Analyzer) -> Vec<str> fails { Error } {
-    if analyzer.tokenizer.is_some() {
-        let items = analyze_tokens(text, analyzer)?
-        let out: Vec<str> = Vec.with_capacity(items.len())
-        for item in move items {
-            let Token { text: word, .. } = move item
-            out.push(move word)
-        }
-        return out
+priv fn token_spellings(move items: Vec<Token>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in move items {
+        let Token { text: word, .. } = move item
+        out.push(move word)
     }
+    move out
+}
+
+// Planning may analyze one operand on many fields, including fields that
+// later discard it. Charge dictionary compilation before normalizing it.
+priv fn filter_query_tokens(text: str, analyzer: Analyzer, mut work: u64) -> Vec<Token> fails { Error } {
+    if !filtered_analysis(analyzer) && !extended_analysis(analyzer) { return analyze_tokens(text, analyzer)? }
+    if analyzer.compounds.len() > 1024 { fail .Limit }
+    for entry in analyzer.compounds { json_charge(mut work, entry.len() + 1)? }
+    let plan = bounded_analysis_plan(analyzer, mut work)?
+    let stream = analysis_stream(plan)
+    stream.filter_work = work
+    let items = analyze_value(text, plan, mut stream)?
+    work = stream.filter_work
+    move items
+}
+
+priv fn filter_query_words(text: str, analyzer: Analyzer, mut work: u64) -> Vec<str> fails { Error } {
+    if !filtered_analysis(analyzer) && !extended_analysis(analyzer) { return analyze(text, analyzer)? }
+    token_spellings(filter_query_tokens(text, analyzer, mut work)?)
+}
+
+pub fn analyze(text: str, analyzer: Analyzer) -> Vec<str> fails { Error } {
+    if configured_analysis(analyzer) { return token_spellings(analyze_tokens(text, analyzer)?) }
     if analyzer.language == "simple" && analyzer.synonyms.is_empty() { return tokens(text) }
     let aliases = synonym_map(analyzer)?
     let words = tokens(text)

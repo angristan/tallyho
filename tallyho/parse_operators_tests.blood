@@ -1,0 +1,80 @@
+namespace tallyho
+
+test "extended operators require typed opt-in and leave keyword syntax independent" {
+    let schema = parse_fixture()
+    let o = ParseOptions { extended_operators: true }
+    for text in [r#"title:WILDCARD("a*")"#, r#"ip:CIDR("::/0")"#, "i:FAST_EXISTS()"] {
+        assert (try parse_typed(schema, text, ParseOptions {})) is .Err(.Invalid)
+        assert (try parse_with_options(text, o)) is .Err(.Invalid)
+    }
+    let plain = r#"tag:WILDCARD tag:"FAST_EXISTS()" tag:/x/ tag:* title:fox* title:/a/ i:>1"#
+    assert std.json.encode(parse_typed(schema, plain, o)?) == std.json.encode(parse_typed(schema, plain, ParseOptions {})?)
+    assert (try parse_typed(schema, "tag:a*", o)) is .Err(.Invalid)
+    o.keyword_operators = true
+    let q = parse_typed(schema, r#"tag:(a* OR WILDCARD("b?"))"#, o)?
+    assert q.clauses[0].kind == "tag_prefix" && q.clauses[1].kind == "tag_regex"
+}
+
+test "typed calls use constructor escapes, network bounds and field boosts" {
+    let schema = parse_fixture()
+    let o = ParseOptions { extended_operators: true, field_boosts: [FieldBoost { field: "tag", boost: 3.0 }] }
+    let q = parse_typed(schema, r#"+tag:WILDCARD( "é\\*\\?\"\\\\()" )^2 -ip:CIDR("2001:db8::1/32") i:FAST_EXISTS( )"#, o)?
+    assert q.nodes.is_empty() && q.clauses.len() == 3
+    assert q.clauses[0].occur == "must" && q.clauses[0].boost == 6.0
+    assert q.clauses[0].text == typed_wildcard(schema, "tag", r#"é\*\?"\\()"#)?.text
+    let network = typed_cidr(schema, "ip", "2001:db8::/32")?
+    network.occur = "not"
+    assert std.json.encode(q.clauses[1]) == std.json.encode(network)
+    assert std.json.encode(q.clauses[2]) == std.json.encode(typed_fast_exists(schema, "i")?)
+}
+
+test "index and schema parsers preserve wildcard spelling and fast-only access" {
+    let raw = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw", lowercase: false }) }
+    let schema = Schema { fields: [
+        SchemaField { name: "title", kind: .Text, analyzer: .Some(raw) },
+        SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "rank", kind: .I64, indexed: false, fast: .Some(true) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [text_value("title", "Red Fox"),
+            TypedField { name: "ip", value: .Ip("192.0.2.1") }, TypedField { name: "rank", value: .I64(0) }] },
+        TypedDocument { id: "b", fields: [text_value("title", "red fox")] },
+    ] })?
+    defer close(move index)
+    let o = ParseOptions { extended_operators: true, fuzzy_fields: [FuzzyField { field: "title" }],
+        field_boosts: [FieldBoost { field: "rank", boost: 2.0 }] }
+    let text = r#"title:WILDCARD("Red F?x") AND ip:CIDR("192.0.2.99/24") AND rank:FAST_EXISTS()^3"#
+    let q = parse_index(index, text, o)?
+    assert std.json.encode(q) == std.json.encode(parse_typed(schema, text, o)?)
+    assert q.clauses[2].boost == 6.0
+    check_count_ids(index, q, ["a"])?
+    check_count_ids(index, parse_index(index, r#"title:WILDCARD("red *")"#, o)?, ["b"])?
+    for bad in ["rank:*", "rank:0", "title:FAST_EXISTS()"] {
+        assert (try parse_index(index, bad, o)) is .Err(.Invalid)
+    }
+    o.extended_operators = false
+    assert (try parse_typed(schema, "title:red", o)) is .Err(.Invalid)
+}
+
+test "malformed calls roll back whole operands including boosts and quoted contents" {
+    let schema = parse_fixture()
+    let o = ParseOptions { extended_operators: true }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [] })?
+    defer close(move index)
+    for bad in [r#"tag:WILDCARD("a ) b" "c")"#, r#"tag:WILDCARD("\*")"#, r#"tag:WILDCARD("x\\")"#,
+        r#"tag:WILDCARD("")"#, "tag:WILDCARD(foo)", r#"title:WILDCARD("x")^2junk"#,
+        r#"ip:CIDR("10.0.0.1/33")"#, r#"ip:CIDR("::/129")"#, r#"tag:CIDR("::/0")"#,
+        r#"i:WILDCARD("*")"#, r#"hidden:WILDCARD("*")"#, "missing:FAST_EXISTS()", "i:FAST_EXISTS(1)"] {
+        let text = "é $bad title:fox"
+        assert (try parse_typed(schema, text, o)) is .Err(.Invalid)
+        let result = parse_typed_lenient(schema, text, o)?
+        assert result.warnings.len() == 1 && result.warnings[0].offset == 3
+        assert result.query.clauses.len() == 2 && result.query.clauses[1].text == "fox"
+        assert std.json.encode(result) == std.json.encode(parse_index_lenient(index, text, o)?)
+    }
+    for bad in [r#"WILDCARD("x")"#, r#"ip:CIDR("::/0""#, "i:FAST_EXISTS("] {
+        assert (try parse_typed(schema, bad, o)) is .Err(.Invalid)
+    }
+    let large = std.text.repeat(".", 33000)
+    assert (try parse_typed_lenient(schema, "tag:WILDCARD(\"$large\")", o)) is .Err(.Limit)
+}

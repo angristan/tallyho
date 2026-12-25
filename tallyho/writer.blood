@@ -3,6 +3,14 @@ namespace tallyho
 pub const WRITER_BYTES: u64 = 67_108_864
 pub const WRITER_IDS: u64 = 100_000
 
+/// Per-writer input limits. A single record can exceed the segment target.
+@derive(Copy)
+pub struct WriterLimits {
+    pub max_ids: u64 = WRITER_IDS
+    pub max_bytes: u64 = WRITER_BYTES
+    pub target_segment_bytes: u64 = CHUNK_BYTES
+}
+
 priv struct Change {
     size: u64
     document: Option<Document> = .None
@@ -12,23 +20,37 @@ priv struct Change {
 pub struct Writer {
     priv root: str
     priv base: Manifest
+    priv limits: WriterLimits
+    // Schema order is fixed for the lifetime of a typed writer.
+    priv projection: ProjectionPlan = ProjectionPlan {}
     priv reset: bool = false
     priv used: u64 = 0
     priv changes: Map<str, Change>
 }
 
 pub fn open_writer(root: str, analyzer: Analyzer) -> Writer needs { std.sys.Fs } fails { Error } {
-    configured_writer(root, analyzer, .None)?
+    open_writer_with_limits(root, analyzer, WriterLimits {})?
 }
 
-priv fn configured_writer(root: str, analyzer: Analyzer, schema: Option<Schema>) -> Writer needs { std.sys.Fs } fails { Error } {
+pub fn open_writer_with_limits(root: str, analyzer: Analyzer, limits: WriterLimits)
+    -> Writer needs { std.sys.Fs } fails { Error } {
+    configured_writer(root, analyzer, .None, limits)?
+}
+
+pub fn writer_limits(writer: Writer) -> WriterLimits { writer.limits }
+
+priv fn configured_writer(root: str, analyzer: Analyzer, schema: Option<Schema>, limits: WriterLimits)
+    -> Writer needs { std.sys.Fs } fails { Error } {
+    if limits.max_ids == 0 || limits.max_ids > WRITER_IDS ||
+       limits.max_bytes == 0 || limits.max_bytes > WRITER_BYTES ||
+       limits.target_segment_bytes == 0 || limits.target_segment_bytes > CHUNK_BYTES { fail .Invalid }
     if root.is_empty() { fail .Invalid }
     if builder_json_size(analyzer) > MAX_LIST { fail .Limit }
     validate_analyzer(analyzer)?
     ensure_root(root)?
     let .Some(list) = staging_base(root, analyzer, schema, .None)? else { fail .Corrupt }
     if list.segments.is_empty() { preflight_manifest(list, 0, 1, .None)? }
-    Writer { root: root.clone(), base: move list, changes: Map.new() }
+    Writer { root: root.clone(), base: move list, limits, changes: Map.new() }
 }
 
 /// Discard all pending changes, retaining the original generation.
@@ -42,27 +64,40 @@ priv fn writer_size(writer: Writer, id: str, size: u64) -> u64 fails { Error } {
     let used = writer.used
     if writer.changes.get_view(id) is .Some(old) {
         used -= old.size
-    } else if writer.changes.len() >= WRITER_IDS { fail .Limit }
-    if size > WRITER_BYTES - used { fail .Limit }
+    } else if writer.changes.len() >= writer.limits.max_ids { fail .Limit }
+    if size > writer.limits.max_bytes - used { fail .Limit }
     used + size
 }
 
-pub fn upsert(mut writer: Writer, doc: Document) fails { Error } {
+priv fn validate_writer_upsert(writer: Writer, doc: Document) fails { Error } {
     if writer.base.schema.is_some() { fail .Invalid }
     if doc.id.is_empty() || !builder_valid_fields(doc, RepeatedFields {}) { fail .Invalid }
+}
+
+pub fn upsert(mut writer: Writer, doc: Document) fails { Error } {
+    validate_writer_upsert(writer, doc)?
     buffer_document(mut writer, doc)?
 }
 
-priv fn buffer_document(mut writer: Writer, doc: Document) fails { Error } {
-    let size = builder_json_size(doc)
+priv fn writer_document_size(writer: Writer, doc: Document) -> u64 fails { Error } {
+    let size = projected_size(doc, writer.projection.shared)
     if size > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    size
+}
+
+priv fn buffer_document(mut writer: Writer, doc: Document) fails { Error } {
+    let size = writer_document_size(writer, doc)?
     writer.used = writer_size(writer, doc.id, size)?
     writer.changes.insert(doc.id.clone(), Change { size, document: .Some(doc.clone()) })
 }
 
-pub fn delete_id(mut writer: Writer, id: str) fails { Error } {
+priv fn writer_delete_size(id: str) -> u64 fails { Error } {
     if id.is_empty() { fail .Invalid }
-    let size = builder_json_size(id)
+    builder_json_size(id)
+}
+
+pub fn delete_id(mut writer: Writer, id: str) fails { Error } {
+    let size = writer_delete_size(id)?
     writer.used = writer_size(writer, id, size)?
     writer.changes.insert(id.clone(), Change { size })
 }
@@ -91,7 +126,7 @@ pub fn delete_query(mut writer: Writer, query: Query) -> Option<u64> needs { std
     let limited = false
     let total = visit_ids(index, query) { id =>
         let size = builder_json_size(id)
-        if pending.len() >= WRITER_IDS || size > WRITER_BYTES - used {
+        if pending.len() >= writer.limits.max_ids || size > writer.limits.max_bytes - used {
             limited = true
             return false
         }
@@ -115,7 +150,7 @@ pub linear struct Prepared {
 }
 
 pub fn prepare(writer: Writer, checkpoint: Option<str>) -> Prepared needs { std.sys.Fs } fails { Error } {
-    prepare_writer_budget(writer, checkpoint, CHUNK_BYTES)?
+    prepare_writer_budget(writer, checkpoint, writer.limits.target_segment_bytes)?
 }
 
 priv fn prepare_writer_budget(writer: Writer, checkpoint: Option<str>, budget: u64)

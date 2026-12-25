@@ -15,10 +15,14 @@ pub struct MultiTermBucket {
 }
 
 priv struct MultiCollector {
-    tags: Map<str, u64>
+    input: MultiInput = MultiInput {}
     slots: Map<Vec<i64>, u64>
     counts: Vec<u64> = []
     work: u64
+}
+
+priv struct MultiInput {
+    tags: Map<str, u64> = Map.new()
     inputs: u64 = AGG_WORK
     bytes: u64 = AGG_BYTES
 }
@@ -27,15 +31,7 @@ priv fn multi_plans(index: Index, request: MultiTerms) -> Vec<FastPlan> fails { 
     if request.fields.len() < 2 || request.max_buckets == 0 || request.max_work == 0 { fail .Invalid }
     if request.fields.len() > AGG_DEPTH_LIMIT || request.max_buckets > AGG_BUCKET_LIMIT ||
        request.max_work > AGG_WORK { fail .Limit }
-    let names = Set.new<str>()
-    let plans: Vec<FastPlan> = []
-    for name in request.fields {
-        if name.len() > 1024 { fail .Limit }
-        if !names.insert_str_view(name) { fail .Invalid }
-        let field: FastField = if index.schema.is_some() { .Typed(name.clone()) } else { .Keyword(name.clone()) }
-        plans.push(fast_plan(index, field)?)
-    }
-    move plans
+    tuple_plans(index.schema, request.fields)?
 }
 
 // Check presence before expanding any dimension, even for a missing last field.
@@ -48,7 +44,7 @@ priv fn multi_present(columns: Columns, row: u64, plan: FastPlan) -> bool {
     tag_ordinals(col, row).len() != 0
 }
 
-priv fn multi_values(mut state: MultiCollector, columns: Columns, row: u64,
+priv fn multi_values(mut state: MultiInput, columns: Columns, row: u64,
                      plan: FastPlan, limit: u64) -> Vec<i64> fails { Error } {
     let values: Vec<i64> = []
     if plan.numeric {
@@ -81,19 +77,26 @@ priv fn multi_values(mut state: MultiCollector, columns: Columns, row: u64,
     move values
 }
 
-priv fn collect_multi(mut state: MultiCollector, columns: Columns, row: u64,
-                      plans: Vec<FastPlan>, limit: u64) fails { Error } {
+priv fn multi_dimensions(mut input: MultiInput, columns: Columns, row: u64,
+                         plans: Vec<FastPlan>, cap: u64) -> (Vec<Vec<i64>>, u64) fails { Error } {
     for plan in plans {
-        if !multi_present(columns, row, plan) { return }
+        if !multi_present(columns, row, plan) { return ([], 0) }
     }
     let dimensions: Vec<Vec<i64>> = []
     let product: u64 = 1
-    let cap = std.num.min(limit, state.work)
     for plan in plans {
-        let values = multi_values(mut state, columns, row, plan, cap / product)?
+        let values = multi_values(mut input, columns, row, plan, cap / product)?
         product *= values.len()
         dimensions.push(move values)
     }
+    (move dimensions, product)
+}
+
+priv fn collect_multi(mut state: MultiCollector, columns: Columns, row: u64,
+                      plans: Vec<FastPlan>, limit: u64) fails { Error } {
+    let cap = std.num.min(limit, state.work)
+    let (dimensions, product) = multi_dimensions(mut state.input, columns, row, plans, cap)?
+    if product == 0 { return }
     state.work -= product
     // Mixed-radix positions enumerate the product without storing partial tuples.
     let key: Vec<i64> = Vec.with_capacity(plans.len())
@@ -117,10 +120,14 @@ priv fn collect_multi(mut state: MultiCollector, columns: Columns, row: u64,
 priv fn multi_order(state: MultiCollector, plans: Vec<FastPlan>, a: u64, b: u64) -> Ordering {
     if state.counts[a] != state.counts[b] { return std.Ord.cmp(state.counts[b], state.counts[a]) }
     let keys = state.slots.keys_view()
-    let tags = state.tags.keys_view()
+    compare_tuple(plans, state.input.tags, keys[a], keys[b])
+}
+
+priv fn compare_tuple(plans: Vec<FastPlan>, dictionary: Map<str, u64>, left: Vec<i64>, right: Vec<i64>) -> Ordering {
+    let tags = dictionary.keys_view()
     for i in 0..plans.len() {
-        let x = keys[a][i]
-        let y = keys[b][i]
+        let x = left[i]
+        let y = right[i]
         if x == y { continue }
         if plans[i].numeric { return std.Ord.cmp(x, y) }
         return std.Ord.cmp(tags[x.to_u64()], tags[y.to_u64()])
@@ -134,7 +141,7 @@ priv fn emit_multi(state: MultiCollector, plans: Vec<FastPlan>, size: u64) -> Ve
     order.sort_unstable_by({ (a: u64, b: u64) -> Ordering => multi_order(state, plans, a, b) })
     let output: Vec<MultiTermBucket> = []
     let bytes: u64 = 16_777_216
-    let tags = state.tags.keys_view()
+    let tags = state.input.tags.keys_view()
     for slot in order {
         if size != 0 && output.len() >= size { break }
         let key: Vec<TypedValue> = []
@@ -157,7 +164,7 @@ priv fn emit_multi(state: MultiCollector, plans: Vec<FastPlan>, size: u64) -> Ve
 /// Count each distinct tuple once per matching live document, across all pages.
 pub fn multi_terms(index: Index, query: Query, request: MultiTerms) -> Vec<MultiTermBucket> fails { Error } {
     let plans = multi_plans(index, request)?
-    let state = MultiCollector { tags: Map.new(), slots: Map.new(), work: request.max_work }
+    let state = MultiCollector { slots: Map.new(), work: request.max_work }
     let plan = plan_index(index, query, 0)?
     let fields = Map.new<str, FieldStats>()
     let json_work = JSON_QUERY_WORK

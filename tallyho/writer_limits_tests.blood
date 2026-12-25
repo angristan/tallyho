@@ -1,0 +1,144 @@
+namespace tallyho
+
+test "writer limits reject zero and above-default settings before creating the root" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-limits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for limits in [
+            WriterLimits { max_ids: 0 }, WriterLimits { max_ids: WRITER_IDS + 1 },
+            WriterLimits { max_bytes: 0 }, WriterLimits { max_bytes: WRITER_BYTES + 1 },
+            WriterLimits { target_segment_bytes: 0 }, WriterLimits { target_segment_bytes: CHUNK_BYTES + 1 },
+        ] {
+            assert (try open_writer_with_limits(root, Analyzer {}, limits)) is .Err(.Invalid)
+            assert (try open_typed_writer_with_limits(root, Analyzer {}, catalog_schema(), limits)) is .Err(.Invalid)
+        }
+        assert !std.sys.Fs.exists(root)?
+        let defaults = writer_limits(open_writer(root, Analyzer {})?)
+        assert defaults.max_ids == WRITER_IDS && defaults.max_bytes == WRITER_BYTES
+        assert defaults.target_segment_bytes == CHUNK_BYTES
+    }
+}
+
+test "writer limits credit replacements and reject an entire group before a later reset" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-limits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let doc = Document { id: "a" }
+        let limits = WriterLimits { max_ids: 2, max_bytes: builder_json_size(doc) + 3 }
+        let writer = open_writer_with_limits(root, Analyzer {}, limits)?
+        upsert(mut writer, doc)?
+        delete_id(mut writer, "b")?
+        upsert(mut writer, doc)?
+        assert writer_stats(writer).charged_bytes == limits.max_bytes
+        assert (try upsert(mut writer, Document { id: "a", stored: "x" })) is .Err(.Limit)
+        assert (try apply_operations(mut writer, [.Upsert(Document { id: "b" }), .DeleteAll])) is .Err(.Limit)
+        assert writer_stats(writer).charged_bytes == limits.max_bytes
+        apply_operations(mut writer, [.DeleteId("a"), .DeleteId("a")])?
+        assert (try delete_id(mut writer, "c")) is .Err(.Limit)
+        assert (try apply_operations(mut writer, [.DeleteAll, .DeleteId("x"), .DeleteId("y"),
+                                                .DeleteId("z"), .DeleteAll])) is .Err(.Limit)
+        assert writer_stats(writer).charged_bytes == 6 && !writer_stats(writer).reset
+        rollback(mut writer)
+        assert !writer_stats(writer).dirty && writer_limits(writer).max_ids == 2
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+    }
+}
+
+test "query delete limits keep clean and ordered buffers intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-limits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [search_doc("a", "red"), search_doc("b", "red")] }
+        assert commit(root, batch)? == 1
+        let query = parse("red")?
+        for limits in [WriterLimits { max_ids: 1 }, WriterLimits { max_bytes: 5 }] {
+            let writer = open_writer_with_limits(root, Analyzer {}, limits)?
+            assert (try delete_query(mut writer, query)) is .Err(.Limit)
+            assert !writer_stats(writer).dirty
+            delete_id(mut writer, "x")?
+            assert (try apply_ordered(mut writer, [
+                .Changes([.DeleteId("x")]), .DeleteQuery(query.clone()), .Changes([.DeleteAll]),
+            ])) is .Err(.Limit)
+            assert writer_stats(writer).charged_bytes == 3 && writer_stats(writer).pending_deletes == 1
+        }
+        let writer = open_writer_with_limits(root, Analyzer {}, WriterLimits { max_ids: 2, target_segment_bytes: 1 })?
+        assert apply_ordered(mut writer, [
+            .Changes([.Upsert(search_doc("a", "blue")), .Upsert(search_doc("b", "red"))]),
+            .DeleteQuery(query.clone()),
+        ])? is .Some(1)
+        assert commit_if_dirty(mut writer)? is .Published(3)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert count(reader, query)? == 0 && get(reader, "a")?.text[0].value == "blue"
+    }
+}
+
+test "small writer targets publish one checkpoint across chunks and survive reloads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-limits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let limits = WriterLimits { max_ids: 2, target_segment_bytes: 1 }
+        let writer = open_writer_with_limits(root, Analyzer {}, limits)?
+        upsert(mut writer, Document { id: "a" })?
+        upsert(mut writer, Document { id: "b" })?
+        let tx = prepare(writer, .Some("first"))?
+        rollback(mut writer)
+        let visible = try std.sys.Fs.exists("$root/CURRENT")
+        assert publish_prepared(move tx)? is .Some(2)
+        assert visible is .Ok(false)
+        assert refresh_writer(mut writer)? == 2 && writer_payload(writer) == "first"
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && stats(reader).segments == 2
+        delete_id(mut writer, "a")?
+        assert compact(root)? == 3
+        assert commit_checkpoint(mut writer, "lost")? is .None
+        assert writer_stats(writer).pending_deletes == 1
+        assert rollback_and_reload(mut writer)? == 3 && writer_payload(writer) == "first"
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "c" })?
+        delete_id(mut writer, "b")?
+        assert (try delete_id(mut writer, "d")) is .Err(.Limit)
+        assert commit_checkpoint(mut writer, "next")? is .Some(5)
+        assert writer_limits(writer).target_segment_bytes == 1 && !writer_stats(writer).dirty
+        assert payload(reader) == "first" && stats(reader).documents == 2
+        assert reload_if_changed(root, mut reader)?
+        assert payload(reader) == "next" && stats(reader).documents == 1 && stats(reader).segments == 2
+        verify(reader)?
+    }
+}
+
+test "typed writer charges projections and splits packed JSON rows at its own target" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-limits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_query_schema()
+        let a = json_query_doc("a", "{\"n\":1}")
+        let b = json_query_doc("b", "{\"n\":2}")
+        let probe = open_typed_writer(root, Analyzer {}, schema)?
+        upsert_typed(mut probe, a)?
+        upsert_typed(mut probe, b)?
+        let bytes = writer_stats(probe).charged_bytes
+        let limits = WriterLimits { max_bytes: bytes, target_segment_bytes: bytes }
+        let writer = open_typed_writer_with_limits(root, Analyzer {}, schema, limits)?
+        upsert_typed(mut writer, a)?
+        apply_operations(mut writer, [.UpsertTyped(b.clone())])?
+        assert (try upsert_typed(mut writer, json_query_doc("c", "{}"))) is .Err(.Limit)
+        assert writer_stats(writer).charged_bytes == bytes
+        let view_index = empty()
+        defer close(move view_index)
+        view_index.schema = .Some(schema.clone())
+        pending_segments(writer, mut view_index)?
+        assert view_index.segments.len() == 2
+        assert commit_writer(mut writer)? is .Some(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && stats(reader).segments == 2
+        verify(reader)?
+    }
+}

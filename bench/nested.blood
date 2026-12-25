@@ -1,0 +1,102 @@
+namespace measure
+
+@derive(std.Json)
+priv struct NestedCase {
+    text: str
+    search: Timing
+    exhaustive: Timing
+}
+
+@derive(std.Json)
+priv struct NestedReport {
+    documents: u64
+    repeats: u64
+    segments: u64
+    open_ns: u64
+    queries: Vec<NestedCase> = []
+}
+
+// The two fields overlap on some rows. The path alone admits others.
+priv fn nested_fixture(size: u64) -> tallyho.Batch {
+    let batch = tallyho.Batch { documents: Vec.with_capacity(size) }
+    for i in 0..size {
+        let title = if i % 233 == 0 { "migration review" } else { "release review" }
+        let body = if i % 307 == 0 { "migration migrates schema schema" }
+                   else if i % 239 == 0 { "migraton schemas release" } else { "release notes" }
+        let path = if i % 173 == 0 { "/src/migration" } else { "/src/app" }
+        batch.documents.push(tallyho.Document {
+            id: "doc$i",
+            text: [tallyho.Field { name: "title", value: title }, tallyho.Field { name: "content", value: body }],
+            tags: [tallyho.Field { name: "dir_lower", value: path }],
+            numbers: [tallyho.Number { name: "stamp", value: i.to_i64() * 60_000_000_000 }]
+        })
+    }
+    move batch
+}
+
+// These eight ASCII inputs use the exact, fuzzy and directory branches
+// of the session picker. One synthetic session arrives each minute.
+priv fn nested_query(text: str, size: u64) -> tallyho.Query fails { tallyho.Error } {
+    let q = tallyho.parse("($text)")?
+    let exact = q.nodes.len() - 1
+    q.nodes[exact].boost *= 5.0
+    q.tie_break = "stamp"
+    q.tantivy_norms = true
+    q.tantivy_stats = true
+    q.decay = tallyho.Decay { field: "stamp", now: size.to_i64() * 60_000_000_000,
+        half_life: 1_209_600_000_000_000.0, amplitude: 1.5 }
+    q.limit = 20
+    let all: Vec<u64> = []
+    for word in std.text.split_whitespace(text) {
+        all.push(q.nodes.len())
+        q.nodes.push(tallyho.Node { kind: "leaf", clause: q.clauses.len() })
+        q.clauses.push(tallyho.Clause { kind: "raw_fuzzy_prefix", text: word.clone() })
+    }
+    let any: Vec<u64> = [exact, q.nodes.len()]
+    q.nodes.push(tallyho.Node { kind: "and", children: move all })
+    if !text.contains(" ") {
+        any.push(q.nodes.len())
+        q.nodes.push(tallyho.Node { kind: "leaf", clause: q.clauses.len() })
+        q.clauses.push(tallyho.Clause { kind: "tag_contains", field: "dir_lower", text: text.clone() })
+    }
+    q.nodes.push(tallyho.Node { kind: "or", children: move any })
+    move q
+}
+
+priv fn nested_run(size: u64, repeats: u64) -> NestedReport needs { std.sys.Env, std.sys.Fs } fails { tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-nested") catch { e => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "index") catch { e => fail .Io }
+    let _ = tallyho.commit(root, nested_fixture(size))?
+    let begin = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let elapsed = std.perf.now_ns() - begin
+    let stats = tallyho.stats(index)
+    if stats.documents != size { fail .Corrupt }
+    let report = NestedReport { documents: size, repeats, segments: stats.segments, open_ns: elapsed }
+    for text in ["migration", "absent missing", "release", "releas", "src", "app", "migration release", "migrat releas"] {
+        let q = nested_query(text, size)?
+        let search = measure_query(index, q, repeats, true, report.queries.is_empty())?
+        let exhaustive = measure_query(index, q, repeats, true, false, true)?
+        if search.total != exhaustive.total || !same_ranking(search.hits, exhaustive.hits) ||
+           !same_ranking(search.hits, tallyho.top_k(index, q)?) { fail .Corrupt }
+        report.queries.push(NestedCase { text: text.clone(), search: move search, exhaustive: move exhaustive })
+    }
+    move report
+}
+
+priv fn nested(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2 { return 2 }
+    let size = (try std.num.parse_u64(args[0])).ok() ?? 0
+    let repeats = (try std.num.parse_u64(args[1])).ok() ?? 0
+    if size < 256 || size > 100_000 || repeats < 1 || repeats > 10_000 { return 2 }
+    let report = nested_run(size, repeats) catch {
+        e => {
+            std.sys.Stdio.eprintln("nested: ${benchmark_error(e)}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

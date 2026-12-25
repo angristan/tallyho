@@ -1,0 +1,107 @@
+namespace tallyho
+
+priv struct RequiredBlock {
+    items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    lengths: [u64; 128] = [0; 128]
+    loaded: bool = false
+}
+
+// A candidate only moves forward. Keep one decoded frame per list and
+// skip frames whose last row falls before the next candidate.
+priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBlock, row: u64) fails { Error } {
+    let t = seg.meta.terms[c.term]
+    let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+    while c.block < c.table.blocks && c.frame.bound.last < row {
+        dense_next(data, mut c)?
+        block.loaded = false
+    }
+    if c.block == c.table.blocks || c.frame.bound.first > row { return }
+    frame_counts(data, c.frame, mut block.items)?
+    for i in 0..c.frame.n {
+        let item = block.items[i]
+        block.lengths[i] = checked_length(seg, item.row, t.field, item.last, item.count)?
+    }
+    block.loaded = true
+}
+
+priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query, plan: SearchPlan,
+                         mut heap: std.BinaryHeap<Ranked>) -> u64 fails { Error } {
+    let lead: u64 = 0
+    let blocks: Vec<RequiredBlock> = Vec.with_capacity(cursors.len())
+    for i in 0..cursors.len() {
+        blocks.push(RequiredBlock {})
+        if cursors[i].table.df < cursors[lead].table.df { lead = i }
+    }
+    let plain = plain_rank(query)
+    let total: u64 = 0
+    let t = seg.meta.terms[cursors[lead].term]
+    let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+    for b in 0..cursors[lead].table.blocks {
+        let frame = block_frame(data, cursors[lead].table, b)?
+        frame_counts(data, frame, mut blocks[lead].items)?
+        for j in 0..frame.n {
+            let item = blocks[lead].items[j]
+            blocks[lead].lengths[j] = checked_length(seg, item.row, t.field, item.last, item.count)?
+            let row = item.row
+
+            cursors[lead].at = j
+            let matched = for i in 0..cursors.len() {
+                if i == lead { continue }
+                if cursors[i].frame.bound.first > row { break false }
+                if !blocks[i].loaded || cursors[i].frame.bound.last < row {
+                    required_frame(seg, mut cursors[i], mut blocks[i], row)?
+                    if cursors[i].block == cursors[i].table.blocks { return total }
+                    if !blocks[i].loaded { break false }
+                }
+                // The validated last posting is >= row.
+                while blocks[i].items[cursors[i].at].row < row { cursors[i].at += 1 }
+                if blocks[i].items[cursors[i].at].row != row { break false }
+            } else { true }
+
+            if !matched || !allowed(seg, row, query, plan) { continue }
+            total += 1
+            // Preserve the original order of floating point additions.
+            let score: f64 = 0.0
+            for i in 0..cursors.len() {
+                let c = cursors[i]
+                if c.boost == 0.0 { continue }
+                let count = blocks[i].items[c.at].count
+                score += bm25_length(c.weight, blocks[i].lengths[c.at], count)? * c.boost
+            }
+            if plain { dense_hit(mut heap, plan.k, seg, row, score)? }
+            else { offer_row(mut heap, plan, seg, row, query, score)? }
+        }
+    }
+    total
+}
+
+priv fn exact_intersection(index: Index, query: Query) -> Option<Page> fails { Error } {
+    if query.clauses.len() < 2 || query.clauses.len() > 8 || !query.nodes.is_empty() ||
+       query.limit == 0 || query.offset >= index.count { return .None }
+    let fieldless = false
+    for c in query.clauses {
+        if c.occur != "must" || (c.kind != "term" && c.kind != "raw_term") { return .None }
+        if c.field.is_empty() { fieldless = true }
+    }
+    // One cursor per clause or no match. A fieldless term may otherwise
+    // expand to several lists and mask a missing sibling.
+    if fieldless && index.schema.is_some() { return .None }
+    for seg in index.segments {
+        if seg.version == 1 { return .None }
+        let terms = seg.meta.terms
+        if fieldless && !terms.is_empty() && terms[0].field != terms[terms.len() - 1].field { return .None }
+    }
+    let plan = plan_index(index, query, index.count)?
+    for c in plan.clauses {
+        if !c.lexical || c.kind != "term" || c.words.len() != 1 || !c.variants.is_empty() { return .None }
+    }
+    let fields = collect_stats(index, plan)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    for seg in index.segments {
+        let cursors = score_cursors(seg, plan, fields)?
+        if cursors.len() != plan.clauses.len() { continue }
+        total += required_segment(seg, mut cursors, query, plan, mut heap)?
+    }
+    .Some(Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) })
+}

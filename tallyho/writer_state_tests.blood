@@ -1,0 +1,96 @@
+namespace tallyho
+
+test "writer stats track the last operation per ID and reset without an ID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-state")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        assert commit_if_dirty(mut writer)? is .Clean
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        let doc = Document { id: "a", stored: "value" }
+        delete_id(mut writer, "a")?
+        upsert(mut writer, doc)?
+        delete_id(mut writer, "b")?
+        let pending = writer_stats(writer)
+        assert pending.dirty && !pending.reset && pending.base_generation == 0
+        assert pending.pending_documents == 1 && pending.pending_deletes == 1
+        assert pending.charged_bytes == builder_json_size(doc) + builder_json_size("b")
+        delete_id(mut writer, "a")?
+        assert writer_stats(writer).pending_deletes == 2 && writer_stats(writer).charged_bytes == 6
+        rollback(mut writer)
+        assert !writer_stats(writer).dirty && writer_stats(writer).charged_bytes == 0
+        assert commit_writer(mut writer)? is .Some(1)
+        upsert(mut writer, doc)?
+        delete_all(mut writer)
+        let reset = writer_stats(writer)
+        assert reset.dirty && reset.reset && reset.charged_bytes == 0
+        assert reset.pending_documents == 0 && reset.pending_deletes == 0
+        assert (try refresh_writer(mut writer)) is .Err(.Invalid)
+        assert commit_if_dirty(mut writer)? is .Published(2)
+        assert !writer_stats(writer).dirty && writer_stats(writer).base_generation == 2
+        assert commit_if_dirty(mut writer)? is .Clean
+    }
+}
+
+test "conditional commit distinguishes stale work from an unchecked clean base" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-state")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        assert writer_payload(writer).is_empty()
+        assert commit_checkpoint(mut writer, "initial")? is .Some(1)
+        assert writer_stats(writer).base_generation == 1 && writer_payload(writer) == "initial"
+        assert commit_with_payload(root, Batch { documents: [search_doc("a", "red")] }, "offset")? == 2
+        assert commit_if_dirty(mut writer)? is .Clean
+        assert writer_stats(writer).base_generation == 1 && writer_payload(writer) == "initial"
+        delete_id(mut writer, "a")?
+        assert commit_if_dirty(mut writer)? is .Stale
+        assert (try refresh_writer(mut writer)) is .Err(.Invalid)
+        assert writer_stats(writer).pending_deletes == 1 && writer_stats(writer).base_generation == 1
+        rollback(mut writer)
+        assert writer_payload(writer) == "initial"
+        assert refresh_writer(mut writer)? == 2
+        assert writer_stats(writer).base_generation == 2 && writer_payload(writer) == "offset"
+        assert delete_query(mut writer, parse("red")?)? is .Some(1)
+        assert writer_stats(writer).pending_deletes == 1
+        assert commit_if_dirty(mut writer)? is .Published(3)
+        assert writer_stats(writer).base_generation == 3 && writer_payload(writer) == "offset"
+        assert commit_if_dirty(mut writer)? is .Clean
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).generation == 3 && stats(reader).documents == 0
+        assert payload(reader) == "offset"
+    }
+}
+
+test "typed refresh keeps projection, accepts equivalent declarations and rejects incompatible ones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-state")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = catalog_schema()
+        let analyzer = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["one", "two"] }) }
+        let writer = open_typed_writer(root, analyzer, schema)?
+        let incompatible = open_typed_writer(root, Analyzer {}, schema)?
+        upsert_typed(mut writer, catalog_input("discard"))?
+        assert writer_stats(writer).pending_documents == 1 && writer_stats(writer).charged_bytes > 0
+        rollback(mut writer)
+        assert commit_if_dirty(mut writer)? is .Clean
+        let equivalent = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["two", "one"] }) }
+        assert commit_typed(root, TypedBatch { analyzer: equivalent.clone(), schema: schema.clone() })? == 1
+        assert (try refresh_writer(mut incompatible)) is .Err(.Invalid)
+        assert writer_stats(incompatible).base_generation == 0
+        upsert_typed(mut incompatible, catalog_input("other"))?
+        assert commit_if_dirty(mut incompatible)? is .Stale
+        assert refresh_writer(mut writer)? == 1
+        upsert_typed(mut writer, catalog_input("keep"))?
+        assert commit_if_dirty(mut writer)? is .Published(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 1 && get(reader, "keep")?.id == "keep"
+        assert std.json.encode(index_analyzer(reader)) == std.json.encode(equivalent)
+        verify(reader)?
+    }
+}

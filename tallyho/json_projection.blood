@@ -50,6 +50,11 @@ priv struct JsonBudget {
     scratch: u64 = BUILDER_DOCUMENT_LIMIT
     bytes: u64 = BUILDER_DOCUMENT_LIMIT
     tokens: u64 = 262_144
+    candidates: u64 = 262_144
+    source_bytes: u64 = BUILDER_DOCUMENT_LIMIT
+    output_bytes: u64 = BUILDER_DOCUMENT_LIMIT
+    synonym_bytes: u64 = BUILDER_DOCUMENT_LIMIT
+    filter_work: u64 = BUILDER_DOCUMENT_LIMIT
 }
 
 priv fn json_charge(mut remaining: u64, amount: u64) fails { Error } {
@@ -67,7 +72,7 @@ priv struct JsonEvent {
 }
 
 priv struct JsonTraversal {
-    indexed: bool
+    collect: bool
     events: Vec<JsonEvent> = []
     strings: Vec<JsonString> = []
 }
@@ -75,7 +80,7 @@ priv struct JsonTraversal {
 // Bound the sort input before deduplicating markers. Only strings need
 // separate storage: their analysis must run in source order across paths.
 priv fn json_event(mut out: JsonTraversal, mut budget: JsonBudget, path: str, kind: JsonEventKind) fails { Error } {
-    if !out.indexed { return }
+    if !out.collect { return }
     json_charge(mut budget.occurrences, 1)?
     json_charge(mut budget.scratch, 128 + path.len())?
     json_charge(mut budget.bytes, 8)?
@@ -139,7 +144,7 @@ priv fn json_traverse(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
         .Str => {
             let value = c.as_str()?
             if value.len() > 65536 { fail .Limit }
-            if out.indexed {
+            if out.collect {
                 let ordinal = out.strings.len()
                 json_charge(mut budget.occurrences, 1)?
                 json_charge(mut budget.bytes, 48 + value.len())?
@@ -224,7 +229,7 @@ priv fn json_root(mut out: JsonTraversal, mut budget: JsonBudget, value: str) fa
 }
 
 priv fn validate_json_source_with_budget(value: str, mut budget: JsonBudget) fails { Error } {
-    let out = JsonTraversal { indexed: false }
+    let out = JsonTraversal { collect: false }
     json_root(mut out, mut budget, value)?
 }
 
@@ -235,9 +240,14 @@ priv fn validate_json_source(value: str) fails { Error } {
 
 priv fn json_analyze(mut strings: Vec<JsonString>, plan: AnalysisPlan, mut budget: JsonBudget) fails { Error } {
     let stream = analysis_stream(plan)
+    // Carry work across fields even when every candidate is filtered out.
+    // The per-value clamps below also bound temporary allocations.
+    stream.candidates = std.num.min(stream.candidates, budget.candidates)
+    stream.source_bytes = std.num.min(stream.source_bytes, budget.source_bytes)
+    stream.output_bytes = std.num.min(stream.output_bytes, budget.output_bytes)
+    stream.synonym_bytes = std.num.min(stream.synonym_bytes, budget.synonym_bytes)
+    stream.filter_work = budget.filter_work
     for item in mut strings {
-        // One value can contain discarded candidates too. The analyzer
-        // charges those against its own field-wide limit before filtering.
         stream.candidates = std.num.min(stream.candidates, budget.scratch / 56)
         stream.output_bytes = std.num.min(stream.output_bytes, budget.bytes)
         stream.synonym_bytes = std.num.min(stream.synonym_bytes, budget.bytes)
@@ -252,15 +262,20 @@ priv fn json_analyze(mut strings: Vec<JsonString>, plan: AnalysisPlan, mut budge
             item.tokens.push(JsonToken { text: move text, position })
         }
     }
+    budget.candidates = stream.candidates
+    budget.source_bytes = stream.source_bytes
+    budget.output_bytes = stream.output_bytes
+    budget.synonym_bytes = stream.synonym_bytes
+    budget.filter_work = stream.filter_work
 }
 
-priv fn project_json_with_budget(name: str, values: Vec<str>, plan: AnalysisPlan,
-                                 mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
+priv fn project_json_groups(name: str, values: Vec<str>, plan: AnalysisPlan, indexed: bool,
+                            mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
     json_charge(mut budget.bytes, 24)?
     json_charge(mut budget.bytes, name.len())?
-    let out = JsonTraversal { indexed: true }
+    let out = JsonTraversal { collect: true }
     for value in values { json_root(mut out, mut budget, value)? }
-    json_analyze(mut out.strings, plan, mut budget)?
+    if indexed { json_analyze(mut out.strings, plan, mut budget)? }
     let JsonTraversal { events, strings, .. } = move out
     events.sort_unstable_by { a, b =>
         if a.path == b.path { std.Ord.cmp(a.order, b.order) } else { std.text.cmp(a.path, b.path) }
@@ -287,6 +302,11 @@ priv fn project_json_with_budget(name: str, values: Vec<str>, plan: AnalysisPlan
         }
     }
     TypedJsonProjection { name: name.clone(), roots: values.len(), groups: move groups }
+}
+
+priv fn project_json_with_budget(name: str, values: Vec<str>, plan: AnalysisPlan,
+                                 mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
+    project_json_groups(name, values, plan, true, mut budget)?
 }
 
 priv fn project_json(name: str, values: Vec<str>, plan: AnalysisPlan) -> TypedJsonProjection fails { Error } {

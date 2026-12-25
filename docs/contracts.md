@@ -1,59 +1,174 @@
-# Implementation contracts
+# Using the Blood API
 
-Blood 0.0.19. All library modules use `namespace tallyho`. Shared types are
-in `tallyho/types.blood`. Use `priv` for package helpers. The CLI is a
-different package. Never expose a row or physical address to a caller.
+Import the `tallyho` package as in the [CLI manifest](../cli/package.blood).
+The [workspace](../workspace.blood) also needs Blood's `regex` and `verify`
+packages for the repository build. See the [quick start](../README.md)
+for the Nix setup and a transient example. [Shared types](../tallyho/types.blood)
+define the JSON shapes used by the [CLI](cli.md).
 
-```
-codec.blood
-  priv fn encode_postings(items: Vec<Posting>) -> Vec<u8> fails { Error }
-  priv fn decode_postings(data: [u8], rows: u64) -> Vec<Posting> fails { Error }
-lexicon.blood
-  priv fn tokens(text: str) -> Vec<str>
-  priv fn expand(terms: Vec<Term>, field: str, word: str, kind: str) -> Vec<u64>
-builder.blood
-  priv fn build_segment(batch: Batch, generation: u64) -> Segment fails { Error }
-  priv fn stored_document(seg: Segment, row: u64) -> Document fails { Error }
-storage.blood, index.blood
-  priv fn postings(seg: Segment, term: u64) -> Vec<Posting> fails { Error }
-  pub fn open_index(root: str) -> Index needs { std.sys.Fs } fails { Error }
-  pub fn commit(root: str, batch: Batch) -> u64 needs { std.sys.Fs } fails { Error }
-  pub fn compact(root: str) -> u64 needs { std.sys.Fs } fails { Error }
-  pub fn get(index: Index, id: str) -> Document fails { Error }
-  pub fn stats(index: Index) -> Stats
-  pub fn empty() -> Index
-  pub fn in_memory(batch: Batch) -> Index fails { Error }
-parser.blood
-  pub fn parse(text: str) -> Query fails { Error }
-search.blood
-  pub fn search(index: Index, query: Query) -> Page fails { Error }
+## Pin a reader
+
+Use one `Index` for search, previews and retrieval. This function returns
+the first matching document from an existing schemaless index:
+
+```blood
+priv fn first_match(root: str, text: str) -> Option<tallyho.Document>
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let query = tallyho.parse(text)?
+    query.limit = 1
+    let page = tallyho.search(index, query)?
+    if page.hits.is_empty() { return .None }
+    .Some(tallyho.get(index, page.hits[0].id)?)
+}
 ```
 
-Rows and positions are zero-based, strictly increasing. One posting per row
-per term per field. `tokens` returns alphanumeric words, lowercase, retaining
-duplicates. `expand` gets one normalized token; return indexes in the sorted
-(field, word) dictionary. Empty field searches all fields. Kinds: `term`,
-`prefix`, `fuzzy`, `fuzzy_prefix` (one Unicode scalar edit including adjacent
-transpositions). The engine handles `phrase` itself via consecutive positions.
-Clause `occur` values: `must`, `should`, `not`. `parse` supports `+required`,
-`-excluded`, `field:value`, `"phrase here"`, `prefix*`, `typo~`, `typo~*`.
-Multiple plain words are optional alternatives. A filter-only query matches
-every live document satisfying every filter. Empty field names on documents
-are illegal. Valid names match `[a-zA-Z_][a-zA-Z_0-9]*`. `valid_name` in the index
-module checks that pattern. A name cannot refer to two types
-within a document. Max stored bytes per document: 16 MiB. Max segment: 256 MiB.
+Every successful `open_index`, `empty`, `in_memory` or `in_memory_typed`
+returns a linear `Index`. Arrange `defer tallyho.close(move index)` immediately.
+The reader owns its maps or buffers. Another writer can commit or compact
+without changing the reader's view. Between requests, call
+`reload_if_changed(root, mut index)?` with the original root. It returns
+`false` for the same generation, replaces the reader on success and keeps
+the old reader on error. Keep a reader pinned across pages and previews.
 
-A segment's data area contains every encoded posting list in dictionary
-order followed by every stored document in row order. No gaps. All offsets
-are byte offsets from the start of `Segment.data`. Every newly built row is
-live. `build_segment` validates IDs, field names, per-document uniqueness and
-the transaction, then writes both sections; the framing layer handles CRC,
-metadata encoding and publication. `postings` validates the slice and df.
-The query engine checks the last position against the row's field length.
-Only phrase queries materialize positions. Other queries decode a contiguous
-vector of (row, frequency, last position) per term.
+For [cursor pagination](collectors.md), `pages(move index, query)` takes
+ownership. In this case, defer cleanup on the cursor instead:
+`defer tallyho.close(tallyho.into_index(move cursor))`. Borrow the reader
+with `cursor_index(cursor)` between calls to `search_after(mut cursor)?`.
 
-CLI: `th commit ROOT`, `th search ROOT`, `th get ROOT ID`, `th stats ROOT`,
-`th compact ROOT`, `th query ROOT 'text'`. `commit` reads one Batch JSON
-value from stdin, `search` reads one Query. Writes emit `{"generation":N}`.
-The other commands emit Page, Document or Stats JSON. No stdout on failure.
+`stats(index)` reports the generation, segment count, live document count
+and sum of segment data lengths. `bytes` excludes framing, directories and
+the manifest. `headers(index)` skips stored records. Use `get` for text and
+`get_typed` for typed values. [Retrieval rules](typed-index.md#retrieval)
+depend on field capabilities and source retention. `verify(index)?` scans
+records and search structures, including superseded rows. Opening alone
+doesn't validate every data stream.
+
+## Write and refresh
+
+- For a schemaless `Batch`, supply nonempty stable IDs. Use `text` for
+  named text, `tags` for repeatable keywords, `numbers` for signed 64-bit
+  values and `stored` for an application string. Field names match
+  `[A-Za-z_][A-Za-z_0-9]*`. Within a document, keep each name in one group
+  and supply at most one text or numeric value per name.
+- Use a [typed index](typed-index.md) for a fixed [schema](schema.md),
+  repeated text or numbers, [field analyzers](field-analysis.md),
+  [storage and fast fields](field-capabilities-design.md) or
+  [registered JSON paths](typed-json-design.md). Use `commit_typed` for a
+  `TypedBatch` or [`commit_json(root, batch)?`](import-json.md) for a
+  `JsonBatch` of IDs and object strings. `commit_json` validates the whole
+  batch before publishing upserts and deletes together. It returns the
+  generation and preserves the checkpoint.
+  Changing schema or incompatible analysis requires rebuilding from source.
+- `commit(root, batch)?` and `commit_typed(root, batch)?` return the last
+  segment ID of an atomic [transaction](transactions.md). IDs must be
+  unique across documents and deletes. An upsert replaces the whole
+  document. A delete hides any older version. To advance a checkpoint
+  atomically, use `commit_with_payload`, `commit_typed_with_payload` or
+  `commit_json_with_payload` and read `payload(index)` after reopening.
+  Plain commits preserve it.
+- `compact(root)?` rewrites the full live set and retries conflicts.
+  `merge_latest(root, n)?` tries the newest `n` segments once.
+  [Maintenance](maintenance.md) is opt-in. `maintain` can skip a rewrite;
+  `with_maintenance` runs one attempt alongside caller work and joins it.
+  [`with_auto_merges`](automatic-maintenance.md) schedules checks after
+  successful writes and returns a separate maintenance report.
+
+### Reuse a buffered writer
+
+`open_writer` and `open_typed_writer` capture a base generation and checkpoint.
+Inspect them with `writer_stats(writer).base_generation` and `writer_payload(writer)`.
+The [writer](writer.md) keeps the last change per ID. `apply_operations`
+buffers a group in order, leaving prior work intact if any step fails.
+On a typed writer, `upsert_json(mut writer, id, source)?` buffers one
+object. An invalid replacement leaves the previous change intact.
+`delete_query` needs a clean buffer. Use
+[`delete_query_pending`](ordered-delete.md) to include buffered changes.
+`delete_all` replaces pending work
+with a reset; later upserts survive it.
+
+- `commit_writer(mut writer)?` preserves the checkpoint. `commit_checkpoint`
+  replaces it. Both return `Some(generation)` on publication, even for an
+  empty batch. For periodic flushes, `commit_if_dirty` returns `Clean`
+  without checking freshness, `Published(generation)` or `Stale`.
+- On `None` from either commit or `Stale` from a flush, pending work
+  remains. Reconsider it against the latest snapshot. `rollback` discards
+  it locally. `refresh_writer` updates a clean writer. `rollback_and_reload`
+  discards pending work only after loading a compatible base successfully.
+- `prepare` stages an independent copy. Consume each linear `Prepared`
+  once with `publish_prepared(move tx)` or `abort_prepared(move tx)`.
+  Publication leaves the source writer's buffer and base unchanged.
+
+### Choose JSON capabilities
+
+An indexed `Json` field supports [path predicates](typed-json-design.md).
+Use `typed_json_scored_term` or `typed_json_scored_phrase` for [BM25
+ranking](json-scoring.md). Their constant-score counterparts are
+`typed_json_term` and `typed_json_text`. By default a phrase stays within
+one string. Opt into [positions across strings](json-lexical.md#positions-across-strings)
+to span repeated values at one path.
+
+Set `fast: .Some(true)` on a `Json` schema field for [fast path access](json-fast.md),
+even with indexing or storage disabled. This selects [format 11](format-v3.md)
+for the manifest and segments. Each JSON field opts in separately.
+Use [`typed_json_fast_exists`](fast-exists.md) to match scalar values at
+a path or below it. `typed_fast_exists` checks for a root object, even `{}`.
+`fast_json(index, id, field, keys, kind)?` reads one row. Reuse a
+`JsonFastField { field, keys, kind }` with `fast_json_stats` for the whole
+snapshot, `visit_fast_json` for all query matches or a `SortKey` with
+`kind: "json"`, `field: ""` and `json: .Some(selector)` for a non-root path.
+
+## Choose a query and result
+
+Use [parse](query.md) for ordinary syntax, [parse_typed](typed-parse.md)
+for a schema or [parse_index](index-parse.md) for a typed reader's actual
+analysis. `parse_index(index, text, tallyho.ParseOptions {})?` returns a
+`Query`. Enable [extended operators](parse-operators.md) for `FAST_RANGE`
+and `FAST_EXISTS`, or build clauses directly with helpers such as
+[`typed_fast_range`](typed-intervals.md#fast-ranges). Flat `must`, `should` and `not`
+clauses support required, optional and prohibited matches. Tag and inclusive
+numeric range filters always apply. An empty query selects all live rows.
+
+| Need | Call |
+| --- | --- |
+| Exact total and ranked page | `search(index, query)?` returns `Page { generation, total, hits }`. Each `Hit` has `id` and `score`. |
+| Rank across snapshots | [`search_combined` and `aggregate_tree_combined`](combined.md) compute shared BM25 statistics before selecting winners. |
+| Only the total or only hits | [`count`](count.md) ignores pagination. `top_k` returns the requested hits without a total. |
+| Sort or collect results | [Multiple sort keys](sorted.md), [collectors](collectors.md), [combined collection](multi-collect.md) |
+| Understand a match | [Scoring](scoring.md), [explanations](relevance.md), [snippets](analysis.md), [passages](passages.md) |
+| Summarize all matches | [`aggregate`](analytics.md) chains levels. [`aggregate_tree`](aggregation-tree.md) runs named siblings per bucket. [`multi_collect`](multi-collect.md) combines both with a page. |
+| Inspect terms and occurrences | [Index inspection](inspect.md), [term enumeration](terms.md) |
+
+On a tree's `top_hits` spec, set `AggSpec.docvalue_fields` to up to 64
+distinct typed fast field names (excluding `Json`). `Bucket.hit_fields`
+then follows hit order, with each hit's fields in request order. Missing
+fields have empty value lists. Set `docvalue_occurrences: .Some(true)` to
+preserve repeated keyword and facet values. See the
+[CLI example](cli.md#project-fields-for-bucket-winners).
+
+## Limits and failures
+
+| Boundary | Limit |
+| --- | --- |
+| CLI request on stdin | 256 MiB |
+| Projected document before compression | 16 MiB |
+| Framed segment / framed manifest | 256 MiB / 1 MiB |
+| Checkpoint | 512 KiB before JSON escaping; the whole manifest must still fit |
+| Buffered writer | 100,000 distinct IDs and 64 MiB of accounted changes |
+| `parse` input | 65,536 bytes; up to 256 clauses and top-level ranges combined |
+| Direct `Query` | 256 clauses; 1,024 nodes; 1,024 tag and range filters combined |
+| `Aggregation.levels` | Up to 8 levels; `max_buckets` cannot exceed 100,000 |
+
+Other limits apply to [analysis](field-analysis.md), [query expansion](query.md),
+[JSON](typed-json-design.md) and [aggregation work](analytics.md).
+File size limits do not bound working memory. Disk transactions can split
+across segments. An in-memory batch builds one segment.
+
+`Invalid` indicates a rejected request or declaration; `Limit` indicates
+a resource bound. `Missing` can mean an absent index or document.
+Investigate `Io`, `Corrupt` or `Unsupported` before writing again.
+After `Uncertain`, reopen and reconcile the generation, checkpoint and
+data before retrying. Never infer committed state from loose files.
+See [recovery](transactions.md#publication-and-recovery) and the
+[format guide](format-v3.md) for the on-disk invariants.

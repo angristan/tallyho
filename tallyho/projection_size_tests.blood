@@ -1,0 +1,58 @@
+namespace tallyho
+
+test "logical projection charges shared strings once with exact JSON framing" {
+    let doc = Document { id: "x", tags: [
+        Field { name: "shared", value: "quote: \"" },
+        Field { name: "shared", value: "" },
+    ] }
+    let names = Set.new<str>()
+    let _ = names.insert("shared")
+    let empty = builder_json_size(doc)
+    doc.text = doc.tags.clone()
+    assert projected_size(doc, names) == empty
+    let field = Field { name: "body", value: "not shared" }
+    doc.text.push(field.clone())
+    let expected = Document { id: "x", tags: doc.tags.clone(), text: [move field] }
+    assert projected_size(doc, names) == builder_json_size(expected)
+    assert projected_size(doc, Set.new()) == builder_json_size(doc)
+}
+
+priv fn check_large_shared(index: Index, bytes: u64) fails { Error } {
+    let typed = get_typed(index, "x")?
+    assert typed.fields.len() == 1
+    let .Text(value) = typed.fields[0].value else { fail .Invalid }
+    assert value.len() == bytes && value.starts_with("bird ")
+    assert count(index, Query { clauses: [Clause { text: "bird" }] })? == 1
+    let values = fast_values(index, "x", .Typed("body"))?
+    let .Text(fast) = values[0] else { fail .Invalid }
+    assert fast == value
+    verify(index)?
+}
+
+test "nine MiB of shared fast and indexed text survive writer reopen and merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-shared-size")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [SchemaField { name: "body", kind: .Text, fast: .Some(true) }] }
+        let bytes: u64 = 9 * 1024 * 1024
+        let value = "bird "
+        value.push(std.text.repeat(" ", bytes - value.len()))
+        let input = TypedDocument { id: "x", fields: [TypedField { name: "body", value: .Text(move value) }] }
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        upsert_typed(mut writer, input)?
+        assert writer.used > bytes && writer.used < bytes + 256
+        assert commit_writer(mut writer)? == .Some(1)
+        let small = TypedDocument { id: "y", fields: [text_value("body", "other")] }
+        upsert_typed(mut writer, small)?
+        assert commit_writer(mut writer)? == .Some(2)
+        let before = open_index(root)?
+        defer close(move before)
+        check_large_shared(before, bytes)?
+        assert merge_budget(root, before, 2, bytes + 1024)? == .Some(3)
+        let after = open_index(root)?
+        defer close(move after)
+        check_large_shared(after, bytes)?
+        assert stats(after).segments == 1
+    }
+}

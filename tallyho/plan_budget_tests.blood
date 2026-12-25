@@ -1,0 +1,151 @@
+namespace tallyho
+
+priv fn expanding_analyzer() -> Analyzer {
+    Analyzer { tokenizer: .Some(Tokenizer {}),
+        synonyms: [Field { name: "x", value: std.text.repeat("z", 256) }] }
+}
+
+test "one-word queries on wide inherited schemas do not expand just for recording detail" {
+    let schema = Schema { fields: [] }
+    for i in 0..1024u64 { schema.fields.push(SchemaField { name: "field$i", kind: .Text }) }
+    schema.fields[0].index_option = .Some("basic")
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [text_value("field0", "a")] }
+    ] })?
+    defer close(move index)
+    let query = parse_index(index, "a b c d e f g h i", ParseOptions {})?
+    assert query.clauses.len() == 9 && count(index, query)? == 1
+    let budget = VariantBudget { mode: .Parsing, fields: 0, input: 9, output: 9 * 25 }
+    let plan = plan_bounded(query, 0, index.analyzer, index.schema, mut budget)?
+    assert budget.input == 0 && budget.output == 0
+    for part in plan.clauses { assert part.variants.is_empty() && part.words.len() == 1 }
+}
+
+test "unavailable alternatives spend attempts and input but no retained output" {
+    let s = Schema { fields: [
+        SchemaField { name: "basic", kind: .Text, index_option: .Some("basic") },
+        SchemaField { name: "f", kind: .Text, index_option: .Some("freq") },
+        SchemaField { name: "p", kind: .Text },
+    ] }
+    let a = Analyzer { compounds: ["a"] }
+    let q = Query { clauses: [Clause { kind: "phrase", text: "aa" }] }
+    for custom in [false, true] {
+        if custom { s.fields[0].analyzer = .Some(a.clone()) }
+        let cost: u64 = if custom { 12 } else { 4 }
+        // Only p retains two tokens with offsets. All three fields are attempted.
+        let exact = VariantBudget { fields: 3, input: 6, output: 67, filter_work: cost }
+        for mode in [PlanMode.Request, PlanMode.Parsing] {
+            let budget = exact
+            budget.mode = mode
+            let plan = plan_bounded(q, 0, a, .Some(s.clone()), mut budget)?
+            assert plan.clauses[0].variants.len() == 1 && plan.clauses[0].variants[0].field == "p"
+            assert plan.clauses[0].variants[0].positions == [0, 1]
+            assert budget.fields == 0 && budget.input == 0 && budget.output == 0 && budget.filter_work == 0
+        }
+        for i in 0..4u64 {
+            let short = exact
+            if i == 0 { short.input -= 1 }
+            if i == 1 { short.fields -= 1 }
+            if i == 2 { short.output -= 1 }
+            if i == 3 { short.filter_work -= 1 }
+            assert (try plan_bounded(q, 0, a, .Some(s.clone()), mut short)) is .Err(.Limit)
+        }
+    }
+    q.clauses[0].field = "basic"
+    let budget = VariantBudget { mode: .Parsing, fields: 0, input: 2, output: 0, filter_work: 4 }
+    let plan = plan_bounded(q, 0, a, .Some(move s), mut budget)?
+    assert plan.clauses[0].nonpositional == [0] && plan.clauses[0].words.is_empty()
+    assert budget.input == 0 && budget.filter_work == 0
+}
+
+test "a long phrase keeps only the positional alternative on a wide schema" {
+    let s = Schema { fields: [] }
+    for i in 0..600u64 {
+        s.fields.push(SchemaField { name: "f$i", kind: .Text, index_option: .Some("basic") })
+    }
+    s.fields.push(SchemaField { name: "p", kind: .Text })
+    let text = std.text.repeat("x ", 1024)
+    let index = in_memory_typed(TypedBatch { schema: move s, documents: [
+        TypedDocument { id: "x", fields: [text_value("p", text)] },
+        TypedDocument { id: "y", fields: [text_value("f0", text)] }
+    ], analyzer: Analyzer { tokenizer: .Some(Tokenizer {}) } })?
+    defer close(move index)
+    let q = parse_index(index, "\"$text\"", ParseOptions {})?
+    let plan = plan_index(index, q, 0)?
+    assert plan.clauses.len() == 1 && plan.clauses[0].variants.len() == 1
+    let part = plan.clauses[0].variants[0]
+    assert part.field == "p" && part.words.len() == 1024 && part.positions.len() == 1024
+    assert count(index, q)? == 1
+}
+
+test "ordinary phrases share expanded output across base and filter plans" {
+    let a = expanding_analyzer()
+    let q = Query { clauses: [Clause { kind: "phrase", text: "x x" }] }
+    let typed: Option<Schema> = .Some(Schema { fields: [SchemaField { name: "body", kind: .Text }] })
+    for schema in [typed, .None] {
+        // Two tokens, each with a string slot, its expanded spelling and a position.
+        let budget = VariantBudget { input: 6, output: 2 * (256 + 24 + 8), fields: 0 }
+        let base = plan_bounded(q, 0, a, schema, mut budget)?
+        assert base.clauses[0].positions == [0, 1]
+        assert budget.input == 3 && budget.output == 0
+        assert (try plan_bounded(q, 0, a, schema, mut budget)) is .Err(.Limit)
+    }
+}
+
+test "named terms and field variants pay once for the selected analyzer" {
+    let schema: Option<Schema> = .Some(Schema { fields: [
+        SchemaField { name: "body", kind: .Text, analyzer: .Some(expanding_analyzer()) }
+    ] })
+    let q = Query { clauses: [Clause { field: "body", text: "x" }, Clause { text: "x" }] }
+    let budget = VariantBudget { fields: 1, input: 2, output: 2 * (4 + 24 + 256) }
+    let _ = plan_bounded(q, 0, Analyzer {}, schema, mut budget)?
+    assert budget.fields == 0 && budget.input == 0 && budget.output == 0
+    let short = VariantBudget { output: 567 }
+    assert (try plan_bounded(q, 0, Analyzer {}, schema, mut short)) is .Err(.Limit)
+}
+
+test "term sets charge all inputs and only distinct analyzed words" {
+    let q = Query { clauses: [Clause { kind: "term_set", field: "body", terms: ["x", "X"] }] }
+    let a = expanding_analyzer()
+    let budget = VariantBudget { input: 50, output: 284 }
+    let plan = plan_bounded(q, 0, a, .None, mut budget)?
+    assert plan.clauses[0].words.len() == 1
+    assert budget.input == 0 && budget.output == 0
+    let short = VariantBudget { input: 49 }
+    assert (try plan_bounded(q, 0, a, .None, mut short)) is .Err(.Limit)
+}
+
+test "raw phrase offsets and normalized range endpoints use the same allowance" {
+    let q = Query { clauses: [
+        Clause { kind: "raw_phrase", terms: ["x", "x"], positions: [0, 2] },
+        Clause { kind: "text_range", field: "body", lower: .Some("x"), upper: .Some("x") }
+    ] }
+    let budget = VariantBudget { input: 66 + 2, output: 66 + 4 + 512 }
+    let _ = plan_bounded(q, 0, expanding_analyzer(), .None, mut budget)?
+    assert budget.input == 0 && budget.output == 0
+}
+
+test "tree filters share ordinary synonym output with the JSON base plan" {
+    let a = expanding_analyzer()
+    let schema = Schema { fields: [
+        SchemaField { name: "meta", kind: .Json }, SchemaField { name: "body", kind: .Text }
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), analyzer: a.clone() })?
+    defer close(move index)
+    let c = typed_json_text(schema, "meta", ["key"], "x x")?
+    let input = builder_json_size(c) + 1
+    let output = json_plan_bytes(plan_json(c, a)?) + 284
+    let base = Query { clauses: [move c] }
+    let filter = Query { clauses: [Clause { field: "body", text: "x" }] }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "selected", level: Level { kind: "filter" }, filter: .Some(move filter) }
+    ] }
+    let plan = tree_plan(tree, index.schema, [], false)?
+    let budget = VariantBudget { input, output }
+    let _ = tree_search(index, base, mut plan, 0, mut budget)?
+    assert budget.input == 1 && budget.output == 284
+    let short = VariantBudget { input: 1, output: 283 }
+    assert (try tree_filters(index, tree, plan, mut short)) is .Err(.Limit)
+    let _ = tree_filters(index, tree, plan, mut budget)?
+    assert budget.input == 0 && budget.output == 0
+}

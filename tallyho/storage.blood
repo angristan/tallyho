@@ -10,7 +10,8 @@ priv const MULTIPLE_MANIFEST: u32 = 6
 // Manifest 6 protects repeated numeric and binary declarations. Manifest
 // 7 also protects repeated text, even when it only occurs in stored source.
 priv fn schema_version(schema: Schema) -> u32 {
-    if has_json_fields(schema) { return JSON_FORMAT }
+    let json = json_schema_format(schema)
+    if json != 0 { return json }
     if has_capabilities(schema) { return CAPABILITY_FORMAT }
     let version = SCHEMA_MANIFEST
     for field in schema.fields {
@@ -24,6 +25,16 @@ priv fn schema_version(schema: Schema) -> u32 {
 
 @derive(std.Json)
 priv struct Manifest {
+    guards: u32 = 0
+    segments: Vec<u64>
+    payload: str = ""
+    analyzer: Analyzer = Analyzer {}
+    schema: Option<Schema> = .None
+}
+
+// The guard lives exclusively in the frame. Keep the JSON wire shape stable.
+@derive(std.Json)
+priv struct ManifestHeader {
     segments: Vec<u64>
     payload: str = ""
     analyzer: Analyzer = Analyzer {}
@@ -62,13 +73,13 @@ priv fn seal_version(magic: u32, version: u32, header: [u8], data: [u8], cap: u6
 
 priv fn check_frame(raw: [u8], magic: u32) -> u64 fails { Error } {
     if raw.len() < 16 || std.bytes.load_u32_le(raw, 0) != magic { fail .Corrupt }
-    let version = std.bytes.load_u32_le(raw, 4)
-    if version < 1 || version > JSON_FORMAT { fail .Unsupported }
-    if magic == SEG_MAGIC && version > POSITION_FORMAT && version < TEXT_FORMAT { fail .Unsupported }
+    let wire = std.bytes.load_u32_le(raw, 4)
+    let version = if magic == SEG_MAGIC { segment_format(wire)? } else { base_format(wire)? }
     let end = raw.len() - 4
     let start = 12 + std.bytes.load_u32_le(raw, 8).to_u64()
     let covered = if version == 1 { end } else { start }
     if start > end || std.hash.crc32(raw[0..covered]) != std.bytes.load_u32_le(raw, end) { fail .Corrupt }
+    if magic == SEG_MAGIC && (wire & RECORD_FORMAT) != 0 && start == end { fail .Corrupt }
     start
 }
 
@@ -108,6 +119,30 @@ priv fn last_id(list: Manifest) -> u64 {
     if list.segments.is_empty() { 0 } else { list.segments[list.segments.len() - 1] }
 }
 
+priv fn manifest_format(list: Manifest) -> u32 {
+    let version = if list.analyzer.tokenizer.is_some() { POSITION_FORMAT } else { FORMAT }
+    let filtered = filtered_analysis(list.analyzer)
+    let greedy = greedy_compounds(list.analyzer)
+    let extended = extended_analysis(list.analyzer)
+    if list.schema is .Some(schema) {
+        version = schema_version(schema)
+        for field in schema.fields {
+            if field.analyzer is .Some(a) {
+                if filtered_analysis(a) { filtered = true }
+                if greedy_compounds(a) { greedy = true }
+                if extended_analysis(a) { extended = true }
+            }
+            if has_text_options(field) { version |= TEXT_OPTIONS_FORMAT }
+            if field.kind is .FacetEscaped { version |= FACET_FORMAT }
+        }
+    }
+    if version < ANALYSIS_FORMAT && (filtered || extended || raw_empty(list.analyzer)) { version = ANALYSIS_FORMAT }
+    version |= list.guards
+    if greedy { version |= GREEDY_FORMAT }
+    if extended { version |= CHAIN_FORMAT }
+    if filtered { version | FILTER_FORMAT } else { version }
+}
+
 priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/CURRENT", MAX_LIST) catch {
         e => {
@@ -122,21 +157,21 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
         let ids = std.json.decode_bytes<Vec<u64>>(bytes) catch { e => fail .Corrupt }
         Manifest { segments: move ids }
     } else {
-        std.json.decode_bytes<Manifest>(bytes) catch { e => fail .Corrupt }
+        let header = std.json.decode_bytes<ManifestHeader>(bytes) catch { e => fail .Corrupt }
+        Manifest { segments: move header.segments, payload: move header.payload,
+                   analyzer: move header.analyzer, schema: move header.schema }
     }
-    let version = std.bytes.load_u32_le(raw.view_of(), 4)
+    let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+    let version = base_format(wire)?
+    list.guards = wire & SEGMENT_GUARDS
     if version < ANALYSIS_FORMAT { legacy_analysis(mut list.analyzer) }
     validate_analyzer(list.analyzer) catch { e => fail .Corrupt }
     if list.schema is .Some(schema) {
         validate_schema(schema) catch { _ => fail .Corrupt }
-        let expected = schema_version(schema)
-        if raw_empty(list.analyzer) && expected < ANALYSIS_FORMAT { expected = ANALYSIS_FORMAT }
-        if expected != version { fail .Corrupt }
-    } else if version == ANALYSIS_FORMAT {
-        if !raw_empty(list.analyzer) { fail .Corrupt }
-    } else if version >= SCHEMA_MANIFEST || (version == POSITION_FORMAT) != list.analyzer.tokenizer.is_some() {
-        fail .Corrupt
     }
+    if version < FORMAT {
+        if list.schema.is_some() || manifest_format(list) != FORMAT { fail .Corrupt }
+    } else if manifest_format(list) != wire { fail .Corrupt }
     let prev: u64 = 0
     for id in list.segments {
         if id <= prev { fail .Corrupt }
@@ -147,25 +182,22 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
 
 priv fn encode_manifest(list: Manifest) -> Vec<u8> fails { Error } {
     let empty: Vec<u8> = []
-    if list.schema is .Some(s) && has_capabilities(s) {
-        return seal_version(LIST_MAGIC, schema_version(s), std.json.encode(list), empty.view_of(), MAX_LIST)?
-    }
-    if raw_empty(list.analyzer) ||
-       (list.schema is .Some(schema) && schema_version(schema) == ANALYSIS_FORMAT) {
-        return seal_version(LIST_MAGIC, ANALYSIS_FORMAT, std.json.encode(list), empty.view_of(), MAX_LIST)?
-    }
-    if list.schema is .Some(schema) {
-        let encoded = Manifest { segments: list.segments.clone(), payload: list.payload.clone(),
-            schema: list.schema.clone(), analyzer: legacy_declaration(list.analyzer) }
-        seal_version(LIST_MAGIC, schema_version(schema), std.json.encode(encoded), empty.view_of(), MAX_LIST)?
+    let wire = manifest_format(list)
+    let modern = base_format(wire)? >= ANALYSIS_FORMAT
+    if list.schema.is_some() || modern {
+        let analyzer = if modern { list.analyzer.clone() }
+            else { legacy_declaration(list.analyzer) }
+        let encoded = ManifestHeader { segments: list.segments.clone(), payload: list.payload.clone(),
+            schema: list.schema.clone(), analyzer: move analyzer }
+        seal_version(LIST_MAGIC, wire, std.json.encode(encoded), empty.view_of(), MAX_LIST)?
     } else if list.analyzer.tokenizer.is_some() {
         let positioned = PositionManifest { segments: list.segments.clone(), payload: list.payload.clone(),
             analyzer: legacy_declaration(list.analyzer) }
-        seal_version(LIST_MAGIC, POSITION_FORMAT, std.json.encode(positioned), empty.view_of(), MAX_LIST)?
+        seal_version(LIST_MAGIC, wire, std.json.encode(positioned), empty.view_of(), MAX_LIST)?
     } else {
         let basic = BasicManifest { segments: list.segments.clone(), payload: list.payload.clone(),
             analyzer: BasicAnalyzer { language: list.analyzer.language.clone(), synonyms: list.analyzer.synonyms.clone() } }
-        seal(LIST_MAGIC, std.json.encode(basic), empty.view_of(), MAX_LIST)?
+        seal_version(LIST_MAGIC, wire, std.json.encode(basic), empty.view_of(), MAX_LIST)?
     }
 }
 
@@ -175,6 +207,15 @@ priv fn save_manifest(root: str, list: Manifest) needs { std.sys.Fs } fails { Er
 }
 
 priv fn check_row(row: Row, repeated: RepeatedFields) fails { Error } {
+    if row.length == 0 || row.length > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    // A single text field cannot collide with another field. Avoid a
+    // temporary hash table for every row of a text-only collection.
+    if row.lengths.len() == 1 && row.numbers.is_empty() && row.tags.is_empty() {
+        let length = row.lengths[0]
+        if !valid_name(length.name) || repeated.numbers.contains(length.name) ||
+           length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+        return
+    }
     let names = Set.new<str>()
     for length in row.lengths {
         if !valid_name(length.name) || !names.insert_str_view(length.name) || repeated.numbers.contains(length.name) ||
@@ -186,32 +227,43 @@ priv fn check_row(row: Row, repeated: RepeatedFields) fails { Error } {
     for tag in row.tags {
         if !valid_name(tag.name) || (names.contains(tag.name) && !repeated.fast_text.contains(tag.name)) { fail .Corrupt }
     }
-    if row.length == 0 || row.length > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
 }
 
+priv fn check_term_key(terms: Vec<Term>, i: u64) fails { Error } {
+    let t = terms[i]
+    if i > 0 {
+        let prev = terms[i - 1]
+        if prev.field == t.field {
+            if !(std.text.cmp(prev.word, t.word) is .Less) { fail .Corrupt }
+            return
+        }
+        if std.text.cmp(prev.field, t.field) is .Greater { fail .Corrupt }
+    }
+    // Equal fields inherit the first key's name check.
+    if !valid_name(t.field) { fail .Corrupt }
+}
+
+// Legacy JSON stores explicit offsets. Binary offsets are checked as they
+// are reconstructed from the lengths in the directory.
 priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails { Error } {
     let at: u64 = 0
     for i in 0..meta.terms.len() {
         let t = meta.terms[i]
         if t.offset != at || t.length == 0 || t.length > size - at { fail .Corrupt }
-        if t.df == 0 || t.df > meta.rows.len() || !valid_name(t.field) { fail .Corrupt }
+        if t.df == 0 || t.df > meta.rows.len() { fail .Corrupt }
+        check_term_key(meta.terms, i)?
         if t.word.is_empty() && !allows_empty(meta.analyzer, meta.field_analyzers, t.field) { fail .Corrupt }
-        if i > 0 {
-            let prev = meta.terms[i - 1]
-            if std.text.cmp(prev.field, t.field) is .Greater { fail .Corrupt }
-            if prev.field == t.field && !(std.text.cmp(prev.word, t.word) is .Less) { fail .Corrupt }
-        }
         at += t.length
     }
-    let ids = Set.new<str>()
+    // The visibility pass checks uniqueness, including superseded keys.
     for i in 0..meta.rows.len() {
         check_row(meta.rows[i], repeated)?
-        if meta.rows[i].id.is_empty() || !ids.insert(meta.rows[i].id.clone()) { fail .Corrupt }
+        if meta.rows[i].id.is_empty() { fail .Corrupt }
         if meta.rows[i].offset != at || meta.rows[i].length > size - at { fail .Corrupt }
         at += meta.rows[i].length
     }
     for i in 0..meta.deletes.len() {
-        if meta.deletes[i].is_empty() || !ids.insert(meta.deletes[i].clone()) { fail .Corrupt }
+        if meta.deletes[i].is_empty() { fail .Corrupt }
     }
     if meta.fst_length != size - at { fail .Corrupt }
 }
@@ -233,28 +285,33 @@ priv fn unmap(move backing: std.ReadMap) {
     let _ = (try std.ReadMap.close(move backing)).ok()
 }
 
-priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields) -> Metadata fails { Error } {
+priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields,
+                      mut has_columns: bool) -> Metadata fails { Error } {
     let raw = backing.view_of()
     if raw.len() > MAX_FILE { fail .Corrupt }
     let start = check_frame(raw, SEG_MAGIC)?
     let end = raw.len() - 4
-    let version = std.bytes.load_u32_le(raw, 4)
+    let wire = std.bytes.load_u32_le(raw, 4)
+    let version = segment_format(wire)?
     if version < TEXT_FORMAT && (version == POSITION_FORMAT) != analyzer.tokenizer.is_some() { fail .Corrupt }
     if version < FORMAT && repeated.numbers.len() != 0 { fail .Corrupt }
     let meta = if version >= FORMAT {
-        decode_directory(raw[12..start], end - start, version)?
+        read_directory(raw[12..start], end - start, wire, repeated, true, mut has_columns)?
     } else {
+        has_columns = true
         std.json.decode_bytes<Metadata>(raw[12..start]) catch { e => fail .Corrupt }
     }
     if meta.generation != id || !same_analysis(meta.analyzer, analyzer) { fail .Corrupt }
-    if version >= FORMAT && storage_version(meta) != version { fail .Corrupt }
+    if version < FORMAT && (!meta.record_blocks.is_empty() ||
+       filtered_analysis(meta.analyzer) || extended_analysis(meta.analyzer)) { fail .Corrupt }
+    if version >= FORMAT && directory_format(meta) != wire { fail .Corrupt }
     if version < POSITION_FORMAT && !meta.extents.is_empty() { fail .Corrupt }
     if meta.multi_text != (repeated.text.len() != 0) { fail .Corrupt }
     if version < TEXT_FORMAT && (meta.multi_text || !meta.value_order.is_empty()) { fail .Corrupt }
     if version < ANALYSIS_FORMAT && !meta.field_analyzers.is_empty() { fail .Corrupt }
     if (version >= CAPABILITY_FORMAT) != !meta.layout.is_empty() { fail .Corrupt }
-    if version < JSON_FORMAT && !meta.json_rows.is_empty() { fail .Corrupt }
-    check_layout(meta, end - start, repeated)?
+    if version < JSON_FORMAT && (meta.path_ids || !meta.json_rows.is_empty()) { fail .Corrupt }
+    if version < FORMAT { check_layout(meta, end - start, repeated)? }
     if std.bytes.load_u32_le(raw, 4) == 1 {
         if meta.fst_length != 0 || !same_analysis(meta.analyzer, Analyzer {}) { fail .Corrupt }
     } else {
@@ -268,10 +325,11 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
 
 priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields) -> Segment fails { Error } {
     errdefer unmap(move backing)
-    let meta = read_metadata(backing, id, analyzer, repeated)?
-    let columns = build_columns(meta.rows)
+    let has_columns = false
+    let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns)?
+    let columns = if has_columns { build_columns(meta.rows) } else { empty_columns() }
     let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
-    let version = std.bytes.load_u32_le(backing.view_of(), 4)
+    let version = segment_format(std.bytes.load_u32_le(backing.view_of(), 4))?
     let size = backing.len() - start - 4
     Segment { start, size, version, map: move backing, columns: move columns,
               meta: move meta, data: [], live: [] }
@@ -289,7 +347,11 @@ priv fn close_maps(move pinned: Mapped) {
 priv fn pin(root: str) -> Mapped needs { std.sys.Fs } fails { Error } {
     let lock = lease(root, .Shared)?
     defer std.sys.Fs.close_quiet(move lock)
-    let list = manifest(root)?
+    pin_manifest(root, manifest(root)?)?
+}
+
+// Caller holds the directory lease throughout mapping.
+priv fn pin_manifest(root: str, move list: Manifest) -> Mapped needs { std.sys.Fs } fails { Error } {
     let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>() }
     errdefer close_maps(move pinned)
     for id in pinned.list.segments {
@@ -301,7 +363,6 @@ priv fn pin(root: str) -> Mapped needs { std.sys.Fs } fails { Error } {
 
 priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
     defer close_maps(move pinned)
-    let seen = Set.new<str>()
     let index = empty()
     errdefer close(move index)
     index.generation = last_id(pinned.list)
@@ -314,10 +375,9 @@ priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
         n -= 1
         let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
         let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated)?
-        for id in seg.meta.deletes { let _ = seen.insert_str_view(id) }
-        for r in 0..seg.meta.rows.len() {
-            let live = seen.insert_str_view(seg.meta.rows[r].id)
-            seg.live.push(live)
+        if seg.meta.path_ids && (pinned.list.guards & JSON_PATH_FORMAT) == 0 {
+            close_segment(move seg)
+            fail .Corrupt
         }
         index.segments.push_linear(move seg)
     }
@@ -367,7 +427,7 @@ priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs }
     if seg.version != storage_version(seg.meta) || seg.directory.len() < DIRECTORY_BYTES { fail .Corrupt }
     seg.meta.generation = id
     seg.directory.put_u64_le(0, id)
-    let bytes = seal_version(SEG_MAGIC, seg.version, seg.directory.view_of(), segment_bytes(seg), MAX_FILE)?
+    let bytes = seal_version(SEG_MAGIC, directory_format(seg.meta), seg.directory.view_of(), segment_bytes(seg), MAX_FILE)?
     publish("$root/seg-$id.th", bytes.view_of(), false)?
 }
 

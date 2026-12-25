@@ -1,0 +1,92 @@
+namespace tallyho
+
+priv fn branch_doc(id: str, values: Vec<i64>, dates: Vec<i64>, tags: Vec<str>) -> TypedDocument {
+    let doc = multi_metric_doc(id, values, dates, [])
+    for label in tags { doc.fields.push(TypedField { name: "path", value: .Facet(label.clone()) }) }
+    move doc
+}
+
+priv fn branch_index(move docs: Vec<TypedDocument>) -> Index fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "path", kind: .Facet, multiple: true },
+        SchemaField { name: "n", kind: .I64, multiple: true },
+        SchemaField { name: "when", kind: .Date, multiple: true },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+}
+
+priv fn branch_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "paths", level: Level { field: "path", kind: "facet", prefix: "/art",
+            order: "key_asc", min_doc_count: .Some(0) } },
+        AggSpec { name: "prices", parent: .Some(0), level: Level { field: "n", kind: "range", ranges: [
+            BucketRange { key: "whole", from_value: .Some(0) },
+            BucketRange { key: "small", to_value: .Some(10) },
+            BucketRange { key: "none", from_value: .Some(100) },
+        ] } },
+        AggSpec { name: "months", parent: .Some(1), level: Level { field: "when",
+            kind: "date_histogram", calendar: "month" } },
+        AggSpec { name: "sum", parent: .Some(2), level: Level { field: "n", kind: "sum" } },
+        AggSpec { name: "sibling", parent: .Some(0), level: Level { field: "n", kind: "count" } },
+    ] }
+}
+
+test "facet range and calendar parents each deliver one visit per document and key" {
+    let a = branch_doc("a", [1, 1, 12], [0, 1, 1], ["/art/x/1", "/art/x/2", "/arts/y"])
+    let b = branch_doc("b", [9, 15], [-1, 0], ["/art/x", "/art"])
+    let left = branch_index([a.clone()])?
+    defer close(move left)
+    let right = branch_index([b.clone()])?
+    defer close(move right)
+    let both = branch_index([move a, move b])?
+    defer close(move both)
+    let q = Query { offset: 100, limit: 0 }
+    let tree = branch_tree()
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(right, q, tree)?, aggregate_tree_shard(left, q, tree)?]
+    let rows = aggregate_tree(both, q, tree)?
+    assert std.json.encode(rows) == std.json.encode(reduce_aggregation_trees(shards, tree)?)
+    assert rows.len() == 12 && rows[0].path == ["paths", "/art/x"] && rows[0].count == 2
+    for start in [1u64, 6u64] {
+        let label = if start == 1 { "whole" } else { "small" }
+        assert rows[start].path == ["paths", "/art/x", "prices", label.clone()]
+        assert rows[start].count == 2
+        assert rows[start + 1].count == 1 && rows[start + 1].path[5] == "-2678400000"
+        assert rows[start + 2].count == 2 && rows[start + 2].sum == 24.0
+        assert rows[start + 3].count == 2 && rows[start + 3].path[5] == "0"
+        assert rows[start + 4].count == 5 && rows[start + 4].sum == 38.0
+    }
+    assert rows[11].path == ["paths", "/art/x", "sibling", "n"] && rows[11].count == 5
+    tree.max_buckets = 11
+    assert (try aggregate_tree(both, q, tree)) is .Err(.Limit)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+}
+
+test "tree validates changed range calendars and facet roots across shards before merging" {
+    let index = branch_index([])?
+    defer close(move index)
+    let tree = branch_tree()
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    tree.specs[1].level.ranges[0].from_value = .Some(1)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree = branch_tree()
+    tree.specs[2].level.calendar = "day"
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree = branch_tree()
+    tree.specs[0].level.prefix = "/other"
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "facet parent thresholds and ordering apply globally before emitting siblings" {
+    let a = branch_index([branch_doc("a", [1], [0], ["/art/x/1", "/art/z/2"])])?
+    defer close(move a)
+    let b = branch_index([branch_doc("b", [2], [1], ["/art/y/1", "/art/z/1"])])?
+    defer close(move b)
+    let tree = branch_tree()
+    tree.specs[0].level.size = 1
+    tree.specs[0].level.min_doc_count = .Some(2)
+    let rows = reduce_aggregation_trees([aggregate_tree_shard(a, Query {}, tree)?,
+                                         aggregate_tree_shard(b, Query {}, tree)?], tree)?
+    assert rows.len() == 8 && rows[0].path == ["paths", "/art/z"]
+    assert rows[3].count == 2 && rows[3].sum == 3.0
+    assert rows[7].count == 2
+}

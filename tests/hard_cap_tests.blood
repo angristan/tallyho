@@ -1,0 +1,103 @@
+namespace tallyho
+
+test "full encoded cap and staged failure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("hard-cap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_with_payload(root, Batch { documents: [Document { id: "anchor" }] }, "before")? == 1
+        let current = std.sys.Fs.read("$root/CURRENT")?
+        // 16 frame + 32 directory + 4 length + 7 language + 1 synonyms.
+        let n: u64 = 268_435_456 - 60
+        let rejected = Batch { documents: [Document { id: "lost" }], deletes: [std.text.repeat("z", n + 1)] }
+        assert (try commit_with_payload(root, rejected, "lost")) is .Err(.Limit)
+        assert std.sys.Fs.read("$root/CURRENT")? == current
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        assert !std.sys.Fs.exists("$root/seg-2.th")?
+        assert !std.sys.Fs.exists("$root/seg-3.th")?
+        let before = open_index(root)?
+        defer close(move before)
+        assert stats(before).documents == 1 && stats(before).segments == 1
+        assert payload(before) == "before" && get(before, "anchor")?.id == "anchor"
+        verify(before)?
+        for i in 0..2 {
+            let id = i + 2
+            let batch = Batch { deletes: [std.text.repeat("x", n - 1 + i)] }
+            assert commit_with_payload(root, batch, "ok-$id")? == id
+            assert std.sys.Fs.lstat("$root/seg-$id.th")?.len == 268_435_455 + i
+            let after = open_index(root)?
+            defer close(move after)
+            assert stats(after).documents == 1 && stats(after).segments == id
+            assert after.segments[0].meta.deletes[0] == batch.deletes[0]
+            assert payload(after) == "ok-$id" && get(after, "anchor")?.id == "anchor"
+            verify(after)?
+        }
+    }
+}
+
+test "full transaction target and single oversized document" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("full-target")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        let target: u64 = 16_777_216
+        assert writer_limits(writer).target_segment_bytes == target
+        let a = Document { id: "a" }
+        let b = Document { id: "b" }
+        let pad = target - builder_json_size(a) - builder_json_size(b)
+        for i in 0..2 {
+            a.stored = std.text.repeat("a", pad + i)
+            upsert(mut writer, a)?
+            upsert(mut writer, b)?
+            assert writer_stats(writer).charged_bytes == target + i
+            let id: u64 = 1 + 2 * i
+            assert (commit_checkpoint(mut writer, "ok-$id")? ?? 0) == id
+            let idx = open_index(root)?
+            defer close(move idx)
+            assert stats(idx).segments == id && stats(idx).documents == 2
+            assert get(idx, "a")?.stored == a.stored && payload(idx) == "ok-$id"
+            verify(idx)?
+        }
+        let current = std.sys.Fs.read("$root/CURRENT")?
+        upsert(mut writer, Document { id: "pending" })?
+        a.stored = std.text.repeat("a", target + 1 - builder_json_size(Document { id: "a" }))
+        assert builder_json_size(a) == target + 1
+        assert (try upsert(mut writer, a)) is .Err(.Limit)
+        assert writer_stats(writer).charged_bytes == builder_json_size(Document { id: "pending" })
+        rollback(mut writer)
+        assert !writer_stats(writer).dirty
+        assert (try commit_with_payload(root, Batch { documents: [a.clone()] }, "lost")) is .Err(.Limit)
+        assert std.sys.Fs.read("$root/CURRENT")? == current && !std.sys.Fs.exists("$root/seg-4.th")?
+        let reopened = open_index(root)?
+        defer close(move reopened)
+        assert stats(reopened).documents == 2 && payload(reopened) == "ok-3"
+        assert get(reopened, "a")?.stored.len() == pad + 1
+        verify(reopened)?
+        let small = open_writer_with_limits(root, Analyzer {}, WriterLimits { target_segment_bytes: target - 1 })?
+        a.stored = std.text.repeat("a", target - builder_json_size(Document { id: "a" }))
+        upsert(mut small, a)?
+        assert writer_stats(small).charged_bytes == target
+        upsert(mut small, b)?
+        assert commit_checkpoint(mut small, "split")? is .Some(5)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).segments == 5 && stats(reader).documents == 2
+        assert payload(reader) == "split" && get(reader, "a")?.stored == a.stored
+        verify(reader)?
+        // A tombstone, unlike a document, can cross the default target.
+        let wide = std.text.repeat("w", target - 1)
+        let deletes = open_writer(root, Analyzer {})?
+        delete_id(mut deletes, wide)?
+        assert writer_stats(deletes).charged_bytes == target + 1
+        delete_id(mut deletes, "b")?
+        assert commit_checkpoint(mut deletes, "wide")? is .Some(7)
+        let last = open_index(root)?
+        defer close(move last)
+        assert stats(last).segments == 7 && stats(last).documents == 1
+        assert payload(last) == "wide" && get(last, "a")?.stored == a.stored
+        assert last.segments[0].meta.deletes.len() == 1 && last.segments[1].meta.deletes.len() == 1
+        assert last.segments[0].meta.deletes[0] == wide || last.segments[1].meta.deletes[0] == wide
+        verify(last)?
+    }
+}

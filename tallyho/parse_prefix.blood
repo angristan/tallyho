@@ -1,0 +1,85 @@
+namespace tallyho
+
+// Probe as ordinary phrases so the planner can report zero tokens and
+// raw empty spellings. Restore the prefix kind before returning the query.
+priv fn quoted_prefix(mut p: QueryParser, move clause: Clause) -> u64 fails { Error } {
+    let first = p.query.clauses.len()
+    let custom = for f in p.typed.schema.fields {
+        if f.indexed && f.kind is .Text && f.analyzer.is_some() { break true }
+    } else { false }
+    let root = if clause.field.is_empty() && p.options.default_fields.is_empty() && custom {
+        // Fieldless search would reintroduce rejected one-token fields.
+        // Implicit fields do not inherit named boosts.
+        let ids: Vec<u64> = []
+        for f in p.typed.schema.fields {
+            if !f.indexed || !(f.kind is .Text) { continue }
+            clause.field = f.name.clone()
+            ids.push(query_leaf(mut p, clause.clone())?)
+        }
+        if ids.len() > 1 { p.nested = true }
+        query_join(mut p, "or", move ids, 1)?
+    } else {
+        configured_operand(mut p, move clause)?
+    }
+    for i in first..p.query.clauses.len() {
+        p.prefixes.push(i)
+        p.query.clauses[i].kind = "phrase"
+    }
+    root
+}
+
+// Schema-only parsing has no snapshot default. Analyze only the marked
+// leaves, using simple analysis where no field override is available.
+priv fn check_prefixes(mut input: ParsedInput, schema: Schema, lenient: bool) fails { Error } {
+    if input.prefixes.is_empty() { return }
+    let budget = VariantBudget { mode: .Parsing }
+    let keep = Vec.filled<bool>(input.result.query.clauses.len(), true)
+    for i in input.prefixes {
+        let c = input.result.query.clauses[i]
+        let analyzer = Analyzer {}
+        for f in schema.fields {
+            if f.name == c.field && f.analyzer is .Some(a) {
+                analyzer = a.clone()
+                break
+            }
+        }
+        let part = plan_single(c, .Optional, 0.0, analyzer, mut budget)?
+        keep[i] = part.words.len() >= 2
+    }
+    prefix_warnings(schema, input.prefixes, input.offsets, lenient, mut input.result, keep)?
+    if keep.contains(false) { prune_parsed(mut input.result.query, mut keep, input.requirements)? }
+}
+
+priv fn prefix_warnings(schema: Schema, prefixes: Vec<u64>, offsets: Vec<u64>, lenient: bool,
+                        mut result: LenientQuery, keep: Vec<bool>) fails { Error } {
+    if prefixes.is_empty() { return }
+    for i in prefixes { result.query.clauses[i].kind = "phrase_prefix" }
+    for i in prefixes {
+        if keep[i] { continue }
+        // Tantivy suppresses errors for an expansion with a usable sibling.
+        let viable = for j in prefixes {
+            if offsets[j] == offsets[i] && keep[j] { break true }
+        } else { false }
+        if viable { continue }
+        if !lenient { fail .Invalid }
+        short_prefix_warning(schema, result.query.clauses[i].field, offsets[i], mut result.warnings)?
+    }
+    result.warnings.sort_by { a, b => a.offset.cmp(b.offset) }
+}
+
+priv fn short_prefix_warning(schema: Schema, field: str, offset: u64,
+                             mut warnings: Vec<ParseWarning>) fails { Error } {
+    let names: Vec<str> = []
+    if field.is_empty() {
+        for f in schema.fields {
+            if f.indexed && f.kind is .Text { names.push(f.name.clone()) }
+        }
+    }
+    if names.is_empty() { names.push(field.clone()) }
+    for name in names {
+        if warnings.len() >= 32 { fail .Limit }
+        let message = "phrase prefix requires at least two terms"
+        if !name.is_empty() { message.push(" for $name") }
+        warnings.push(ParseWarning { offset, message: move message })
+    }
+}

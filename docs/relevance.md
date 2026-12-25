@@ -30,7 +30,7 @@ affect rank independently of `score`.
   `score = base * decay_factor`. Rejected rows have zero `base` and `score`;
   their individual clause and node results remain visible.
 
-`explain` looks up the live ID first, then plans with offset 0 and limit 1.
+`explain` plans with offset 0 and limit 1, then looks up the live ID.
 It collects snapshot statistics but evaluates scores only for that row.
 Each clause runs independently of filters and earlier prohibitions. On
 block lists, single-term scans seek to the target block after the mapped
@@ -64,7 +64,7 @@ let related = more_like_this(index, "seed", Similarity {
 let page = search(index, related)?
 ```
 
-`more_like_this` reads a live seed by ID and excludes that ID from the
+By default, `more_like_this` reads a live seed by ID and excludes that ID from the
 results. To find matches for text outside the index, pass values in the
 same format as `Document.text`:
 
@@ -89,6 +89,7 @@ change snapshots.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
+| `tantivy_mlt` | `false` | Use the Tantivy scoring and eligibility rules below |
 | `fields` | `[]` | All text fields, or up to 64 field names |
 | `max_terms` | 12 | Keep 1–256 clauses across all fields |
 | `min_tf` | 1 | Minimum occurrences in the seed field |
@@ -102,7 +103,7 @@ change snapshots.
 The analyzer groups spellings before counting. For example, if it maps
 `Rabbits` to `rabbit`, use `exclude_terms: ["rabbit"]`. Each `raw_term`
 clause keeps the indexed spelling, bypassing a second analysis.
-Terms rank by `(1 + ln(tf)) * idf`, using the same live field IDF as BM25.
+By default, terms rank by `(1 + ln(tf)) * idf`, using the same live field IDF as BM25.
 Ties sort by field name, then indexed spelling. Search applies ordinary BM25
 with the selected weight multiplied by `boost`. Zero preserves matches and
 gives them zero scores.
@@ -112,7 +113,7 @@ empty exclusions and invalid boosts raise `Error.Invalid`. A missing seed ID
 raises `Error.Missing`. `Error.Limit` covers the option caps above and:
 
 - 262,144 external values and 64 distinct selected external fields.
-- 256 KiB of selected field names and values combined, 256 bytes per field
+- 256 KiB of selected field names and values combined, 1,024 bytes per field
   name and 65,536 bytes per analyzed term passing `min_tf`.
 - 4,096 excluded terms totaling at most 256 KiB, each at most 65,536 bytes.
 - 4,096 distinct analyzed field/term pairs before filtering.
@@ -120,3 +121,44 @@ raises `Error.Missing`. `Error.Limit` covers the option caps above and:
 
 These limits bound the seed and generated query. Computing live frequencies
 and gathering IDs still requires reading postings from the index.
+
+### Comparing similar documents with Tantivy
+
+Pass `{"tantivy_mlt":true,"min_tf":1,"min_df":1}` to `similar` or as the
+`options` object for `similar-text`. Set thresholds explicitly when comparing
+engines. This switch keeps Tallyho's option defaults and changes both APIs:
+
+- An indexed seed can match itself. Word lengths count UTF-8 bytes, so
+  `café` passes a minimum of five.
+- Selection uses `tf * idf`. The population is the number of live documents
+  across all fields. The frequency counts physical rows in segments with
+  at least one live document, including deleted rows. The `min_df` and
+  `max_df` thresholds use this frequency.
+- Divide each selected weight by the largest across all fields, then multiply
+  by `boost`. Each matching term scores once per target field, with BM25
+  length normalization using `tantivy_norms`. At scoring time both the
+  population and the frequency use [physical rows](scoring.md). Only live
+  documents can match.
+
+If a term's physical frequency exceeds the number of live documents,
+Tantivy 0.26.2 can panic while selecting terms. Tallyho caps the frequency
+at the live count for that IDF calculation. It preserves the original
+frequency for the thresholds and for scoring.
+
+Run the [optional comparison](../tests/similarity_conformance.py) with the
+[conformance environment](conformance.md):
+
+```sh
+python3 -ISB tests/similarity_conformance.py ./th --binding "$TANTIVY_PATH"
+```
+
+It compares IDs, totals and scores for 40 queries at each of three stages:
+initial indexing, replacement with deletions and compaction. The reference
+rebuilds from live documents for the last stage. Both seed APIs matched
+on all 120 pages with a maximum absolute score difference below 0.000001.
+
+The [native tests](../tallyho/similarity_compat_tests.blood) compare scores
+with Python Tantivy 0.26.2 on small text indexes, including sparse fields.
+Scores can differ through rounding and analyzer choices. Tallyho keeps its
+deterministic tie order and strict `max_terms` cap. With `max_query_terms=1`,
+the binding sometimes retained two terms, even with unequal weights.

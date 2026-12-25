@@ -35,7 +35,7 @@ the rarer word `car` wins. The result is a `tallyho.Passage`:
 starting at zero. `start` and `end` delimit the excerpt within that value.
 Each span is relative to
 `text`. All offsets count UTF-8 bytes, include the start and exclude the end.
-The excerpt can cut through context words but preserves Unicode scalars.
+By default the excerpt can cut through context words but preserves Unicode scalars.
 
 **Use trusted delimiters only.** `open` and `close` default to `<mark>` and
 `</mark>`. The renderer inserts both verbatim. Keep them under application
@@ -66,17 +66,50 @@ complete match fits, the result starts at byte zero of the first value,
 with score zero and no marks. The renderer
 builds HTML only for the selected window.
 
+## Choosing boundaries
+
+Set `boundary` on the request to control the context around the winning
+matches. All modes preserve the winning value, score and complete marked
+tokens. The excerpt stays within `width` bytes before escaping and markup.
+If there are no visible spans, all modes keep the original window.
+
+- `"scalar"` (default) keeps the earliest winning window.
+- `"word"` treats each run of non-whitespace Unicode scalars as a word,
+  including attached punctuation. It uses Blood's `std.text.is_whitespace`
+  on the original value, independently of the analyzer and stopword list.
+  It takes the earliest whole word that leaves room for all matches through
+  the end of the last matching word, then includes as many following whole
+  words as fit. If no such window fits, it uses `"scalar"`.
+- `"sentence"` takes the smallest run of complete sentences containing all
+  winning marks, omitting surrounding whitespace. If that exceeds the byte
+  limit or would trim a match, it tries `"word"`, then `"scalar"`.
+
+For example, with `oversize fox ok tail`, a match on `fox` and `width: 6`,
+the default gives `ze fox`. Both opt-in modes give `fox ok` at bytes `[9, 15)`.
+
+Sentence breaks occur at CR, LF, U+2028, U+2029 and after
+`. ! ? … 。 ！ ？ ؟ ।`, even without intervening spaces. Adjacent runs of
+these marks and closing characters (`" ' ) ] } ” ’ » 」 』`) stay with the
+preceding sentence. The value edges also count as boundaries. This simple
+rule can split abbreviations and decimal numbers. Neither mode performs
+language-specific segmentation or guarantees intact grapheme clusters on
+scalar fallback.
+
 ## Limits
 
-Zero width or an invalid field name returns `Invalid`. A missing document or
+Zero width, an unknown boundary mode or an invalid field name returns
+`Invalid`. A missing document or
 text field returns `Missing`. Width above 65,536 bytes, either delimiter above
 64 bytes, or more than 512 KiB of text across all values of the requested
 field returns `Limit`. All values share the weight cache and budgets below.
 
 For `m` fitting matched tokens, selection sorts `2m` window boundaries and
-scans them once. It caches weights by spelling, allowing 262,144 segment
+scans them once. Optional boundary adjustment takes linear time in the
+source bytes and constant extra space. The scorer caches weights by
+spelling, allowing 262,144 segment
 lookups and 16 MiB of encoded posting lists for segments with deletions.
-A shared budget of 16,777,216 units covers token passes and lookup keys.
+A shared budget of 16,777,216 units covers token passes, lookup keys and
+[Tantivy slop](slop.md#limits) ordering, position merges and path traversal.
 Each pass charges the token count plus normalized bytes. Phrase length,
 regex length and overlapping grams can increase the charge. Each segment
 lookup charges the field and term lengths in bytes. Exhaustion returns

@@ -1,0 +1,157 @@
+namespace tallyho
+
+priv fn required_pair() -> Query {
+    Query { clauses: [Clause { text: "red", occur: "must" }, Clause { text: "blue", occur: "must" }] }
+}
+
+priv fn check_required(index: Index, q: Query, eligible: bool) -> Page fails { Error } {
+    let reference = search_exhaustive(index, q)?
+    assert exact_intersection(index, q)?.is_some() == eligible
+    let page = search(index, q)?
+    let top = top_k(index, q)?
+    assert page.total == reference.total && page.generation == reference.generation
+    assert page.hits.len() == reference.hits.len() && top.len() == reference.hits.len()
+    for i in 0..reference.hits.len() {
+        let hit = reference.hits[i]
+        assert page.hits[i].id == hit.id && page.hits[i].score == hit.score
+        assert top[i].id == hit.id && top[i].score == hit.score
+    }
+    move page
+}
+
+test "required terms cross frame boundaries and preserve ties, offsets and repeated scores" {
+    let docs: Vec<Document> = []
+    for i in 0..1031u64 {
+        let blue = if i % 3 == 0 { "blue blue" } else { "blue" }
+        let rare = if i % 251 == 0 { "rare" } else { "other" }
+        docs.push(competitive_doc("z$i", "red $blue $rare"))
+    }
+    docs.push(competitive_doc("a", "red blue rare"))
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = required_pair()
+    q.limit = 3
+    assert check_required(index, q, true)?.total == 1032
+    q.offset = 2
+    q.clauses.push(Clause { text: "rare", occur: "must", boost: 1.25 })
+    q.clauses.push(Clause { text: "blue", occur: "must", index_option: .Some("basic") })
+    assert check_required(index, q, true)?.total == 6
+    q.offset = 0
+    for c in mut q.clauses { c.boost = 0.0 }
+    assert check_required(index, q, true)?.hits[0].id == "a"
+    q.clauses[2].text = "missing"
+    assert check_required(index, q, true)?.total == 0
+    q.limit = 0
+    let _ = check_required(index, q, false)?
+}
+
+test "required raw terms use per-field weights, filters and ranking keys" {
+    let docs: Vec<Document> = []
+    for i in 0..18u64 {
+        let doc = competitive_doc("id$i", "red red")
+        doc.text.push(Field { name: "title", value: "blue red" })
+        doc.tags.push(Field { name: "type", value: if i % 2 == 0 { "even" } else { "odd" } })
+        doc.numbers.push(Number { name: "n", value: i.to_i64() })
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = required_pair()
+    assert check_required(index, q, false)?.total == 18
+    q.clauses[0].field = "body"
+    q.clauses[1].field = "title"
+    q.clauses[1].kind = "raw_term"
+    q.tags = [Field { name: "type", value: "even" }]
+    q.ranges = [Range { name: "n", low: 2, high: 10 }]
+    q.allowed_ids = .Some(["id0", "id2", "id3", "id6", "id12"])
+    q.tie_break = "n"
+    q.tantivy_norms = true
+    q.tantivy_stats = true
+    let page = check_required(index, q, true)?
+    assert page.total == 2 && page.hits[0].id == "id6"
+    q.sort = "n"
+    q.ascending = true
+    q.decay = Decay { field: "n", now: 7, amplitude: 1.0 }
+    assert check_required(index, q, true)?.hits[0].id == "id2"
+    q.clauses[1].text = "BLUE"
+    assert check_required(index, q, true)?.total == 0
+}
+
+test "required terms honor basic and frequency storage and field expansion" {
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        detail_doc("a", "red red blue"), detail_doc("b", "red blue blue"), detail_doc("c", "blue"),
+    ] })?
+    defer close(move index)
+    let q = required_pair()
+    let _ = check_required(index, q, false)?
+    q.clauses[0].field = "b"
+    q.clauses[1].field = "f"
+    assert check_required(index, q, true)?.total == 2
+    q.clauses[0].occur = "should"
+    let _ = check_required(index, q, false)?
+    q.clauses[0].occur = "not"
+    let _ = check_required(index, q, false)?
+    q.clauses[0].occur = "must"
+    q.clauses[0].kind = "prefix"
+    let _ = check_required(index, q, false)?
+}
+
+test "required terms share ranking across segments with missing terms and partial deletes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-required")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = commit(root, Batch { documents: [
+            competitive_doc("a", "red blue"), competitive_doc("gone", "red blue"),
+            competitive_doc("changed", "red blue"),
+        ] })?
+        let _ = commit(root, Batch { deletes: ["gone"], documents: [competitive_doc("changed", "red")] })?
+        let _ = commit(root, Batch { documents: [competitive_doc("b", "red blue blue")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = required_pair()
+        q.limit = 1
+        assert check_required(index, q, true)?.total == 2
+        q.tantivy_stats = true
+        assert check_required(index, q, true)?.total == 2
+    }
+}
+
+test "required scoring rejects overflow only on accepted matches" {
+    let docs: Vec<Document> = [competitive_doc("a", "red blue")]
+    for i in 0..20u64 { docs.push(competitive_doc("x$i", "other")) }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = required_pair()
+    q.clauses[0].boost = 1.0e308
+    assert (try search_exhaustive(index, q)) is .Err(.Invalid)
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try top_k(index, q)) is .Err(.Invalid)
+    q.allowed_ids = .Some(["x1"])
+    assert check_required(index, q, true)?.total == 0
+    q.allowed_ids = .None
+    q.clauses[1].text = "other"
+    assert check_required(index, q, true)?.total == 0
+    q.clauses[1].boost = -1.0
+    assert (try search(index, q)) is .Err(.Invalid)
+}
+
+test "required cursors wait through gaps and stop after the final possible match" {
+    let docs: Vec<Document> = []
+    for i in 0..1200u64 {
+        let red = if i % 4 == 0 { "red" } else { "other" }
+        let blue = if (i >= 200 && i < 456) || (i >= 800 && i < 928) { "blue" } else { "other" }
+        docs.push(competitive_doc("id$i", "$red $blue"))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = required_pair()
+    q.offset = 70
+    assert check_required(index, q, true)?.total == 96
+    q.offset = std.u64.MAX
+    assert check_required(index, q, false)?.total == 96
+    q.offset = 0
+    q.nodes = [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "and", children: [0, 1] }]
+    for c in mut q.clauses { c.occur = "should" }
+    assert check_required(index, q, false)?.total == 96
+}

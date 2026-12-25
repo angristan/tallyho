@@ -1,0 +1,96 @@
+namespace tallyho
+
+priv fn sparse_fixture() -> Index fails { Error } {
+    let batch = Batch {}
+    for i in 0..512u64 {
+        let doc = example_text("r$i", if i % 127 == 0 { "silver silver silky" } else { "gold" })
+        doc.text.push(Field { name: "body", value: if i == 1 || i == 254 { "silver silvr" } else { "iron" } })
+        doc.tags.push(Field { name: "dir", value: if i == 1 || i == 511 { "/silver" } else { "/src" } })
+        doc.numbers.push(Number { name: "stamp", value: i.to_i64() })
+        batch.documents.push(move doc)
+    }
+    in_memory(batch)?
+}
+
+priv fn check_sparse(index: Index, q: Query, eligible: bool) fails { Error } {
+    let plan = plan_index(index, q, index.count)?
+    let fields = collect_stats(index, plan)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    if plan.k > 0 {
+        assert sparse_nested(index.segments[0], q, plan, fields, mut heap)?.is_some() == eligible
+        if !eligible { assert heap.len() == 0 }
+    }
+    let expected = search_exhaustive(index, q)?
+    let page = search(index, q)?
+    let top = top_k(index, q)?
+    assert page.generation == expected.generation && page.total == expected.total
+    assert page.hits.len() == expected.hits.len() && top.len() == expected.hits.len()
+    for i in 0..expected.hits.len() {
+        let hit = expected.hits[i]
+        assert hit.id == page.hits[i].id && hit.score == page.hits[i].score
+        assert hit.id == top[i].id && hit.score == top[i].score
+    }
+}
+
+test "sparse ranking preserves field sums, repeated leaves, filters and page boundaries" {
+    let index = sparse_fixture()?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { text: "silver" }, Clause { kind: "raw_fuzzy_prefix", text: "silver" },
+                  Clause { kind: "tag_contains", field: "dir", text: "silver" }],
+        nodes: [Node { kind: "leaf", boost: 5.0 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "leaf", clause: 2 }, Node { kind: "leaf", clause: 1, boost: 0.125 },
+                Node { kind: "dismax", children: [1, 0, 3], tie_breaker: 0.3 },
+                Node { kind: "or", children: [4, 2] }],
+        tie_break: "stamp", tantivy_stats: true, tantivy_norms: true,
+        decay: Decay { field: "stamp", now: 512, half_life: 300.0, amplitude: 1.5 }
+    }
+    check_sparse(index, q, true)?
+    q.limit = 2
+    q.offset = 1
+    q.sort = "stamp"
+    q.ascending = true
+    q.clauses[1] = Clause { kind: "prefix", text: "sil", boost: 1.7 }
+    check_sparse(index, q, true)?
+    q.allowed_ids = .Some(["r0", "r1", "r127", "r254", "r511"])
+    q.ranges = [Range { name: "stamp", low: 1, high: 511 }]
+    q.nodes.push(Node { kind: "constant", children: [5] })
+    check_sparse(index, q, true)?
+    q.allowed_ids = .Some([])
+    check_sparse(index, q, true)?
+    q.allowed_ids = .None
+    q.nodes[5].minimum = 0
+    check_sparse(index, q, false)?
+    q.nodes[5].minimum = 1
+    q.nodes.push(Node { kind: "not", children: [6] })
+    check_sparse(index, q, false)?
+    q.nodes.push(Node { kind: "not", children: [7] })
+    check_sparse(index, q, true)?
+    q.clauses[2].text = "src"
+    check_sparse(index, q, true)?
+    q.clauses[0].text = "gold"
+    check_sparse(index, q, true)?
+    q.limit = 0
+    check_sparse(index, q, false)?
+}
+
+test "sparse validation precedes ranking even for filtered rows and rejected overflow" {
+    let index = sparse_fixture()?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "silver", boost: 1.0e308 }, Clause { kind: "prefix", text: "missing" }],
+        nodes: [Node { kind: "leaf", boost: 5.0 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "and", children: [0, 1] }] }
+    check_sparse(index, q, true)?
+    q.nodes[2].kind = "or"
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try search_exhaustive(index, q)) is .Err(.Invalid)
+    q.clauses[1].text = "sil"
+    q.clauses[1].max_expansions = .Some(0)
+    assert (try search(index, q)) is .Err(.Limit)
+    assert (try search_exhaustive(index, q)) is .Err(.Limit)
+    q.allowed_ids = .Some([])
+    let terms = lookup_terms(index.segments[0], "", "silver", "term")?
+    index.segments[0].meta.terms[terms[0]].df += 1
+    assert (try search(index, q)) is .Err(.Corrupt)
+    assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+}

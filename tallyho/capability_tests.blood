@@ -89,17 +89,21 @@ priv fn check_routed_values(index: Index, schema: Schema, doc: TypedDocument,
     }
 }
 
-test "all seven field capability combinations route repeated values of every kind" {
+test "all seven field capability combinations route repeated text and scalar values" {
+    let tested: u64 = 0
     for indexed in [false, true] {
         for fast in [false, true] {
             for stored in [false, true] {
-                if indexed || fast || stored { check_capability_combination(indexed, fast, stored)? }
+                if !indexed && !fast && !stored { continue }
+                check_capability_combination(indexed, fast, stored)?
+                tested += 1
             }
         }
     }
+    assert tested == 7
 }
 
-test "capability defaults respect retention and restrict analyzers to indexed text" {
+test "capability defaults respect retention and reject analyzers on unindexed fields" {
     let schema = Schema { fields: [
         SchemaField { name: "note", kind: .Text, indexed: false, fast: .Some(false), stored: .Some(false) },
     ] }

@@ -1,0 +1,117 @@
+namespace tallyho
+
+priv fn value_count_index() -> Index fails { Error } {
+    let a = multi_metric_doc("a", [1, 2, 12], [], [])
+    let b = multi_metric_doc("b", [2, 2], [], [])
+    a.fields.push(TypedField { name: "rank", value: .I64(1) })
+    b.fields.push(TypedField { name: "rank", value: .I64(2) })
+    a.fields.push(TypedField { name: "label", value: .Keyword("a") })
+    b.fields.push(TypedField { name: "label", value: .Keyword("b") })
+    let schema = Schema { fields: [
+        SchemaField { name: "n", kind: .I64, multiple: true },
+        SchemaField { name: "rank", kind: .I64 },
+        SchemaField { name: "label", kind: .Keyword },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, documents: [move a, move b] })?
+}
+
+test "each range and histogram membership visits every tree child including ranked hits" {
+    let index = value_count_index()?
+    defer close(move index)
+    for level in [
+        Level { kind: "range", field: "n", ranges: [BucketRange { key: "small", to_value: .Some(5) }] },
+        Level { kind: "histogram", field: "n", interval: 5 },
+    ] {
+        let tree = AggregationTree { specs: [
+            AggSpec { name: "groups", level: level.clone() },
+            AggSpec { name: "values", parent: .Some(0), level: Level { kind: "stats", field: "n" } },
+            AggSpec { name: "total", parent: .Some(0), level: Level { kind: "sum", field: "rank" } },
+            AggSpec { name: "labels", parent: .Some(0), level: Level { kind: "terms", field: "label" } },
+            AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", field: "rank", order: "desc", size: 4 } },
+            AggSpec { name: "numbers", parent: .Some(0), level: Level { kind: "terms", field: "n" } },
+        ] }
+        let docs = aggregate_tree(index, Query {}, tree)?
+        assert docs[0].count == 2 && docs[1].count == 5 && docs[1].sum == 19.0
+        assert docs[6].path[3] == "2" && docs[6].count == 2
+        tree.specs[0].level.count_values = true
+        let rows = aggregate_tree(index, Query {}, tree)?
+        assert rows[0].count == 4 && rows[1].count == 10 && rows[1].sum == 38.0
+        assert rows[2].sum == 6.0
+        assert rows[3].path[3] == "a" && rows[3].count == 2
+        assert rows[4].path[3] == "b" && rows[4].count == 2
+        let hits = bucket_hits(rows[5])?
+        assert rows[5].count == 4 && hits.len() == 4
+        assert hits[0].id == "b" && hits[1].id == "b" && hits[2].id == "a" && hits[3].id == "a"
+        assert rows[6].path[3] == "2" && rows[6].count == 4
+        let shards: Vec<ShardAggregationTree> = [
+            aggregate_tree_shard(index, Query { allowed_ids: .Some(["a"]) }, tree)?,
+            aggregate_tree_shard(index, Query { allowed_ids: .Some(["b"]) }, tree)?,
+        ]
+        assert std.json.encode(rows) == std.json.encode(reduce_aggregation_trees(shards, tree)?)
+        tree.specs[0].level.count_values = false
+        assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    }
+}
+
+test "overlapping ranges multiply calendar visits and clipped fractional memberships" {
+    let index = multi_metric_index([multi_metric_doc("a", [1, 2, 2], [0, 1, 1], [0.25, 0.25, 1.5])])?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "range", field: "n", count_values: true, ranges: [
+            BucketRange { key: "all" }, BucketRange { key: "two", from_value: .Some(2) },
+        ] },
+        Level { kind: "date_histogram", field: "when", calendar: "month", count_values: true },
+        Level { kind: "histogram", field: "x", interval_f64: .Some(0.5), count_values: true,
+            hard_bounds_f64: .Some(NumericBounds { min: 0.0, max: 0.5 }),
+            extended_bounds_f64: .Some(NumericBounds { min: -1.0, max: 2.0 }), min_doc_count: .Some(0) },
+        Level { kind: "count", field: "x" },
+    ] }
+    let copy = std.json.decode<Aggregation>(std.json.encode(request))?
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, copy)?]
+    let rows = reduce_aggregations(shards, request)?
+    assert rows.len() == 10
+    assert rows[0].count == 3 && rows[1].count == 9 && rows[2].count == 18
+    assert rows[3].count == 54 && rows[4].count == 0
+    assert rows[5].count == 2 && rows[6].count == 6 && rows[7].count == 12
+    assert rows[8].count == 36 && rows[9].count == 0
+    request.levels[2].count_values = false
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    assert aggregate(index, Query {}, request)?[2].count == 9
+}
+
+test "count_values defaults off and rejects incompatible levels even without shards" {
+    let level = std.json.decode<Level>("{\"kind\":\"terms\",\"field\":\"n\"}")?
+    assert !level.count_values
+    for kind in ["terms", "facet", "stats", "numeric_cardinality", "top_hits", "missing"] {
+        let tree = AggregationTree { specs: [AggSpec { name: "bad",
+            level: Level { kind: kind.clone(), field: "n", count_values: true } }] }
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    }
+}
+
+test "nested value visits consume work and retained hit budgets even in a single bucket" {
+    let level = Level { kind: "range", field: "n", ranges: [BucketRange { key: "all" }], count_values: true }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "outer", level: level.clone() },
+        AggSpec { name: "inner", parent: .Some(0), level: move level },
+        AggSpec { name: "best", parent: .Some(1), level: Level { kind: "top_hits", size: 16 } },
+    ] }
+    let plan = tree_plan(tree, .None, [], false)?
+    let columns = budget_columns("n")
+    // Five range scans (one lookup and four checks plus four keys), then 16 hit offers.
+    let work: u64 = 5 * 9 + 16 * 2
+    for i in 0..4u64 {
+        let state = new_collector(plan.nodes[0].request)
+        state.work = if i == 1 { work - 1 } else { work }
+        state.remaining_hits = if i == 2 { 15 } else { 16 }
+        if i == 3 { state.output = 5 + 8 + 13 + 16 + 20 + 24 + 15 }
+        if i == 0 {
+            collect_tree(mut state, plan, plan.roots, 0, columns, [], [], 0, "a", TreeRank {})?
+            assert state.work == 0 && state.remaining_hits == 0
+            let rows = finish_tree(mut state, plan)?
+            assert rows.len() == 3 && rows[1].count == 16 && bucket_hits(rows[2])?.len() == 16
+        } else {
+            assert (try collect_tree(mut state, plan, plan.roots, 0, columns, [], [], 0, "a", TreeRank {})) is .Err(.Limit)
+        }
+    }
+}

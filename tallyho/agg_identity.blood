@@ -1,0 +1,176 @@
+namespace tallyho
+
+// Query declarations already agree at reduction. Only retain the parts of
+// the snapshot that give those declarations meaning. Slot zero is shared by
+// every field using the default analyzer.
+priv struct TreeIdentity {
+    raw: bool = false
+    fields: Map<str, TreeField> = Map.new()
+    analysis: Vec<str> = []
+}
+
+priv struct TreeField {
+    kind: str
+    indexed: bool
+    text_options: u64 = 0
+    analysis: Option<u64> = .None
+}
+
+priv const TREE_VALUE: u64 = 1
+priv const TREE_TEXT: u64 = 2
+priv const TREE_FAST: u64 = 4
+
+priv fn tree_dependency(mut state: Collector, mut uses: Map<str, u64>, name: str, flags: u64) fails { Error } {
+    charge_group(mut state, name.len())?
+    let old = uses.lookup(name) ?? 0
+    if (old | flags) != old { uses.insert(name.clone(), old | flags) }
+}
+
+// Raw lexical operators still search analyzed postings. JSON scalar and
+// presence predicates, on the other hand, do not consult those postings.
+priv fn tree_clause_use(c: Clause) -> u64 {
+    if c.json is .Some(p) {
+        if json_predicate_access(c) is .FastJson { return TREE_FAST }
+        return match p {
+            .Exists(_) | .Null(_) | .Exact { .. } | .Range { .. } | .NumberRange { .. } => TREE_VALUE,
+            _ => TREE_TEXT,
+        }
+    }
+    match c.kind {
+        "all" | "none" | "id" => 0,
+        "fast_exists" | "fast_number_range" | "fast_tag_range" => TREE_FAST,
+        "scored_number" | "scored_tag" | "exists" | "number_range" | "number_set" | "tag" | "tag_set" | "tag_range" |
+        "tag_contains" | "tag_prefix" | "tag_regex" | "tag_fuzzy" | "tag_fuzzy_prefix" | "facet_prefix" => TREE_VALUE,
+        _ => TREE_TEXT,
+    }
+}
+
+priv fn tree_dependencies(mut state: Collector, mut uses: Map<str, u64>, query: Query) fails { Error } {
+    for tag in query.tags { tree_dependency(mut state, mut uses, tag.name, TREE_VALUE)? }
+    for r in query.ranges { tree_dependency(mut state, mut uses, r.name, TREE_VALUE)? }
+    for c in query.clauses {
+        let flags = tree_clause_use(c)
+        if flags != 0 { tree_dependency(mut state, mut uses, c.field, flags)? }
+    }
+}
+
+// Freeze same_analysis's effective tokenizer, stop set and analyzed aliases
+// once. Reduction compares bytes without recompiling tokenizers or regexes.
+priv fn tree_analysis(mut state: Collector, a: Analyzer, mut remaining: u64) -> str fails { Error } {
+    let work = 1 + a.synonyms.len() + a.compounds.len()
+    if a.tokenizer is .Some(t) { work += t.stopwords.len() }
+    work += a.filters.len()
+    for filter in a.filters {
+        if filter is .StopWords(words) { work += words.len() }
+    }
+    for rule in a.phrase_synonyms { work += rule.words.len() + 1 }
+    charge_aggregation(mut state, work, builder_json_size(a))?
+    let normalized = Analyzer { language: a.language.clone(), shingle_width: a.shingle_width }
+    if configured_analysis(a) {
+        let config = effective_tokenizer(a)?
+        if !a.compounds.is_empty() {
+            let dictionary = compile_compounds(a.compounds, config, greedy_compounds(a))?
+            for entry in dictionary.words.items_view() { normalized.compounds.push(entry.clone()) }
+            if greedy_compounds(a) { normalized.tantivy_compounds = .Some(true) }
+            normalized.compounds.sort()
+        }
+        normalized.language = config.language.clone()
+        if !gram_kind(config.kind) {
+            config.min_gram = 2
+            config.max_gram = 3
+            config.prefix_only = false
+        }
+        let stops = stop_set(config)
+        config.stopwords.clear()
+        for word in stops.items_view() { config.stopwords.push(word.clone()) }
+        config.stopwords.sort()
+        normalized.tokenizer = .Some(move config)
+    }
+    if !a.synonyms.is_empty() || extended_analysis(a) {
+        let plan = analysis_plan(a)?
+        normalized_extensions(plan, mut normalized)
+        let aliases = plan.aliases
+        for i in 0..aliases.len() {
+            normalized.synonyms.push(Field { name: aliases.keys_view()[i].clone(), value: aliases.values_view()[i].clone() })
+        }
+        normalized.synonyms.sort_unstable_by { x, y => x.name.cmp(y.name) }
+    }
+    let bytes = builder_json_size(normalized)
+    json_charge(mut remaining, bytes)?
+    charge_group(mut state, bytes)?
+    std.json.encode(normalized)
+}
+
+priv fn tree_identity(mut state: Collector, index: Index, query: Query, ranked: bool, filters: Vec<TreeFilter>)
+    -> TreeIdentity fails { Error } {
+    let uses = Map.new<str, u64>()
+    if ranked { tree_dependencies(mut state, mut uses, query)? }
+    for filter in filters { tree_dependencies(mut state, mut uses, filter.query)? }
+    if uses.len() == 0 { return TreeIdentity {} }
+    let remaining = BUILDER_DOCUMENT_LIMIT
+    let result = TreeIdentity { analysis: [""] }
+    let defaults = false
+    if index.schema is .Some(schema) {
+        // Empty field means all indexed text fields, including fields that
+        // produced no hits or dropped the operand as a stopword.
+        let wildcard = uses.contains("")
+        for f in schema.fields {
+            charge_group(mut state, f.name.len())?
+            let flags = uses.lookup(f.name) ?? 0
+            if wildcard && f.indexed && f.kind is .Text { flags |= TREE_TEXT }
+            if flags == 0 { continue }
+            let kind = std.json.encode(f.kind)
+            let bytes = f.name.len() + kind.len() + 64
+            json_charge(mut remaining, bytes)?
+            charge_group(mut state, bytes)?
+            // Generated missing filters use exists, fast_exists or JSON root.
+            // Explicit fast selectors are independent of indexing. Legacy
+            // schemas can also accept indexed selectors on stored-only fields.
+            let field = TreeField { kind: move kind, indexed: flags != TREE_FAST && f.indexed }
+            if (flags & TREE_TEXT) != 0 {
+                field.text_options = text_option_bits(f)
+                if f.analyzer is .Some(a) {
+                    field.analysis = .Some(result.analysis.len())
+                    result.analysis.push(tree_analysis(mut state, a, mut remaining)?)
+                } else {
+                    field.analysis = .Some(0)
+                    defaults = true
+                }
+            }
+            result.fields.insert(f.name.clone(), move field)
+        }
+    } else {
+        result.raw = true
+        for flags in uses.values_view() {
+            if (flags & TREE_TEXT) != 0 { defaults = true }
+        }
+    }
+    if defaults { result.analysis[0] = tree_analysis(mut state, index.analyzer, mut remaining)? }
+    move result
+}
+
+priv fn check_tree_identity(mut state: Collector, a: TreeIdentity, b: TreeIdentity) fails { Error } {
+    if a.raw != b.raw || a.fields.len() != b.fields.len() { fail .Invalid }
+    let compared = false
+    if a.raw {
+        charge_group(mut state, a.analysis[0].len())?
+        if a.analysis[0] != b.analysis[0] { fail .Invalid }
+    }
+    for i in 0..a.fields.len() {
+        let name = a.fields.keys_view()[i]
+        let x = a.fields.values_view()[i]
+        charge_group(mut state, name.len() + x.kind.len())?
+        let .Some(y) = b.fields.get_view(name) else { fail .Invalid }
+        if x.kind != y.kind || x.indexed != y.indexed || x.text_options != y.text_options ||
+           x.analysis.is_some() != y.analysis.is_some() { fail .Invalid }
+        if x.analysis is .Some(left) {
+            let .Some(right) = y.analysis else { fail .Invalid }
+            if left == 0 && right == 0 {
+                if compared { continue }
+                compared = true
+            }
+            charge_group(mut state, a.analysis[left].len())?
+            if a.analysis[left] != b.analysis[right] { fail .Invalid }
+        }
+    }
+}

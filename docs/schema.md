@@ -1,9 +1,11 @@
 # Typed documents and queries
 
 Use a [typed index](typed-index.md) to enforce field declarations across
-writes. For schemaless indexes, `typed_document` and the query helpers
-convert values to ordinary `Document` and `Clause` objects. These conversions
-leave schema consistency to the caller. This example uses repeated tags.
+writes. For a schemaless batch, `typed_document` converts basic schemas to
+ordinary documents and leaves schema consistency to the caller. It rejects
+explicit [field capabilities](field-capabilities-design.md),
+[text options](text-options.md) and
+[registered JSON](typed-json-design.md). This example uses repeated tags.
 
 ```blood
 let schema = tallyho.Schema { retain_source: true, fields: [
@@ -41,9 +43,10 @@ variant for each occurrence, including query bounds.
 
 | Kind | Blood payload | Index representation |
 | --- | --- | --- |
-| `Text` | `str` | Text analyzed with the batch analyzer |
+| `Text` | `str` | Text analyzed with the field override or batch default |
 | `Keyword` | `str` | Literal, case-sensitive tag |
 | `Facet` | `str` | Full tag path such as `/art/print` |
+| `FacetEscaped` | `.Facet(str)` | [Encoded components](facet-collector.md#literal-components), e.g. `/art%2Fprint` for one component |
 | `I64` | `i64` | Signed number |
 | `U64` | `u64` | Signed number with the high bit flipped |
 | `F64` | `f64` | Signed key: magnitude bits with the input sign; both zeros map to zero |
@@ -51,6 +54,7 @@ variant for each occurrence, including query bounds.
 | `Date` | `i64` | UTC Unix milliseconds |
 | `Ip` | `str` | `4` or `6` followed by lowercase hex of network-order octets |
 | `Bytes` | `Vec<u8>` | Lowercase hex tag, two digits per byte |
+| `Json` | `str` | One JSON object; [indexed predicates](typed-json-design.md) and [fast reads](json-fast.md) by path |
 
 Use `date_value("2025-01-02T03:04:05+01:00")?` to construct a `Date`.
 It uses `std.time.parse_rfc3339`, requires an offset, and rounds down to
@@ -73,22 +77,34 @@ query helpers also check the schema. `Error.Invalid` covers duplicate or
 invalid names, unknown fields, wrong variants, nonfinite floats, invalid IPs
 and facets, and empty document IDs. Names match `[a-zA-Z_][a-zA-Z_0-9]*`.
 Fields default to optional, single-valued and indexed. `required: true`
-requires at least one occurrence. Every kind except `Text` accepts
+requires at least one occurrence. Every kind accepts
 `multiple: true`, including stored-only fields. Repeat the name in
 `TypedDocument.fields` once per value. Omit an optional field for no values.
 
-Repeated numeric keys (`I64`, `U64`, `F64`, `Bool`, `Date`) require a
-registered schema. An ordinary batch or writer rejects duplicate number
-names even after conversion with `typed_document`. Use `in_memory_typed`,
-`commit_typed` or a typed writer. A range matches when one occurrence
+Use `in_memory_typed`, `commit_typed` or a typed writer for repeated
+numbers and [repeated text](repeated-text.md). Ordinary batches reject
+duplicate number and text names. A range matches when one occurrence
 satisfies both bounds.
 
-By default `Document.stored` contains `TypedDocument.stored` unchanged
-(the default is `""`). With `retain_source: true`, it contains the entire
-typed input as JSON, including the payload and original IP spelling.
-This duplicates indexed values in storage. `indexed: false` requires
-retention and keeps that field out of text, tags and numbers. Anyone who
-can retrieve the document can still read it.
+By default, indexed fields are stored, and all indexed kinds except
+`Text` and `Json` are fast. With both options omitted, `indexed: false`
+requires `retain_source: true`. To keep one field for retrieval alone,
+set `indexed: false, stored: .Some(true)`. To sort on a hidden number,
+set `indexed: false, fast: .Some(true)` with retention off.
+
+On indexed `Text`, [choose posting detail and length normalization](text-options.md)
+with `index_option` (default `"position"`) and `fieldnorms` (default `true`).
+Explicit settings require a typed write, even for these defaults.
+
+On a `Json` field, `fast: .Some(true)` selects format 11 for the index.
+Use `fast_json` to read scalar values even when `indexed: false`. Only
+indexed JSON fields accept an analyzer override.
+
+`retain_source: true` preserves every field and rejects `stored: .Some(false)`.
+Only the schemaless conversion and typed formats through 8 expose that
+source as JSON in `get(...).stored`. Formats 9–11 return the application
+string there. See [retrieval](typed-index.md#retrieval) for the differences
+between `get`, `headers` and `get_typed`.
 
 `Schema`, `SchemaField`, `FieldKind`, `TypedDocument`, `TypedField` and
 `TypedValue` derive `std.Json`. For example, a declaration can be
@@ -97,12 +113,18 @@ can retrieve the document can still read it.
 preserves 64-bit integers. Decode errors are `std.json.Bad`.
 
 `Error.Limit` covers more than 1,024 declarations, names over 1,024 bytes,
-more than 65,536 field occurrences, or more than 16 MiB of JSON for either
-the typed input or converted document, including escapes. Indexed tags and
+more than 65,536 field occurrences, or exceeding the 16 MiB
+document limit. Indexed or fast non-text tag keys and
 query terms have a 65,536-byte limit after conversion (32,768 raw bytes for
 `Bytes`). Batch, analyzer and query limits still apply.
 
 ## Query helpers
+
+These helpers require indexed fields. For `Json`, use the
+[path helpers](typed-json-design.md#paths-and-predicates). For example,
+`typed_json_scored_term(schema, "meta", ["name"], "fox")?` ranks matches
+by BM25. [`typed_json_term`](json-lexical.md) matches the same documents
+and contributes 1 per matching document before boosts.
 
 - `typed_clause(schema, name, value)?` returns a `term` for text, a `tag`
   for a literal key, or an inclusive `number_range` with equal endpoints.
@@ -110,9 +132,10 @@ query terms have a 65,536-byte limit after conversion (32,768 raw bytes for
 - `typed_filter(schema, name, value)?` requires an indexed non-text field
   and returns an exact clause with `occur: "must"` and `boost: 0.0`.
 - `typed_range(schema, name, lower, upper, include_lower, include_upper)?`
-  accepts `Option<TypedValue>` bounds on indexed non-text fields. Use
-  `.None` for an open end. Reversed bounds fail with `Error.Invalid`.
-  The result is a `tag_range` or `number_range`.
+  accepts `Option<TypedValue>` bounds. Use
+  `.None` for an open end. Reversed numeric and tag bounds fail with `Error.Invalid`.
+  The result is a `tag_range`, `number_range` or [analyzed text range](typed-parse.md#text-ranges).
+  Text bounds are analyzed at query time.
 
 Clauses and ranges use ordinary `Clause` defaults (`should`, boost 1).
 Set occurrence and boost before adding them to a query as needed.

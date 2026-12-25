@@ -14,6 +14,11 @@ pub struct Analyzer {
     pub language: str = "simple"
     pub synonyms: Vec<Field> = []
     pub tokenizer: Option<Tokenizer> = .None
+    @std.Json(omit_empty: true) pub compounds: Vec<str> = []
+    @std.Json(omit_empty: true) pub tantivy_compounds: Option<bool> = .None
+    @std.Json(omit_empty: true) pub shingle_width: Option<u64> = .None
+    @std.Json(omit_empty: true) pub filters: Vec<TokenFilter> = []
+    @std.Json(omit_empty: true) pub phrase_synonyms: Vec<PhraseSynonym> = []
 }
 
 @derive(std.Json)
@@ -66,7 +71,8 @@ pub struct BucketRange {
 @derive(std.Json)
 pub struct Level {
     pub kind: str
-    pub field: str
+    pub field: str = ""
+    @std.Json(omit_empty: true) pub json: Option<JsonFastField> = .None
     @std.Json(omit_empty: true) pub numeric_type: str = ""
     pub interval: i64 = 1
     pub prefix: str = ""
@@ -74,6 +80,8 @@ pub struct Level {
     pub ranges: Vec<BucketRange> = []
     pub calendar: str = ""
     pub percentiles: Vec<f64> = []
+    // Per metric bucket, before trimming. Exact samples or distinct keys only.
+    @std.Json(omit_empty: true) pub max_values: Option<u64> = .None
     @std.Json(omit_empty: true) pub order: str = ""
     @std.Json(omit_empty: true) pub min_doc_count: Option<u64> = .None
     @std.Json(omit_empty: true) pub missing: Option<str> = .None
@@ -82,6 +90,14 @@ pub struct Level {
     @std.Json(omit_empty: true) pub extended_bounds: Option<HistogramBounds> = .None
     @std.Json(omit_empty: true) pub hard_bounds_u64: Option<UnsignedHistogramBounds> = .None
     @std.Json(omit_empty: true) pub extended_bounds_u64: Option<UnsignedHistogramBounds> = .None
+    @std.Json(omit_empty: true) pub interval_f64: Option<f64> = .None
+    @std.Json(omit_empty: true) pub offset_f64: Option<f64> = .None
+    @std.Json(omit_empty: true) pub hard_bounds_f64: Option<NumericBounds> = .None
+    @std.Json(omit_empty: true) pub extended_bounds_f64: Option<NumericBounds> = .None
+    pub count_values: bool = false
+    @std.Json(omit_empty: true) pub tantivy_metrics: Option<bool> = .None
+    @std.Json(omit_empty: true) pub sigma: Option<f64> = .None
+    @std.Json(omit_empty: true) pub terms_metadata: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -91,9 +107,22 @@ pub struct Aggregation {
 }
 
 @derive(std.Json)
+pub struct StdDeviationBounds {
+    pub upper: Option<f64> = .None
+    pub lower: Option<f64> = .None
+    pub upper_population: Option<f64> = .None
+    pub lower_population: Option<f64> = .None
+    pub upper_sampling: Option<f64> = .None
+    pub lower_sampling: Option<f64> = .None
+}
+
 pub struct Bucket {
+    @std.Json(omit_empty: true) pub sum_other_doc_count: Option<u64> = .None
+    @std.Json(omit_empty: true) pub doc_count_error_upper_bound: Option<u64> = .None
     pub path: Vec<str>
     pub count: u64
+    @std.Json(omit_empty: true) pub hits: Option<Vec<Hit>> = .None
+    @std.Json(omit_empty: true) pub hit_fields: Option<Vec<Vec<HitField>>> = .None
     pub min: Option<i64> = .None
     pub max: Option<i64> = .None
     @std.Json(omit_empty: true) pub min_u64: Option<u64> = .None
@@ -102,6 +131,10 @@ pub struct Bucket {
     @std.Json(omit_empty: true) pub max_f64: Option<f64> = .None
     pub sum: f64 = 0.0
     pub avg: f64 = 0.0
+    @std.Json(omit_empty: true) pub sum_of_squares: Option<f64> = .None
+    @std.Json(omit_empty: true) pub variance_population: Option<f64> = .None
+    @std.Json(omit_empty: true) pub std_deviation_population: Option<f64> = .None
+    @std.Json(omit_empty: true) pub std_deviation_bounds: Option<StdDeviationBounds> = .None
     pub variance: Option<f64> = .None
     pub std_deviation: Option<f64> = .None
     pub variance_sampling: Option<f64> = .None
@@ -133,13 +166,19 @@ pub struct Batch {
 
 @derive(std.Json)
 pub struct Clause {
+    /// Maximum matching dictionary entries per field and segment. Overflow fails with Limit.
+    @std.Json(omit_empty: true) pub max_expansions: Option<u64> = .None
     @std.Json(omit_empty: true) pub json: Option<JsonPredicate> = .None
+    @std.Json(omit_empty: true) pub index_option: Option<str> = .None
     pub slop: u64 = 0
     pub tantivy_slop: bool = false
+    /// Share positions across strings at one JSON path in a document.
+    @std.Json(omit_empty: true) pub tantivy_json_positions: Option<bool> = .None
     pub field: str = ""
     pub kind: str = "term"
     pub text: str = ""
     pub terms: Vec<str> = []
+    @std.Json(omit_empty: true) pub numbers: Vec<i64> = []
     pub positions: Vec<u64> = []
     pub low: Option<i64> = .None
     pub high: Option<i64> = .None
@@ -164,7 +203,11 @@ pub struct Range {
 pub struct Query {
     pub tantivy_norms: bool = false
     pub tantivy_stats: bool = false
+    /// Score regex phrases with BM25 using literal pattern document frequencies.
+    @std.Json(omit_empty: true) pub tantivy_regex_phrase: Option<bool> = .None
     pub nodes: Vec<Node> = []
+    /// Multiply relevance by log2(2 + max(first fast numeric value, 0)).
+    @std.Json(omit_empty: true) pub weight_by_field: Option<str> = .None
     pub decay: Decay = Decay {}
     pub tie_break: str = ""
     pub allowed_ids: Option<Vec<str>> = .None
@@ -221,6 +264,8 @@ priv struct Row {
 
 @derive(std.Json)
 priv struct Metadata {
+    @std.Json(omit_empty: true) record_blocks: Vec<RecordBlock> = []
+    path_ids: bool = false
     analyzer: Analyzer = Analyzer {}
     layout: Vec<FieldLayout> = []
     json_rows: Vec<Vec<TypedJsonProjection>> = []
@@ -250,16 +295,39 @@ priv linear struct Segment {
     live: Vec<bool>
     all_live: bool = true
     has_live: bool = true
+    // Dense lengths for a single-field, mapped v2/v3 dictionary. Zero
+    // means the row has no tokens for that field.
+    lengths: Vec<u32> = []
+    // Explicit overrides also include width one when the default shingles.
+    shingle_widths: Map<str, u64> = Map.new()
+    // Only nonpositional fields need a lookup during posting scans.
+    posting_modes: Map<str, PostingMode> = Map.new()
+    ordered_ids: bool = false
+    id_hints: Vec<u32> = []
+    // Derived after resolving deletes. None uses the checked row projection.
+    json_postings: Option<JsonPostings> = .None
+}
+
+@derive(Copy)
+priv struct FieldTotals {
+    no_norms: bool = false
+    documents: u64 = 0
+    length: u64 = 0
+    physical_length: u64 = 0
 }
 
 pub linear struct Index {
     priv schema: Option<Schema> = .None
     priv payload: str
     priv analyzer: Analyzer
+    priv direct_ids: bool = false
+    // Segment indices in ascending ID order for multi-segment direct lookup.
+    priv id_order: Vec<u64> = []
     priv locations: Map<str, Address>
     priv generation: u64
     priv segments: Vec<Segment>
-    priv fields: Map<str, FieldStats>
+    priv fields: Map<str, FieldTotals>
+    priv json_totals: Map<str, FieldTotals> = Map.new()
     priv count: u64
     priv physical_rows: u64 = 0
     priv bytes: u64

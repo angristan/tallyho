@@ -7,7 +7,7 @@ priv fn fst_term(field: str, word: str) -> Term {
 priv fn fst_compare(data: [u8], terms: Vec<Term>, field: str, word: str) fails { Error } {
     for kind in ["term", "prefix", "fuzzy", "fuzzy_prefix"] {
         let expected = expand(terms, field, word, kind)
-        assert fst_expand(data, terms, field, word, kind)? == expected
+        assert fst_expand(data, terms, field, word, kind, std.u64.MAX)? == expected
     }
 }
 
@@ -24,8 +24,8 @@ test "FST shares suffixes and field roots while keeping distinct ordinal outputs
         2, 0, 0, 0
     ]
     validate_fst(bytes.view_of(), terms)?
-    assert fst_expand(bytes.view_of(), terms, "", "bx", "term")? == [1, 3]
-    assert fst_expand(bytes.view_of(), terms, "b", "ax", "fuzzy")? == [2, 3]
+    assert fst_expand(bytes.view_of(), terms, "", "bx", "term", std.u64.MAX)? == [1, 3]
+    assert fst_expand(bytes.view_of(), terms, "b", "ax", "fuzzy", std.u64.MAX)? == [2, 3]
 }
 
 test "FST expansion agrees with v1 across field boundaries and Unicode edits" {
@@ -72,7 +72,7 @@ test "FST validation covers truncation, changed keys, unreachable bytes and dama
     for cut in 0..bytes.len() {
         let data = bytes.view_of()[0..cut]
         assert (try validate_fst(data, terms)) is .Err(.Corrupt)
-        assert (try fst_expand(data, terms, "", "a", "fuzzy")) is .Err(.Corrupt)
+        assert (try fst_expand(data, terms, "", "a", "fuzzy", std.u64.MAX)) is .Err(.Corrupt)
     }
     for i in 0..bytes.len() {
         let changed = bytes.clone()
@@ -84,13 +84,13 @@ test "FST validation covers truncation, changed keys, unreachable bytes and dama
     // Root at 2; reject a back edge to itself, a repeated label and a bad count.
     let bad = bytes.clone()
     bad[5] = 2
-    assert (try fst_expand(bad.view_of(), terms, "", "a", "term")) is .Err(.Corrupt)
+    assert (try fst_expand(bad.view_of(), terms, "", "a", "term", std.u64.MAX)) is .Err(.Corrupt)
     bad[5] = 0
     bad[6] = 97
-    assert (try fst_expand(bad.view_of(), terms, "", "b", "term")) is .Err(.Corrupt)
+    assert (try fst_expand(bad.view_of(), terms, "", "b", "term", std.u64.MAX)) is .Err(.Corrupt)
     bad[6] = 98
     bad[2] = 6
-    assert (try fst_expand(bad.view_of(), terms, "", "b", "prefix")) is .Err(.Corrupt)
+    assert (try fst_expand(bad.view_of(), terms, "", "b", "prefix", std.u64.MAX)) is .Err(.Corrupt)
     bad = bytes.clone()
     bad.push(0)
     assert (try validate_fst(bad.view_of(), terms)) is .Err(.Corrupt)

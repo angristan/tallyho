@@ -1,26 +1,8 @@
-# Independent field capabilities
+# Field capabilities (formats 9–11)
 
-**Proposal, unimplemented.** Let each typed field opt into document retrieval
-(`stored`), matching (`indexed`) and column operations (`fast`) independently.
-A ranking signal could sort hits without appearing in fetched documents or
-accepting range queries.
-
-## Current constraints
-
-[`project_typed`](../tallyho/schema.blood) validates all occurrences, skips
-unindexed fields and optionally serializes the whole input into `Document.stored`.
-Without source, [`get_typed`](../tallyho/typed_index.blood) reconstructs text,
-tags, then numbers. [`build_columns`](../tallyho/columns.blood) derives columns
-from row tags and numbers. Both predicates and fast readers use them.
-[Merge](../tallyho/merge.blood) rebuilds live rows from `stored_document`.
-Dropping indexed text from that record without another source would break
-compaction.
-
-## Proposed schema
-
-Keep `indexed: bool = true`. Add `stored` and `fast` as `Option<bool>`
-defaulting to `.None`, omitted from JSON when absent. Preserve explicit
-`false`. Any explicit new option selects the new contract for the index.
+Choose which operations each [typed field](schema.md) supports. For example,
+let `rank` sort results without exposing it through `get` or accepting range
+queries, and return `note` without making it searchable:
 
 ```json
 {"fields":[
@@ -31,132 +13,91 @@ defaulting to `.None`, omitted from JSON when absent. Preserve explicit
 ]}
 ```
 
-- Infer `stored` from `retain_source || indexed`, and `fast` from
-  `indexed && kind != Text`. Thus `rank` is fast-only and `label` is
-  retrievable and searchable. With no new options preserve today's behavior,
-  including the retention requirement for unindexed fields.
-- Reject all three off. `retain_source` keeps the entire input; reject
-  explicit `stored:false` with it. The application string `TypedDocument.stored`
-  always survives. Flags cannot redact data the application puts there.
-- Allow all seven nonempty combinations for every kind. An analyzer requires
-  indexed `Text`. Validate names, types, finite values, facets, required fields
-  and multiplicity before routing. Apply encoded key limits to indexed **or**
-  fast non-text keys, including hex expansion for `Bytes`. Bound raw fast text
-  by document size, independently of term limits.
+| Option | Default | Enables |
+| --- | --- | --- |
+| `indexed` | `true` | Matching, including existence, filters and ranges appropriate to the kind |
+| `stored` | `true` if `retain_source` or `indexed` is true | Retrieval through `get` and `get_typed` |
+| `fast` | `true` only for indexed fields other than `Text` and `Json` | Column reads, sorting and value aggregations appropriate to the kind |
 
-## Proposed projection and reconstruction
+In Blood, `stored` and `fast` take `.Some(true)`, `.Some(false)` or `.None`
+(infer the default). In JSON omit a flag to infer it. With source retention
+off, `indexed: false` disables both defaults, so explicitly enable storage,
+fast access or both. In the example, `rank` is fast-only and `label` is
+indexed and stored. Enable at least one capability per field. With
+`retain_source: true` every field must be stored. Only indexed `Text` and
+`Json` accept an [analyzer](field-analysis.md).
 
-1. Compile field ordinals, effective flags, analyzer slots and required sets
-   once per schema. Share one private projection across memory, batch,
-   buffered writer and merge. Carry it through chunk sizing and flush.
-   Reject new schemas in standalone `typed_document`: a schemaless `Batch`
-   loses the flags. Stop routing `upsert_typed` through that adapter.
-2. Put non-text keys in row sequences once for `indexed || fast`. Include
-   repeated fast-only numbers in `repeated_fields` and row validation.
-   Build one shared column per such field. Indexed-only columns remain
-   internal predicate data; `fast:false` disables public column operations
-   without promising RAM savings. Keep numeric packing, distinct tag ordinals
-   and all original key occurrences in rows.
-3. Analyze only indexed text. Preserve repeated-value gaps, lengths, extents,
-   `value_order` and field analyzers. For fast text add a sparse directory
-   section per field ordinal with increasing row IDs and counted raw UTF-8
-   strings per row. Build row offsets into those values. Preserve order,
-   duplicates and empty strings. When both indexed and fast, resolve record
-   text from this column by row and occurrence to avoid a second copy.
-4. Keep a private record decoder for merge and verification. Retain indexed
-   non-fast text there even when `stored:false` for reanalysis. For selective
-   storage append a counted sequence of `(field ordinal, typed value)` for
-   stored-only fields in input order. With full retention reuse the existing
-   source JSON instead. Merge from all private streams, including fast-only
-   values. Never rebuild from public hits.
-5. Filter public `get` to stored fields, mapping stored-only values to ordinary
-   groups. `get_typed` returns stored projected text, tags and numbers in
-   existing group order, then stored-only occurrences in input order. Decode
-   projected keys canonically (IP spelling, positive zero); retain duplicates
-   even for keywords. Full retention restores original order and spelling.
-   Partial results may omit required inputs and cannot generally be resubmitted.
-   `stored:false` controls retrieval, **not erasure**: indexes, fast reads
-   and private rebuild data can expose values.
+Use a [typed batch or writer](typed-index.md). Setting either optional flag
+anywhere, even to its default, selects format 9 for the whole index unless
+a `Json` field selects 10 or a fast `Json` field selects 11.
+`typed_document` rejects all three formats. Changing
+an explicit flag to an omission also requires reindexing.
 
-## Proposed query checks
+## Choosing an operation
 
-Resolve names against the pinned schema before execution, even on an empty
-snapshot or zero-limit request. Under the new contract return `Error.Invalid`
-for unknown names, incompatible kinds or disabled operations. Valid fields
-absent from a row keep existing missing semantics.
+Formats 9–11 check raw selectors against the schema, including on an
+empty snapshot. An unknown name, wrong kind or disabled operation gives
+`Error.Invalid`. A valid optional field can still be absent from a row.
+Older indexes allow some unknown raw selectors to behave like absent fields.
 
-| Operation | Requires |
-| --- | --- |
-| Text, phrase, expansion, postings, fieldless text candidates | Indexed text |
-| Exact, range, exists, `Query.tags`, `Query.ranges` | Indexed, matching kind |
-| Snippets, passages and helpers returning original text | Stored and indexed text |
-| Fast reads, visits, stats, sorts, tie breaks, decay, value aggregations | Fast, matching kind |
-| Filter buckets | Indexed predicates; validate nested metrics separately |
+- Unqualified text search considers indexed `Text`. Snippets and passages
+  also require stored text. In the example `body` can match a phrase but
+  cannot supply a snippet.
+- `Query.tags`, `Query.ranges` and [filter buckets](filter-buckets.md) use
+  indexed fields. Check nested metrics separately: they require fast fields.
+  `label` supports exact matching but cannot supply a terms aggregation.
+- Numeric sort, tie breaking and decay require fast numeric keys. Indexed
+  fields can still use internal columns for matching with `fast: false`.
 
-Share checks across [`plan_configured`](../tallyho/search.blood), typed
-helpers and parsers, raw selectors, sorted search and collectors, including
-nested requests and optimized count/visit paths. Preserve lenient diagnostics.
-Never infer permission from column presence or scan records as a fallback.
-Change `typed_aggregation` to require `fast`. Keep existing numeric selectors
-and per-document term deduplication. Typed fast reads preserve numeric, IP
-and byte duplicates; keyword and facet reads stay distinct in first-seen
-order. Initially expose fast text via `.Typed`, visits and stats only (raw
-byte ordering, existing cardinality budgets). Keep it separate from `.Keyword`.
+**`stored: false` provides no confidentiality.** Search, fast reads and
+private records used by compaction can reveal values. The application
+string `TypedDocument.stored` survives independently. See the [retrieval
+table](typed-index.md#retrieval) for `headers` and source retention.
 
-## Proposed format and integrity checks
+## JSON roots and paths
 
-- Leave versions 1–8 and their selection unchanged. Typed manifests start
-  at 5, advance to 6 for repeated numeric/IP/bytes, 7 for repeated text
-  and 8 for field analysis or `raw_empty`. Segments independently use 3/4,
-  7 for indexed repeated text or 8 for analysis; legacy 1/2 remain readable
-  under existing rules. No segment 5/6. Keep the old path free of new row
-  bytes, per-hit lookups and extra copies.
-- Reserve **manifest and segment 9** for explicit options, including empty
-  manifests and delete-only segments. Extend the v8 directory with the sparse
-  text section and use a new record discriminator for selective decoding.
-  Carry an explicit format flag in metadata. Update [framing and manifest
-  selection](../tallyho/storage.blood) and [directory codecs](../tallyho/directory.blood),
-  including exact v8 branches. Preserve v8 analyzer semantics and checksums.
-  Reject schema/version mismatches and mixing pre-9 segments into 9 as
-  corrupt. Older readers reject 9 as unsupported.
-- Compare option presence and values in `same_schema`, alongside field order,
-  retention and equivalent analysis. Recheck under the publication lease,
-  including recovery at generation zero. Changing flags requires reindexing
-  from complete input. No silent upgrades on append or compaction.
-- At open, extend `check_schema_rows` to validate permitted streams, key
-  encodings, ordinals, counts, multiplicity, required projected fields and
-  agreement of shared text occurrence counts without reading records. Count
-  each logical occurrence once. Bound allocations before decoding (65,536
-  occurrences, 16 MiB document, 1 MiB manifest, 256 MiB segment). On fetch,
-  live merge and `verify`, validate record-only fields and cross-check
-  retained source by reprojection. `verify` covers superseded rows too.
-  Map malformed persisted data to `Error.Corrupt`.
+- `indexed` enables [JSON predicates](typed-json-design.md), including
+  `typed_json_exists(schema, "meta", [])` (`meta:*`) for a root.
+- `fast` enables [fast_json](json-fast.md) (`th fast-json`) and
+  `typed_fast_exists(schema, "meta")`. Fast-only JSON keeps decoded
+  strings without tokens. Enabling both capabilities shares the indexed
+  projection. Use the [path selector](json-fast.md#aggregate-an-exact-path)
+  for scalar aggregations and [sorting](sorted.md). Plain `fast_values`
+  and `fast_stats` reject JSON.
+- `{}` counts as present. [Missing buckets](missing.md) accept indexed
+  or fast roots. Ordinary `exists` rejects JSON.
+- `stored` exposes the original objects through fetches. Stored-only
+  fields have no path projection. Every JSON object survives privately
+  for validation and replay, even with `retain_source` and `stored` off.
 
-## Open decisions and suggested tests
+## Fast text and duplicates
 
-Decide whether fast text needs lexical sorts and terms buckets at launch,
-and whether selective retrieval must preserve interleaving and exact spelling
-across kinds. The latter requires order metadata and original values.
+Set `fast: .Some(true)` on `Text` to keep whole UTF-8 strings in the same
+tag storage used by keywords. Analysis affects only the indexed text.
+For an indexed, fast field, the reader takes the original strings from
+row tags in occurrence order. `get` exposes stored strings once, in `text`.
+A raw tag predicate on `Text` is invalid.
 
-- Exercise all combinations, omitted versus explicit defaults, retention,
-  required/multiple fields and invalid analyzers across memory, commit,
-  buffered writes, reopen, replacement, deletion and compaction.
-- Compare raw and typed query paths, including empty indexes, nested filters,
-  fieldless phrases, missing versus empty text, duplicate tags, canonical IPs
-  and repeated ranges whose endpoints match different occurrences.
-- Round-trip fixtures through 8 unchanged. Test stale writers, empty recovery,
-  downgrade attempts, malformed ordinals/counts, damaged records and source
-  mismatches. Verify search and fast reads avoid record I/O.
-- Compare index size, open allocations and query throughput in release builds
-  for unchanged schemas; measure fast text memory separately.
+The [builder](builder.md) counts each shared occurrence once toward the
+document size and occurrence limits. A second identical value counts
+again. Retained source adds its own bytes. [Writer buffering and transaction
+chunking](transactions.md#building-segments) use the same logical size.
 
-## Separate follow-on: typed JSON
+For a repeated `title` containing `"Two Words"`, `""`, `"Two Words"`:
 
-Later add `FieldKind.Json` and a matching typed value carrying validated
-object source. Reuse [JSON path semantics and bounds](json-fields.md).
-Scope internal keys by declared field ordinal plus encoded path components;
-expose helpers taking `(field name, decoded path, …)` so two JSON fields
-can share a path and literal dots remain unambiguous. Gate path matching
-on the parent's `indexed` flag and retrieval on `stored`. Design path types,
-fast columns, parser syntax and a separate version gate before enabling them.
-Leave `json_document` and existing schemaless helpers unchanged.
+- `fast_values(index, id, .Typed("title"))?` returns all three `.Text`
+  values in order. `fast_stats` counts three occurrences and two distinct
+  values. An absent field returns an empty vector.
+- `.Keyword("title")` returns two `.Keyword` values, `"Two Words"` and
+  `""`, in first-seen order. The tag column keeps distinct ordinals per
+  row. [Terms buckets](analytics.md) count this document once per key.
+  `Level.missing` substitution is invalid for `Text`. Use
+  [missing_bucket](missing.md) for absence if the field is indexed.
+- Use `kind: "keyword"` for [lexical sorting](sorted.md). Fast text also
+  works with [multi-terms](multi-terms.md), [top hits](top-hits.md) and
+  keyword collapse.
+
+[Typed fast reads](fast-fields.md) also preserve duplicates for numbers,
+IPs and bytes. `Keyword` and `Facet` return distinct values in first-seen
+order by default. Use `.TypedOccurrences(name)` to read every occurrence.
+Stored retrieval preserves repeated occurrences for every kind.

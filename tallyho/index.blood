@@ -44,18 +44,98 @@ priv fn fst_bytes(seg: Segment) -> [u8] {
 
 priv fn lookup_terms(seg: Segment, field: str, word: str, kind: str) -> Vec<u64> fails { Error } {
     if seg.meta.terms.is_empty() { return [] }
-    if kind == "regex" {
-        let matcher = regex.Matcher.compile(word, regex.CompileOptions { budget: .Runtime }) catch { e => fail .Invalid }
-        let hits: Vec<u64> = []
-        for i in 0..seg.meta.terms.len() {
-            if (field.is_empty() || seg.meta.terms[i].field == field) && matcher.matches(seg.meta.terms[i].word) {
-                hits.push(i)
-            }
-        }
-        return hits
-    }
+    if kind == "regex" { return regex_terms(seg.meta.terms, field, word, std.u64.MAX)? }
     if seg.version == 1 { return expand(seg.meta.terms, field, word, kind) }
-    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind)?
+    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, std.u64.MAX)?
+}
+
+priv fn bounded_lookup(seg: Segment, field: str, word: str, kind: str, maximum: u64)
+    -> Vec<u64> fails { Error } {
+    if maximum == std.u64.MAX { return lookup_terms(seg, field, word, kind)? }
+    if seg.meta.terms.is_empty() { return [] }
+    if kind == "regex" { return regex_terms(seg.meta.terms, field, word, maximum)? }
+    if seg.version == 1 { return bounded_legacy(seg.meta.terms, field, word, kind, maximum)? }
+    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, maximum)?
+}
+
+// Matcher.matches consumes a whole term. Keep only leading letters and
+// digits followed by end, a dollar anchor, a dot or a class. A quantifier
+// could erase the last atom. Reject alternatives, flags and lookarounds
+// anywhere, even when their markers might be escaped or inside a class.
+priv fn regex_prefix(pattern: str) -> str {
+    if pattern.contains("|") || pattern.contains("(?") { return "" }
+    let start: u64 = if pattern.starts_with("^") { 1 } else { 0 }
+    let end = start
+    while end < pattern.len() {
+        let next = std.text.decode_char_bounded(pattern, end, pattern.len())
+        if !std.text.is_alphanumeric(next.c) {
+            if next.c == '.' || next.c == '[' || next.c == '$' { break }
+            return ""
+        }
+        end += next.len
+    }
+    pattern[start..end].clone()
+}
+
+priv fn regex_terms(terms: Vec<Term>, field: str, word: str, maximum: u64) -> Vec<u64> fails { Error } {
+    let matcher = regex.Matcher.compile(word, regex.CompileOptions { budget: .Runtime }) catch { e => fail .Invalid }
+    let prefix = regex_prefix(word)
+    if prefix.is_empty() {
+        return matching_terms(terms, field, maximum) { key => matcher.matches(key) }?
+    }
+
+    // Words are sorted within each field, including in version 1. Only
+    // confirmed matches consume the field's expansion budget.
+    let dict = terms.view_of()
+    let hits: Vec<u64> = []
+    let start = dict.partition_point { t => std.text.cmp(t.field, field) is .Less }
+    while start < dict.len() {
+        let rest = dict[start..dict.len()]
+        if !field.is_empty() && rest[0].field != field { break }
+        let count = rest.partition_point { t => t.field == rest[0].field }
+        let group = rest[0..count]
+        let first = group.partition_point { t => std.text.cmp(t.word, prefix) is .Less }
+        let remaining = maximum
+        for i in first..count {
+            if !group[i].word.starts_with(prefix) { break }
+            if !matcher.matches(group[i].word) { continue }
+            if remaining == 0 { fail .Limit }
+            remaining -= 1
+            hits.push(start + i)
+        }
+        if !field.is_empty() { break }
+        start += count
+    }
+    move hits
+}
+
+priv fn bounded_legacy(terms: Vec<Term>, field: str, word: str, kind: str, maximum: u64)
+    -> Vec<u64> fails { Error } {
+    if kind == "prefix" {
+        return matching_terms(terms, field, maximum) { key => key.starts_with(word) }?
+    }
+    return matching_terms(terms, field, maximum) { key =>
+        within_one_edit(word, key, kind == "fuzzy_prefix")
+    }?
+}
+
+// Dictionary scans for regex and legacy segments share the FST's per-field limit.
+priv fn matching_terms(terms: Vec<Term>, field: str, maximum: u64, matches: str -> bool)
+    -> Vec<u64> fails { Error } {
+    let hits: Vec<u64> = []
+    let remaining = maximum
+    let start = if field.is_empty() { 0u64 } else {
+        terms.view_of().partition_point { t => std.text.cmp(t.field, field) is .Less }
+    }
+    for i in start..terms.len() {
+        if !field.is_empty() && field != terms[i].field { break }
+        if i > 0 && terms[i - 1].field != terms[i].field { remaining = maximum }
+        if !matches(terms[i].word) { continue }
+        if remaining == 0 { fail .Limit }
+        remaining -= 1
+        hits.push(i)
+    }
+    move hits
 }
 
 priv fn postings(seg: Segment, term: u64) -> Vec<Posting> fails { Error } {
@@ -76,13 +156,23 @@ priv fn check_last(seg: Segment, row: u64, field: str, pos: u64, count: u64) fai
 
 priv fn checked_length(seg: Segment, row: u64, field: str, pos: u64, count: u64) -> u64 fails { Error } {
     if row >= seg.meta.rows.len() { fail .Corrupt }
+    if !seg.lengths.is_empty() && field == seg.meta.terms[0].field {
+        let n = seg.lengths[row].to_u64()
+        if pos >= n { fail .Corrupt }
+        return n
+    }
     if seg.version >= POSITION_FORMAT {
         let lengths = seg.meta.rows[row].lengths
         for i in 0..lengths.len() {
             if lengths[i].name != field { continue }
             // Stopwords and value boundaries create positions without tokens.
-            if lengths[i].value <= 0 || count > lengths[i].value.to_u64() ||
-               pos >= seg.meta.extents[row][i] { fail .Corrupt }
+            let extent = seg.meta.extents[row][i]
+            if lengths[i].value <= 0 || count > lengths[i].value.to_u64() || pos >= extent { fail .Corrupt }
+            // A shingle must end inside the field as well as start inside it.
+            if extent - pos < 4 && seg.version >= ANALYSIS_FORMAT {
+                let width = seg.shingle_widths.lookup(field) ?? (seg.meta.analyzer.shingle_width ?? 1)
+                if width > extent - pos { fail .Corrupt }
+            }
             return lengths[i].value.to_u64()
         }
         fail .Corrupt
@@ -98,7 +188,7 @@ priv fn frequencies(seg: Segment, term: u64) -> Vec<Frequency> fails { Error } {
     if seg.version == 1 {
         let _ = read_posting_list(data, seg.meta.rows.len(), .Counts, mut counts)?
     } else {
-        counts = block_counts(data, seg.meta.rows.len())?
+        counts = block_counts_mode(data, seg.meta.rows.len(), term_mode(seg, term))?
     }
     if counts.len() != seg.meta.terms[term].df { fail .Corrupt }
     for item in counts { check_last(seg, item.row, seg.meta.terms[term].field, item.last, item.count)? }
@@ -121,7 +211,7 @@ priv fn scan_frequencies(seg: Segment, term: u64, only: Option<u64>,
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let table = if seg.version == 1 {
         BlockTable { df: legacy.len(), rows: seg.meta.rows.len(), blocks: 1, groups: 0, headers: 0, payload: 0 }
-    } else { open_blocks(data, seg.meta.rows.len())? }
+    } else { open_blocks_mode(data, seg.meta.rows.len(), term_mode(seg, term))? }
     if table.df != seg.meta.terms[term].df { fail .Corrupt }
     let start = if only is .Some(row) && seg.version != 1 { seek_block(data, table, row)? } else { 0u64 }
     for b in start..table.blocks {
@@ -159,7 +249,7 @@ pub fn in_memory(batch: Batch) -> Index fails { Error } {
 }
 
 priv fn memory_index(batch: Batch, schema: Option<Schema>) -> Index fails { Error } {
-    let seg = build_configured_segment(batch, 1, schema)?
+    let seg = build_configured_segment(batch, 1, schema, .None)?
     seg.directory = []
     let index = empty()
     index.generation = 1
@@ -180,8 +270,10 @@ pub fn stats(index: Index) -> Stats {
 }
 
 /// Read from the same snapshot used for scoring, even after compaction.
+/// With explicit capabilities or JSON, return the application's payload
+/// and all stored values, including fields held only in the private record.
 pub fn get(index: Index, id: str) -> Document fails { Error } {
-    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
     let doc = stored_document(index.segments[at.segment], at.row)?
     check_json_record(index, at, doc)?
     if index.schema is .Some(s) && has_capabilities(s) { return visible_document(s, restore_typed(s, doc)?)? }
@@ -189,6 +281,8 @@ pub fn get(index: Index, id: str) -> Document fails { Error } {
 }
 
 /// Read metadata without touching stored text or decompressing previews.
+/// Only visible tags and numbers in the directory are included. Use get
+/// for stored-only fields and text, even when text has a fast column.
 pub fn headers(index: Index) -> Vec<Header> {
     let out: Vec<Header> = Vec.with_capacity(index.count)
     let hidden = Set.new<str>()
@@ -216,18 +310,23 @@ pub fn headers(index: Index) -> Vec<Header> {
 
 /// Explicit full integrity check. Ordinary queries validate only the sections they use.
 pub fn verify(index: Index) fails { Error } {
+    let projection = snapshot_projection(index.schema)?
     let plans = compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
     for seg in index.segments {
         if seg.version >= 2 && !seg.meta.terms.is_empty() {
             validate_fst(fst_bytes(seg), seg.meta.terms)?
         }
-        for i in 0..seg.meta.terms.len() { let _ = postings(seg, i)? }
+        for i in 0..seg.meta.terms.len() {
+            if term_mode(seg, i) is .Position { let _ = postings(seg, i)? }
+            else { let _ = scan_frequencies(seg, i, .None) { _item => true }? }
+        }
+        let cache = RecordCache {}
         for i in 0..seg.meta.rows.len() {
-            let doc = stored_document(seg, i)?
-            check_retained_source(index.schema, doc)?
-            if seg.version == JSON_FORMAT {
+            let doc = cached_document(seg, i, mut cache)?
+            check_retained_source(index.schema, projection, doc)?
+            if seg.version >= JSON_FORMAT {
                 let .Some(s) = index.schema else { fail .Corrupt }
-                replay_json_row(s, plans, seg.meta.json_rows[i], doc)?
+                replay_json_row(s, projection, plans, seg.meta.json_rows[i], doc, projected_size(doc, projection.shared))?
             }
             if seg.version < POSITION_FORMAT { continue }
             let groups = group_text(seg.meta, i)?
@@ -240,15 +339,15 @@ pub fn verify(index: Index) fails { Error } {
 }
 
 priv fn same_tokenizer(a: Analyzer, b: Analyzer) -> bool {
-    if a.tokenizer.is_some() != b.tokenizer.is_some() { return false }
-    if a.tokenizer.is_none() { return a.language == b.language }
+    if configured_analysis(a) != configured_analysis(b) { return false }
+    if !configured_analysis(a) { return a.language == b.language }
     let .Ok(x) = try effective_tokenizer(a) else { return false }
     let .Ok(y) = try effective_tokenizer(b) else { return false }
     if (try validate_tokenizer(x)).is_err() || (try validate_tokenizer(y)).is_err() { return false }
     if x.kind != y.kind || x.language != y.language || x.lowercase != y.lowercase ||
        x.ascii_folding != y.ascii_folding || x.max_token_bytes != y.max_token_bytes ||
        x.pattern != y.pattern { return false }
-    if x.kind == "ngram" && (x.min_gram != y.min_gram || x.max_gram != y.max_gram ||
+    if gram_kind(x.kind) && (x.min_gram != y.min_gram || x.max_gram != y.max_gram ||
                              x.prefix_only != y.prefix_only) { return false }
     let left = stop_set(x)
     let right = stop_set(y)
@@ -258,12 +357,29 @@ priv fn same_tokenizer(a: Analyzer, b: Analyzer) -> bool {
 }
 
 priv fn same_analysis(a: Analyzer, b: Analyzer) -> bool {
+    if greedy_compounds(a) != greedy_compounds(b) { return false }
+    if a.shingle_width != b.shingle_width || a.compounds.is_empty() != b.compounds.is_empty() { return false }
     if !same_tokenizer(a, b) { return false }
-    if a.synonyms.is_empty() && b.synonyms.is_empty() { return true }
+    if a.filters.len() != b.filters.len() || a.phrase_synonyms.is_empty() != b.phrase_synonyms.is_empty() { return false }
+    if !extended_analysis(a) && !filtered_analysis(a) && a.synonyms.is_empty() && b.synonyms.is_empty() { return true }
+    let .Ok(first) = try analysis_plan(a) else { return false }
+    let .Ok(second) = try analysis_plan(b) else { return false }
+    if extended_analysis(a) {
+        let left = Analyzer {}
+        let right = Analyzer {}
+        normalized_extensions(first, mut left)
+        normalized_extensions(second, mut right)
+        if std.json.encode(left) != std.json.encode(right) { return false }
+    }
+    if first.compounds is .Some(left) {
+        let .Some(right) = second.compounds else { return false }
+        if left.words.len() != right.words.len() { return false }
+        for word in left.words.items_view() { if !right.words.contains(word) { return false } }
+    }
     // Compare the analyzed mappings. Stemming a canonical value twice can
     // change it, so retain the original spelling when persisting a batch.
-    let .Ok(x) = try synonym_map(a) else { return false }
-    let .Ok(y) = try synonym_map(b) else { return false }
+    let x = first.aliases
+    let y = second.aliases
     if x.len() != y.len() { return false }
     for i in 0..x.len() {
         let .Some(value) = y.get_view(x.keys_view()[i]) else { return false }
@@ -272,15 +388,159 @@ priv fn same_analysis(a: Analyzer, b: Analyzer) -> bool {
     true
 }
 
+// Strict order proves uniqueness within a freshly mapped directory.
+priv fn direct_directory(seg: Segment) -> bool {
+    if seg.start == 0 || !seg.live.is_empty() || !seg.meta.deletes.is_empty() { return false }
+    for i in 1..seg.meta.rows.len() {
+        if !(seg.meta.rows[i - 1].id.cmp(seg.meta.rows[i].id) is .Less) { return false }
+    }
+    true
+}
+
+// Keep snapshot addresses stable. Strict separation of adjacent ranges
+// proves that no row shadows another, regardless of publication order.
+priv fn directory_order(segments: Vec<Segment>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for s in 0..segments.len() {
+        if segments[s].meta.rows.is_empty() || !direct_directory(segments[s]) { return [] }
+        order.push(s)
+    }
+    order.sort_by { a, b => segments[a].meta.rows[0].id.cmp(segments[b].meta.rows[0].id) }
+    for i in 1..order.len() {
+        let prev = segments[order[i - 1]].meta.rows
+        if !(prev[prev.len() - 1].id.cmp(segments[order[i]].meta.rows[0].id) is .Less) { return [] }
+    }
+    move order
+}
+
+// Keep just one-based row numbers for common point reads. Bound collision
+// work even for adversarial IDs; a full window falls back to binary search.
+priv fn row_hints(rows: Vec<Row>) -> Vec<u32> {
+    if rows.len() < 1024 || rows.len() > std.u32.MAX.to_u64() { return [] }
+    let hints = Vec.filled(rows.len() * 2 + 3, 0u32)
+    for i in 0..rows.len() {
+        let start = std.hash.crc32(rows[i].id).to_u64() % (hints.len() - 3)
+        for slot in start..start + 4 {
+            if hints[slot] == 0 {
+                hints[slot] = (i + 1).to_u32()
+                break
+            }
+        }
+    }
+    move hints
+}
+
+priv fn locate_id(index: Index, id: str) -> Option<Address> {
+    if !index.direct_ids { return index.locations.lookup(id) }
+    let segment: u64 = 0
+    if !index.id_order.is_empty() {
+        // Find the last range starting at or before id. The row lookup
+        // also rejects gaps between ranges.
+        let lo: u64 = 0
+        let hi = index.id_order.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if index.segments[index.id_order[mid]].meta.rows[0].id.cmp(id) is .Greater { hi = mid }
+            else { lo = mid + 1 }
+        }
+        if lo == 0 { return .None }
+        segment = index.id_order[lo - 1]
+    }
+    let seg = index.segments[segment]
+    let rows = seg.meta.rows
+    if !seg.id_hints.is_empty() {
+        let start = std.hash.crc32(id).to_u64() % (seg.id_hints.len() - 3)
+        for slot in start..start + 4 {
+            let hint = seg.id_hints[slot]
+            if hint == 0 { return .None }
+            let row = hint.to_u64() - 1
+            if rows[row].id == id { return .Some(Address { segment, row }) }
+        }
+    }
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match rows[mid].id.cmp(id) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(Address { segment, row: mid }),
+        }
+    }
+    .None
+}
+
 // Cache per-field totals and ID lookup once. An address always belongs to
 // this snapshot; resolving it never reopens a path after releasing the lock.
+// Mapped segments arrive newest first. The locations map owns the first
+// live occurrence. Only tombstones and older versions need additional sets.
+// In-memory segment builders already supply their own visibility masks.
+priv fn resolve_live(mut seg: Segment, s: u64, mut locations: Map<str, Address>,
+                     mut deleted: Set<str>) fails { Error } {
+    if seg.start == 0 {
+        if seg.live.len() != seg.meta.rows.len() { fail .Corrupt }
+        for r in 0..seg.live.len() {
+            if seg.live[r] { locations.insert_str_view(seg.meta.rows[r].id, Address { segment: s, row: r }) }
+        }
+        return
+    }
+    let other = Set.new<str>()
+    for id in seg.meta.deletes {
+        if !other.insert_str_view(id) { fail .Corrupt }
+        let _ = deleted.insert_str_view(id)
+    }
+    seg.live = Vec.with_capacity(seg.meta.rows.len())
+    let first = locations.len()
+    let ordered = true
+    for r in 0..seg.meta.rows.len() {
+        let id = seg.meta.rows[r].id
+        if ordered && r > 0 && !(seg.meta.rows[r - 1].id.cmp(id) is .Less) { ordered = false }
+        let live = false
+        if deleted.len() == 0 || !deleted.contains(id) {
+            let before = locations.len()
+            let slot = locations.ensure_str(id, Address { segment: s, row: r })
+            live = slot == before
+            // Map entries are append-only until all segments are resolved.
+            if !live && slot >= first { fail .Corrupt }
+        }
+        // A newer segment can hide both occurrences of an invalid ID.
+        if !live && !other.insert_str_view(id) { fail .Corrupt }
+        seg.live.push(live)
+    }
+    seg.ordered_ids = ordered
+}
+
 priv fn finish_index(move index: Index) -> Index fails { Error } {
     errdefer close(move index)
     if index.schema is .Some(schema) { check_schema_rows(index, schema)? }
-    let fields = Map.new<str, FieldStats>()
-    let locations = Map.new<str, Address>()
+    let fields = Map.new<str, FieldTotals>()
+    let rows: u64 = 0
+    let need_modes = false
+    for seg in index.segments {
+        rows += seg.meta.rows.len()
+        if seg.posting_modes.len() == 0 { need_modes = true }
+    }
+    if index.segments.len() == 1 {
+        index.direct_ids = direct_directory(index.segments[0])
+    } else {
+        index.id_order = directory_order(index.segments)
+        index.direct_ids = !index.id_order.is_empty()
+    }
+    let locations = Map.with_capacity<str, Address>(if index.direct_ids { 0 } else { std.num.min(rows, 262144) })
+    let deleted = Set.new<str>()
     let declarations = field_declarations(index.schema)
     let layout = field_layout(index.schema)
+    let modes = if need_modes { reduced_fields(index.schema) } else { Map.new() }
+    let json_budget = JsonPostingBudget {}
+    let json_totals = Map.new<str, FieldTotals>()
+    if index.schema is .Some(s) {
+        for field in s.fields {
+            if field.kind is .Json && field.indexed { json_totals.insert_str_view(field.name, FieldTotals {}) }
+            if field.fieldnorms is .Some(false) {
+                fields.insert_str_view(field.name, FieldTotals { no_norms: true })
+            }
+        }
+    }
     let bytes: u64 = 0
     // Keep the manifest declaration stable when newer segments use an
     // equivalent spelling of the analyzer.
@@ -288,7 +548,23 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
         if !same_analysis(index.analyzer, index.segments[s].meta.analyzer) { fail .Corrupt }
         if !same_declarations(declarations, index.segments[s].meta.field_analyzers) { fail .Corrupt }
         if !same_layout(layout, index.segments[s].meta.layout) { fail .Corrupt }
+        // A freshly built segment already owns the modes for this layout.
+        if modes.len() != 0 && index.segments[s].posting_modes.len() == 0 {
+            index.segments[s].posting_modes = modes.clone()
+        }
+        for field in declarations {
+            if field.analyzer.shingle_width != index.analyzer.shingle_width {
+                index.segments[s].shingle_widths.insert_str_view(field.name, field.analyzer.shingle_width ?? 1)
+            }
+        }
         bytes += index.segments[s].size
+        if index.direct_ids {
+            index.segments[s].ordered_ids = true
+            index.segments[s].live = Vec.filled(index.segments[s].meta.rows.len(), true)
+            index.segments[s].id_hints = row_hints(index.segments[s].meta.rows)
+        } else {
+            resolve_live(mut index.segments[s], s, mut locations, mut deleted)?
+        }
         // Tantivy drops a segment once its last document disappears.
         if !index.segments[s].live.contains(true) {
             index.segments[s].has_live = false
@@ -296,25 +572,42 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
             continue
         }
         index.physical_rows += index.segments[s].meta.rows.len()
-        let all_live = add_lengths(index.segments[s], s, mut fields, mut locations)?
+        let all_live = add_lengths(mut index.segments[s], mut fields)?
         index.segments[s].all_live = all_live
+        if index.segments[s].version >= JSON_FORMAT && json_totals.len() != 0 {
+            add_json_lengths(index.segments[s], mut json_totals)?
+            let lists = build_json_postings(index.segments[s], json_totals, mut json_budget)
+            index.segments[s].json_postings = move lists
+        }
     }
+    index.json_totals = move json_totals
     index.fields = move fields
-    index.count = locations.len()
+    index.count = if index.direct_ids { rows } else { locations.len() }
     index.locations = move locations
     index.bytes = bytes
     move index
 }
 
-priv fn add_lengths(seg: Segment, s: u64, mut fields: Map<str, FieldStats>, mut locations: Map<str, Address>) -> bool fails { Error } {
+priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool fails { Error } {
     let all_live = true
+    let slot: u64 = 0
+    // The sorted term directory identifies the only field any posting
+    // can name. For large mapped segments retain its lengths contiguously
+    // so that scoring doesn't chase a pointer to every row's directory.
+    let n = seg.meta.terms.len()
+    let cache = seg.start != 0 && seg.version >= 2 && seg.version < POSITION_FORMAT &&
+                seg.meta.rows.len() >= 1024 && n != 0 && seg.meta.terms[0].field == seg.meta.terms[n - 1].field
+    let lengths: Vec<u32> = []
+    if cache { lengths = Vec.filled(seg.meta.rows.len(), 0u32) }
     for i in 0..seg.meta.rows.len() {
         let live = seg.live[i]
-        if live { locations.insert_str_view(seg.meta.rows[i].id, Address { segment: s, row: i }) }
-        else { all_live = false }
+        if !live { all_live = false }
         for length in seg.meta.rows[i].lengths {
             if length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
-            let slot = fields.ensure_str(length.name, FieldStats { frequency: Map.new() })
+            if cache && length.name == seg.meta.terms[0].field { lengths[i] = length.value.to_u32() }
+            if fields.len() == 0 || fields.keys_view()[slot] != length.name {
+                slot = fields.ensure_str(length.name, FieldTotals {})
+            }
             let values = fields.values_view_mut()
             values[slot].physical_length += length.value.to_u64()
             if !live { continue }
@@ -322,5 +615,6 @@ priv fn add_lengths(seg: Segment, s: u64, mut fields: Map<str, FieldStats>, mut 
             values[slot].length += length.value.to_u64()
         }
     }
+    seg.lengths = move lengths
     all_live
 }

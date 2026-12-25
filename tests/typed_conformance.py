@@ -25,7 +25,7 @@ def batches():
         nums = [i, i + 4, i] if i % 2 else [i + 4, i]
         return dict(s=nums, u=[n + 4 for n in nums], f=[n / 2 + 0.25 for n in nums],
                     day=[n * 1000 for n in nums], flag=[n > 0 for n in nums],
-                    tag=["Blue", f"k{i}", "Blue"] + (["unique"] if i % 2 == 0 else []),
+                    tag=([f"k{i}", "Blue", "Blue"] if i % 2 else ["Blue", f"k{i}", "Blue", "unique"]),
                     blob=[[0, i + 4], [255], [0, i + 4]],
                     ip=[f"2001:db8::{i + 5}", "2001:db8::f", f"2001:db8::{i + 5}"])
 
@@ -98,7 +98,7 @@ def reference(tv):
             query = (tv.Query.term_query(index.schema, k, True) if k == "flag" else
                      tv.Query.range_query(index.schema, k, kind, *bounds))
             ranges.append([k, lo, hi, sorted(d.get_first("id") for d in hits(query))])
-        for k in ("s", "u", "f"):
+        for k in ("s", "u", "f", "tag"):
             sorts[k] = [[d.get_first("id") for d in hits(all_docs, order_by_field=k, order=order)]
                         for order in (tv.Order.Asc, tv.Order.Desc)]
         for kind, k, params in [("terms", k, dict(size=100)) for k in ("s", "u", "f", "tag")] + [
@@ -160,7 +160,12 @@ def run(th, root, snapshots):
 
         for k, orders in ref["sorts"].items():
             for ascending, expected in zip((True, False), orders, strict=True):
-                actual = search(sort=k, ascending=ascending)
+                if k == "tag":
+                    keys = [dict(kind="keyword", field=k, ascending=ascending)]
+                    page = cli("search-sorted", dict(query=dict(limit=100), keys=keys))
+                    actual = [hit["id"] for hit in page["hits"]]
+                else:
+                    actual = search(sort=k, ascending=ascending)
                 for engine, ids, select in (("Tantivy", expected, lambda vs: vs[0]),
                                             ("th", actual, min if ascending else max)):
                     check((engine, k, "membership"), sorted(ids), sorted(live))
@@ -170,12 +175,22 @@ def run(th, root, snapshots):
                         if not values:
                             return (True, 0)
                         value = select(values)
+                        if k == "tag":
+                            return (False, value)
                         return (False, value if ascending else -value)
 
                     ranks = list(map(rank, ids))
-                    check((engine, k, ascending), ranks, sorted(ranks))
+                    if k == "tag" and not ascending:
+                        present = [v for missing, v in ranks if not missing]
+                        ordered = [(False, v) for v in sorted(present, reverse=True)]
+                        ordered += [(True, 0)] * (len(ranks) - len(present))
+                    else:
+                        ordered = sorted(ranks)
+                    check((engine, k, ascending), ranks, ordered)
 
                 key = dict(field=k, ascending=ascending, mode="first")
+                if k == "tag":
+                    key["kind"] = "keyword"
                 page = cli("search-sorted", dict(query=dict(limit=100), keys=[key]))
                 first = [hit["id"] for hit in page["hits"]]
                 check("first generation", page["generation"], generation)

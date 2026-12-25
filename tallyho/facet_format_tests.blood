@@ -1,0 +1,114 @@
+namespace tallyho
+
+test "escaped facets require matching manifest and directory guards alongside text and JSON options" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-facet-guards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        ensure_root(root)?
+        for version in [CAPABILITY_FORMAT, JSON_FORMAT, FAST_JSON_FORMAT] {
+            let schema = escaped_category()
+            schema.fields.push(SchemaField { name: "body", kind: .Text, fieldnorms: .Some(false),
+                analyzer: .Some(Analyzer { filters: [.Lowercase] }) })
+            if version != CAPABILITY_FORMAT {
+                schema.fields.push(SchemaField { name: "meta", kind: .Json, fast: .Some(version == FAST_JSON_FORMAT) })
+            }
+            for escaped in [true, false] {
+                if !escaped { schema.fields[0].kind = .Facet }
+                let list = Manifest { schema: .Some(schema.clone()), segments: [] }
+                let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+                    layout: field_layout(list.schema), field_analyzers: field_declarations(list.schema) }
+                let wire = version | (if escaped { 0x1c00u32 } else { 0x1400u32 })
+                assert manifest_format(list) == wire && directory_format(meta) == wire
+                let header = encode_metadata(meta, MAX_FILE)?
+                assert same_layout(decode_directory(header.view_of(), 0, wire)?.layout, meta.layout)
+                let wrong = wire ^ FACET_FORMAT
+                assert (try decode_directory(header.view_of(), 0, wrong)) is .Err(.Corrupt)
+                save_manifest(root, list)?
+                assert same_schema(manifest(root)?.schema, list.schema)
+                let bytes = std.sys.Fs.read("$root/CURRENT")?
+                let end = check_frame(bytes.view_of(), LIST_MAGIC)?
+                let forged = seal_version(LIST_MAGIC, wrong, bytes.view_of()[12..end], "", MAX_LIST)?
+                std.sys.Fs.write("$root/CURRENT", forged)?
+                assert (try manifest(root)) is .Err(.Corrupt)
+            }
+        }
+        assert (try base_format(0x808)) is .Err(.Unsupported)
+    }
+}
+
+test "escaped paths survive deletion replacement and compaction with a pinned reader" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-facet-merge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = escaped_category()
+        schema.fields.push(SchemaField { name: "legacy", kind: .Facet })
+        let batch = TypedBatch { schema: schema.clone(), documents: [
+            typed_json_document(schema, "keep", "{\"cat\":[\"/a%2Fb/%25\",\"/a%2Fb/%25\"],\"legacy\":\"/%2f\"}")?,
+            typed_json_document(schema, "gone", "{\"cat\":\"/a%2Fb/delete\"}")?,
+            typed_json_document(schema, "change", "{\"cat\":\"/a%2Fb/old\"}")?,
+        ] }
+        assert commit_typed(root, batch)? == 1
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let query = facet_filter(pinned, "cat", "/a%2Fb")?
+        batch.documents = []
+        batch.deletes = ["gone"]
+        batch.schema.fields[0].kind = .Facet
+        assert (try commit_typed(root, batch)) is .Err(.Invalid)
+        batch.schema.fields[0].kind = .FacetEscaped
+        assert commit_typed(root, batch)? == 2
+        let deleted = open_index(root)?
+        defer close(move deleted)
+        assert count(deleted, query)? == 2
+        assert directory_format(deleted.segments[0].meta) == 0x809
+        batch.deletes = []
+        batch.documents = [typed_json_document(schema, "change", "{\"cat\":\"/a/b\"}")?]
+        assert commit_typed(root, batch)? == 3
+        assert compact(root)? == 4
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        verify(fresh)?
+        verify(pinned)?
+        assert fresh.segments.len() == 1 && count(fresh, query)? == 1 && count(pinned, query)? == 3
+        assert manifest_format(manifest(root)?) == directory_format(fresh.segments[0].meta)
+        assert (directory_format(fresh.segments[0].meta) & FACET_FORMAT) != 0
+        assert count(fresh, facet_filter(fresh, "legacy", "/%2f")?)? == 1
+        assert count(fresh, facet_filter(fresh, "cat", "/a")?)? == 1
+        assert fast_values(fresh, "keep", .TypedOccurrences("cat"))?.len() == 2
+        let groups = collect_facets(fresh, Query {}, FacetRequest { field: "cat", roots: ["/a%2Fb"] })?
+        assert groups[0].children.len() == 1 && groups[0].children[0].path == "/a%2Fb/%25"
+    }
+}
+
+test "opening checks canonical escaped tags even in deleted fast-only metadata with a valid checksum" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-facet-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = escaped_category()
+        schema.fields[0].indexed = false
+        schema.fields[0].fast = .Some(true)
+        let doc = typed_json_document(schema, "id", "{\"cat\":\"/a%2Fb\"}")?
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [move doc] })? == 1
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), deletes: ["id"] })? == 2
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        let raw = bytes.view_of()
+        let start = check_frame(raw, SEG_MAGIC)?
+        let wire = std.bytes.load_u32_le(raw, 4)
+        let data = raw[start..raw.len - 4]
+        let meta = decode_directory(raw[12..start], data.len, wire)?
+        assert meta.rows[0].tags[0].value == "/a%2Fb"
+        for bad in ["/a%2fb", "/%2界", "/%", "/", "/a//b"] {
+            meta.rows[0].tags[0].value = bad.clone()
+            let header = encode_metadata(meta, MAX_FILE)?
+            let forged = seal_version(SEG_MAGIC, wire, header.view_of(), data, MAX_FILE)?
+            std.sys.Fs.write(path, forged)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+        }
+        std.sys.Fs.write(path, bytes)?
+        assert pin_stats(root)?.documents == 0
+    }
+}

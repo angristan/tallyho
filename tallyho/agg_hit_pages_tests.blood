@@ -1,0 +1,181 @@
+namespace tallyho
+
+priv fn page_doc(id: str, tag: str, numbers: Vec<i64>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone(), fields: [
+        TypedField { name: "tag", value: .Keyword(tag.clone()) },
+        TypedField { name: "group", value: .Keyword("all") },
+    ] }
+    for n in numbers { doc.fields.push(TypedField { name: "n", value: .I64(n) }) }
+    move doc
+}
+
+priv fn page_index(move docs: Vec<TypedDocument>) -> Index fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "tag", kind: .Keyword },
+        SchemaField { name: "group", kind: .Keyword },
+        SchemaField { name: "n", kind: .I64, multiple: true },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+}
+
+test "tree hit pages retain the prefix through reduction and align projected values" {
+    let left: Vec<TypedDocument> = [page_doc("c", "one", [3, 10]), page_doc("a", "one", [5]), page_doc("b", "one", [5])]
+    let right: Vec<TypedDocument> = [page_doc("d", "two", [5]), page_doc("e", "two", []), page_doc("f", "two", [9])]
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(page_index(left.clone())?)
+    shards.push_linear(page_index(right.clone())?)
+    for doc in move right { left.push(move doc) }
+    let all = page_index(move left)?
+    defer close(move all)
+    let tree = hit_tree()
+    tree.specs[0].level.field = "group"
+    tree.specs[1].hit_offset = .Some(1)
+    tree.specs[1].docvalue_fields = ["n", "tag"]
+    tree.specs[1].hit_sort = [SortKey { field: "n" }, SortKey { field: "tag", kind: "keyword" }]
+    let q = Query { offset: 99, limit: 0 }
+    for mode in ["", "first", "min", "max"] {
+        tree.specs[1].hit_sort[0].mode = mode.clone()
+        for asc in [true, false] {
+            tree.specs[1].hit_sort[0].ascending = asc
+            tree.specs[1].hit_sort[0].missing_first = asc
+            let expected = search_sorted(all, Query { offset: 1, limit: 2 }, tree.specs[1].hit_sort)?
+            let direct = aggregate_tree(all, q, tree)?
+            assert direct[1].count == 6
+            assert std.json.encode(bucket_hits(direct[1])?) == std.json.encode(expected.hits)
+            let fields = direct[1].hit_fields ?? []
+            assert fields.len() == 2
+            for i in 0..2 {
+                let values = fast_values(all, expected.hits[i].id, .Typed("n"))?
+                assert std.json.encode(fields[i][0].values) == std.json.encode(values)
+            }
+            let parts: Vec<ShardAggregationTree> = [aggregate_tree_shard(shards[1], q, tree)?, aggregate_tree_shard(shards[0], q, tree)?]
+            assert parts[1].state.heaps[0].items.len() == 3
+            assert std.json.encode(reduce_aggregation_trees(parts, tree)?) == std.json.encode(direct)
+            assert std.json.encode(aggregate_tree_combined(shards, q, tree)?) == std.json.encode(direct)
+            let multi = multi_collect(all, MultiRequest { query: q.clone(), tree: .Some(tree.clone()) })?
+            assert multi.page.hits.is_empty() && std.json.encode(multi.tree) == std.json.encode(direct)
+        }
+    }
+    tree.specs[1].level.size = 0
+    let counts = aggregate_tree_shard(all, q, tree)?
+    assert counts.state.heaps.is_empty()
+    let rows = reduce_aggregation_trees([move counts], tree)?
+    assert rows[1].count == 6 && bucket_hits(rows[1])?.is_empty()
+    assert rows[1].hit_fields is .Some(fields) && fields.is_empty()
+}
+
+test "tree hit pages validate selectors offsets and shard contracts before scanning" {
+    let tree = combined_hits(0)
+    assert !std.json.encode(tree).contains("hit_")
+    let index = page_index([])?
+    defer close(move index)
+    tree.specs[0].hit_offset = .Some(std.u64.MAX)
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    tree.specs[0].hit_offset = .Some(100_000)
+    tree.specs[0].level.size = 1
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+    tree.specs[0].level.size = 0
+    for key in [SortKey { field: "unknown" }, SortKey { field: "tag" },
+                SortKey { field: "n", kind: "keyword" }, SortKey { field: "n", mode: "avg" },
+                SortKey { field: "", kind: "json" }, SortKey { field: "", kind: "id", missing_first: true }] {
+        tree.specs[0].hit_sort = [key.clone()]
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    }
+    tree.specs[0].hit_sort = [SortKey { field: "n" }]
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    let dates = in_memory_typed(TypedBatch { schema: Schema { fields: [SchemaField { name: "n", kind: .Date }] } })?
+    defer close(move dates)
+    let other = aggregate_tree_shard(dates, Query {}, tree)?
+    assert (try reduce_aggregation_trees([shard.clone(), move other], tree)) is .Err(.Invalid)
+    let parts: Vec<ShardAggregationTree> = [move shard]
+    tree.specs[0].hit_sort[0].ascending = true
+    assert (try reduce_aggregation_trees(parts, tree)) is .Err(.Invalid)
+    tree.specs[0].hit_sort[0].ascending = false
+    tree.specs[0].hit_offset = .Some(0)
+    assert (try reduce_aggregation_trees(parts, tree)) is .Err(.Invalid)
+    tree.specs[0].level.field = "n"
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].level.field = ""
+    for _ in 0..8 { tree.specs[0].hit_sort.push(SortKey { field: "n" }) }
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    tree.specs[0].hit_sort.clear()
+    tree.specs[0].level = Level { kind: "terms", field: "tag" }
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}
+
+test "tree hit pages use global scores then descending ID independent of page ranking" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory(Batch { documents: [search_doc("a", "red"), search_doc("b", "blue"), search_doc("c", "blue")] })?)
+    shards.push_linear(in_memory(Batch { documents: [search_doc("d", "red"), search_doc("e", "red"), search_doc("f", "red")] })?)
+    let q = Query { clauses: [Clause { text: "red" }, Clause { text: "blue" }], limit: 0 }
+    let tree = combined_hits(1)
+    tree.specs[0].hit_sort = [SortKey { field: "", kind: "score" }, SortKey { field: "", kind: "id" }]
+    let result = aggregate_tree_combined(shards, q, tree)?
+    assert bucket_hits(result[0])?[0].id == "c"
+    tree.specs[0].hit_offset = .Some(1)
+    assert bucket_hits(aggregate_tree_combined(shards, q, tree)?[0])?[0].id == "b"
+    tree.specs[0].hit_offset = .Some(6)
+    assert bucket_hits(aggregate_tree_combined(shards, q, tree)?[0])?.is_empty()
+}
+
+test "tree hit pages charge retained strings on replacement and shard copies" {
+    let long = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    let index = page_index([page_doc("a", "a", []), page_doc("z", long, [])])?
+    defer close(move index)
+    let tree = combined_hits(1)
+    tree.specs[0].hit_sort = [SortKey { field: "tag", kind: "keyword" }]
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    let cost = 64 + long.len()
+    assert shard.state.heaps[0].bytes == cost
+    let state = new_collector(shard.plan.nodes[0].request)
+    state.bytes = cost - 1
+    assert (try merge_tree(mut state, shard.plan, shard.plan.roots, 0, shard.state, 0)) is .Err(.Limit)
+    let small = new_collector(shard.plan.nodes[0].request)
+    small.output = cost - 1
+    assert (try merge_tree(mut small, shard.plan, shard.plan.roots, 0, shard.state, 0)) is .Err(.Limit)
+    let short = new_collector(shard.plan.nodes[0].request)
+    short.bytes = cost + "tag".len() + long.len() - 1
+    assert (try tree_hit_keys(mut short, tree.specs[0].hit_sort, index.segments[0].columns, 1)) is .Err(.Limit)
+}
+
+test "tree hit pages skip independently under overlapping parents with a legacy selector" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 9, ["x", "y"]), analytics_doc("b", 7, ["x"]), analytics_doc("c", 1, ["y"]),
+    ] })?
+    defer close(move index)
+    let tree = hit_tree()
+    tree.specs[1].level.field = "n"
+    tree.specs[1].hit_offset = .Some(1)
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 4 && rows[1].count == 2 && rows[3].count == 2
+    assert bucket_hits(rows[1])?[0].id == "b" && bucket_hits(rows[3])?[0].id == "c"
+}
+
+test "tree hit page JSON replaces a full shard prefix and preserves empty keyword values" {
+    let tree = std.json.decode<AggregationTree>(r#"{"specs":[{"name":"best","level":{"kind":"top_hits","size":1},"hit_offset":1,"hit_sort":[{"field":"t","kind":"keyword","ascending":true}]}]}"#)?
+    let a = in_memory(Batch { documents: [
+        Document { id: "absent" },
+        Document { id: "middle", tags: [Field { name: "t", value: "middle" }] },
+    ] })?
+    defer close(move a)
+    let b = in_memory(Batch { documents: [
+        Document { id: "both", tags: [Field { name: "t", value: "z" }, Field { name: "t", value: "a" }] },
+        Document { id: "empty", tags: [Field { name: "t", value: "" }] },
+        Document { id: "last", tags: [Field { name: "t", value: "zz" }] },
+    ] })?
+    defer close(move b)
+    let q = Query {}
+    let parts: Vec<ShardAggregationTree> = [aggregate_tree_shard(a, q, tree)?, aggregate_tree_shard(b, q, tree)?]
+    for _ in 0..2 {
+        let rows = reduce_aggregation_trees(parts, tree)?
+        assert rows[0].count == 5 && bucket_hits(rows[0])?[0].id == "both"
+    }
+    let off = in_memory_typed(TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "t", kind: .Keyword, fast: .Some(false) },
+    ] } })?
+    defer close(move off)
+    tree.specs[0].level.size = 0
+    assert (try aggregate_tree(off, q, tree)) is .Err(.Invalid)
+}

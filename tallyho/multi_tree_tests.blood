@@ -1,0 +1,118 @@
+namespace tallyho
+
+priv fn multi_tree_rows(result: MultiResult) -> Vec<Bucket> fails { Error } {
+    let .Some(rows) = result.tree else { fail .Invalid }
+    rows.clone()
+}
+
+test "multi tree and linear collectors agree with standalone results across pages and segments" {
+    let index = collector_index()?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "teams", level: Level { kind: "terms", field: "team" } },
+        AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", size: 2 } },
+        AggSpec { name: "stats", parent: .Some(0), level: Level { kind: "stats", field: "tick" } },
+        AggSpec { name: "latest", level: Level { kind: "top_hits", field: "tick", size: 3 } },
+    ] }
+    let request = MultiRequest { query: collector_query(), tree: .Some(tree.clone()),
+        aggregations: [sibling("counts", "terms", "team")] }
+    request.query.ascending = true
+    request.query.offset = 2
+    request.query.limit = 3
+    for i in 0..4 {
+        if i == 1 { request.query.limit = 0 }
+        if i == 2 {
+            request.query.limit = 1
+            request.query.offset = std.u64.MAX
+        }
+        if i == 3 { request.query.allowed_ids = .Some([]) }
+        let decoded = std.json.decode<MultiRequest>(std.json.encode(request))?
+        let result = std.json.decode<MultiResult>(std.json.encode(multi_collect(index, decoded)?))?
+        let rows = multi_tree_rows(result)?
+        assert std.json.encode(rows) == std.json.encode(aggregate_tree(index, request.query, tree)?)
+        assert std.json.encode(result.page) == std.json.encode(search(index, request.query)?)
+        let linear = aggregate(index, request.query, request.aggregations[0].aggregation)?
+        assert std.json.encode(result.aggregations[0].buckets) == std.json.encode(linear)
+    }
+}
+
+test "multi tree validates selectors and topology before reading rows and preserves absent JSON" {
+    let schema = Schema { fields: [SchemaField { name: "tag", kind: .Keyword }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let request = std.json.decode<MultiRequest>(r#"{"query":{}}"#)?
+    assert request.tree.is_none() && !std.json.encode(request).contains("tree")
+    let result = multi_collect(index, request)?
+    assert result.tree.is_none() && !std.json.encode(result).contains("tree")
+    request.tree = .Some(AggregationTree { specs: [] })
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "hits", level: Level { kind: "top_hits", field: "tag" } },
+    ] }
+    for size in [0u64, 1u64] {
+        tree.specs[0].level.size = size
+        request.tree = .Some(tree.clone())
+        assert (try multi_collect(index, request)) is .Err(.Invalid)
+    }
+    tree.specs[0].level.field = ""
+    tree.specs[0].parent = .Some(0)
+    request.tree = .Some(move tree)
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+}
+
+test "multi tree only requires finite scores for ranked hits" {
+    let index = in_memory(Batch { documents: [Document { id: "a" }, Document { id: "b" }] })?
+    defer close(move index)
+    let request = MultiRequest { query: overflow_query() }
+    request.query.nodes[2].kind = "or"
+    request.query.limit = 0
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "hits", level: Level { kind: "top_hits", size: 1 } },
+    ] }
+    request.tree = .Some(tree.clone())
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+    tree.specs[0].level.size = 0
+    request.tree = .Some(move tree)
+    let result = multi_collect(index, request)?
+    let rows = multi_tree_rows(result)?
+    assert result.page.total == 2 && result.page.hits.is_empty()
+    assert rows[0].count == 2 && bucket_hits(rows[0])?.is_empty()
+    request.query.limit = 1
+    assert (try multi_collect(index, request)) is .Err(.Invalid)
+}
+
+test "multi tree charges buckets across facets and nested hits without charging internal maps" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["/art/a"]), analytics_doc("b", 2, ["/art/b"]),
+    ] })?
+    defer close(move index)
+    let tree = AggregationTree { max_buckets: 4, specs: [
+        AggSpec { name: "topics", level: Level { kind: "terms", field: "topic", size: 1 } },
+        AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", size: 1 } },
+    ] }
+    let request = MultiRequest { query: Query {}, max_buckets: 5, tree: .Some(tree.clone()),
+        aggregations: [sibling("paths", "facet", "topic")] }
+    let result = multi_collect(index, request)?
+    assert result.aggregations[0].buckets[0].count == 2
+    request.max_buckets = 4
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+    request.max_buckets = 6
+    tree.max_buckets = 3
+    request.tree = .Some(move tree)
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+}
+
+test "multi tree and linear histogram gap filling share the remaining budget without matches" {
+    let index = empty()
+    defer close(move index)
+    let level = Level { kind: "histogram", field: "n", min_doc_count: .Some(0),
+        extended_bounds: .Some(HistogramBounds { min: 0, max: 1 }) }
+    let request = MultiRequest { query: Query {}, max_buckets: 4,
+        aggregations: [NamedAggregation { name: "linear", aggregation: Aggregation { levels: [level.clone()] } }],
+        tree: .Some(AggregationTree { specs: [AggSpec { name: "bins", level: move level }] }) }
+    let result = multi_collect(index, request)?
+    let rows = multi_tree_rows(result)?
+    assert rows.len() == 2 && result.aggregations[0].buckets.len() == 2
+    request.max_buckets = 3
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+}

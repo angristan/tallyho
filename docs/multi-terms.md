@@ -14,8 +14,9 @@ the bucket with key `[.Keyword("red"), .I64(2)]`. A document without a price
 contributes nothing. Values combine across fields regardless of input order.
 
 Supply 2–8 distinct field names of at most 1,024 bytes each. A schemaless
-index reads keyword tags only. A typed index accepts indexed fields of any
-kind except `Text`. Facets use the entire path. Each `MultiTermBucket` has
+index reads keyword tags only. A typed index accepts [fast fields](fast-fields.md),
+including fast `Text`. A `Json` root requires a path and scalar type, so
+it cannot be a tuple dimension. Facets use the entire path. Each `MultiTermBucket` has
 a `key` of typed values in request order and a `count` of matching documents.
 
 Buckets sort by descending count. Ties sort by the first differing field,

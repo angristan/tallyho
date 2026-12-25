@@ -1,0 +1,23 @@
+namespace tallyho
+
+/// Read the first numeric value for each live ID in caller order, including
+/// duplicates. Missing columns yield None; an unknown ID fails the batch.
+pub fn fast_field_values(index: Index, name: str, ids: Vec<str>) -> Vec<Option<TypedValue>> fails { Error } {
+    inspect_field(name)?
+    let field: FastField = if index.schema.is_some() { .Typed(name.clone()) } else { .Number(name.clone()) }
+    let plan = fast_plan(index, field)?
+    if !plan.numeric { fail .Invalid }
+    if ids.len() > AGG_BUCKET_LIMIT { fail .Limit }
+    let bytes = BUILDER_DOCUMENT_LIMIT
+    let out: Vec<Option<TypedValue>> = Vec.with_capacity(ids.len())
+    for id in ids {
+        json_charge(mut bytes, id.len() + name.len())?
+        let at = fast_location(index, id)?
+        if column_number(index.segments[at.segment].columns, at.row, name) is .Some(key) {
+            out.push(.Some(typed_key_number(plan.kind, key)?))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}

@@ -1,0 +1,111 @@
+namespace tallyho
+
+// IDs are unsigned varints. Limiting the dictionary to 14 bits ensures
+// that even the shortest path ("_", packed in two bytes) cannot grow.
+priv const JSON_PATH_COUNT: u64 = 16384
+priv const JSON_TABLE_BYTES: u64 = 1_048_576
+
+priv fn json_path_size(path: str) -> u64 {
+    path.len() + (if path.len() < 128 { 1u64 } else { 2u64 })
+}
+
+priv fn json_id_size(id: u64) -> u64 {
+    if id < 128 { 1 } else { 2 }
+}
+
+// A short or heterogeneous segment may be smaller with inline paths.
+// Dictionary order follows first use; never depend on hash iteration.
+priv fn json_path_plan(rows: Vec<Vec<TypedJsonProjection>>) -> Map<str, u64> {
+    let ids = Map.new<str, u64>()
+    if rows.len() < 8 { return move ids }
+    let table: u64 = 0
+    let saved: u64 = 0
+    for row in rows {
+        for field in row {
+            for group in field.groups {
+                let size = json_path_size(group.path)
+                if ids.lookup(group.path) is .Some(id) {
+                    saved += size - json_id_size(id)
+                    continue
+                }
+                let id = ids.len()
+                if id >= JSON_PATH_COUNT || size > JSON_TABLE_BYTES - table { return Map.new() }
+                table += size
+                saved += size - json_id_size(id)
+                ids.insert(group.path.clone(), id)
+            }
+        }
+    }
+    // A three-byte count and a small margin. Row lengths can only shrink.
+    if saved < table + 67 { return Map.new() }
+    move ids
+}
+
+priv fn pack_json_path_table(ids: Map<str, u64>, mut out: Vec<u8>) fails { Error } {
+    if ids.len() == 0 || ids.len() > JSON_PATH_COUNT { fail .Invalid }
+    bind.Pack.pack(ids.len(), mut out.items)
+    let start = out.len()
+    let paths = ids.keys_view()
+    for i in 0..paths.len {
+        if ids.values_view()[i] != i || !paths[i].starts_with("_") || paths[i].len() > JSON_PATH_BYTES { fail .Invalid }
+        bind.Pack.pack(paths[i], mut out.items)
+        if out.len() - start > JSON_TABLE_BYTES { fail .Limit }
+    }
+}
+
+// Keep all non-path fields byte-compatible with the inline layout.
+priv fn pack_json_path_row(fields: Vec<TypedJsonProjection>, ids: Map<str, u64>, mut out: Vec<u8>) fails { Error } {
+    bind.Pack.pack(fields.len(), mut out.items)
+    for field in fields {
+        bind.Pack.pack(field.name, mut out.items)
+        bind.Pack.pack(field.roots, mut out.items)
+        bind.Pack.pack(field.groups.len(), mut out.items)
+        for group in field.groups {
+            let id = ids.get(group.path) catch { _ => fail .Invalid }
+            bind.Pack.pack(id, mut out.items)
+            bind.Pack.pack(group.has_null, mut out.items)
+            bind.Pack.pack(group.signed, mut out.items)
+            bind.Pack.pack(group.unsigned, mut out.items)
+            bind.Pack.pack(group.floats, mut out.items)
+            bind.Pack.pack(group.booleans, mut out.items)
+            bind.Pack.pack(group.strings, mut out.items)
+        }
+    }
+}
+
+priv struct JsonPathReader {
+    paths: Vec<str> = []
+    next: u64 = 0
+    remaining: u64 = BUILDER_SEGMENT_LIMIT
+}
+
+priv fn read_json_path_table(bytes: [u8], mut r: bind.Reader) -> JsonPathReader fails { Error } {
+    let count = json_row_count(bytes, mut r, JSON_PATH_COUNT, 2)?
+    if count == 0 { fail .Corrupt }
+    let start = r.at
+    let seen = Set.new<str>()
+    let paths = Vec.with_capacity<str>(count)
+    for _ in 0..count {
+        let name = json_row_text(bytes, mut r, JSON_PATH_BYTES)?
+        if r.at - start > JSON_TABLE_BYTES || !name.starts_with("_") || !seen.insert_str_view(name) {
+            fail .Corrupt
+        }
+        paths.push(move name)
+    }
+    JsonPathReader { paths: move paths }
+}
+
+// Charge expansion before copying a path. Logical bytes are the size of
+// the original packed row, including each path and its length prefix.
+priv fn read_json_path(bytes: [u8], mut r: bind.Reader, mut table: JsonPathReader, mut room: u64)
+    -> str fails { Error } {
+    if table.paths.is_empty() { return json_row_text(bytes, mut r, JSON_PATH_BYTES)? }
+    let id = posting_uint(bytes, mut r, table.paths.len() - 1)?
+    if id > table.next { fail .Corrupt }
+    if id == table.next { table.next += 1 }
+    let .Some(path) = table.paths.get_view(id) else { fail .Corrupt }
+    let extra = json_path_size(path) - json_id_size(id)
+    json_row_charge(mut room, extra)?
+    json_row_charge(mut table.remaining, extra)?
+    path.clone()
+}

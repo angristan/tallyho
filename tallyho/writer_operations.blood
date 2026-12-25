@@ -1,0 +1,74 @@
+namespace tallyho
+
+/// One step in an atomic group of pending writer changes.
+pub enum WriterOperation {
+    Upsert(Document),
+    UpsertTyped(TypedDocument),
+    DeleteId(str),
+    DeleteAll,
+}
+
+priv struct WriterOverlay {
+    changes: Map<str, Change>
+    ids: u64
+    used: u64
+    reset: bool = false
+}
+
+// Until the first group reset, untouched IDs still count against both limits.
+priv fn stage_change(writer: Writer, mut group: WriterOverlay, move id: str, move change: Change) fails { Error } {
+    if group.changes.get_view(id) is .Some(previous) {
+        group.used -= previous.size
+    } else if !group.reset && writer.changes.get_view(id) is .Some(old) {
+        group.used -= old.size
+    } else {
+        if group.ids >= writer.limits.max_ids { fail .Limit }
+        group.ids += 1
+    }
+    if change.size > writer.limits.max_bytes - group.used { fail .Limit }
+    group.used += change.size
+    group.changes.insert(move id, move change)
+}
+
+/// Buffer in order without publishing. On error the entire prior buffer survives.
+pub fn apply_operations(mut writer: Writer, operations: Vec<WriterOperation>) fails { Error } {
+    let group = WriterOverlay { changes: Map.new(), ids: writer.changes.len(), used: writer.used }
+    for operation in operations {
+        match operation {
+            .Upsert(doc) => {
+                validate_writer_upsert(writer, doc)?
+                let size = writer_document_size(writer, doc)?
+                stage_change(writer, mut group, doc.id.clone(), Change { size, document: .Some(doc.clone()) })?
+            },
+            .UpsertTyped(input) => {
+                let .Some(schema) = writer.base.schema else { fail .Invalid }
+                let doc = project_typed(schema, writer.projection, input)?
+                let size = writer_document_size(writer, doc)?
+                stage_change(writer, mut group, input.id.clone(), Change { size, document: .Some(move doc) })?
+            },
+            .DeleteId(id) => {
+                let size = writer_delete_size(id)?
+                stage_change(writer, mut group, id.clone(), Change { size })?
+            },
+            .DeleteAll => {
+                group = WriterOverlay { changes: Map.new(), ids: 0, used: 0, reset: true }
+            },
+        }
+    }
+
+    install_overlay(mut writer, move group)
+}
+
+priv fn install_overlay(mut writer: Writer, move group: WriterOverlay) {
+    let WriterOverlay { changes, used, reset, .. } = move group
+    writer.used = used
+    if reset || writer.changes.len() == 0 {
+        writer.changes = move changes
+        if reset { writer.reset = true }
+    } else {
+        for pair in move changes.into_entries() {
+            let (id, change) = move pair
+            writer.changes.insert(move id, move change)
+        }
+    }
+}

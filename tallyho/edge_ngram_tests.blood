@@ -1,0 +1,88 @@
+namespace tallyho
+
+test "edge grams use simple word boundaries and original scalar prefixes" {
+    let config = Tokenizer { kind: "edge_ngram", lowercase: false }
+    let items = tokenize("Été_東京!x ÁBCD", config)?
+    assert items.len() == 5
+    assert items[0].text == "Ét" && items[0].start == 0 && items[0].end == 3
+    assert items[1].text == "Été" && items[1].start == 0 && items[1].end == 5
+    assert items[0].position == 0 && items[1].position == 0 && items[1].position_length == 1
+    assert items[2].text == "東京" && items[2].start == 6 && items[2].end == 12 && items[2].position == 1
+    assert items[3].text == "BC" && items[3].position == 4
+    assert items[4].text == "BCD" && items[4].position == 4
+    config.lowercase = true
+    config.ascii_folding = true
+    config.stopwords = ["ÉT"]
+    config.max_token_bytes = 3
+    let folded = tokenize("Été ŒUF", config)?
+    assert folded.len() == 1 && folded[0].text == "oeu" && folded[0].position == 1
+    assert folded[0].start == 6 && folded[0].end == 9
+    config.prefix_only = true
+    assert (try tokenize("", config)) is .Err(.Invalid)
+}
+
+test "edge gram budgets include short words and filtered overlapping spans across values" {
+    let plan = analysis_plan(Analyzer { tokenizer: .Some(Tokenizer {
+        kind: "edge_ngram", max_token_bytes: 1,
+    }) })?
+    let cursor = TextCursor { stream: TokenStream { candidates: 3, source_bytes: 6 } }
+    assert next_text(mut cursor, "a", plan)?.is_empty()
+    assert next_text(mut cursor, "boat", plan)?.is_empty()
+    assert cursor.stream.candidates == 0 && cursor.stream.source_bytes == 0
+    assert (try next_text(mut cursor, "it", plan)) is .Err(.Limit)
+    let bytes = TextCursor { stream: TokenStream { source_bytes: 4 } }
+    assert (try next_text(mut bytes, "boat", plan)) is .Err(.Limit)
+}
+
+test "edge grams deduplicate after stemming and synonym replacement at each position" {
+    let config = Tokenizer { kind: "edge_ngram", min_gram: 3, max_gram: 5, language: "en" }
+    assert tokenize("boxes", config)?.len() == 3
+    assert analyze("boxes", Analyzer { tokenizer: .Some(config.clone()) })? == ["box", "boxe"]
+    // The three-scalar alias folds to the same spelling as a four-scalar prefix.
+    let analyzer = Analyzer { tokenizer: .Some(Tokenizer {
+        kind: "edge_ngram", min_gram: 3, max_gram: 4, ascii_folding: true,
+    }), synonyms: [Field { name: "œuf", value: "oeu" }] }
+    let items = analyze_tokens("oeuf oeuf", analyzer)?
+    assert items.len() == 2 && items[0].text == "oeu" && items[0].end == 3
+    assert items[0].position == 0 && items[1].position == 1
+    let index = in_memory(Batch { analyzer: analyzer.clone(), documents: [search_doc("x", "oeuf oeuf")] })?
+    defer close(move index)
+    verify(index)?
+    let vector = term_vector(index, VectorRequest { id: "x" })?
+    assert vector.tokens == 2 && vector.terms.len() == 1 && vector.terms[0].positions == [0, 1]
+    analyzer.synonyms[0].name = "oeuf"
+    assert (try validate_analyzer(analyzer)) is .Err(.Invalid)
+}
+
+test "edge gram field lengths, value gaps and source highlights survive compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-edge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = text_values_schema()
+        let config = Tokenizer { kind: "edge_ngram", ascii_folding: true }
+        schema.fields[2].analyzer = .Some(Analyzer { tokenizer: .Some(config.clone()) })
+        let doc = TypedDocument { id: "x", fields: [
+            text_value("body", "Café noir"), text_value("body", "Café"),
+        ] }
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [doc.clone()] })? == 1
+        config.max_gram = 4
+        let changed = schema.clone()
+        changed.fields[2].analyzer = .Some(Analyzer { tokenizer: .Some(config.clone()) })
+        assert (try open_typed_writer(root, Analyzer {}, changed)) is .Err(.Invalid)
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [doc.clone()] })? == 2
+        assert compact(root)? == 3
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert field_stats(index, "body")?.tokens == 6
+        assert index.segments[0].meta.extents[0] == [4]
+        let vector = term_vector(index, VectorRequest { id: "x" })?
+        assert vector.tokens == 6 && vector.terms[0].term == "ca" && vector.terms[0].positions == [0, 3]
+        let q = Query { clauses: [Clause { kind: "raw_phrase", field: "body", terms: ["caf", "no"] }] }
+        assert count(index, q)? == 1
+        assert snippet(index, "x", "body", q, 80)?.html == "<mark>Caf</mark>é <mark>no</mark>ir"
+        q.clauses[0].terms = ["no", "ca"]
+        assert count(index, q)? == 0
+    }
+}

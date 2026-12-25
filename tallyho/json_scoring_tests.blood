@@ -1,0 +1,205 @@
+namespace tallyho
+
+// Use hand-counted lengths and path frequencies, independent of the scorer.
+priv fn expected_json_score(n: u64, tokens: u64, frequencies: Vec<u64>, starts: u64) -> f64 {
+    let idf = 0.0
+    for df in frequencies { idf += std.f64.ln((n.to_f64() + 1.0) / (df.to_f64() + 0.5)) }
+    let tf = starts.to_f64()
+    idf * tf * 2.2 / (tf + 0.3 + 0.9 * n.to_f64() / tokens.to_f64())
+}
+
+priv fn check_json_hit(index: Index, q: Query, hit: Hit, id: str, expected: f64, words: Vec<str>) fails { Error } {
+    assert hit.id == id && (hit.score - expected).abs() < 1e-12
+    let detail = explain(index, q, id)?
+    assert detail.matched && detail.score == hit.score && detail.clauses.len() == 1
+    assert detail.clauses[0].words == words && detail.clauses[0].score == hit.score
+}
+
+test "JSON scoring counts duplicate keys and roots, separates paths and counts every scalar once" {
+    check_json_parse(r#"meta:["x"]@scored_term:"RUBY""#, .ScoredTerm { keys: ["x"], text: "RUBY" })?
+    let schema = json_query_schema()
+    let a = json_query_doc("a", "{\"x\":[\"red RED\",\"ruby\",\"the\"],\"x\":\"red\",\"y\":\"blue\"}")
+    a.fields.push(TypedField { name: "meta", value: .Json("{\"x\":\"red\"}") })
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        move a, json_query_doc("b", "{\"x\":\"red fox\",\"y\":\"red red\"}"),
+        json_query_doc("c", "{\"y\":\"red\",\"v\":[1,1,-1,18446744073709551615,1.5,true,null,{},[]]}"),
+        TypedDocument { id: "d" }, json_query_doc("e", "{}"),
+    ] })?
+    defer close(move index)
+    // 6 + 4 + 7 tokens. The missing root only affects physical N.
+    let .Some(info) = index.json_totals.get_view("meta") else { fail Error.Invalid }
+    assert info.length == 17 && info.documents == 4 && info.physical_length == 17
+    let q = parse_index(index, "meta:[\"x\"]@scored_term:\"RUBY\"^2", ParseOptions {})?
+    assert q.clauses[0].json is .Some(.ScoredTerm { keys: _, text: "RUBY" })
+    let y = Query { clauses: [typed_json_scored_term(schema, "meta", ["y"], "red")?] }
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            q.tantivy_norms = physical
+            let n: u64 = if physical { 5 } else { 4 }
+            let page = search(index, q)?
+            assert page.total == 2
+            check_json_hit(index, q, page.hits[0], "a", 2.0 * expected_json_score(n, 17, [2], 5), ["red"])?
+            check_json_hit(index, q, page.hits[1], "b", 2.0 * expected_json_score(n, 17, [2], 1), ["red"])?
+            let phrase = typed_json_scored_phrase(schema, "meta", ["x"], "red")?
+            phrase.boost = 2.0
+            let same = Query { clauses: [move phrase], tantivy_stats: physical, tantivy_norms: physical }
+            assert std.json.encode(search(index, same)?) == std.json.encode(page)
+            assert !explain(index, q, "c")?.matched
+        }
+        let other = search(index, y)?
+        assert other.total == 2
+        check_json_hit(index, y, other.hits[0], "b", expected_json_score(4, 17, [2], 2), ["red"])?
+        check_json_hit(index, y, other.hits[1], "c", expected_json_score(4, 17, [2], 1), ["red"])?
+    }
+}
+
+test "scored one-token phrases and terms keep raw empty strings and reject dropped operands" {
+    let schema = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "raw", value: .Json("{\"x\":[\"\",\"\",\"a\"]}") }] },
+        TypedDocument { id: "b", fields: [TypedField { name: "raw", value: .Json("{\"x\":\"b\"}") }] },
+        json_query_doc("c", "{\"x\":\"the\"}"),
+    ] })?
+    defer close(move index)
+    let term = Query { clauses: [typed_json_scored_term(schema, "raw", ["x"], "")?] }
+    let phrase = Query { clauses: [typed_json_scored_phrase(schema, "raw", ["x"], "")?] }
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        let page = search(index, term)?
+        assert page.total == 1
+        check_json_hit(index, term, page.hits[0], "a", expected_json_score(2, 4, [1], 2), [""])?
+        assert std.json.encode(page) == std.json.encode(search(index, phrase)?)
+        assert count(index, Query { clauses: [typed_json_scored_term(schema, "meta", ["x"], "red")?] })? == 0
+    }
+    assert (try parse_index(index, "meta:[\"x\"]@scored_phrase:\"the\"", ParseOptions {})) is .Err(.Invalid)
+    assert (try typed_json_scored_phrase(schema, "meta", [], "x")) is .Err(.Invalid)
+    assert (try typed_json_scored_phrase(schema, "saved", ["x"], "x")) is .Err(.Invalid)
+    assert (try typed_json_scored_phrase(schema, "meta", ["x"], std.text.repeat("x", 65537))) is .Err(.Limit)
+    phrase.clauses[0].tantivy_slop = true
+    phrase.clauses[0].positions = [0]
+    phrase.clauses[0].slop = 1
+    assert std.json.encode(search(index, phrase)?) == std.json.encode(search(index, term)?)
+}
+
+test "JSON phrase frequency counts overlapping starts independently in each string and root" {
+    check_json_parse(r#"meta:["x"]@scored_phrase:"red red""#, .ScoredPhrase { keys: ["x"], text: "red red" })?
+    let schema = json_query_schema()
+    let a = json_query_doc("a", "{\"x\":[\"red ruby red\",\"red red\"],\"x\":\"ruby red\"}")
+    a.fields.push(TypedField { name: "meta", value: .Json("{\"x\":\"red red\"}") })
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        move a, json_query_doc("b", "{\"x\":\"red fox red red\"}"),
+        json_query_doc("c", "{\"x\":[\"red\",\"red\"]}"), json_query_doc("d", "{\"x\":\"fox\"}"),
+        TypedDocument { id: "e" },
+    ] })?
+    defer close(move index)
+    let q = parse_index(index, "meta:[\"x\"]@scored_phrase:\"ruby RED\"", ParseOptions {})?
+    let fox = Query { clauses: [typed_json_scored_phrase(schema, "meta", ["x"], "red fox")?] }
+    let constant = Query { clauses: [typed_json_text(schema, "meta", ["x"], "red red")?] }
+    let gap = parse_index(index, "meta:[\"x\"]@scored_phrase:\"red the red\"", ParseOptions {})?
+    let loose = parse_index(index, "meta:[\"x\"]@scored_phrase:\"red red\"~1", ParseOptions {})?
+    let missing = Query { clauses: [typed_json_scored_phrase(schema, "meta", ["x"], "red blue")?] }
+    assert loose.clauses[0].slop == 1
+    let wide = loose.clone()
+    wide.clauses[0].slop = 1024
+    let invalid = wide.clone()
+    invalid.clauses[0].slop += 1
+    assert (try count(index, invalid)) is .Err(.Limit)
+    assert q.clauses[0].json is .Some(.ScoredPhrase { keys: _, text: "ruby RED" })
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        check_count_ids(index, q, ["a", "b"])?
+        check_count_ids(index, wide, ["a", "b"])?
+        assert !explain(index, wide, "c")?.matched
+        assert search(index, missing)?.total == 0
+        let page = search(index, q)?
+        check_json_hit(index, q, page.hits[0], "a", expected_json_score(4, 16, [3, 3], 5), ["red", "red"])?
+        check_json_hit(index, q, page.hits[1], "b", expected_json_score(4, 16, [3, 3], 1), ["red", "red"])?
+        assert !explain(index, q, "c")?.matched
+        let single = search(index, fox)?
+        assert single.total == 1
+        check_json_hit(index, fox, single.hits[0], "b", expected_json_score(4, 16, [3, 2], 1), ["red", "fox"])?
+        let fixed = search(index, constant)?
+        assert fixed.total == 2 && fixed.hits[0].score == 1.0 && fixed.hits[1].score == 1.0
+        let space = search(index, gap)?
+        assert space.total == 2 && space.hits[0].score == space.hits[1].score
+        let relaxed = search(index, loose)?
+        assert relaxed.total == 2
+        check_json_hit(index, loose, relaxed.hits[1], "b", expected_json_score(4, 16, [3, 3], 2), ["red", "red"])?
+    }
+}
+
+test "JSON scores use per-word DF across partial segments, skip obsolete segments and refresh on compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-score")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = json_query_schema()
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            json_query_doc("obsolete", "{\"x\":\"red fox red fox\"}"),
+        ] })? == 1
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            json_query_doc("a", "{\"x\":\"red fox\"}"), json_query_doc("gone", "{\"x\":\"red red\"}"),
+        ] })? == 2
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), deletes: ["obsolete", "gone"], documents: [
+            json_query_doc("b", "{\"x\":\"fox\"}"), TypedDocument { id: "c" },
+        ] })? == 3
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.count == 3 && reader.physical_rows == 4
+        let q = Query { clauses: [typed_json_scored_phrase(schema, "meta", ["x"], "red fox")?] }
+        let old = expected_json_score(4, 5, [2, 2], 1)
+        let live = expected_json_score(2, 3, [1, 2], 1)
+        for fallback in [false, true] {
+            if fallback {
+                for i in 0..reader.segments.len() { reader.segments[i].json_postings = .None }
+            }
+            q.tantivy_stats = false
+            let page = search(reader, q)?
+            assert page.total == 1
+            check_json_hit(reader, q, page.hits[0], "a", live, ["red", "fox"])?
+            q.tantivy_stats = true
+            check_json_hit(reader, q, search(reader, q)?.hits[0], "a", old, ["red", "fox"])?
+        }
+        assert compact(root)? == 4
+        assert (explain(reader, q, "a")?.score - old).abs() < 1e-12
+        assert reload_if_changed(root, mut reader)?
+        assert reader.physical_rows == 3
+        let fresh = expected_json_score(3, 3, [1, 2], 1)
+        check_json_hit(reader, q, search(reader, q)?.hits[0], "a", fresh, ["red", "fox"])?
+        q.tantivy_stats = false
+        assert (explain(reader, q, "a")?.score - live).abs() < 1e-12
+        verify(reader)?
+    }
+}
+
+test "JSON zero boosts, exclusions and constant parents bypass statistics while repeated leaves still score" {
+    let phrase = typed_json_scored_phrase(json_collector_schema(), "meta", ["x"], "red red")?
+    for fallback in [false, true] {
+        let index = json_collector_index(fallback)?
+        defer close(move index)
+        let q = Query { clauses: [phrase.clone()] }
+        let original = search(index, q)?
+        assert original.total == 3 && original.hits[0].id == "d"
+        q.clauses[0].boost = 0.0
+        assert !plan_index(index, q, index.count)?.needs_json_stats
+        assert search(index, q)?.hits[0].score == 0.0
+        q.clauses[0].boost = 1.0
+        q.clauses[0].occur = "not"
+        assert !plan_index(index, q, index.count)?.needs_json_stats
+        check_count_ids(index, q, ["a", "e"])?
+        assert !explain(index, q, "b")?.matched
+        q.clauses[0].occur = "should"
+        q.nodes = [Node { kind: "leaf" }, Node { kind: "constant", children: [0], boost: 2.0 }]
+        assert !plan_index(index, q, index.count)?.needs_json_stats
+        assert search(index, q)?.hits[0].score == 2.0
+        q.nodes.push(Node { kind: "leaf", boost: 3.0 })
+        q.nodes.push(Node { kind: "and", children: [1, 2] })
+        assert plan_index(index, q, index.count)?.needs_json_stats
+        let combined = search(index, q)?
+        assert combined.total == 3 && combined.hits[0].id == "d"
+        assert combined.hits[0].score == 2.0 + 3.0 * original.hits[0].score
+        assert explain(index, q, "d")?.score == combined.hits[0].score
+    }
+}

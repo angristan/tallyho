@@ -1,8 +1,13 @@
 namespace tallyho
 
-priv fn has_json_fields(schema: Schema) -> bool {
-    for f in schema.fields { if f.kind is .Json { return true } }
-    false
+priv fn json_schema_format(schema: Schema) -> u32 {
+    let version: u32 = 0
+    for f in schema.fields {
+        if !(f.kind is .Json) { continue }
+        if fast_enabled(f) { return FAST_JSON_FORMAT }
+        version = JSON_FORMAT
+    }
+    version
 }
 
 priv fn json_input_fields(schema: Schema, doc: Document) -> Vec<TypedField> fails { Error } {
@@ -17,7 +22,7 @@ priv fn json_input_fields(schema: Schema, doc: Document) -> Vec<TypedField> fail
 // JSON lives outside the ordinary dictionary. Keep root declarations in
 // schema order and occurrences in source order, including repeated keys.
 priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
-                 doc: Document, size: u64) -> Vec<TypedJsonProjection> fails { Error } {
+                 doc: Document, size: u64, mut packed: Vec<u8>) -> Vec<TypedJsonProjection> fails { Error } {
     let budget = JsonBudget {}
     json_charge(mut budget.bytes, size)?
     json_charge(mut budget.occurrences, doc.text.len() + doc.numbers.len())?
@@ -38,7 +43,7 @@ priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
         }
         let .Json(source) = item.value else { fail .Corrupt }
         json_charge(mut budget.occurrences, 1)?
-        if !field.indexed { validate_json_source_with_budget(source, mut budget)?; continue }
+        if !projected(field) { validate_json_source_with_budget(source, mut budget)?; continue }
         groups.push_entry(i, source.clone())
     }
     let out: Vec<TypedJsonProjection> = Vec.with_capacity(groups.len())
@@ -46,44 +51,51 @@ priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
         let .Some(values) = groups.get_view(i) else { continue }
         let name = schema.fields[i].name
         let plan = plans.plans[plan_slot(plans, name)]
-        out.push(project_json_with_budget(name, values, plan, mut budget)?)
+        out.push(project_json_groups(name, values, plan, schema.fields[i].indexed, mut budget)?)
     }
+    // The logical projection charges eight bytes per numeric key, but
+    // a signed varint can occupy ten. Bound both representations, also
+    // when replaying a single row outside the transaction writer.
+    packed.clear()
+    bind.Pack.pack(out, mut packed.items)
+    if !out.is_empty() && packed.len() > BUILDER_DOCUMENT_LIMIT - size { fail .Limit }
     move out
 }
 
-priv fn build_json_rows(batch: Batch, schema: Option<Schema>, plans: AnalysisPlans, sizes: Vec<u64>)
-    -> Vec<Vec<TypedJsonProjection>> fails { Error } {
+priv fn build_json_rows(batch: Batch, schema: Option<Schema>, plans: AnalysisPlans, sizes: Vec<u64>,
+                        chunk_target: Option<u64>) -> Vec<Vec<TypedJsonProjection>> fails { Error } {
     let .Some(s) = schema else { return [] }
-    if !has_json_fields(s) { return [] }
+    if json_schema_format(s) == 0 { return [] }
     let names = schema_lookup(s)?
     let rows: Vec<Vec<TypedJsonProjection>> = Vec.with_capacity(batch.documents.len())
     let packed: Vec<u8> = []
-    let remaining = CHUNK_BYTES
+    // Only the transaction writer can split a batch. For in-memory
+    // segments bound the directory here and check the final frame later.
+    let split = chunk_target.is_some() && batch.documents.len() > 1
+    let remaining = if split { chunk_target ?? BUILDER_SEGMENT_LIMIT } else { BUILDER_SEGMENT_LIMIT }
     for i in 0..batch.documents.len() {
-        let row = json_row(s, names, plans, batch.documents[i], sizes[i])?
-        packed.clear()
-        bind.Pack.pack(row, mut packed.items)
-        // Keep private data within the transaction chunk budget too.
-        json_charge(mut remaining, sizes[i] + packed.len())?
+        if split { json_charge(mut remaining, sizes[i])? }
+        let row = json_row(s, names, plans, batch.documents[i], sizes[i], mut packed)?
+        json_charge(mut remaining, packed.len())?
         rows.push(move row)
     }
     move rows
 }
 
-priv fn replay_json_row(schema: Schema, plans: AnalysisPlans, saved: Vec<TypedJsonProjection>,
-                         doc: Document) fails { Error } {
-    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
-    let actual = json_row(schema, names, plans, doc, builder_json_size(doc)) catch { _ => fail .Corrupt }
+priv fn replay_json_row(schema: Schema, projection: ProjectionPlan, plans: AnalysisPlans,
+                         saved: Vec<TypedJsonProjection>, doc: Document, size: u64) fails { Error } {
     let left: Vec<u8> = []
     let right: Vec<u8> = []
+    let _ = json_row(schema, projection.names, plans, doc, size, mut right) catch { _ => fail .Corrupt }
     bind.Pack.pack(saved, mut left.items)
-    bind.Pack.pack(actual, mut right.items)
     if left != right { fail .Corrupt }
 }
 
 priv fn check_json_record(index: Index, at: Address, doc: Document) fails { Error } {
-    if index.segments[at.segment].version != JSON_FORMAT { return }
+    if index.segments[at.segment].version < JSON_FORMAT { return }
     let .Some(schema) = index.schema else { fail .Corrupt }
+    let projection = snapshot_projection(index.schema)?
     let plans = compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
-    replay_json_row(schema, plans, index.segments[at.segment].meta.json_rows[at.row], doc)?
+    replay_json_row(schema, projection, plans, index.segments[at.segment].meta.json_rows[at.row], doc,
+                    projected_size(doc, projection.shared))?
 }

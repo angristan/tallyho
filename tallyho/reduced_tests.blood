@@ -1,0 +1,75 @@
+namespace tallyho
+
+test "packed frequency encoder is byte-identical across compact, block and skip boundaries" {
+    let rows: Vec<Posting> = []
+    let hits: Vec<u64> = []
+    let encoded: Vec<u8> = [17, 91]
+    for n in [0u64, 1, 2, 127, 128, 129, 255, 256, 257, 2047, 2048, 2049, 4097] {
+        for i in rows.len()..n {
+            let row = if i < 128 { i } else { i * i + 137 }
+            let count = if i % 127 == 0 { 257u64 } else { 1 + i % 19 }
+            rows.push(Posting { row, positions: Vec.filled(count, 0) })
+            hits.push((row << 32) | count)
+        }
+        for mode in [PostingMode.Freq, .Basic] {
+            encode_reduced(hits, mode, mut encoded)?
+            assert encoded == encode_list_mode(rows, mode)?
+            let decoded = block_counts_mode(encoded.view_of(), std.u32.MAX.to_u64(), mode)?
+            assert decoded.len() == n
+            for i in 0..n {
+                assert decoded[i].row == rows[i].row
+                assert decoded[i].count == (if mode is .Basic { 1u64 } else { rows[i].positions.len() })
+            }
+        }
+    }
+    let edge = std.u32.MAX.to_u64()
+    for width in 0..33u64 {
+        let gap = if width == 0 { 0u64 } else { 1u64 << (width - 1) }
+        let first = edge - gap - 1
+        let items: Vec<Posting> = [Posting { row: first, positions: [0] }, Posting { row: edge, positions: [0, 1] }]
+        for mode in [PostingMode.Basic, .Freq] {
+            encode_reduced([(first << 32) | 1, (edge << 32) | 2], mode, mut encoded)?
+            assert encoded == encode_list_mode(items, mode)?
+        }
+    }
+}
+
+test "basic and freq keep the expanded occurrence limit before discarding positions" {
+    let bytes: Vec<u8> = []
+    let full = POSTING_UNITS - POSTING_COST
+    for mode in [PostingMode.Freq, .Basic] {
+        encode_reduced([full], mode, mut bytes)?
+        let counts = block_counts_mode(bytes.view_of(), 1, mode)?
+        assert counts[0].count == (if mode is .Freq { full } else { 1u64 })
+        assert (try encode_reduced([full + 1], mode, mut bytes)) is .Err(.Limit)
+        assert (try encode_reduced([0], mode, mut bytes)) is .Err(.Invalid)
+        assert (try encode_reduced([1, 2], mode, mut bytes)) is .Err(.Invalid)
+        assert (try encode_reduced([(2u64 << 32) | 1, 1], mode, mut bytes)) is .Err(.Invalid)
+        let hits: Vec<u64> = []
+        for i in 0..128u64 { hits.push((i << 32) | 1) }
+        hits.push((128u64 << 32) | (POSTING_UNITS - 129 * POSTING_COST - 128))
+        encode_reduced(hits, mode, mut bytes)?
+        hits[128] += 1
+        assert (try encode_reduced(hits, mode, mut bytes)) is .Err(.Limit)
+        hits[128] = hits[127]
+        assert (try encode_reduced(hits, mode, mut bytes)) is .Err(.Invalid)
+    }
+    assert (try encode_reduced([1], .Position, mut bytes)) is .Err(.Invalid)
+}
+
+test "reduced collection coalesces nonadjacent repetitions across values in one row" {
+    let modes = reduced_fields(.Some(detail_schema()))
+    for field in ["b", "f", "p", "i"] {
+        let words = Map.new<str, Vec<u64>>()
+        collect_tokens(analyze_tokens("red fox red", Analyzer {})?, 7, field, modes, mut words)
+        collect_tokens(analyze_tokens("", Analyzer {})?, 7, field, modes, mut words)
+        collect_tokens(analyze_tokens("red red", Analyzer {})?, 7, field, modes, mut words)
+        collect_tokens(analyze_tokens("red", Analyzer {})?, 9, field, modes, mut words)
+        let .Some(hits) = words.get_view("red") else { fail Error.Invalid }
+        if field == "f" || field == "b" {
+            assert hits.len() == 2 && hits[0] == ((7u64 << 32) | 4) && hits[1] == ((9u64 << 32) | 1)
+        } else {
+            assert hits.len() == 5 && hits[1] == ((7u64 << 32) | 2) && hits[4] == (9u64 << 32)
+        }
+    }
+}

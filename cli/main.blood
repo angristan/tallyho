@@ -9,6 +9,9 @@ priv struct Checkpoint { batch: tallyho.Batch, payload: str }
 @derive(std.Json)
 priv struct TypedCheckpoint { batch: tallyho.TypedBatch, payload: str }
 
+@derive(std.Json)
+priv struct JsonCheckpoint { batch: tallyho.JsonBatch, payload: str }
+
 priv fn input() -> str needs { std.sys.Stdio } fails { tallyho.Error } {
     let buf = std.bytes.Bytes.new()
     while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
@@ -29,6 +32,9 @@ priv struct NumericRequest { query: tallyho.Query = tallyho.Query {}, buckets: t
 @derive(std.Json)
 priv struct Preview { query: tallyho.Query, id: str, field: str, width: u64 = 160 }
 
+@derive(std.Json)
+priv struct HighlightRequest { query: tallyho.Query, fields: Vec<tallyho.HighlightField> }
+
 priv fn request<T: std.Json>() -> T needs { std.sys.Stdio } fails { tallyho.Error } {
     let raw = input()?
     std.json.decode<T>(raw) catch { e => fail tallyho.Error.Invalid }
@@ -38,33 +44,41 @@ priv fn line(value: str) needs { std.sys.Stdio } fails { tallyho.Error } {
     std.sys.Stdio.write_out("$value\n") catch { _ => fail tallyho.Error.Io }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
     if args.is_empty() { fail tallyho.Error.Invalid }
     let op = args[0].replace("_", "-")
     let arity: u64 = match op {
-        "help" | "--help" | "-h" | "typed-document" | "typed-clause" | "typed-range" | "typed-filter" => 1,
-        "tokenize" | "analyze-tokens" | "split-compounds" | "shingles" |
+        "help" | "--help" | "-h" | "typed-document" | "typed-clause" | "typed-range" | "typed-fast-range" | "typed-filter" => 1,
+        "encode-facet" | "decode-facet" => 1,
+        "tokenize" | "with-stopwords" | "analyze-tokens" | "split-compounds" | "shingles" |
         "parse" | "parse-lenient" | "parse-typed" | "parse-typed-lenient" => 1,
-        "get" | "get-typed" | "query" | "query-typed" | "explain" | "similar" => 3,
-        "search-sorted" | "top-hits" | "fast-values" | "fast-stats" | "numeric-buckets" => 2,
+        "get" | "get-typed" | "query" | "query-typed" | "query-index" | "explain" | "similar" => 3,
+        "parse-index" | "parse-index-lenient" | "fast-json-stats" | "visit-fast-json" => 2,
+        "search-sorted" | "top-hits" | "fast-values" | "fast-json" | "fast-stats" | "numeric-buckets" => 2,
         "filter-buckets" | "missing-bucket" | "multi-terms" | "multi-collect" |
         "collect-facets" | "facet-filter" | "best-passage" | "similar-text" => 2,
-        "commit-typed" | "commit-with-payload" | "commit-typed-with-payload" |
+        "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
+        "commit-with-payload" | "commit-typed-with-payload" |
         "schema" | "analyzer" | "payload" | "typed-aggregate" | "aggregate-tree" |
-        "commit" | "compact" | "maintain" | "stats" | "headers" | "verify" |
+        "commit" | "compact" | "gc" | "maintain" | "stats" | "headers" | "verify" |
         "search" | "top" | "aggregate" | "snippet" | "field-stats" | "term-stats" |
-        "terms" | "postings" | "visit-postings" | "term-vector" | "document-similarity" |
-        "count" | "collapse" | "search-after" => 2,
+        "terms" | "terms-with-prefix" | "fast-field-values" | "postings" |
+        "visit-postings" | "term-vector" | "document-similarity" |
+        "count" | "collapse" | "search-after" | "search-sorted-after" | "search-highlighted" => 2,
         _ => fail tallyho.Error.Invalid,
     }
     if args.len() != arity { fail tallyho.Error.Invalid }
     match op {
         "help" | "--help" | "-h" => line(help())?,
-        "tokenize" | "analyze-tokens" | "split-compounds" | "shingles" |
+        "append" => append(args[1])?,
+        "encode-facet" => line(std.json.encode(tallyho.encode_facet_components(request<Vec<str>>()?)?))?,
+        "decode-facet" => line(std.json.encode(tallyho.decode_facet_components(request<str>()?)?))?,
+        "tokenize" | "with-stopwords" | "analyze-tokens" | "split-compounds" | "shingles" |
         "parse" | "parse-lenient" | "parse-typed" | "parse-typed-lenient" => line(inspect_text(op)?)?,
-        "typed-document" | "typed-clause" | "typed-range" | "typed-filter" => line(convert(op)?)?,
+        "typed-document" | "typed-clause" | "typed-range" | "typed-fast-range" | "typed-filter" => line(convert(op)?)?,
         "postings" | "visit-postings" => stream_postings(args[1])?,
-        "search-after" => stream_pages(args[1])?,
+        "visit-fast-json" => stream_fast_json(args[1])?,
+        "search-after" | "search-sorted-after" => stream_pages(args[1], op == "search-sorted-after")?,
         _ => line(single(op, args)?)?,
     }
 }
@@ -79,6 +93,15 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
         let batch = request<tallyho.TypedBatch>()?
         return std.json.encode(Receipt { generation: tallyho.commit_typed(root, batch)? })
     }
+    if op == "import-json" {
+        let batch = request<tallyho.JsonBatch>()?
+        return std.json.encode(Receipt { generation: tallyho.commit_json(root, batch)? })
+    }
+    if op == "import-json-with-payload" {
+        let item = request<JsonCheckpoint>()?
+        let generation = tallyho.commit_json_with_payload(root, item.batch, item.payload)?
+        return std.json.encode(Receipt { generation })
+    }
     if op == "commit-with-payload" {
         let item = request<Checkpoint>()?
         let generation = tallyho.commit_with_payload(root, item.batch, item.payload)?
@@ -89,6 +112,7 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
         let generation = tallyho.commit_typed_with_payload(root, item.batch, item.payload)?
         return std.json.encode(Receipt { generation: generation })
     }
+    if op == "gc" { return std.json.encode(tallyho.garbage_collect_files(root)?) }
     if op == "compact" { return std.json.encode(Receipt { generation: tallyho.compact(root)? }) }
     if op == "maintain" { return std.json.encode(tallyho.maintain(root)?) }
     let index = tallyho.open_index(root)?
@@ -100,6 +124,11 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
             std.json.encode(tallyho.term_stats(index, item.field, item.term)?)
         },
         "terms" => std.json.encode(tallyho.terms(index, request<tallyho.TermQuery>()?)?),
+        "terms-with-prefix" => ranked_terms(index, request<PrefixTerms>()?)?,
+        "fast-field-values" => {
+            let item = request<BatchValues>()?
+            std.json.encode(tallyho.fast_field_values(index, item.field, item.ids)?)
+        },
         "term-vector" => std.json.encode(tallyho.term_vector(index, request<tallyho.VectorRequest>()?)?),
         "document-similarity" => std.json.encode(tallyho.document_similarity(index, request<tallyho.SimilarityRequest>()?)?),
         "count" => std.json.encode(Count { total: tallyho.count(index, request<tallyho.Query>()?)? }),
@@ -116,6 +145,18 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
         "analyzer" => std.json.encode(tallyho.index_analyzer(index)),
         "payload" => std.json.encode(tallyho.payload(index)),
         "query" => std.json.encode(tallyho.search(index, tallyho.parse(args[2])?)?),
+        "query-index" => {
+            let query = tallyho.parse_index(index, args[2], tallyho.ParseOptions {})?
+            std.json.encode(tallyho.search(index, query)?)
+        },
+        "parse-index" | "parse-index-lenient" => {
+            let item = request<ParseRequest>()?
+            let options = item.options ?? tallyho.ParseOptions {}
+            if op == "parse-index-lenient" {
+                return std.json.encode(tallyho.parse_index_lenient(index, item.text, options)?)
+            }
+            std.json.encode(tallyho.parse_index(index, item.text, options)?)
+        },
         "query-typed" => {
             let .Some(schema) = tallyho.index_schema(index) else { fail tallyho.Error.Invalid }
             let query = tallyho.parse_typed(schema, args[2], tallyho.ParseOptions {})?
@@ -152,7 +193,16 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
             std.json.encode(tallyho.numeric_buckets(index, item.query, item.buckets)?)
         },
         "fast-values" | "fast-stats" => fast(index, op, request<FastRequest>()?)?,
+        "fast-json-stats" => std.json.encode(tallyho.fast_json_stats(index, request<tallyho.JsonFastField>()?)?),
+        "fast-json" => {
+            let item = request<FastJsonRequest>()?
+            std.json.encode(tallyho.fast_json(index, item.id, item.field, item.keys, item.kind)?)
+        },
         "search" => std.json.encode(tallyho.search(index, request<tallyho.Query>()?)?),
+        "search-highlighted" => {
+            let item = request<HighlightRequest>()?
+            std.json.encode(tallyho.search_highlighted(index, item.query, item.fields)?)
+        },
         "top" => std.json.encode(tallyho.top_k(index, request<tallyho.Query>()?)?),
         "explain" => std.json.encode(tallyho.explain(index, request<tallyho.Query>()?, args[2])?),
         "similar" => {
@@ -188,6 +238,10 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         run(std.os.args()) catch {
+            StaleAppend { .. } => {
+                std.sys.Stdio.eprintln("th: stale writer; check the current generation and payload before retrying")
+                return 1
+            }
             e => {
                 let reason = match e {
                     .Invalid => "invalid arguments, document or query",

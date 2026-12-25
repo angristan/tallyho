@@ -1,0 +1,183 @@
+namespace tallyho
+
+priv fn projection_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "best", level: Level { kind: "top_hits", field: "rank", size: 2 },
+                  docvalue_fields: ["code", "rank", "raw"] },
+    ] }
+}
+
+test "tree hit fields follow final ranking and typed fast value order including missing and repeated values" {
+    let index = in_memory_typed(TypedBatch { schema: capability_schema(), documents: [
+        TypedDocument { id: "absent" }, capability_doc("x", "word"),
+    ] })?
+    defer close(move index)
+    let tree = projection_tree()
+    let q = Query { limit: 0 }
+    let rows = aggregate_tree(index, q, tree)?
+    let hits = bucket_hits(rows[0])?
+    assert hits.len() == 2 && hits[0].id == "x" && hits[1].id == "absent"
+    let fields = rows[0].hit_fields ?? []
+    assert fields.len() == hits.len()
+    for i in 0..hits.len() {
+        assert fields[i].len() == 3
+        for j in 0..fields[i].len() {
+            let name = tree.specs[0].docvalue_fields[j]
+            assert fields[i][j].name == name
+            assert std.json.encode(fields[i][j].values) == std.json.encode(fast_values(index, hits[i].id, .Typed(name.clone()))?)
+        }
+    }
+    let multi = multi_collect(index, MultiRequest { query: q.clone(), tree: .Some(tree.clone()) })?
+    assert std.json.encode(multi.tree) == std.json.encode(rows)
+    tree.specs[0].level.size = 0
+    let counts = aggregate_tree(index, q, tree)?
+    assert counts[0].hit_fields is .Some(empty_fields) && empty_fields.is_empty()
+    tree.specs[0].docvalue_fields.clear()
+    assert !std.json.encode(aggregate_tree(index, q, tree)?).contains("hit_fields")
+    assert !std.json.encode(tree).contains("docvalue_fields")
+}
+
+test "tree hit projections travel with replacement winners and reusable shards" {
+    let first = TypedDocument { id: "a", fields: [TypedField { name: "rank", value: .I64(1) }] }
+    let last = TypedDocument { id: "z", fields: [TypedField { name: "rank", value: .I64(std.i64.MAX) }] }
+    let left = in_memory_typed(TypedBatch { schema: capability_schema(), documents: [first.clone(), capability_doc("x", "word")] })?
+    defer close(move left)
+    let right = in_memory_typed(TypedBatch { schema: capability_schema(), documents: [last.clone()] })?
+    defer close(move right)
+    let all = in_memory_typed(TypedBatch { schema: capability_schema(), documents: [move first, capability_doc("x", "word"), move last] })?
+    defer close(move all)
+    let tree = projection_tree()
+    let q = Query {}
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(left, q, tree)?, aggregate_tree_shard(right, q, tree)?]
+    let direct = aggregate_tree(all, q, tree)?
+    assert bucket_hits(direct[0])?[0].id == "z"
+    for _ in 0..2 {
+        assert std.json.encode(reduce_aggregation_trees(shards, tree)?) == std.json.encode(direct)
+    }
+    tree.specs[0].docvalue_fields = ["rank", "code", "raw"]
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "tree projections validate requests and types on count only leaves and empty indexes" {
+    let schema = capability_schema()
+    schema.fields.push(SchemaField { name: "meta", kind: .Json, fast: .Some(true) })
+    let index = in_memory_typed(TypedBatch { schema: schema.clone() })?
+    defer close(move index)
+    schema.fields[6].kind = .Date
+    let dates = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move dates)
+    let tree = projection_tree()
+    tree.specs[0].level.size = 0
+    for name in ["body", "label", "unknown", "meta", ""] {
+        tree.specs[0].docvalue_fields = [name.clone()]
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    }
+    tree.specs[0].docvalue_fields = ["price", "price"]
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].docvalue_fields = ["price"]
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(index, Query {}, tree)?, aggregate_tree_shard(dates, Query {}, tree)?,
+    ]
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree.specs[0].level = Level { kind: "terms", field: "code" }
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}
+
+test "tree hit fields charge each parent membership before copying a shard heap" {
+    let index = in_memory_typed(TypedBatch { schema: capability_schema(), documents: [capability_doc("x", "word")] })?
+    defer close(move index)
+    let tree = projection_tree()
+    tree.specs[0].name = "groups"
+    tree.specs[0].level = Level { kind: "terms", field: "rank", numeric_type: "i64" }
+    tree.specs[0].docvalue_fields.clear()
+    tree.specs.push(AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", size: 1 },
+                              docvalue_fields: ["raw"] })
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    assert shard.state.heaps.len() == 2
+    let cost = shard.state.heaps[0].bytes
+    assert cost > 0 && cost == shard.state.heaps[1].bytes
+    let state = new_collector(shard.plan.nodes[0].request)
+    assert (try reserve_projection(mut state, std.u64.MAX, 0)) is .Err(.Limit)
+    assert (try reserve_projection(mut state, 1, std.u64.MAX)) is .Err(.Limit)
+    state.bytes = cost * 2 - 1
+    assert (try merge_tree(mut state, shard.plan, shard.plan.roots, 0, shard.state, 0)) is .Err(.Limit)
+}
+
+test "tree projections read only the final winners and charge repeated tag scans" {
+    let index = in_memory_typed(TypedBatch { schema: capability_schema(), documents: [
+        capability_doc("loser", "word"),
+        TypedDocument { id: "winner", fields: [TypedField { name: "rank", value: .I64(10) }] },
+    ] })?
+    defer close(move index)
+    let tree = projection_tree()
+    tree.specs[0].level.size = 1
+    tree.specs[0].docvalue_fields = ["raw"]
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    assert shard.state.heaps[0].bytes == 67 && shard.state.heaps[0].work == 1
+    let state = new_collector(shard.plan.nodes[0].request)
+    let field = fast_plan(index, .Typed("raw"))?
+    state.work = 4
+    let at = fast_location(index, "loser")?
+    assert (try project_field(mut state, index.segments[at.segment], at.row, field)) is .Err(.Limit)
+}
+
+test "tree occurrence projections retain duplicates and charge missing fields and scans" {
+    let index = in_memory_typed(TypedBatch { schema: occurrence_schema(), documents: [occurrence_doc()] })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "hits", level: Level { kind: "top_hits", size: 1 },
+                  docvalue_fields: ["key", "path", "absent"] },
+    ] }
+    let defaults = aggregate_tree(index, Query {}, tree)?
+    let distinct = defaults[0].hit_fields ?? []
+    assert distinct[0][0].values.len() == 2 && distinct[0][1].values.len() == 2
+    assert !std.json.encode(tree).contains("docvalue_occurrences")
+    tree.specs[0].docvalue_occurrences = .Some(true)
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    // Three fields, six values, thirteen name bytes and eight value bytes.
+    assert shard.state.heaps[0].work == 9 && shard.state.heaps[0].bytes == 9 * 64 + 21
+    let rows = reduce_aggregation_trees([move shard], tree)?
+    let fields = rows[0].hit_fields ?? []
+    for field in fields[0] {
+        let expected = fast_values(index, "x", .TypedOccurrences(field.name.clone()))?
+        assert std.json.encode(field.values) == std.json.encode(expected)
+    }
+    let multi = multi_collect(index, MultiRequest { query: Query {}, tree: .Some(tree.clone()) })?
+    assert std.json.encode(multi.tree) == std.json.encode(rows)
+    let missing = fast_plan(index, .TypedOccurrences("absent"))?
+    let state = new_collector(Aggregation { levels: [tree.specs[0].level.clone()] })
+    // The missing field reserves a slot and still inspects every tag name.
+    state.work = 6
+    assert (try project_field(mut state, index.segments[0], 0, missing)) is .Err(.Limit)
+    state.work = 7
+    state.bytes = 64 + 6 + 21 - 1
+    assert (try project_field(mut state, index.segments[0], 0, missing)) is .Err(.Limit)
+    state.work = 7
+    state.bytes = 64 + 6 + 21
+    assert project_field(mut state, index.segments[0], 0, missing)?.values.is_empty()
+    assert state.work == 0 && state.bytes == 0
+}
+
+test "occurrence mode validates projection access and shard identity even without winners" {
+    let index = in_memory_typed(TypedBatch { schema: occurrence_schema() })?
+    defer close(move index)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "hits", level: Level { kind: "top_hits", size: 0 },
+                  docvalue_fields: ["key"], docvalue_occurrences: .Some(true) },
+    ] }
+    let shard = aggregate_tree_shard(index, Query {}, tree)?
+    tree.specs[0].docvalue_occurrences = .None
+    let other = aggregate_tree_shard(index, Query {}, tree)?
+    tree.specs[0].docvalue_occurrences = .Some(false)
+    let _ = reduce_aggregation_trees([other.clone()], tree)?
+    assert (try reduce_aggregation_trees([move other, move shard], tree)) is .Err(.Invalid)
+    tree.specs[0].docvalue_occurrences = .Some(true)
+    for name in ["hidden", "unknown", "json"] {
+        tree.specs[0].docvalue_fields = [name.clone()]
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    }
+    tree.specs[0].docvalue_fields.clear()
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].level = Level { kind: "terms", field: "key" }
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}

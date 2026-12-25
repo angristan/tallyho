@@ -20,6 +20,8 @@ pub struct TermQuery {
     pub prefix: str = ""
     pub after: Option<str> = .None
     pub limit: u64 = 100
+    /// Include deleted and superseded postings in unfiltered dictionary counts.
+    pub physical: bool = false
 }
 
 @derive(std.Json)
@@ -54,13 +56,22 @@ priv struct InspectionBudget {
     entries: u64 = 1_000_000
 }
 
-priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
-                     save: bool, visit: (str, u64, Vec<u32>) -> bool) -> bool fails { Error } {
+priv fn charge_list(seg: Segment, term: u64, mut budget: InspectionBudget) fails { Error } {
     let t = seg.meta.terms[term]
     if t.length > budget.bytes || budget.entries == 0 { fail .Limit }
     budget.bytes -= t.length
     budget.entries -= 1
+}
+
+priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
+                     save: bool, visit: (str, u64, Vec<u32>) -> bool) -> bool fails { Error } {
+    charge_list(seg, term, mut budget)?
     let positions: Vec<u32> = []
+    if !(term_mode(seg, term) is .Position) {
+        return scan_frequencies(seg, term, .None) { item =>
+            !seg.live[item.row] || visit(seg.meta.rows[item.row].id, item.count, positions)
+        }?
+    }
     if seg.version == 1 {
         if save {
             for item in postings(seg, term)? {
@@ -77,7 +88,7 @@ priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
         return true
     }
     let table = open_blocks(term_bytes(seg, term)?, seg.meta.rows.len())?
-    if table.df != t.df { fail .Corrupt }
+    if table.df != seg.meta.terms[term].df { fail .Corrupt }
     let c = PhraseCursor { term, table, values: [Frequency { row: 0, count: 0, last: 0 }; 128] }
     phrase_block(seg, mut c)?
     while c.row < c.table.rows {
@@ -165,8 +176,66 @@ priv fn queue_term(mut heap: std.BinaryHeap<TermHead>, index: Index, query: Term
     heap.push(TermHead { word: dict[ordinal].word.clone(), segment, ordinal })
 }
 
-/// Merge sorted dictionaries, consuming every copy before emitting a live term.
+/// Merge sorted dictionaries, consuming every copy before emitting a term.
 pub fn terms(index: Index, query: TermQuery) -> Vec<TermStatistics> fails { Error } {
+    enumerate_terms(index, query, false, .None)?
+}
+
+/// Rank the entire prefix by descending document frequency, then ascending term.
+/// `after` is an exclusive lexical lower bound before ranking. Filter pagination
+/// and sorting do not affect membership. Any filter forces live counts.
+pub fn terms_with_prefix(index: Index, query: TermQuery, filter: Option<Query>) -> Vec<TermStatistics> fails { Error } {
+    enumerate_terms(index, query, true, filter)?
+}
+
+priv struct RankedTerm { stats: TermStatistics }
+
+impl Ord for RankedTerm {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.stats.documents == b.stats.documents { return std.text.cmp(a.stats.term, b.stats.term) }
+        b.stats.documents.cmp(a.stats.documents)
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+// Evaluate the filter once per segment. Keep only membership for the merge.
+priv fn term_membership(index: Index, filter: Query, limit: u64) -> Vec<Vec<bool>> fails { Error } {
+    let plan = plan_index(index, filter, 0)?
+    let masks: Vec<Vec<bool>> = []
+    if limit == 0 { return masks }
+    let remaining = AGG_WORK
+    let fields = Map.new<str, FieldStats>()
+    let json_work = JSON_QUERY_WORK
+    for seg in index.segments {
+        json_charge(mut remaining, seg.live.len())?
+        let mask: Vec<bool> = Vec.with_capacity(seg.live.len())
+        if filter.clauses.is_empty() && filter.nodes.is_empty() {
+            for i in 0..seg.live.len() { mask.push(allowed(seg, i, filter, plan)) }
+        } else {
+            let rows = match_rows(seg, filter, plan, fields, mut json_work)?
+            for row in rows { mask.push(!row.blocked) }
+        }
+        masks.push(move mask)
+    }
+    masks
+}
+
+// Use the search frequency decoder for ranked and physical counts: validate blocks and field
+// lengths even for excluded rows, without materializing positional streams.
+priv fn dictionary_counts(seg: Segment, term: u64, masks: Vec<Vec<bool>>, segment: u64, physical: bool,
+                          mut budget: InspectionBudget, mut result: TermStatistics) fails { Error } {
+    charge_list(seg, term, mut budget)?
+    let _ = scan_frequencies(seg, term, .None) { item =>
+        if physical || (seg.live[item.row] && (masks.is_empty() || masks[segment][item.row])) {
+            result.documents += 1
+            result.occurrences += item.count
+        }
+        true
+    }?
+}
+
+priv fn enumerate_terms(index: Index, query: TermQuery, ranked: bool,
+                        filter: Option<Query>) -> Vec<TermStatistics> fails { Error } {
     inspect_field(query.field)?
     check_access(index.schema, query.field, .TextIndex)?
     if query.limit > 10000 || query.prefix.len() > BUILDER_DOCUMENT_LIMIT ||
@@ -176,6 +245,10 @@ pub fn terms(index: Index, query: TermQuery) -> Vec<TermStatistics> fails { Erro
         if !after.starts_with(query.prefix) { fail .Invalid }
     }
     let out: Vec<TermStatistics> = []
+    let physical = query.physical && filter.is_none()
+    let masks: Vec<Vec<bool>> = []
+    if filter is .Some(q) { masks = term_membership(index, q, query.limit)? }
+    let best: std.BinaryHeap<RankedTerm> = std.BinaryHeap.new()
     if query.limit == 0 { return out }
     let budget = InspectionBudget {}
     let heap: std.BinaryHeap<TermHead> = std.BinaryHeap.new()
@@ -188,15 +261,32 @@ pub fn terms(index: Index, query: TermQuery) -> Vec<TermStatistics> fails { Erro
         }
         queue_term(mut heap, index, query, s, start, mut budget)?
     }
-    while out.len() < query.limit {
+    while ranked || out.len() < query.limit {
         let .Some(head) = heap.peek_view() else { break }
         let result = TermStatistics { term: head.word.clone() }
         while heap.peek_view() is .Some(next) && next.word == result.term {
             let .Some(item) = heap.pop() else { fail .Corrupt }
-            inspect_counts(index.segments[item.segment], item.ordinal, mut budget, mut result)?
+            if ranked || physical {
+                dictionary_counts(index.segments[item.segment], item.ordinal, masks, item.segment,
+                                  physical, mut budget, mut result)?
+            } else {
+                inspect_counts(index.segments[item.segment], item.ordinal, mut budget, mut result)?
+            }
             queue_term(mut heap, index, query, item.segment, item.ordinal + 1, mut budget)?
         }
-        if result.documents > 0 { out.push(move result) }
+        if result.documents == 0 { continue }
+        if !ranked {
+            out.push(move result)
+        } else if best.len() < query.limit {
+            best.push(RankedTerm { stats: move result })
+        } else if best.peek_view() is .Some(worst) && result.documents > worst.stats.documents {
+            // Equal counts cannot improve the heap: the merge is lexical.
+            let _ = best.replace_top(RankedTerm { stats: move result })
+        }
+    }
+    if ranked {
+        let sorted = std.BinaryHeap.into_sorted_vec(move best)
+        for item in move sorted { out.push(move item.stats) }
     }
     out
 }

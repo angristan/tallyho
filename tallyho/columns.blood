@@ -28,48 +28,59 @@ priv struct Columns {
     tags: Map<str, TagColumn>
 }
 
-// Entries arrive grouped by row in input order. Store only
-// nonempty pages. Unsigned subtraction represents even MAX - MIN exactly.
+// Each buffer holds one nonempty page in row order, including all repeats.
+priv fn flush_number_page(mut col: NumericColumn, entries: Vec<(u64, i64)>) {
+    if entries.is_empty() { return }
+    let page = entries[0].0 / 64
+    let low = entries[0].1
+    let high = low
+    let present: u64 = 0
+    for entry in entries {
+        let bit: u64 = 1 << (entry.0 % 64)
+        present |= bit
+        low = std.num.min(low, entry.1)
+        high = std.num.max(high, entry.1)
+    }
+    // Unsigned subtraction represents even MAX - MIN exactly.
+    let span = high.to_u64().wrapping_sub(low.to_u64())
+    let width: u64 = (64 - span.leading_zeros() + 7) / 8
+    col.pages.push(page)
+    let multiple = entries.len() > present.popcount()
+    col.blocks.push(NumericBlock { present, base: low, offset: col.data.len(), width: width.to_u8(), multiple })
+    if multiple {
+        // Store exclusive ends in value units so constant pages retain
+        // counts. Segment metadata limits each count to a u32.
+        for i in 0..entries.len() {
+            if i + 1 < entries.len() && entries[i].0 == entries[i + 1].0 { continue }
+            let limit = i + 1
+            for j in 0..4 {
+                col.data.push(((limit >> (8 * j)) & 255).to_u8())
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let delta = entries[i].1.to_u64().wrapping_sub(low.to_u64())
+        for j in 0..width {
+            col.data.push(((delta >> (8 * j)) & 255).to_u8())
+        }
+    }
+}
+
+priv fn append_number(mut col: NumericColumn, mut entries: Vec<(u64, i64)>, row: u64, value: i64) {
+    if !entries.is_empty() && entries[0].0 / 64 != row / 64 {
+        flush_number_page(mut col, entries)
+        entries.clear()
+    }
+    entries.push((row, value))
+}
+
 priv fn pack_numbers(entries: Vec<(u64, i64)>) -> NumericColumn {
     let col = NumericColumn {}
-    let start: u64 = 0
-    while start < entries.len() {
-        let page = entries[start].0 / 64
-        let low = entries[start].1
-        let high = low
-        let present: u64 = 0
-        let end = start
-        while end < entries.len() && entries[end].0 / 64 == page {
-            let bit: u64 = 1 << (entries[end].0 % 64)
-            present |= bit
-            low = std.num.min(low, entries[end].1)
-            high = std.num.max(high, entries[end].1)
-            end += 1
-        }
-        let span = high.to_u64().wrapping_sub(low.to_u64())
-        let width: u64 = (64 - span.leading_zeros() + 7) / 8
-        col.pages.push(page)
-        let multiple = end - start > present.popcount()
-        col.blocks.push(NumericBlock { present, base: low, offset: col.data.len(), width: width.to_u8(), multiple })
-        if multiple {
-            // Store exclusive ends in value units so constant pages retain
-            // counts. Segment metadata limits each count to a u32.
-            for i in start..end {
-                if i + 1 < end && entries[i].0 == entries[i + 1].0 { continue }
-                let limit = i + 1 - start
-                for j in 0..4 {
-                    col.data.push(((limit >> (8 * j)) & 255).to_u8())
-                }
-            }
-        }
-        for i in start..end {
-            let delta = entries[i].1.to_u64().wrapping_sub(low.to_u64())
-            for j in 0..width {
-                col.data.push(((delta >> (8 * j)) & 255).to_u8())
-            }
-        }
-        start = end
+    let page: Vec<(u64, i64)> = []
+    for entry in entries {
+        append_number(mut col, mut page, entry.0, entry.1)
     }
+    flush_number_page(mut col, page)
     move col
 }
 
@@ -86,25 +97,35 @@ priv fn append_tag(mut col: TagColumn, row: u64, value: str) {
     col.ordinals.push(ordinal.to_u32())
 }
 
+priv fn empty_columns() -> Columns {
+    Columns { numbers: Map.new(), tags: Map.new() }
+}
+
 priv fn build_columns(rows: Vec<Row>) -> Columns {
-    let pending: Map<str, Vec<(u64, i64)>> = Map.new()
+    let numbers: Map<str, NumericColumn> = Map.new()
+    // Fields are only inserted, so their map slots also index the page buffers.
+    let pages: Vec<Vec<(u64, i64)>> = []
     let tags: Map<str, TagColumn> = Map.new()
     for row in 0..rows.len() {
         for n in rows[row].numbers {
-            let slot = pending.ensure_str(n.name, [])
-            let values = pending.values_view_mut()
-            values[slot].push((row, n.value))
+            let slot = numbers.ensure_str(n.name, NumericColumn {})
+            if slot == pages.len() { pages.push([]) }
+            let fields = numbers.values_view_mut()
+            append_number(mut fields[slot], mut pages[slot], row, n.value)
         }
         for tag in rows[row].tags {
-            let slot = tags.ensure_str(tag.name, TagColumn { dictionary: Map.new() })
+            let slot = if tags.index_of_str_opt(tag.name) is .Some(i) {
+                i
+            } else {
+                tags.ensure_str(tag.name, TagColumn { dictionary: Map.new() })
+            }
             let fields = tags.values_view_mut()
             append_tag(mut fields[slot], row, tag.value)
         }
     }
-    let numbers: Map<str, NumericColumn> = Map.new()
-    for pair in move pending.into_entries() {
-        let (name, entries) = move pair
-        numbers.insert(move name, pack_numbers(entries))
+    let fields = numbers.values_view_mut()
+    for slot in 0..pages.len() {
+        flush_number_page(mut fields[slot], pages[slot])
     }
     Columns { numbers: move numbers, tags: move tags }
 }
@@ -163,7 +184,10 @@ priv fn column_number(columns: Columns, row: u64, name: str) -> Option<i64> {
 
 priv fn column_sort_number(columns: Columns, row: u64, name: str, ascending: bool) -> Option<i64> {
     let .Some(col) = columns.numbers.get_view(name) else { return .None }
-    let span = numeric_span(col, row)
+    span_sort_number(col, numeric_span(col, row), ascending)
+}
+
+priv fn span_sort_number(col: NumericColumn, span: NumericSpan, ascending: bool) -> Option<i64> {
     if span.len == 0 { return .None }
     let best = numeric_at(col, span, 0)
     for i in 1..span.len {
@@ -185,6 +209,11 @@ priv fn column_in_range(columns: Columns, row: u64, name: str, low: i64, high: i
 
 priv fn tag_ordinals(col: TagColumn, row: u64) -> [u32] {
     let .Some(i) = column_slot(col.rows, row) else { return col.ordinals.view_of()[0..0] }
+    tag_slot(col, i)
+}
+
+// A full scan already knows the column slot, even when some rows lack tags.
+priv fn tag_slot(col: TagColumn, i: u64) -> [u32] {
     let end = if i + 1 < col.starts.len() { col.starts[i + 1] } else { col.ordinals.len() }
     col.ordinals.view_of()[col.starts[i]..end]
 }

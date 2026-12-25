@@ -1,0 +1,147 @@
+namespace tallyho
+
+priv fn mapped_prefix() -> Query {
+    Query { clauses: [Clause { kind: "prefix", field: "body", text: "ca" }], limit: 1 }
+}
+
+test "mapped length cache excludes small, multi-field and positioned segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-lengths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for mode in 0..3 {
+            let root = std.r#test.TempDir.join(temp, "idx$mode")?
+            let n = if mode == 0 { 1023u64 } else { 1024u64 }
+            let batch = Batch {}
+            if mode == 2 { batch.analyzer.tokenizer = .Some(Tokenizer { stopwords: ["the"] }) }
+            for i in 0..n {
+                let doc = competitive_doc("d${1000 + i}", if mode == 2 { "the cat" } else { "cat" })
+                if mode == 1 && i == 0 { doc.text.push(Field { name: "title", value: "car" }) }
+                batch.documents.push(move doc)
+            }
+            let _ = commit(root, batch)?
+            let index = open_index(root)?
+            defer close(move index)
+            assert index.segments[0].lengths.is_empty()
+            if mode == 2 {
+                assert checked_length(index.segments[0], 0, "body", 1, 1)? == 1
+            }
+            assert check_term_union(index, mapped_prefix())?.total == n
+        }
+    }
+}
+
+test "mapped term union paginates ordered ties and respects late winners" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let docs: Vec<Document> = []
+        for i in 0..129u64 {
+            let doc = competitive_doc("d${1000 + i}", "car cat")
+            doc.numbers.push(Number { name: "rank", value: i.to_i64() })
+            docs.push(move doc)
+        }
+        let _ = commit(root, Batch { documents: move docs })?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.segments[0].ordered_ids
+        let q = mapped_prefix()
+        for offset in [0u64, 63, 64, 127, 128, 129] {
+            q.offset = offset
+            let page = check_term_union(index, q)?
+            assert page.total == 129
+            if offset == 129 { assert page.hits.is_empty() }
+            else { assert page.hits[0].id == "d${1000 + offset}" }
+        }
+        q.offset = 0
+        q.limit = 0
+        assert check_term_union(index, q)?.total == 129
+        q.limit = 1
+        q.sort = "rank"
+        assert check_term_union(index, q)?.hits[0].id == "d1128"
+        q.sort = ""
+        q.tie_break = "rank"
+        assert check_term_union(index, q)?.hits[0].id == "d1128"
+        q.tie_break = ""
+        q.allowed_ids = .Some(["d1000", "d1064", "d1128"])
+        q.ranges = [Range { name: "rank", low: 64, high: 128 }]
+        let filtered = check_term_union(index, q)?
+        assert filtered.total == 2 && filtered.hits[0].id == "d1064"
+
+        let _ = commit(root, Batch { documents: [
+            competitive_doc("d1000a", "cat"), competitive_doc("z", "cat"),
+        ] })?
+        let ordered = open_index(root)?
+        defer close(move ordered)
+        assert ordered.segments[0].ordered_ids && ordered.segments[1].ordered_ids
+        let ties = mapped_prefix()
+        ties.offset = 1
+        ties.limit = 2
+        let page = check_term_union(ordered, ties)?
+        assert page.total == 131 && page.hits[0].id == "d1000a" && page.hits[1].id == "d1001"
+
+        let _ = commit(root, Batch { documents: [
+            competitive_doc("x", "car"), competitive_doc("y", "cat"), competitive_doc("a", "cat"),
+        ] })?
+        let unordered = open_index(root)?
+        defer close(move unordered)
+        assert !unordered.segments[0].ordered_ids
+        assert check_term_union(unordered, mapped_prefix())?.hits[0].id == "a"
+    }
+}
+
+test "mapped cached lengths validate live and deleted postings in union and dense scoring" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cached")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let docs: Vec<Document> = []
+        for i in 0..1024u64 {
+            let doc = competitive_doc("d${1000 + i}", if i % 2 == 0 { "car car cat" } else { "car cat" })
+            doc.text.push(Field { name: "aux", value: "" })
+            docs.push(move doc)
+        }
+        let _ = commit(root, Batch { documents: move docs })?
+        let active = open_index(root)?
+        defer close(move active)
+        assert active.segments[0].lengths.len() == 1024 && active.segments[0].all_live
+        assert check_term_union(active, mapped_prefix())?.total == 1024
+        let _ = commit(root, Batch { deletes: ["d1128"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let s = index.segments.len() - 1
+        assert index.segments[s].ordered_ids && !index.segments[s].all_live
+        assert index.segments[s].lengths.len() == 1024
+        assert !index.segments[s].live[128] && index.segments[s].live[127]
+        assert checked_length(index.segments[s], 128, "body", 2, 1)? == 3
+        assert (try checked_length(index.segments[s], 128, "aux", 0, 1)) is .Err(.Corrupt)
+        assert live_frequency(index.segments[s], 1, false)? == 1023
+        let prefix = mapped_prefix()
+        prefix.offset = 128
+        let page = check_term_union(index, prefix)?
+        assert page.total == 1023 && page.hits[0].id == "d1129"
+        let single = Query { clauses: [Clause { field: "body", text: "cat" }], limit: 3 }
+        let both = single.clone()
+        both.clauses.push(Clause { field: "body", text: "car" })
+        assert check_competitive(index, single, true)?.page.total == 1023
+        assert check_competitive(index, both, true)?.dense_windows == 2
+        let _ = check_competitive(index, both, false)?
+
+        // Skip the live df scan so dense scoring must detect the bad last position itself.
+        single.tantivy_stats = true
+        both.tantivy_stats = true
+        prefix.limit = 0
+        let plan = plan_index(index, prefix, index.count)?
+        let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+        for row in [127u64, 128] {
+            let length = index.segments[s].lengths[row]
+            index.segments[s].lengths[row] = length - 1
+            assert (try checked_length(index.segments[s], row, "body", length.to_u64() - 1, 1)) is .Err(.Corrupt)
+            assert (try live_frequency(index.segments[s], 1, false)) is .Err(.Corrupt)
+            assert (try term_union(index.segments[s], plan.clauses[0], prefix, plan, mut heap)) is .Err(.Corrupt)
+            assert (try competitive(index, single, true)) is .Err(.Corrupt)
+            assert (try competitive(index, both, true)) is .Err(.Corrupt)
+            index.segments[s].lengths[row] = length
+        }
+    }
+}

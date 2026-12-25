@@ -1,0 +1,37 @@
+namespace tallyho
+
+test "base query and all filter buckets share the field variant limit" {
+    let schema = Schema { fields: [] }
+    for i in 0..128u64 {
+        schema.fields.push(SchemaField { name: "field$i", kind: .Text })
+    }
+    schema.fields[0].analyzer = .Some(Analyzer { language: "en" })
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+
+    // Four queries of 16 unqualified terms across 128 fields use exactly 8192 variants.
+    let base = Query {}
+    for i in 0..16u64 { base.clauses.push(Clause { text: "word$i" }) }
+    let request = FilterBuckets { filters: [
+        NamedFilter { name: "first", query: base.clone() },
+        NamedFilter { name: "second", query: base.clone() },
+        NamedFilter { name: "third", query: base.clone() },
+    ] }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "single", level: Level { kind: "filter" }, filter: .Some(base.clone()) },
+        AggSpec { name: "named", level: Level { kind: "filters" },
+                  filters: [request.filters[1].clone(), request.filters[2].clone()] },
+    ] }
+    assert filter_buckets(index, base, request)?.len() == 3
+    let rows = aggregate_tree(index, base, tree)?
+    assert rows.len() == 3
+    let result = multi_collect(index, MultiRequest { query: base.clone(), tree: .Some(tree.clone()) })?
+    assert std.json.encode(result.tree) == std.json.encode(rows)
+
+    // Each query still fits individually, and the filters alone still fit together.
+    base.clauses.push(Clause { text: "extra" })
+    assert (try filter_buckets(index, base, request)) is .Err(.Limit)
+    assert (try aggregate_tree_shard(index, base, tree)) is .Err(.Limit)
+    let multi = MultiRequest { query: move base, tree: .Some(move tree) }
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+}

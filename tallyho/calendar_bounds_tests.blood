@@ -1,0 +1,115 @@
+namespace tallyho
+
+test "UTC month extensions cross December and leap February with a shifted boundary" {
+    let request = calendar_request("month")
+    request.levels[0].offset = .Some(1)
+    request.levels[0].min_doc_count = .Some(0)
+    request.levels[0].extended_bounds = .Some(HistogramBounds { min: 946684800000, max: 951868800001 })
+    request.max_buckets = 4
+    let rows = reduce_aggregations([], request)?
+    assert rows.len() == 4 && rows[0].path == ["944006400001"]
+    assert rows[1].path == ["946684800001"] && rows[2].path == ["949363200001"]
+    assert rows[3].path == ["951868800001"] && rows[3].count == 0
+    request.max_buckets = 3
+    assert (try reduce_aggregations([], request)) is .Err(.Limit)
+}
+
+test "calendar years and quarters fill across the epoch after hard clipping" {
+    let request = calendar_request("year")
+    request.levels[0].min_doc_count = .Some(0)
+    request.levels[0].extended_bounds = .Some(HistogramBounds { min: std.i64.MIN, max: std.i64.MAX })
+    request.levels[0].hard_bounds = .Some(HistogramBounds { min: -1, max: 31536000000 })
+    let years = reduce_aggregations([], request)?
+    assert years.len() == 3 && years[0].path == ["-31536000000"]
+    assert years[1].path == ["0"] && years[2].path == ["31536000000"]
+    request.levels[0].calendar = "quarter"
+    let quarters = reduce_aggregations([], request)?
+    assert quarters.len() == 6 && quarters[0].path == ["-7948800000"]
+    assert quarters[1].path == ["0"] && quarters[2].path == ["7776000000"]
+    assert quarters[5].path == ["31536000000"]
+}
+
+test "calendar offsets handle both signed limits without subtracting timestamps" {
+    let request = calendar_request("second")
+    request.levels[0].min_doc_count = .Some(0)
+    request.levels[0].offset = .Some(std.i64.MAX)
+    request.levels[0].extended_bounds = .Some(HistogramBounds { min: std.i64.MIN, max: std.i64.MIN + 1000 })
+    let low = reduce_aggregations([], request)?
+    assert low.len() == 2 && low[0].path == ["-9223372036854776193"]
+    assert low[1].path == ["-9223372036854775193"]
+    request.levels[0].offset = .Some(std.i64.MIN)
+    request.levels[0].extended_bounds = .Some(HistogramBounds { min: std.i64.MAX, max: std.i64.MAX })
+    assert reduce_aggregations([], request)?[0].path == ["9223372036854775192"]
+    request.levels[0].calendar = "month"
+    request.levels[0].extended_bounds = .Some(HistogramBounds { min: std.i64.MIN, max: std.i64.MIN })
+    assert reduce_aggregations([], request)?[0].path == ["-9223372036854775808"]
+}
+
+test "calendar shards defer weekly gaps and minimum counts until reduction" {
+    let left = in_memory(Batch { documents: [
+        analytics_doc("a", -259200001, []), analytics_doc("outside", -259200002, []),
+    ] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("b", -1, []), analytics_doc("c", 950399999, []),
+    ] })?
+    defer close(move right)
+    let request = calendar_request("week")
+    request.levels[0].offset = .Some(-1)
+    request.levels[0].hard_bounds = .Some(HistogramBounds { min: 0, max: 950399999 })
+    request.levels[0].min_doc_count = .Some(0)
+    request.max_buckets = 2
+    let shards: Vec<ShardAggregation> = [
+        aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?,
+    ]
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+    request.levels[0].min_doc_count = .Some(2)
+    let filtered = reduce_aggregations(shards, request)?
+    assert filtered.len() == 1 && filtered[0].count == 2 && filtered[0].path == ["-259200001"]
+    request.max_buckets = 3
+    request.levels[0].min_doc_count = .Some(0)
+    let rows = reduce_aggregations(shards, request)?
+    assert rows.len() == 3 && rows[1].path == ["345599999"] && rows[1].count == 0
+    assert rows[2].path == ["950399999"] && rows[2].count == 1
+    request.levels[0].offset = .Some(0)
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[0].offset = .Some(-1)
+    request.levels[0].hard_bounds = .None
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+}
+
+test "tree reduction fills shifted hours and extends months under empty parents" {
+    let left = in_memory(Batch { documents: [analytics_doc("a", -1, [])] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [analytics_doc("b", 7199999, [])] })?
+    defer close(move right)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "hours", level: Level { kind: "date_histogram", field: "n",
+            calendar: "hour", offset: .Some(-1), min_doc_count: .Some(0) } },
+        AggSpec { name: "months", parent: .Some(0), level: Level { kind: "date_histogram", field: "n",
+            calendar: "month", min_doc_count: .Some(0), offset: .Some(-1) } },
+    ] }
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(left, Query {}, tree)?, aggregate_tree_shard(right, Query {}, tree)?,
+    ]
+    tree.specs[1].level.extended_bounds = .Some(HistogramBounds { min: 0, max: 0 })
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 6 && rows[1].count == 1
+    assert rows[2].path == ["hours", "3599999"] && rows[2].count == 0
+    assert rows[3].path == ["hours", "3599999", "months", "-1"] && rows[3].count == 0
+    assert rows[5].count == 1
+    tree.specs[0].level.min_doc_count = .Some(2)
+    assert reduce_aggregation_trees(shards, tree)?.is_empty()
+}
+
+test "calendar rejects reversed bounds, unsigned dates and extensions without zero minimum" {
+    let request = calendar_request("day")
+    request.levels[0].extended_bounds = .Some(HistogramBounds { min: 0, max: 0 })
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0].min_doc_count = .Some(0)
+    request.levels[0].hard_bounds = .Some(HistogramBounds { min: 1, max: 0 })
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0].hard_bounds = .None
+    request.levels[0].hard_bounds_u64 = .Some(UnsignedHistogramBounds { min: 0, max: 1 })
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+}

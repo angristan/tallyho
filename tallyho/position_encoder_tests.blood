@@ -1,0 +1,59 @@
+namespace tallyho
+
+priv fn compare_position_bytes(rows: Vec<Posting>, hits: Vec<u64>, mut encoded: Vec<u8>) fails { Error } {
+    assert encode_positions(hits, mut encoded)? == rows.len()
+    assert encoded == encode_list(rows)?
+    let decoded = decode_blocks(encoded.view_of(), 1u64 << 32)?
+    assert decoded.len() == rows.len()
+    for i in 0..rows.len() {
+        assert decoded[i].row == rows[i].row && decoded[i].positions == rows[i].positions
+    }
+}
+
+test "packed positions preserve compact, block and skip bytes and all row gaps" {
+    let rows: Vec<Posting> = []
+    let hits: Vec<u64> = []
+    let encoded: Vec<u8> = [17, 91]
+    for n in [0u64, 1, 2, 127, 128, 129, 255, 256, 257, 2047, 2048, 2049, 4097] {
+        for i in rows.len()..n {
+            let row = if i < 128 { i } else { i * i + 137 }
+            let count = if i % 127 == 0 { 257u64 } else { 1 + i % 7 }
+            let positions: Vec<u64> = []
+            for j in 0..count {
+                let p = i % 11 + j * 129
+                positions.push(p)
+                hits.push((row << 32) | p)
+            }
+            rows.push(Posting { row, positions: move positions })
+        }
+        compare_position_bytes(rows, hits, mut encoded)?
+    }
+    let edge = std.u32.MAX.to_u64()
+    for width in 0..33u64 {
+        let gap = if width == 0 { 0u64 } else { 1u64 << (width - 1) }
+        let first = edge - gap - 1
+        let a = first << 32
+        let b = edge << 32
+        compare_position_bytes([
+            Posting { row: first, positions: [edge] },
+            Posting { row: edge, positions: [0, 127, 128, edge - 1, edge] }
+        ], [a | edge, b, b | 127, b | 128, b | (edge - 1), b | edge], mut encoded)?
+    }
+}
+
+test "packed positions reject unordered hits and charge all rows and occurrences" {
+    let encoded: Vec<u8> = []
+    assert (try encode_positions([1, 1], mut encoded)) is .Err(.Invalid)
+    assert (try encode_positions([2, 1], mut encoded)) is .Err(.Invalid)
+    let hits: Vec<u64> = []
+    for i in 0..128u64 { hits.push((i << 32) | 2) }
+    hits.push(126u64 << 32)
+    assert (try encode_positions(hits, mut encoded)) is .Err(.Invalid)
+    for df in [1u64, 128, 129, 2049] {
+        let full = POSTING_UNITS - df * POSTING_COST
+        assert position_table(df, full)?.df == df
+        assert (try position_table(df, full + 1)) is .Err(.Limit)
+        assert (try position_table(df + 1, full)) is .Err(.Limit)
+    }
+    assert (try position_table(1, POSTING_UNITS + 1)) is .Err(.Limit)
+}

@@ -33,10 +33,11 @@ priv struct AnalysisPlans {
 }
 
 priv fn compile_analysis(defaults: Analyzer, declarations: Vec<FieldAnalysis>) -> AnalysisPlans fails { Error } {
-    let result = AnalysisPlans { plans: [analysis_plan(defaults)?] }
+    let work: u64 = 16_777_216
+    let result = AnalysisPlans { plans: [bounded_analysis_plan(defaults, mut work)?] }
     for field in declarations {
         result.fields.insert(field.name.clone(), result.plans.len())
-        result.plans.push(analysis_plan(field.analyzer)?)
+        result.plans.push(bounded_analysis_plan(field.analyzer, mut work)?)
     }
     result
 }
@@ -73,8 +74,9 @@ priv fn allows_empty(defaults: Analyzer, declarations: Vec<FieldAnalysis>, name:
 // Zero identifies the contiguous legacy tokenizer. Other values bound the
 // number of distinct tokens a configured tokenizer can emit at one position.
 priv fn position_width(analyzer: Analyzer) -> u64 {
-    let .Some(config) = analyzer.tokenizer else { return 0 }
-    if config.kind == "ngram" { return config.max_gram - config.min_gram + 1 }
+    if !configured_analysis(analyzer) { return 0 }
+    let .Some(config) = analyzer.tokenizer else { return 1 }
+    if gram_kind(config.kind) { return config.max_gram - config.min_gram + 1 }
     1
 }
 

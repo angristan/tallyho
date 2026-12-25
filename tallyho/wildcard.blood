@@ -1,0 +1,57 @@
+namespace tallyho
+
+// Matcher.matches already anchors both ends. Dotall makes LF a scalar like any other.
+priv fn wildcard_pattern(pattern: str) -> str fails { Error } {
+    if pattern.is_empty() { fail .Invalid }
+    if pattern.len() > 65536 { fail .Limit }
+    let out = "(?s)"
+    let escaped = false
+    let star = false
+    for c: u32 in pattern.chars() {
+        if !escaped && c == '*' {
+            if !star { out.push(".*") }
+            star = true
+        } else {
+            star = false
+            if !escaped && c == '\\' {
+                escaped = true
+                continue
+            }
+            if !escaped && c == '?' {
+                out.push(".")
+            } else {
+                match c {
+                    '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?' => out.push("\\"),
+                    _ => (),
+                }
+                out.push_char(std.text.Char(c))
+            }
+            escaped = false
+        }
+        if out.len() > 65536 { fail .Limit }
+    }
+    if escaped { fail .Invalid }
+    move out
+}
+
+/// Match a whole indexed term in one text field, or all text fields when field is empty.
+pub fn wildcard(field: str, pattern: str) -> Clause fails { Error } {
+    if field.len() > 1024 { fail .Limit }
+    if !field.is_empty() && !valid_name(field) { fail .Invalid }
+    Clause { field: field.clone(), kind: "regex", text: wildcard_pattern(pattern)? }
+}
+
+/// Match a whole indexed Text term or Keyword value.
+pub fn typed_wildcard(schema: Schema, name: str, pattern: str) -> Clause fails { Error } {
+    let field = schema_query_field(schema, name)?
+    match field.kind {
+        .Text => wildcard(name, pattern)?,
+        .Keyword => keyword_clause(field, "tag_regex", wildcard_pattern(pattern)?, 1, true)?,
+        _ => fail .Invalid,
+    }
+}
+
+/// Match a whole indexed string token at the given JSON path.
+pub fn typed_json_wildcard(schema: Schema, name: str, keys: Vec<str>, pattern: str) -> Clause fails { Error } {
+    typed_json_regex(schema, name, keys, wildcard_pattern(pattern)?)?
+}

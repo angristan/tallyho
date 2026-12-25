@@ -1,4 +1,22 @@
-# Tallyho • design 001
+# Tallyho design 001: the first engine
+
+This is the original format 1 design and research agenda. The constraints
+on stable IDs, exact counts and snapshot consistency still apply. The
+storage layout, limits of the first query language and proposed experiments
+below describe that stage of development.
+
+For current behavior, start with the [API guide](contracts.md) and
+[formats 1–11](contracts-v2.md). The [second design](design-v2.md)
+introduced mapped readers, block postings and an FST. Current writers
+support [multi-segment transactions](transactions.md), [typed schemas](typed-index.md)
+and [maintenance](maintenance.md). See [query syntax](query.md),
+[scoring options](scoring.md) and [analytics](analytics.md) for the
+features that grew out of the original plan.
+
+Registered JSON fields arrived in format 10. Format 11 adds
+[fast reads by path](json-fast.md). Both support [token queries](json-lexical.md)
+on indexed JSON fields. The JSON in the format 1 layout below describes
+how the engine serialized metadata and documents.
 
 **An embedded search engine in Blood.** The application owns the files,
 the clocks and the ranking policy. A reader captures a particular generation.
@@ -40,7 +58,7 @@ This has three consequences:
                                  stored document ◄─── page of stable IDs
 ```
 
-## Library boundary
+## Original library boundary
 
 `workspace.blood` contains the library, the `th` CLI and a benchmark binary.
 The CLI is a testable example consumer. It transports JSON, selects an index
@@ -109,7 +127,7 @@ and average field lengths from live rows across all segments. Compaction must
 preserve scores and result order. Snapshot bytes are owned in v1; the target
 for larger corpora is a checked read-only map with the same offset model.
 
-## Queries and scores
+## Format 1 queries and scores
 
 The typed interface supports required, optional and prohibited clauses,
 keyword filters and inclusive integer ranges. A blank field selects all text
@@ -135,7 +153,7 @@ an empty page with the original total. Limit zero counts only. Avoid arithmetic
 overflow on large offsets. Raw query text is data; unexpected syntax is an
 error, never executable code.
 
-## How this grows into a full engine
+## Original research agenda
 
 | Area | First working path | Next capability and acceptance check |
 |---|---|---|
@@ -145,7 +163,7 @@ error, never executable code.
 | Storage | Checked immutable segments, explicit compaction | Read-only maps, columnar fields, merge scheduling, independent metadata updates. Test pinned readers, interrupted writes and disk-full faults. |
 | Query API | Typed clauses and a small text grammar | Nested Boolean trees, phrase slop, ranges, boosts, regex, synonyms and languages. Compare parsed queries and ranked hits to pinned Tantivy. |
 | Analytics | Count and numeric sort | Facets, histograms, metrics and nested aggregations. Bound memory and verify shard reductions. |
-| Consumers | Library + CLI | The opt-in fast-resume adapter reuses a transient index per snapshot. Keep the current default until compatibility, memory and latency meet the gates below. |
+| Consumers | Library + CLI | An opt-in fast-resume adapter could reuse a transient index per snapshot. Keep the current default until compatibility, memory and latency meet the gates below. |
 
 Tantivy is the behavior reference. Tallyho owns its versioned format. Do not
 open or modify a Rust index as Tallyho data. A future importer can target a
@@ -169,7 +187,11 @@ stream without changing document identity or snapshot rules.
   termination between each publication step. A failure must be explicit or
   expose a complete generation. Test safety before turning on automatic GC.
 
-### Execution decisions to revisit with measurements
+### Execution experiments proposed for format 1
+
+The original proposals follow. For the implemented paths, see
+[block bounds](execution.md), [dense execution](dense.md) and
+[counting](count.md).
 
 The first optimization is visible on a rare term. If one exact clause
 resolves to one posting list in a segment, scan that list and apply the

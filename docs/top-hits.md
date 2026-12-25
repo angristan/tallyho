@@ -50,3 +50,48 @@ tag value examined, and one covers each document-group pair ranked. Repeated
 IDs count once per group. These budgets apply to grouping in addition to
 ordinary query planning, scoring and per-segment matching costs. Invalid
 field names and malformed facet prefixes return `Error.Invalid`.
+
+## Project fast fields in a named tree
+
+To return values alongside the ranked hits, set `docvalue_fields` on a
+[`top_hits` spec](aggregation-tree.md#top-hits). For example, return the
+two highest prices per topic, together with each hit's title and price:
+
+```json
+{"specs":[
+  {"name":"topics","level":{"kind":"terms","field":"topic"}},
+  {"name":"best","parent":0,"level":{"kind":"top_hits","field":"price","size":2},
+   "docvalue_fields":["title","price"]}
+]}
+```
+
+For each emitted `best` bucket, `hit_fields[i]` belongs to `hits[i]`.
+Each row contains one `HitField { name, values }` per requested field in
+request order. Here `hit_fields[i][0].values` holds the title values and
+`hit_fields[i][1].values` holds the prices. The values have the same
+`TypedValue` variants, order and repetitions as `fast_values(index, id,
+.Typed(name))`. A missing field has `values: []`. With `size: 0`, both
+arrays are empty. Omitting `docvalue_fields` or passing `[]` leaves
+`hit_fields` out of the result.
+
+To keep repeated keyword and facet values in input order, add
+`"docvalue_occurrences":true` beside `docvalue_fields`. This selects
+[`.TypedOccurrences`](fast-fields.md) for all projected fields.
+The default keeps the first occurrence of each keyword and facet.
+Specify the flag only with a nonempty projection list. The effective
+setting must agree across shards.
+
+Request up to 64 distinct fast fields per leaf, each with a name of at
+most 1,024 bytes. A typed schema is required; enable `fast` explicitly
+for text. JSON fields require a path and a value domain, so a field name
+alone cannot select them. Validation runs even when no documents match.
+Shard reduction checks names, order and types even on empty shards.
+
+Each shard reads values only for hits retained after ranking, before
+parent trimming. Every occurrence in a bucket uses the tree's work,
+input and 16 MiB output budgets. Each field and value costs one step
+and 64 bytes, plus field names and encoded tag keys. Looking up the hit
+and scanning tags to preserve repeated occurrences also consume
+work and input bytes. Reduction charges the cost of copying projected
+fields before merging each shard heap and frees the output allowance
+for displaced hits. These limits also apply to trees in `multi_collect`.

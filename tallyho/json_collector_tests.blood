@@ -1,0 +1,142 @@
+namespace tallyho
+
+priv fn json_collector_doc(id: str, words: str, team: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [
+        TypedField { name: "meta", value: .Json("{\"x\":\"$words\"}") },
+        TypedField { name: "body", value: .Text("red") },
+        TypedField { name: "team", value: .Keyword(team.clone()) },
+    ] }
+}
+
+priv fn json_collector_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "meta", kind: .Json },
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "team", kind: .Keyword },
+    ] }
+}
+
+priv fn json_collector_index(fallback: bool) -> Index fails { Error } {
+    let index = in_memory_typed(TypedBatch { schema: json_collector_schema(), documents: [
+        json_collector_doc("a", "red", "shared"),
+        json_collector_doc("b", "red red", "other"),
+        json_collector_doc("c", "red red red", "shared"),
+        json_collector_doc("d", "red red red red", "other"),
+        json_collector_doc("e", "blue", "shared"),
+    ] })?
+    if index.segments[0].json_postings.is_none() {
+        close(move index)
+        fail .Invalid
+    }
+    if fallback { index.segments[0].json_postings = .None }
+    move index
+}
+
+priv fn json_collector_query() -> Query fails { Error } {
+    let term = typed_json_scored_term(json_collector_schema(), "meta", ["x"], "red")?
+    Query { clauses: [move term], allowed_ids: .Some(["a", "b", "c", "e"]) }
+}
+
+test "scored JSON cursor, sorted, custom and collapsed hits agree after filtering" {
+    for fallback in [false, true] {
+        let q = json_collector_query()?
+        let index = json_collector_index(fallback)?
+        let single = q.clone()
+        single.limit = 1
+        let cursor = pages(move index, single)
+        defer close(into_index(move cursor))
+        let expected = search(cursor_index(cursor), q)?
+        assert expected.total == 3 && expected.hits.len() == 3
+        assert expected.hits[0].id == "c" && expected.hits[1].id == "b" && expected.hits[2].id == "a"
+        assert expected.hits[0].score > expected.hits[1].score && expected.hits[1].score > expected.hits[2].score
+        let sorted = search_sorted(cursor_index(cursor), q, [SortKey { field: "", kind: "score" }])?
+        let custom = search_custom(cursor_index(cursor), q) { _id, score => .Some(score) }?
+        assert std.json.encode(sorted) == std.json.encode(expected)
+        assert std.json.encode(custom) == std.json.encode(expected)
+        let winners = collapse(cursor_index(cursor), q, .Keyword("team"))?
+        assert winners.total == 3 && winners.groups == 2 && winners.hits.len() == 2
+        for i in 0..2 { assert std.json.encode(winners.hits[i]) == std.json.encode(expected.hits[i]) }
+        for hit in expected.hits {
+            let page = search_after(mut cursor)?
+            assert page.total == 3 && page.hits.len() == 1
+            assert page.hits[0].id == hit.id && page.hits[0].score == hit.score
+        }
+        assert search_after(mut cursor)?.hits.is_empty()
+    }
+}
+
+test "scored JSON grouped hits and multi collection rank beyond the requested page" {
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "teams", level: Level { kind: "terms", field: "team" } },
+        AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", size: 2 } },
+    ] }
+    for fallback in [false, true] {
+        let index = json_collector_index(fallback)?
+        defer close(move index)
+        let q = json_collector_query()?
+        let expected = search(index, q)?
+        for limit in 0..2 {
+            q.limit = limit
+            q.offset = 1
+            let groups = top_hits(index, q, "team", 0, 2)?
+            assert groups.len() == 2 && groups[0].key == "shared" && groups[1].key == "other"
+            assert groups[0].hits.len() == 2 && groups[1].hits.len() == 1
+            assert std.json.encode(groups[0].hits[0]) == std.json.encode(expected.hits[0])
+            assert std.json.encode(groups[0].hits[1]) == std.json.encode(expected.hits[2])
+            assert std.json.encode(groups[1].hits[0]) == std.json.encode(expected.hits[1])
+            let rows = aggregate_tree(index, q, tree)?
+            assert rows.len() == 4
+            for i in 0..2 {
+                let .Some(hits) = rows[2 * i + 1].hits else { fail Error.Invalid }
+                assert std.json.encode(hits) == std.json.encode(groups[i].hits)
+            }
+            let result = multi_collect(index, MultiRequest { query: q.clone(), tree: .Some(tree.clone()) })?
+            let .Some(buckets) = result.tree else { fail Error.Invalid }
+            assert std.json.encode(buckets) == std.json.encode(rows)
+            assert result.page.total == 3 && result.page.hits.len() == limit
+            if limit == 1 { assert std.json.encode(result.page.hits[0]) == std.json.encode(expected.hits[1]) }
+        }
+    }
+}
+
+test "zero limit preserves mixed JSON and text scores for ranked callbacks" {
+    for fallback in [false, true] {
+        let index = json_collector_index(fallback)?
+        defer close(move index)
+        let q = json_collector_query()?
+        let json = search(index, q)?
+        let text = Clause { field: "body", text: "red", occur: "must" }
+        let extra = search(index, Query { clauses: [text.clone()] })?.hits[0].score
+        assert extra > 0.0
+        q.clauses[0].occur = "must"
+        q.clauses.push(move text)
+        q.limit = 0
+        let scores: Vec<f64> = []
+        let n = visit_ranked(index, q) { _id, score => scores.push(score); true }?
+        assert n == 3
+        for i in 0..3 { assert scores[i] == json.hits[2 - i].score + extra }
+        let threshold = json.hits[1].score + extra
+        let filtered = search_custom(index, q) { _id, score =>
+            if score >= threshold { .Some(score) } else { .None }
+        }?
+        assert filtered.total == 2 && filtered.hits.is_empty()
+    }
+}
+
+test "zero limit skips JSON score overflow for membership but ranked visits still reject it" {
+    for fallback in [false, true] {
+        let index = json_collector_index(fallback)?
+        defer close(move index)
+        let q = json_collector_query()?
+        q.limit = 0
+        // An overflowing boost makes accidental ranking visible even with no page heap.
+        q.clauses[0].boost = 1.0e308
+        q.nodes = [Node { kind: "leaf", boost: 100.0 }]
+        assert count(index, q)? == 3
+        let page = search(index, q)?
+        assert page.total == 3 && page.hits.is_empty()
+        assert collapse(index, q, .Keyword("team"))?.groups == 2
+        let ranked = try visit_ranked(index, q) { _id, _score => true }
+        assert ranked is .Err(.Invalid)
+    }
+}

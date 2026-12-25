@@ -68,8 +68,7 @@ priv fn json_row_string(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget)
     JsonString { value: move value, ordinal, extent, tokens: move tokens }
 }
 
-priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget) -> JsonGroup fails { Error } {
-    let path = json_row_text(bytes, mut r, JSON_PATH_BYTES)?
+priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget, move path: str) -> JsonGroup fails { Error } {
     let has_null: bool = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
     let before = budget.values
     if has_null {
@@ -97,7 +96,14 @@ priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget) 
 }
 
 priv fn decode_json_groups(bytes: [u8]) -> Vec<TypedJsonProjection> fails { Error } {
+    let table = JsonPathReader {}
+    decode_json_row(bytes, mut table)?
+}
+
+priv fn decode_json_row(bytes: [u8], mut table: JsonPathReader) -> Vec<TypedJsonProjection> fails { Error } {
     if bytes.len > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    let room = BUILDER_DOCUMENT_LIMIT - bytes.len
+    json_row_charge(mut table.remaining, bytes.len)?
     let r = bind.reader_with_budget(0, BUILDER_DOCUMENT_LIMIT, 0)
     let budget = JsonBudget {}
     let n = json_row_count(bytes, mut r, 1024, 3)?
@@ -111,7 +117,8 @@ priv fn decode_json_groups(bytes: [u8]) -> Vec<TypedJsonProjection> fails { Erro
         json_row_charge(mut budget.occurrences, count)?
         let groups: Vec<JsonGroup> = Vec.with_capacity(count)
         for _ in 0..count {
-            groups.push(json_row_group(bytes, mut r, mut budget)?)
+            let path = read_json_path(bytes, mut r, mut table, mut room)?
+            groups.push(json_row_group(bytes, mut r, mut budget, move path)?)
         }
         fields.push(TypedJsonProjection { name: move name, roots, groups: move groups })
     }
@@ -119,29 +126,43 @@ priv fn decode_json_groups(bytes: [u8]) -> Vec<TypedJsonProjection> fails { Erro
     fields
 }
 
-// Every parent is itself a checked group, so only decode the final key.
-priv fn json_row_parent(row: TypedJsonProjection, path: str) -> Option<u64> fails { Error } {
+// Each parent is checked separately. Validate pairs as we count separators;
+// only the final key needs UTF-8 decoding, and only for non-ASCII bytes.
+priv fn json_row_parent(row: TypedJsonProjection, path: str, index: u64) -> Option<u64> fails { Error } {
     if !path.starts_with("_") || path.len() > JSON_PATH_BYTES { fail .Corrupt }
-    let depth: u64 = 0
+    let depth: u64 = 1
     let last: u64 = 0
-    for i in 0..path.len() {
-        if path.byte(i) == '_' {
+    let ascii = true
+    let i: u64 = 1
+    while i < path.len() {
+        let hi = path.byte(i)
+        if hi == '_' {
             depth += 1
+            if depth > JSON_DEPTH { fail .Corrupt }
             last = i
+            ascii = true
+            i += 1
+            continue
         }
+        if i + 1 == path.len() { fail .Corrupt }
+        let lo = path.byte(i + 1)
+        if !(hi >= '0' && hi <= '9') && !(hi >= 'a' && hi <= 'f') { fail .Corrupt }
+        if !(lo >= '0' && lo <= '9') && !(lo >= 'a' && lo <= 'f') { fail .Corrupt }
+        if hi > '7' { ascii = false }
+        i += 2
     }
-    if depth > JSON_DEPTH { fail .Corrupt }
-    let hex = path[last + 1..path.len()]
-    check_hex(hex)?
-    let key = std.enc.hex_decode_vec(hex) catch { _ => fail .Corrupt }
-    std.bytes.validate_utf8(key.view_of()) catch { _ => fail .Corrupt }
+    if !ascii {
+        let key = std.enc.hex_decode_vec(path[last + 1..path.len()]) catch { _ => fail .Corrupt }
+        std.bytes.validate_utf8(key.view_of()) catch { _ => fail .Corrupt }
+    }
     if last == 0 { return .None }
+    if index > 0 && row.groups[index - 1].path == path[0..last] { return .Some(index - 1) }
     let prefix = path[0..last].clone()
     let .Some(parent) = json_group_index(row, prefix) else { fail .Corrupt }
     .Some(parent)
 }
 
-priv fn check_json_tokens(item: JsonString, width: u64, raw: bool, single: bool) fails { Error } {
+priv fn check_json_tokens(item: JsonString, width: u64, span: u64, raw: bool, single: bool) fails { Error } {
     let empty = item.value.is_empty() && raw
     let limit = if empty { 1u64 } else { item.value.len() }
     if item.extent > limit || (item.extent == 0) != item.tokens.is_empty() { fail .Corrupt }
@@ -157,11 +178,12 @@ priv fn check_json_tokens(item: JsonString, width: u64, raw: bool, single: bool)
         for j in start..i {
             if item.tokens[j].text == token.text { fail .Corrupt }
         }
-        if i + 1 == item.tokens.len() && token.position + 1 != item.extent { fail .Corrupt }
+        if i + 1 == item.tokens.len() && token.position + span != item.extent { fail .Corrupt }
     }
 }
 
-priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, mut budget: JsonBudget) fails { Error } {
+priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, indexed: bool,
+                              mut budget: JsonBudget) fails { Error } {
     json_row_charge(mut budget.values, row.roots)?
     if row.groups.len() > budget.values { fail .Corrupt }
     let parents = Vec.filled(row.groups.len(), false)
@@ -169,7 +191,7 @@ priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, mut 
     for i in 0..row.groups.len() {
         let .Some(g) = row.groups.get_view(i) else { fail .Corrupt }
         if i > 0 && !(std.text.cmp(row.groups[i - 1].path, g.path) is .Less) { fail .Corrupt }
-        if json_row_parent(row, g.path)? is .Some(parent) {
+        if json_row_parent(row, g.path, i)? is .Some(parent) {
             if parent >= i { fail .Corrupt }
             parents[parent] = true
         }
@@ -180,7 +202,8 @@ priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, mut 
     let width = position_width(analyzer)
     let raw = raw_empty(analyzer)
     let single = analyzer.tokenizer is .Some(config) &&
-                 (config.kind == "raw" || config.kind == "raw_nonempty" || config.prefix_only)
+                 (config.kind == "raw" || config.kind == "raw_nonempty" ||
+                  (config.kind == "ngram" && config.prefix_only))
     for i in 0..row.groups.len() {
         let .Some(g) = row.groups.get_view(i) else { fail .Corrupt }
         let values = json_integer_count(g.signed, g.unsigned)? + g.floats.len() + g.booleans.len() + g.strings.len()
@@ -196,8 +219,12 @@ priv fn check_json_projection(row: TypedJsonProjection, analyzer: Analyzer, mut 
             if item.ordinal < next || item.ordinal >= count || seen[item.ordinal] { fail .Corrupt }
             seen[item.ordinal] = true
             next = item.ordinal + 1
+            if !indexed {
+                if item.extent != 0 || !item.tokens.is_empty() { fail .Corrupt }
+                continue
+            }
             json_row_charge(mut budget.tokens, item.tokens.len())?
-            check_json_tokens(item, width, raw, single)?
+            check_json_tokens(item, width, analyzer.shingle_width ?? 1, raw, single)?
         }
     }
 }
@@ -210,19 +237,19 @@ priv fn check_json_groups(fields: Vec<TypedJsonProjection>, schema: Schema, name
     let next: u64 = 0
     let required: u64 = 0
     for f in schema.fields {
-        if f.kind is .Json && f.indexed && f.required { required += 1 }
+        if f.kind is .Json && projected(f) && f.required { required += 1 }
     }
     for row in fields {
         let i = names.get(row.name) catch { _ => fail .Corrupt }
         let .Some(f) = schema.fields.get_view(i) else { fail .Corrupt }
-        if i < next || f.name != row.name || !(f.kind is .Json) || !f.indexed ||
+        if i < next || f.name != row.name || !(f.kind is .Json) || !projected(f) ||
            row.roots == 0 || (!f.multiple && row.roots != 1) { fail .Corrupt }
         next = i + 1
         if f.required { required -= 1 }
         if f.analyzer is .Some(config) {
-            check_json_projection(row, config, mut budget)?
+            check_json_projection(row, config, f.indexed, mut budget)?
         } else {
-            check_json_projection(row, defaults, mut budget)?
+            check_json_projection(row, defaults, f.indexed, mut budget)?
         }
         total += row.roots
     }

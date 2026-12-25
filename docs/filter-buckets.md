@@ -2,7 +2,10 @@
 
 Call `filter_buckets(index, base, request)` to count live documents that match
 both `base` and each named query. Use `Query {}` as the base to include all
-live documents.
+live documents. This API returns one list of counts with an optional linear
+aggregation per entry. For filters inside other buckets, sibling metrics,
+`top_hits` or shard reduction, use [selection buckets](aggregation-selections.md)
+in a named tree.
 
 ```blood
 let request = FilterBuckets {
@@ -35,6 +38,7 @@ doesn't remove the document from the outer count.
 - `max_buckets` defaults to 10,000 and accepts 1–100,000. It includes all
   outer entries and every nested group before `size` trimming. The nested
   aggregation's own `max_buckets` applies separately within each entry.
+  Generated [histogram bins](histogram-bounds.md) count against both limits.
   For example, one filter with no complement leaves 9,999 nested groups
   under the default outer limit. [Missing fields](missing.md) describes
   the separate root allowance for `missing_bucket`.

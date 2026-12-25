@@ -1,0 +1,103 @@
+namespace tallyho
+
+// Transitions are indexed by whole token spellings. Starting at the root
+// visits at most eight tokens even when many rules share a long prefix.
+priv struct AliasState {
+    next: Map<str, u64> = Map.new()
+    rule: Option<u64> = .None
+}
+
+priv struct PhraseAliases {
+    states: Vec<AliasState> = []
+    rules: Vec<PhraseSynonym> = []
+}
+
+priv fn alias_order(a: PhraseSynonym, b: PhraseSynonym) -> Ordering {
+    for i in 0..std.num.min(a.words.len(), b.words.len()) {
+        let cmp = a.words[i].cmp(b.words[i])
+        if !(cmp is .Equal) { return cmp }
+    }
+    a.words.len().cmp(b.words.len())
+}
+
+priv fn phrase_spelling(text: str, plan: AnalysisPlan, mut stream: TokenStream) -> str fails { Error } {
+    if text.is_empty() { fail .Invalid }
+    if text.len() > 256 { fail .Limit }
+    json_charge(mut stream.filter_work, text.len() + 1)?
+    let items = analyze_prefix(text, plan, mut stream)?
+    if items.len() != 1 || items[0].text.is_empty() { fail .Invalid }
+    if items[0].text.len() > 256 { fail .Limit }
+    json_charge(mut stream.filter_work, items[0].text.len())?
+    items[0].text.clone()
+}
+
+// Normalize with the fully compiled prefix of the pipeline. Phrase rules
+// and shingles are installed only after every spelling has been resolved.
+priv fn phrase_aliases(rules: Vec<PhraseSynonym>, plan: AnalysisPlan,
+                       mut work: u64) -> PhraseAliases fails { Error } {
+    if rules.len() > 256 { fail .Limit }
+    let stream = TokenStream { filter_work: work }
+    let result = PhraseAliases { states: [AliasState {}] }
+    for rule in rules {
+        if rule.words.len() < 2 { fail .Invalid }
+        if rule.words.len() > 8 { fail .Limit }
+        let state: u64 = 0
+        let words: Vec<str> = []
+        for source in rule.words {
+            let word = phrase_spelling(source, plan, mut stream)?
+            if result.states[state].next.lookup(word) is .Some(next) {
+                state = next
+            } else {
+                let next = result.states.len()
+                result.states[state].next.insert(word.clone(), next)
+                result.states.push(AliasState {})
+                state = next
+            }
+            words.push(move word)
+        }
+        let target = phrase_spelling(rule.value, plan, mut stream)?
+        if result.states[state].rule is .Some(existing) {
+            if result.rules[existing].value != target { fail .Invalid }
+        } else {
+            result.states[state].rule = .Some(result.rules.len())
+            result.rules.push(PhraseSynonym { words: move words, value: move target })
+        }
+    }
+    work = stream.filter_work
+    move result
+}
+
+priv fn replace_phrases(move items: Vec<Token>, aliases: PhraseAliases,
+                        mut stream: TokenStream) -> Vec<Token> fails { Error } {
+    let output: Vec<Token> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        let state: u64 = 0
+        let best: Option<u64> = .None
+        let at = i
+        while at < items.len() && aliases.states[state].next.len() != 0 {
+            if at > i && items[at].position != items[at - 1].position + 1 { break }
+            json_charge(mut stream.filter_work, items[at].text.len() + 1)?
+            let .Some(child) = aliases.states[state].next.lookup(items[at].text) else { break }
+            state = child
+            if aliases.states[state].rule.is_some() { best = aliases.states[state].rule }
+            at += 1
+        }
+        let shift = i - output.len()
+        if best is .Some(id) {
+            let rule = aliases.rules[id]
+            json_charge(mut stream.synonym_bytes, rule.value.len())?
+            json_charge(mut stream.filter_work, rule.value.len())?
+            let end = i + rule.words.len()
+            output.push(Token { text: rule.value.clone(), start: items[i].start,
+                                end: items[end - 1].end, position: items[i].position - shift })
+            i = end
+        } else {
+            let text = std.mem.take(mut items[i].text)
+            output.push(Token { text: move text, start: items[i].start, end: items[i].end,
+                                position: items[i].position - shift })
+            i += 1
+        }
+    }
+    move output
+}

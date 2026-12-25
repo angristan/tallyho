@@ -81,5 +81,6 @@ test "repeated numeric bucket memberships collect the full row once per parent" 
     request.levels = [Level { kind: "histogram", field: "n", interval: 10 }]
     let state = new_collector(request)
     state.work = 3
-    assert (try collect_groups(mut state, request.levels, 0, 0, index.segments[0].columns, 0)) is .Err(.Limit)
+    let plan = aggregation_plan(index.schema, request)?
+    assert (try collect_groups(mut state, plan, 0, 0, index.segments[0].columns, [], [], 0)) is .Err(.Limit)
 }

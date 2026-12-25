@@ -1,0 +1,81 @@
+namespace tallyho
+
+// Resolve names after all children have been attached, even for empty shards.
+priv fn tree_order(spec: AggSpec, children: Vec<u64>, nodes: Vec<TreeNode>) -> Option<u64> fails { Error } {
+    if spec.order_by.is_empty() {
+        if !spec.order_direction.is_empty() { fail .Invalid }
+        return .None
+    }
+    if spec.order_by.len() > 128 { fail .Limit }
+    if spec.level.kind != "terms" && spec.level.kind != "facet" && spec.level.kind != "multi_terms" { fail .Invalid }
+    if !spec.level.order.is_empty() { fail .Invalid }
+    match spec.order_direction {
+        "" | "asc" | "desc" => (),
+        _ => fail .Invalid,
+    }
+    for i in children {
+        if nodes[i].name != spec.order_by { continue }
+        match nodes[i].request.levels[0].kind {
+            "min" | "max" | "sum" | "avg" | "count" | "value_count" | "cardinality" | "numeric_cardinality" => return .Some(i),
+            _ => fail .Invalid,
+        }
+    }
+    fail .Invalid
+}
+
+priv fn child_metric_key(groups: Vec<Group>, slot: u64, metric: TreeNode, ascending: bool)
+    -> Option<i64> fails { Error } {
+    let .Some(root) = groups[slot].children.lookup(metric.name) else {
+        // Empty counts are materialized only for surviving parents.
+        if emits_zero_count(metric.request.levels[0]) { return .Some(if ascending { -1 } else { 0 }) }
+        return .None
+    }
+    // A scalar metric has one group keyed by its field.
+    let .Some(group) = groups.get_view(groups[root].children.values_view()[0]) else { fail .Invalid }
+    let .Some(level) = metric.request.levels.get_view(0) else { fail .Invalid }
+    let key = match level.kind {
+        "min" => group.low,
+        "max" => group.high,
+        "sum" | "avg" => {
+            let bucket = Bucket { path: [], count: group.count }
+            emit_totals(mut bucket, group, level)?
+            let value = if level.kind == "sum" { bucket.sum } else { bucket.avg }
+            let .Numeric(n) = schema_key(SchemaField { name: "", kind: .F64 }, .F64(value))? else { fail .Invalid }
+            n
+        },
+        _ => group.count.to_i64(),
+    }
+    // compare_keys sorts descending with missing last. Complementing the
+    // sortable key reverses all present values, including i64.MIN.
+    .Some(if ascending { key ^ (-1) } else { key })
+}
+
+priv fn ordered_tree_children(groups: Vec<Group>, plan: TreePlan, node: TreeNode, root: u64)
+    -> Vec<u64> fails { Error } {
+    let .Some(index) = node.order_by else {
+        if !node.tuples.is_empty() { return tuple_order(groups, root, node.request.levels[0], node.tuples)? }
+        return ordered_children(groups, node.request.levels, 0, root)
+    }
+    let .Some(metric) = plan.nodes.get_view(index) else { fail .Invalid }
+    let minimum = node.request.levels[0].min_doc_count ?? 0
+    let numeric = !node.request.levels[0].numeric_type.is_empty()
+    let keys: Vec<Option<i64>> = []
+    let order: Vec<u64> = []
+    for i in 0..groups[root].children.len() {
+        let slot = groups[root].children.values_view()[i]
+        if groups[slot].count < minimum {
+            keys.push(.None)
+            continue
+        }
+        keys.push(child_metric_key(groups, slot, metric, node.ascending)?)
+        order.push(i)
+    }
+    if !node.tuples.is_empty() {
+        return sort_tuples(groups, root, node.request.levels[0], node.tuples, move order, keys)?
+    }
+    order.sort_unstable_by({ (a: u64, b: u64) -> Ordering =>
+        let cmp = compare_keys(keys[a], keys[b])
+        if cmp is .Equal { group_order(groups, root, a, b, numeric, "key_asc") } else { cmp }
+    })
+    move order
+}

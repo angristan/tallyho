@@ -1,0 +1,159 @@
+namespace tallyho
+
+// Deduplicate bin ordinals, not the underlying numbers. A thousand values
+// in the same interval consume a thousand input visits but just one slot.
+priv fn composite_bins(mut input: MultiInput, columns: Columns, row: u64,
+                       field: FastPlan, source: CompositeSource, limit: u64) -> Vec<i64> fails { Error } {
+    let .Some(col) = columns.numbers.get_view(field.name) else { fail .Corrupt }
+    let span = numeric_span(col, row)
+    if span.len > input.inputs { fail .Limit }
+    input.inputs -= span.len
+    let grid = Level { kind: "date_histogram", interval: source.fixed_interval ?? 1,
+                       calendar: source.calendar_interval.clone() }
+    let seen = Set.new<i64>()
+    let values: Vec<i64> = []
+    for i in 0..span.len {
+        let n = numeric_at(col, span, i)
+        let bin = if source.interval is .Some(width) {
+            let x = match field.kind {
+                .F64 => agg_float(n),
+                .U64 => agg_unsigned(n).to_f64(),
+                _ => n.to_f64(),
+            }
+            bin_number(x, width, 0.0)?
+        } else {
+            histogram_order(n, grid)
+        }
+        if seen.contains(bin) { continue }
+        if values.len() >= limit { fail .Limit }
+        seen.insert(bin)
+        values.push(bin)
+    }
+    move values
+}
+
+priv fn composite_date(ms: i64) -> str fails { Error } {
+    if ms.unsigned_abs() > 9_223_372_036_854 { fail .Limit }
+    "dt:${ms * 1_000_000}"
+}
+
+priv fn composite_float(value: f64) -> str {
+    let label = std.json.encode(value)
+    if label.ends_with(".0") { return "f64:${label[0..label.len() - 2]}" }
+    "f64:$label"
+}
+
+priv fn composite_token(input: MultiInput, field: FastPlan, source: CompositeSource, n: i64) -> str fails { Error } {
+    if source.interval is .Some(width) {
+        return composite_float(checked_bin_edge(n, width, 0.0)?)
+    }
+    if source.kind == "date_histogram" {
+        let grid = Level { kind: "date_histogram", interval: source.fixed_interval ?? 1,
+                           calendar: source.calendar_interval.clone() }
+        let edge = std.num.parse_i64(fixed_label(n, grid)) catch { _ => fail .Limit }
+        return composite_date(edge)?
+    }
+    if field.kind is .Date { return composite_date(n)? }
+    if field.kind is .F64 {
+        // Tantivy normalizes integral terms, but histogram edges stay f64.
+        // Keep the float token outside i64 to avoid saturating at its limits.
+        let x = agg_float(n)
+        if x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x == x.floor() {
+            return "i64:${x.to_i64()}"
+        }
+        return composite_float(x)
+    }
+    let token = composite_prefix(field.kind)
+    token.push(tuple_part(field.kind, n, input)?)
+    move token
+}
+
+priv fn collect_composite(mut state: Collector, node: TreeNode, parent: u64,
+                          columns: Columns, row: u64) fails { Error } {
+    let room = tuple_capacity(mut state, node.tuples, parent, node.name)?
+    let present: Vec<bool> = []
+    for i in 0..node.tuples.len() {
+        let found = multi_present(columns, row, node.tuples[i])
+        if !found && !node.composite.sources[i].missing_bucket { return }
+        present.push(found)
+    }
+    let input = MultiInput { inputs: state.work, bytes: state.bytes }
+    let dimensions: Vec<Vec<i64>> = []
+    let product: u64 = 1
+    for i in 0..node.tuples.len() {
+        let cap = std.num.min(room, input.inputs) / product
+        if cap == 0 { fail .Limit }
+        let values: Vec<i64> = if !present[i] {
+            [0i64]
+        } else if node.composite.sources[i].kind == "terms" {
+            multi_values(mut input, columns, row, node.tuples[i], cap)?
+        } else {
+            composite_bins(mut input, columns, row, node.tuples[i], node.composite.sources[i], cap)?
+        }
+        product *= values.len()
+        dimensions.push(move values)
+    }
+    charge_aggregation(mut state, state.work - input.inputs + product, state.bytes - input.bytes)?
+    charge_aggregation(mut state, 0, product * (dimensions.len() + 1))?
+    let parts: Vec<Vec<str>> = []
+    for i in 0..dimensions.len() {
+        let labels: Vec<str> = []
+        let copies = product / dimensions[i].len()
+        for value in dimensions[i] {
+            let token = if present[i] {
+                composite_token(input, node.tuples[i], node.composite.sources[i], value)?
+            } else { "null:" }
+            charge_aggregation(mut state, 0, copies * builder_json_size(token))?
+            labels.push(std.json.encode(token))
+        }
+        parts.push(move labels)
+    }
+    collect_tuple_parts(mut state, parent, node.name, parts, product, !node.children.is_empty())?
+}
+
+// Reserve a metadata row for a full page, including its whole parent path.
+// Its odd path length keeps it distinct from every ordinary bucket or metric.
+priv fn composite_cursor(mut state: Collector, path: Vec<str>, name: str, root: u64, last: u64,
+                         mut output: Vec<Bucket>) fails { Error } {
+    let bytes = name.len() + "after_key".len() + state.groups[root].children.keys_view()[last].len()
+    for part in path { bytes += part.len() }
+    if state.groups.len() > state.limit || bytes > state.output { fail .Limit }
+    charge_group(mut state, bytes)?
+    state.limit -= 1
+    state.output -= bytes
+    let next = path.clone()
+    next.push(name.clone())
+    next.push("after_key")
+    next.push(state.groups[root].children.keys_view()[last].clone())
+    output.push(Bucket { path: move next, count: 0 })
+}
+
+priv fn composite_page(mut state: Collector, node: TreeNode, root: u64,
+                       path: Vec<str>, mut output: Vec<Bucket>) -> Vec<u64> fails { Error } {
+    let count = state.groups[root].children.len()
+    charge_aggregation(mut state, count * node.tuples.len(), 0)?
+    let order: Vec<u64> = []
+    let keys: Vec<Vec<CompositePart>> = []
+    for i in 0..count {
+        charge_aggregation(mut state, 0, state.groups[root].children.keys_view()[i].len())?
+        let parts = std.json.decode<Vec<str>>(state.groups[root].children.keys_view()[i]) catch { _ => fail .Corrupt }
+        if parts.len() != node.tuples.len() { fail .Corrupt }
+        let key: Vec<CompositePart> = []
+        for j in 0..parts.len() {
+            key.push(composite_part(node.composite.sources[j], node.tuples[j].kind, parts[j], false)?)
+        }
+        if node.composite.after.is_empty() ||
+           composite_compare(node.composite.sources, key, node.composite.after) is .Greater {
+            order.push(i)
+        }
+        keys.push(move key)
+    }
+    order.sort_unstable_by({ (a: u64, b: u64) -> Ordering =>
+        composite_compare(node.composite.sources, keys[a], keys[b])
+    })
+    let size = node.request.levels[0].size
+    if order.len() >= size {
+        composite_cursor(mut state, path, node.name, root, order[size - 1], mut output)?
+    }
+    move order
+}

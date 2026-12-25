@@ -1,0 +1,169 @@
+namespace tallyho
+
+// Match the search shape used by a session picker: an exact branch,
+// a conjunction of fuzzy prefixes, and an alternative path substring.
+priv fn mapped_nested_query(word: str, second: str, path: str) -> Query {
+    Query {
+        clauses: [Clause { text: word.clone() }, Clause { kind: "raw_fuzzy_prefix", text: word.clone() },
+                  Clause { kind: "raw_fuzzy_prefix", text: second.clone() },
+                  Clause { field: "dir", kind: "tag_contains", text: path.clone() }],
+        nodes: [Node { kind: "leaf", boost: 5.0 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "leaf", clause: 2 }, Node { kind: "and", children: [1, 2] },
+                Node { kind: "leaf", clause: 3 }, Node { kind: "or", children: [0, 3, 4] }],
+        tie_break: "stamp", tantivy_stats: true, tantivy_norms: true,
+        decay: Decay { field: "stamp", now: 70, half_life: 20.0, amplitude: 1.5 }
+    }
+}
+
+priv fn mapped_nested_batch(base: u64) -> Batch {
+    let batch = Batch {}
+    for i in 0..353u64 {
+        let name = if i % 127 == 0 { "migration migration" } else { "release" }
+        let doc = example_text("id${base + i}", name)
+        let text = if i % 79 == 0 { "migraton release releases" } else { "release notes" }
+        doc.text.push(Field { name: "body", value: text.clone() })
+        // Leave holes in the column, including the first row. Some matches
+        // have multiple matching tags and others share a dictionary ordinal.
+        if i % 7 != 0 {
+            doc.tags.push(Field { name: "dir", value: "/src/main" })
+            if i % 23 == 0 { doc.tags.push(Field { name: "dir", value: "/src/migration" }) }
+        }
+        doc.tags.push(Field { name: "team", value: if i % 2 == 0 { "a" } else { "b" } })
+        if i % 11 != 0 { doc.numbers.push(Number { name: "stamp", value: (i % 19).to_i64() }) }
+        batch.documents.push(move doc)
+    }
+    move batch
+}
+
+priv fn compare_mapped_nested(index: Index, query: Query) fails { Error } {
+    let expected = search_exhaustive(index, query)?
+    let page = search(index, query)?
+    let top = top_k(index, query)?
+    assert page.generation == expected.generation && page.total == expected.total
+    assert page.total == count(index, query)?
+    assert page.hits.len() == expected.hits.len() && top.len() == expected.hits.len()
+    for i in 0..page.hits.len() {
+        let hit = expected.hits[i]
+        assert page.hits[i].id == hit.id && page.hits[i].score == hit.score
+        assert top[i].id == hit.id && top[i].score == hit.score
+    }
+}
+
+test "mapped nested ranking keeps sparse hits across dense paths, expansions and tombstones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("nested-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, mapped_nested_batch(0))? == 1
+        let old = open_index(root)?
+        defer close(move old)
+        let second = mapped_nested_batch(400)
+        second.deletes = ["id0", "id23", "id46", "id127", "id301"]
+        second.documents.push(example_text("id254", "replacement"))
+        assert commit(root, second)? == 2
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.segments.len() == 2 && index.count == 701
+        let dense = mapped_nested_query("missing", "nowhere", "src")
+        assert search(old, dense)?.total == 302
+        assert search(index, dense)?.total == 600
+        for word in ["migration", "migrat", "missing", "release"] {
+            for other in ["migrat", "releas", "nothing"] {
+                for tag in ["src", "migration", "nowhere"] {
+                    let query = mapped_nested_query(word, other, tag)
+                    compare_mapped_nested(index, query)?
+                    query.limit = 3
+                    query.offset = 2
+                    query.tags = [Field { name: "team", value: "b" }]
+                    query.ranges = [Range { name: "stamp", low: 3, high: 17 }]
+                    query.sort = "stamp"
+                    query.ascending = true
+                    compare_mapped_nested(index, query)?
+                    query.allowed_ids = .Some(["id23", "id46", "id127", "id254", "id479", "id527", "id653"])
+                    compare_mapped_nested(index, query)?
+                }
+            }
+        }
+        let q = mapped_nested_query("migration", "releas", "src")
+        q.clauses[2] = Clause { kind: "regex", field: "body", text: "rel.*" }
+        q.clauses.push(Clause { text: "release", boost: 1.25 })
+        q.nodes.push(Node { kind: "leaf", clause: 4 })
+        q.nodes.push(Node { kind: "leaf", clause: 0, boost: 0.125 })
+        q.nodes.push(Node { kind: "dismax", children: [7, 5, 6], tie_breaker: 0.625 })
+        compare_mapped_nested(index, q)?
+        q.clauses[3].text = "migration"
+        compare_mapped_nested(index, q)?
+        q.limit = 0
+        compare_mapped_nested(index, q)?
+        q.limit = 7
+        q.clauses[2].max_expansions = .Some(0)
+        q.allowed_ids = .Some([])
+        assert (try search(index, q)) is .Err(.Limit)
+        assert (try search_exhaustive(index, q)) is .Err(.Limit)
+        assert (try top_k(index, q)) is .Err(.Limit)
+        assert compact(root)? == 3
+        let compacted = open_index(root)?
+        defer close(move compacted)
+        compare_mapped_nested(compacted, dense)?
+        compare_mapped_nested(index, dense)?
+        compare_mapped_nested(old, dense)?
+    }
+}
+
+test "full tag scans preserve column holes and visit matching rows once" {
+    let batch = Batch {}
+    for i in 0..300u64 {
+        let doc = example_text("id$i", "different")
+        if i % 3 != 0 {
+            let path = if i % 2 == 0 { "/src/even" } else { "/src/odd" }
+            for field in ["single", "multi"] {
+                doc.tags.push(Field { name: field.clone(), value: path.clone() })
+                doc.tags.push(Field { name: field.clone(), value: path.clone() })
+            }
+            if i % 2 == 0 { doc.tags.push(Field { name: "multi", value: "/src/even/second" }) }
+        }
+        batch.documents.push(move doc)
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    for field in ["single", "multi"] {
+        for text in ["src", "even", "missing"] {
+            let q = mapped_nested_query("missing", "nowhere", text)
+            q.clauses[3].field = field.clone()
+            q.limit = 300
+            let expected: u64 = if text == "src" { 200 } else if text == "even" { 100 } else { 0 }
+            compare_mapped_nested(index, q)?
+            let page = search(index, q)?
+            assert page.total == expected && page.hits.len() == expected
+            for hit in page.hits {
+                let .Some(i) = (try std.num.parse_u64(hit.id[2..hit.id.len()].clone())).ok() else { fail Error.Invalid }
+                assert i % 3 != 0 && (text == "src" || i % 2 == 0)
+            }
+        }
+    }
+}
+
+test "dense tag matches survive a later dense term and a failed expansion" {
+    let index = sparse_fixture()?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { text: "silver" }, Clause { kind: "tag_contains", field: "dir", text: "src" },
+                  Clause { kind: "prefix", text: "go" }, Clause { kind: "tag_contains", field: "dir", text: "silver" }],
+        nodes: [Node { kind: "leaf", boost: 1.5 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "leaf", clause: 2 }, Node { kind: "leaf", clause: 3 },
+                Node { kind: "and", children: [1, 2] }, Node { kind: "or", children: [4, 0, 3] }],
+        limit: 512
+    }
+    check_sparse(index, q, true)?
+    assert search(index, q)?.total == 512
+    q.clauses[2].max_expansions = .Some(0)
+    assert (try search(index, q)) is .Err(.Limit)
+    assert (try search_exhaustive(index, q)) is .Err(.Limit)
+    q.clauses[2].max_expansions = .None
+    q.clauses[3] = Clause { kind: "prefix", text: "sil", max_expansions: .Some(0) }
+    let terms = lookup_terms(index.segments[0], "", "gold", "term")?
+    index.segments[0].meta.terms[terms[0]].df += 1
+    assert (try search(index, q)) is .Err(.Corrupt)
+    assert (try top_k(index, q)) is .Err(.Corrupt)
+    assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+}

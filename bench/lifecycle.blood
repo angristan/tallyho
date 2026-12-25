@@ -194,6 +194,18 @@ priv fn temporary_cycle(profile: str, n: u64, repeats: u64)
     cycle(root, profile, n, repeats)?
 }
 
+priv fn benchmark_error(e: tallyho.Error) -> str {
+    match e {
+        .Invalid => "invalid document or query",
+        .Corrupt => "corrupt index or unexpected benchmark result",
+        .Unsupported => "unsupported index",
+        .Limit => "size limit exceeded",
+        .Io => "I/O failure",
+        .Missing => "missing index or document",
+        .Uncertain => "publication outcome uncertain",
+    }
+}
+
 pub fn lifecycle(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 || args.len() > 3 { return 2 }
     let n = (try std.num.parse_u64(args[1])).ok() ?? 0
@@ -202,16 +214,7 @@ pub fn lifecycle(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         repeats < 1 || repeats > 100000 { return 2 }
     let result = temporary_cycle(args[0], n, repeats) catch {
         e => {
-            let reason = match e {
-                .Invalid => "invalid document or query",
-                .Corrupt => "corrupt index or unexpected benchmark result",
-                .Unsupported => "unsupported index",
-                .Limit => "size limit exceeded",
-                .Io => "I/O failure",
-                .Missing => "missing index or document",
-                .Uncertain => "publication outcome uncertain",
-            }
-            std.sys.Stdio.eprintln("lifecycle: $reason")
+            std.sys.Stdio.eprintln("lifecycle: ${benchmark_error(e)}")
             return 1
         }
     }

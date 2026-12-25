@@ -1,0 +1,92 @@
+namespace tallyho
+
+test "JSON term sets deduplicate overlapping rows and present them in snapshot order" {
+    let schema = json_query_schema()
+    let a = json_query_doc("z", r#"{"x":["red red","ruby"],"x":"fox"}"#)
+    a.fields.push(TypedField { name: "meta", value: .Json(r#"{"x":"fox"}"#) })
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        move a, json_query_doc("b", r#"{"x":"fox"}"#), json_query_doc("a", r#"{"x":"red"}"#),
+        json_query_doc("m", r#"{"y":"red","x":[null,12]}"#), json_query_doc("t", r#"{"x":"fox red"}"#),
+    ] })?
+    defer close(move index)
+    assert index.segments[0].json_postings.is_some()
+    let q = parse_index(index, r#"meta:["x"]@term_set:[ruby fox RED missing]^3"#, ParseOptions {})?
+    let plan = plan_index(index, q, index.count)?
+    let .Some(json) = plan.clauses[0].json else { fail Error.Invalid }
+    assert json.words == ["fox", "missing", "red"]
+    let nested = parse_index(index, r#"(meta:["x"]@term_set:[red fox] AND NOT meta:["x"]@term:"fox")"#, ParseOptions {})?
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        check_count_ids(index, q, ["z", "b", "a", "t"])?
+        let page = search(index, q)?
+        assert page.total == 4 && page.hits[0].id == "a"
+        for hit in page.hits {
+            let why = explain(index, q, hit.id)?
+            assert why.matched && why.score == 3.0 && hit.score == why.score
+        }
+        assert !explain(index, q, "m")?.matched
+        check_count_ids(index, nested, ["a"])?
+        let selected = q.clone()
+        selected.allowed_ids = .Some(["m", "b", "t"])
+        selected.limit = 0
+        check_count_ids(index, selected, ["b", "t"])?
+        assert visit_ids(index, selected) { id => assert id == "b"; false }? == 1
+        assert search(index, selected)?.hits.is_empty()
+    }
+}
+
+test "JSON term set seeks and scans spend the shared budget before visiting and stop when asked" {
+    let index = json_budget_index(false)?
+    defer close(move index)
+    let query = Query { clauses: [typed_json_term_set(json_collector_schema(), "meta", ["x"], ["fox", "red", "red"])?] }
+    check_count_ids(index, query, ["miss", "a", "b", "c", "d", "e"])?
+    let plan = plan_index(index, query, index.count)?
+    let .Some(json) = plan.clauses[0].json else { fail Error.Invalid }
+    // Field and path: 9. Two terms: 8. Two heads: 2. First pop: 3.
+    for cost in [21u64, 22u64] {
+        let work = cost
+        let seen: u64 = 0
+        let result = try scan_json_term(index.segments[0], "meta", json, .None, false, mut work) { row, tf =>
+            assert row == 1 && tf == 1
+            seen += 1
+            false
+        }
+        if cost == 21 { assert result is .Err(.Limit) && seen == 0 }
+        else { assert result is .Ok(false) && seen == 1 && work == 0 }
+    }
+    // 9 + first term and seek (4 + 2). Stop without inspecting red.
+    let work: u64 = 15
+    let fields = Map.new<str, FieldStats>()
+    assert explain_segment(index.segments[0], 1, query, plan, fields, 1, mut work)?.matched
+    assert work == 0
+    // 9 + two lookups (8) + both seeks (2 + 4).
+    work = 22
+    assert (try explain_segment(index.segments[0], 2, query, plan, fields, 1, mut work)) is .Err(.Limit)
+    work = 23
+    assert explain_segment(index.segments[0], 2, query, plan, fields, 1, mut work)?.matched
+    assert work == 0
+    index.segments[0].json_postings = .None
+    check_count_ids(index, query, ["miss", "a", "b", "c", "d", "e"])?
+}
+
+test "JSON term sets merge a full API set with raw empty and binary-safe spellings" {
+    let schema = json_query_schema()
+    let terms: Vec<str> = ["", "a\u{0000}b"]
+    for i in 2..1024 { terms.push("tag$i") }
+    let raw = std.json.encode(terms)
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "z", fields: [TypedField { name: "raw", value: .Json("{\"x\":$raw}") }] },
+        TypedDocument { id: "a", fields: [TypedField { name: "raw", value: .Json(r#"{"x":["tag9","tag11"]}"#) }] },
+        TypedDocument { id: "b", fields: [TypedField { name: "raw", value: .Json(r#"{"x":""}"#) }] },
+        TypedDocument { id: "c", fields: [TypedField { name: "raw", value: .Json(r#"{"x":"a\u0000b"}"#) }] },
+    ] })?
+    defer close(move index)
+    assert index.segments[0].json_postings.is_some()
+    let q = Query { clauses: [typed_json_term_set(schema, "raw", ["x"], terms)?] }
+    for fallback in [false, true] {
+        if fallback { index.segments[0].json_postings = .None }
+        check_count_ids(index, q, ["z", "a", "b", "c"])?
+        assert explain(index, q, "z")?.score == 1.0
+        assert json_query_count(index, typed_json_term_set(schema, "raw", ["y"], terms)?)? == 0
+    }
+}

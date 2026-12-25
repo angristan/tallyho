@@ -1,0 +1,156 @@
+namespace tallyho
+
+test "greedy compound prefixes never backtrack or split a dictionary word" {
+    let a = Analyzer { compounds: ["a", "ab", "bc", "xyz", "x", "yz"] }
+    assert analyze("abc xyz ababc", a)? == ["a", "bc", "x", "yz", "ab", "a", "bc"]
+    a.tantivy_compounds = .Some(true)
+    assert analyze("abc xyz ababc", a)? == ["abc", "xyz", "ababc"]
+    a.compounds.push("c")
+    assert analyze("abc xyz ababc", a)? == ["ab", "c", "xyz", "ab", "ab", "c"]
+    assert (try analyze("abc", Analyzer { tantivy_compounds: .Some(true) })) is .Err(.Invalid)
+    a.compounds = ["Rain", "coat"]
+    assert analyze("Raincoat", a)? == ["raincoat"]
+    a.tokenizer = .Some(Tokenizer { lowercase: false })
+    assert analyze("Raincoat", a)? == ["Rain", "coat"]
+}
+
+test "greedy splitting keeps source byte spans gaps and unsplit positions" {
+    let a = Analyzer { compounds: ["k", "猫", "é", "猫é", "éa"], tantivy_compounds: .Some(true),
+        tokenizer: .Some(Tokenizer { stopwords: ["the"] }) }
+    let items = analyze_tokens("K猫é the 猫éa 猫猫", a)?
+    assert items.len() == 5
+    assert items[0].text == "k" && items[0].start == 0 && items[0].end == 3
+    assert items[1].text == "猫é" && items[1].start == 3 && items[1].end == 8
+    assert items[2].text == "猫éa" && items[2].position == 3 && items[2].start == 13 && items[2].end == 19
+    assert items[3].position == 4 && items[4].position == 5 && items[4].end == 26
+    a.shingle_width = .Some(2)
+    assert analyze("K猫é the 猫éa 猫猫", a)? == ["k 猫é", "猫éa 猫", "猫 猫"]
+}
+
+test "greedy failures pay for every prefix but consume only one candidate" {
+    let a = Analyzer { compounds: ["a", "ab", "bc"], tantivy_compounds: .Some(true) }
+    // Dictionary 2 + 3 + 3, then ab, ab, c. No suffix retry.
+    let budget: u64 = 13
+    assert filter_query_words("ababc", a, mut budget)? == ["ababc"]
+    assert budget == 0
+    budget = 12
+    assert (try filter_query_words("ababc", a, mut budget)) is .Err(.Limit)
+    let plan = analysis_plan(a)?
+    let stream = TokenStream { candidates: 1, output_bytes: 5, filter_work: 5 }
+    let items = analyze_value("ababc", plan, mut stream)?
+    assert items.len() == 1 && stream.candidates == 0 && stream.output_bytes == 0 && stream.filter_work == 0
+    stream = TokenStream { candidates: 1 }
+    assert (try analyze_value("abab", plan, mut stream)) is .Err(.Limit)
+    // aa misses the two-byte probe before matching a twice.
+    stream = TokenStream { candidates: 2, filter_work: 4 }
+    assert analyze_value("aa", plan, mut stream)?.len() == 2 && stream.filter_work == 0
+    let long = std.text.repeat("a", 257)
+    assert analyze(long, a)? == [long.clone()]
+}
+
+test "greedy analyzer identity retains mode and literal dictionary case" {
+    let a = Analyzer { compounds: ["a", "ab", "bc"], tantivy_compounds: .Some(true) }
+    let b = Analyzer { compounds: ["bc", "a", "ab", "a"], tokenizer: .Some(Tokenizer {}), tantivy_compounds: .Some(true) }
+    assert same_analysis(a, b)
+    b.compounds = ["bc", "A", "ab"]
+    assert !same_analysis(a, b)
+    b = a.clone()
+    b.tantivy_compounds = .Some(false)
+    assert !same_analysis(a, b)
+    assert same_analysis(b, Analyzer { compounds: ["A", "ab", "bc"] })
+    let left = in_memory(Batch { analyzer: move a })?
+    defer close(move left)
+    let right = in_memory(Batch { analyzer: move b })?
+    defer close(move right)
+    let tree = identity_filter(Query { clauses: [Clause { kind: "phrase", field: "title", text: "one two" }] })
+    assert identity_rejected(left, right, Query {}, tree)?
+}
+
+test "greedy wire flags follow the chain and reject missing redundant or invalid modes" {
+    let a = Analyzer { compounds: ["a", "ab", "bc"] }
+    let meta = Metadata { generation: 1, rows: [], terms: [], deletes: [],
+        analyzer: Analyzer { filters: [.Lowercase] },
+        field_analyzers: [FieldAnalysis { name: "x", analyzer: move a }] }
+    let old = encode_metadata(meta, MAX_FILE)?
+    assert directory_format(meta) == 0x1108
+    meta.field_analyzers[0].analyzer.tantivy_compounds = .Some(true)
+    let wire = directory_format(meta)
+    assert wire == 0x5108
+    let bytes = encode_metadata(meta, MAX_FILE)?
+    let expected = old.clone()
+    expected.push(0)
+    expected.push(1)
+    assert bytes == expected
+    let decoded = decode_directory(bytes.view_of(), 0, wire)?
+    assert same_analysis(decoded.field_analyzers[0].analyzer, meta.field_analyzers[0].analyzer)
+    assert (try decode_directory(bytes.view_of(), 0, 0x1108)) is .Err(.Corrupt)
+    let invalid: Vec<Vec<u8>> = [[], [0], [1, 0], [0, 0], [0, 2], [0, 129, 0], [0, 1, 1]]
+    for suffix in invalid {
+        let bad = old.clone()
+        bad.push_bytes(suffix.view_of())
+        assert (try decode_directory(bad.view_of(), 0, wire)) is .Err(.Corrupt)
+    }
+    for bad in [0x4008u32, 0x4107, 0x6109, 0x8108] {
+        assert (try segment_format(bad)) is .Err(.Unsupported)
+    }
+    assert segment_format(0x610a)? == JSON_FORMAT
+    assert segment_format(0x610b)? == FAST_JSON_FORMAT
+}
+
+test "greedy field overrides survive compaction and guard CURRENT against downgrade" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-greedy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let a = Analyzer { compounds: ["a", "ab", "bc"] }
+        let greedy = a.clone()
+        greedy.tantivy_compounds = .Some(true)
+        let batch = TypedBatch { analyzer: a.clone(), schema: Schema { fields: [
+            SchemaField { name: "title", kind: .Text, analyzer: .Some(move greedy) },
+            SchemaField { name: "body", kind: .Text },
+        ] }, documents: [TypedDocument { id: "1", fields: [text_value("title", "abc"), text_value("body", "abc")] }] }
+        assert commit_typed(root, batch)? == 1
+        let changed = batch.schema.clone()
+        changed.fields[0].analyzer = .Some(a.clone())
+        assert (try open_typed_writer(root, a, changed)) is .Err(.Invalid)
+        batch.documents[0].id = "2"
+        assert commit_typed(root, batch)? == 2
+        assert compact(root)? == 3
+        let idx = open_index(root)?
+        defer close(move idx)
+        verify(idx)?
+        assert term_stats(idx, "title", "abc")?.documents == 2
+        assert term_stats(idx, "body", "bc")?.documents == 2
+        assert count(idx, parse_index(idx, "title:abc", ParseOptions {})?)? == 2
+        let list = manifest(root)?
+        assert manifest_format(list) == (0x4108 | list.guards)
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        let end = check_frame(raw.view_of(), LIST_MAGIC)?
+        let missing = seal_version(LIST_MAGIC, 0x108 | list.guards, raw.view_of()[12..end], "", MAX_LIST)?
+        std.sys.Fs.write("$root/CURRENT", missing)?
+        assert (try manifest(root)) is .Err(.Corrupt)
+        let redundant = seal_version(LIST_MAGIC, 0x4108, std.json.encode(Manifest { segments: [], analyzer: a.clone() }), "", MAX_LIST)?
+        std.sys.Fs.write("$root/CURRENT", redundant)?
+        assert (try manifest(root)) is .Err(.Corrupt)
+    }
+}
+
+test "greedy default and JSON path guards coexist on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-greedy-paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = path_fixture(16)
+        batch.analyzer = Analyzer { compounds: ["a", "ab", "bc"], tantivy_compounds: .Some(true) }
+        assert commit_typed(root, batch)? == 1
+        let idx = open_index(root)?
+        defer close(move idx)
+        verify(idx)?
+        assert greedy_compounds(index_analyzer(idx))
+        assert greedy_compounds(idx.segments[0].meta.analyzer)
+        assert (directory_format(idx.segments[0].meta) & 0x6100) == 0x6100
+        let list = manifest(root)?
+        assert (manifest_format(list) & 0x6100) == 0x6100
+        assert (list.guards & 0x6000) == JSON_PATH_FORMAT
+    }
+}

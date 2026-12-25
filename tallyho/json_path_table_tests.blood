@@ -1,0 +1,220 @@
+namespace tallyho
+
+priv fn path_fixture(n: u64) -> TypedBatch {
+    let batch = TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "meta", kind: .Json, stored: .Some(false) },
+    ] } }
+    for i in 0..n {
+        batch.documents.push(json_query_doc("doc$i", r#"{"parent":{"child":true}}"#))
+    }
+    move batch
+}
+
+test "JSON path table counts, duplicates, truncated names and overflowing IDs" {
+    let malformed: Vec<Vec<u8>> = [
+        [0], [129, 128, 1], [129, 0, 1, 95], [1, 0, 0], [1, 1, 120],
+        [2, 1, 95, 1, 95], [1, 2, 95, 255], [1, 3, 95, 97],
+    ]
+    for bytes in malformed {
+        let r = bind.reader_with_budget(0, MAX_FILE, 0)
+        assert (try read_json_path_table(bytes.view_of(), mut r)) is .Err(.Corrupt)
+    }
+    let ids: Vec<Vec<u8>> = [
+        [1], [2], [128, 0], [128, 128, 1], [255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+    ]
+    for bytes in ids {
+        let table = JsonPathReader { paths: ["_61", "_62"] }
+        let r = bind.reader_with_budget(0, MAX_FILE, 0)
+        let room: u64 = 20
+        assert (try read_json_path(bytes.view_of(), mut r, mut table, mut room)) is .Err(.Corrupt)
+    }
+}
+
+test "JSON path byte and count caps fall back before packing oversized tables" {
+    let ids = Map.new<str, u64>()
+    let empty: Vec<TypedJsonProjection> = [TypedJsonProjection { name: "meta", roots: 1 }]
+    let rows = Vec.filled(8, empty.clone())
+    let prefix = std.text.repeat("61", 508)
+    for i in 0..1030 {
+        let path = "_${prefix}${100000 + i}"
+        ids.insert(path.clone(), i)
+        rows[0][0].groups.push(JsonGroup { path: move path })
+    }
+    rows[1] = rows[0].clone()
+    assert json_path_plan(rows).len() == 0
+    let bytes: Vec<u8> = []
+    assert (try pack_json_path_table(ids, mut bytes)) is .Err(.Limit)
+    let r = bind.reader_with_budget(0, MAX_FILE, 0)
+    assert (try read_json_path_table(bytes.view_of(), mut r)) is .Err(.Corrupt)
+    let many = Vec.filled(8, empty.clone())
+    for i in 0..JSON_PATH_COUNT {
+        many[i % 8][0].groups.push(JsonGroup { path: "_${100000 + i}" })
+    }
+    many[7][0].groups.push(JsonGroup { path: "_100000" })
+    for i in 0..6000 {
+        many[0][0].groups.push(JsonGroup { path: "_${100000 + i}" })
+    }
+    let full = json_path_plan(many)
+    assert full.len() == JSON_PATH_COUNT
+    let encoded: Vec<u8> = []
+    pack_json_path_table(full, mut encoded)?
+    let cursor = bind.reader_with_budget(0, MAX_FILE, 0)
+    let table = read_json_path_table(encoded.view_of(), mut cursor)?
+    assert table.paths.len() == JSON_PATH_COUNT && cursor.at == encoded.len()
+    let last: Vec<u8> = [255, 127]
+    table.next = JSON_PATH_COUNT - 1
+    let at = bind.reader_with_budget(0, MAX_FILE, 0)
+    let room: u64 = 6
+    let name = read_json_path(last.view_of(), mut at, mut table, mut room)?
+    assert room == 0 && full.lookup(name) == .Some(JSON_PATH_COUNT - 1)
+    // Include a complete extra entry so truncation cannot mask a bad limit.
+    encoded[0] = 129
+    bind.Pack.pack("_999999", mut encoded.items)
+    let over = bind.reader_with_budget(0, MAX_FILE, 0)
+    assert (try read_json_path_table(encoded.view_of(), mut over)) is .Err(.Corrupt)
+    many[7][0].groups.push(JsonGroup { path: "_999999" })
+    assert json_path_plan(many).len() == 0
+}
+
+test "JSON path expansion charges exact inline bytes per row and across rows" {
+    let fields: Vec<TypedJsonProjection> = [project_json("meta", [r#"{"a":{"b":1}}"#], analysis_plan(Analyzer {})?)?]
+    let ids = Map.new<str, u64>()
+    ids.insert("_61", 0)
+    ids.insert("_61_62", 1)
+    let bytes: Vec<u8> = []
+    pack_json_path_row(fields, ids, mut bytes)?
+    let size = json_directory_bytes(fields).len()
+    let table = JsonPathReader { paths: ["_61", "_61_62"], remaining: 2 * size - 1 }
+    let decoded = decode_json_row(bytes.view_of(), mut table)?
+    assert json_directory_check(decoded)? == 1 && table.remaining == size - 1
+    assert (try decode_json_row(bytes.view_of(), mut table)) is .Err(.Corrupt)
+    let missing = JsonPathReader { paths: ["_60", "_61_62"] }
+    let wrong = decode_json_row(bytes.view_of(), mut missing)?
+    assert (try json_directory_check(wrong)) is .Err(.Corrupt)
+    let id: Vec<u8> = [0]
+    let r = bind.reader_with_budget(0, MAX_FILE, 0)
+    let room: u64 = 2
+    assert (try read_json_path(id.view_of(), mut r, mut missing, mut room)) is .Err(.Corrupt)
+}
+
+test "JSON path directory rejects unused entries and preserves inline metadata" {
+    let batch = path_fixture(16)
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let meta = index.segments[0].meta.clone()
+    assert meta.path_ids
+    let wire = directory_format(meta)
+    let size = index.segments[0].size
+    let h = encode_metadata(meta, MAX_FILE)?
+    assert encode_metadata(meta, h.len())? == h
+    assert (try encode_metadata(meta, h.len() - 1)) is .Err(.Limit)
+    let paths = json_path_plan(meta.json_rows)
+    paths.insert("_6162", paths.len())
+    let unused = encode_directory(meta, MAX_FILE, paths)?
+    assert (try decode_directory(unused.view_of(), size, wire)) is .Err(.Corrupt)
+    meta.path_ids = false
+    let old = encode_metadata(meta, MAX_FILE)?
+    let inline = decode_directory(old.view_of(), size, directory_format(meta))?
+    assert !inline.path_ids && old.len() > h.len()
+    assert encode_metadata(inline, MAX_FILE)? == old
+    assert (try decode_directory(old.view_of(), size, wire)) is .Err(.Corrupt)
+    assert (try segment_format(JSON_PATH_FORMAT | CAPABILITY_FORMAT)) is .Err(.Unsupported)
+}
+
+test "JSON path source replay rejects valid remapped keys even with a fresh checksum" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-path-replay")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for retain in [false, true] {
+            let root = std.r#test.TempDir.join(temp, if retain { "public" } else { "private" })?
+            let input = path_fixture(16)
+            input.schema.retain_source = retain
+            input.schema.fields[0].stored = .Some(retain)
+            assert commit_typed(root, input)? == 1
+            let path = "$root/seg-1.th"
+            let original = std.sys.Fs.read(path)?
+            let raw = original.view_of()
+            let wire = std.bytes.load_u32_le(raw, 4)
+            assert (wire & JSON_PATH_FORMAT) != 0
+            let start = check_frame(raw, SEG_MAGIC)?
+            let data = raw[start..raw.len - 4]
+            let meta = decode_directory(raw[12..start], data.len, wire)?
+            for row in mut meta.json_rows {
+                row[0].groups[1].path = json_path(["parent", "other"])?
+            }
+            let h = encode_metadata(meta, MAX_FILE)?
+            std.sys.Fs.write(path, seal_version(SEG_MAGIC, wire, h.view_of(), data, MAX_FILE)?)?
+            let index = open_index(root)?
+            defer close(move index)
+            assert (try get_typed(index, "doc0")) is .Err(.Corrupt)
+            assert (try verify(index)) is .Err(.Corrupt)
+            assert (try compact(root)) is .Err(.Corrupt)
+            assert pin_stats(root)?.generation == 1
+        }
+    }
+}
+
+test "JSON path guards survive staged writes, reload and partial merge and clear on replacement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-path-stage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let input = path_fixture(16)
+        let initial = path_fixture(1)
+        initial.documents[0].id = "original"
+        assert commit_typed(root, initial)? == 1
+        assert manifest(root)?.guards == 0
+        let reader = open_index(root)?
+        defer close(move reader)
+        let writer = open_typed_writer(root, Analyzer {}, input.schema)?
+        for doc in input.documents { upsert_typed(mut writer, doc)? }
+        upsert_typed(mut writer, TypedDocument { id: "tail", stored: std.text.repeat("x", 20000) })?
+        let tx = prepare_writer_budget(writer, .Some("offset"), 16384)?
+        assert publish_prepared(move tx)? is .Some(3)
+        assert rollback_and_reload(mut writer)? == 3
+        assert (writer.base.guards & JSON_PATH_FORMAT) != 0 && writer_payload(writer) == "offset"
+        let changed = writer.base.clone()
+        changed.guards ^= JSON_PATH_FORMAT
+        save_manifest(root, changed)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        assert (try refresh_writer(mut writer)) is .Err(.Corrupt)
+        save_manifest(root, writer.base)?
+        assert reload_if_changed(root, mut reader)?
+        assert !reader.segments[0].meta.path_ids && reader.segments[1].meta.path_ids
+        assert !reader.segments[2].meta.path_ids
+        verify(reader)?
+        assert merge_snapshot(root, reader, 1)? is .Some(4)
+        assert (manifest(root)?.guards & JSON_PATH_FORMAT) != 0
+        assert compact(root)? == 5
+        assert reload_if_changed(root, mut reader)?
+        assert reader.segments.len() == 1 && reader.segments[0].meta.path_ids
+        verify(reader)?
+        assert refresh_writer(mut writer)? == 5
+        delete_all(mut writer)
+        assert commit_writer(mut writer)? is .Some(6)
+        assert manifest(root)?.guards == 0
+        let _ = write_chunk(root, typed_projection(input)?, 7, .Some(input.schema.clone()))?
+        let report = garbage_collect_files(root)?
+        assert report.removed.len() == 1 && report.removed[0] == 7 && report.skipped.is_empty()
+        verify(reader)?
+    }
+}
+
+test "legacy JSON metadata defaults to inline and cannot smuggle a path table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-path-old")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch { deletes: ["gone"] })? == 1
+        let path = "$root/seg-1.th"
+        let old = r#"{"generation":1,"rows":[],"terms":[],"deletes":["gone"]}"#
+        std.sys.Fs.write(path, seal_version(SEG_MAGIC, 2, old, "", MAX_FILE)?)?
+        assert pin_stats(root)?.generation == 1
+        let meta = std.json.decode<Metadata>(old)?
+        assert !meta.path_ids
+        meta.path_ids = true
+        assert (try encode_metadata(meta, MAX_FILE)) is .Err(.Invalid)
+        std.sys.Fs.write(path, seal_version(SEG_MAGIC, 2, std.json.encode(meta), "", MAX_FILE)?)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+    }
+}

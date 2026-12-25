@@ -1,0 +1,112 @@
+namespace tallyho
+
+/// IDs refer to seg-<id>.th at collection time only.
+@derive(std.Json)
+pub struct GarbageCollection {
+    pub generation: u64
+    pub removed: Vec<u64> = []
+    pub skipped: Vec<u64> = []
+    pub failed: Vec<u64> = []
+    pub synced: bool = true
+}
+
+priv fn garbage_id(name: str) -> Option<u64> {
+    if name.len() < 8 || name.len() > 27 || !name.starts_with("seg-") || !name.ends_with(".th") { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(name[4..name.len() - 3])
+    let .Some(id) = parsed else { return .None }
+    if id == 0 || name != "seg-$id.th" { return .None }
+    .Some(id)
+}
+
+priv fn verify_locked(root: str, move list: Manifest) needs { std.sys.Fs } fails { Error } {
+    let maps = pin_manifest(root, move list)?
+    let index = finish_index(snapshot(move maps)?)?
+    defer close(move index)
+    verify(index)?
+}
+
+priv fn collection_stat(path: str, directory: bool) needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    if directory {
+        if !(st.kind is .Dir) { fail .Invalid }
+    } else if !(st.kind is .File) { fail .Io }
+}
+
+/// Explicit maintenance for a trusted, dedicated index. All mutators must
+/// honor LOCK. Check failed and synced even when the call succeeds.
+pub fn garbage_collect_files(root: str) -> GarbageCollection needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    collection_stat(directory_name(root), true)?
+    collection_stat("$root/LOCK", false)?
+    let lock = lease(root, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    collection_stat("$root/CURRENT", false)?
+    let list = manifest(root)?
+    let report = GarbageCollection { generation: last_id(list) }
+    let live = Set.new<u64>()
+    for id in list.segments {
+        collection_stat("$root/seg-$id.th", false) catch {
+            e => {
+                if e is .Missing { fail .Corrupt }
+                fail e
+            }
+        }
+        let _ = live.insert(id)
+    }
+    verify_locked(root, list.clone())?
+
+    let entries = std.sys.Fs.list(root) catch { _ => fail .Io }
+    if entries.len() > 262144 { fail .Limit }
+    let ids: Vec<u64> = []
+    for entry in entries {
+        let .Some(id) = garbage_id(entry.name) else { continue }
+        if !live.contains(id) { ids.push(id) }
+    }
+    if ids.len() > 4096 { fail .Limit }
+    ids.sort()
+    let ready: Vec<u64> = []
+    let bytes: u64 = 0
+    for id in ids {
+        let st = std.sys.Fs.lstat("$root/seg-$id.th") catch { _ => fail .Io }
+        if !(st.kind is .File) || st.len < 16 || st.len > MAX_FILE {
+            report.skipped.push(id)
+            continue
+        }
+        bytes += st.len
+        if bytes > 4_294_967_296 { fail .Limit }
+        // Verify the generation, declarations and contents, not just magic.
+        // An unpublished candidate can use extensions absent from CURRENT.
+        let single = Manifest { segments: [id], guards: SEGMENT_GUARDS,
+                                analyzer: list.analyzer.clone(), schema: list.schema.clone() }
+        verify_locked(root, move single) catch {
+            e => {
+                if e is .Io { fail .Io }
+                report.skipped.push(id)
+                continue
+            }
+        }
+        ready.push(id)
+    }
+    if ready.is_empty() { return move report }
+
+    // An Uncertain publication may have made CURRENT visible without
+    // persisting its rename. Settle that before losing any old segment.
+    let dir = std.path.OsPath.from_str(root)
+    std.sys.Fs.sync_dir_os(dir) catch { _ => fail .Io }
+    for id in ready {
+        if (try std.sys.Fs.remove("$root/seg-$id.th")).is_err() {
+            report.failed.push(id)
+            continue
+        }
+        report.removed.push(id)
+    }
+    if !report.removed.is_empty() {
+        report.synced = (try std.sys.Fs.sync_dir_os(dir)).is_ok()
+    }
+    move report
+}

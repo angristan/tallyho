@@ -1,0 +1,80 @@
+namespace tallyho
+
+test "flat membership intersects clause unions and masks the final word" {
+    let docs: Vec<Document> = []
+    for i in 0..129u64 {
+        let text = if i == 63 || i == 128 { "cat car" } else if i == 64 { "car" } else { "owl" }
+        let doc = search_doc("d$i", text)
+        if i == 63 { doc.text.push(Field { name: "body", value: "car cat" }) }
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "prefix", text: "ca" }, Clause { text: "cat" }],
+                    offset: std.u64.MAX, limit: 0 }
+    check_count_ids(index, q, ["d63", "d64", "d128"])?
+    q.clauses[0].occur = "must"
+    q.clauses[1].occur = "must"
+    q.clauses.push(Clause { text: "cat", occur: "must", boost: 0.0 })
+    check_count_ids(index, q, ["d63", "d128"])?
+    q.clauses[1].text = "missing"
+    check_count_ids(index, q, [])?
+    q.clauses = [Clause { text: "owl", occur: "not" }, Clause { text: "cat", occur: "not" }]
+    check_count_ids(index, q, ["d64"])?
+    q.clauses[0].text = "absent"
+    q.clauses[1].text = "missing"
+    assert count(index, q)? == 129
+    q.clauses.push(Clause { text: "car" })
+    q.clauses[1].text = "cat"
+    check_count_ids(index, q, ["d64"])?
+}
+
+test "flat membership checks visibility and filters across legacy and current layouts" {
+    let index = collector_index()?
+    defer close(move index)
+    let q = Query { clauses: [Clause { text: "red", occur: "must" }, Clause { text: "fox" }] }
+    check_count_ids(index, q, ["b", "d", "new", "a", "c", "missing"])?
+    q.allowed_ids = .Some(["gone", "b", "a", "a", "new", "missing", "c"])
+    q.ranges = [Range { name: "key", low: -1, high: 12 }]
+    q.tags = [Field { name: "team", value: "shared" }]
+    check_count_ids(index, q, ["b", "a"])?
+    index.segments[1].meta.terms[0].length = std.u64.MAX
+    assert visit_ids(index, q) { id => id != "b" }? == 1
+    assert (try count(index, q)) is .Err(.Corrupt)
+}
+
+test "flat membership preserves expansion and CRC errors before callbacks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-members")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [search_doc("a", "car cat")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { text: "car", occur: "must" },
+                                  Clause { kind: "prefix", text: "ca", max_expansions: .Some(1) }] }
+        index.segments[0].meta.terms[1].crc ^= 1
+        let called = false
+        assert (try visit_ids(index, q) { _id => called = true; false }) is .Err(.Limit)
+        q.clauses[1] = Clause { text: "cat" }
+        assert (try visit_ids(index, q) { _id => called = true; false }) is .Err(.Corrupt)
+        assert !called
+        q.allowed_ids = .Some([])
+        q.clauses[0].text = "absent"
+        assert (try count(index, q)) is .Err(.Corrupt)
+    }
+}
+
+test "optional matches cannot leak into a required clause across posting formats" {
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        detail_doc("z", "red red fox"), detail_doc("a", "red"), detail_doc("b", "fox"),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [
+        Clause { field: "b", text: "red", occur: "must" },
+        Clause { field: "p", text: "red" },
+        Clause { field: "f", text: "fox", occur: "must" },
+    ] }
+    assert bitmap_membership(q, plan_index(index, q, 0)?)
+    check_count_ids(index, q, ["z"])?
+}

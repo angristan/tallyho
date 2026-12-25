@@ -1,6 +1,6 @@
 # Missing fields
 
-Use `missing_bucket` to count live query matches that have no indexed value
+Use `missing_bucket` to count live query matches that have no value
 for a field. For example, calculate price statistics for products without a brand:
 
 ```blood
@@ -12,10 +12,12 @@ let result = missing_bucket(index, Query {}, "brand", .Some(move prices))?
 only products with a price contribute to the statistics in `result.buckets`.
 Pass `.None` for a count alone.
 
-The test is `not exists`: empty text, an empty keyword, zero or any value in
-a multivalued field counts as present. With a registered schema, an unknown
-or unindexed field fails with `Error.Invalid`. Without a schema, a valid field
-name that appears nowhere counts every live query match as missing.
+Like a [named missing bucket](aggregation-selections.md), this checks indexed
+presence first, including the root of a registered JSON object. Fast-only
+fields use `fast_exists`. Empty text, an empty keyword, zero, `{}` and any
+value in a multivalued field count as present. A registered schema rejects
+unknown and stored-only fields with `Error.Invalid`. Without a schema, a
+valid field name that appears nowhere counts every live query match as missing.
 
 The wrapper uses one [filter bucket](filter-buckets.md), ignores pagination
 and skips scoring. The missing count occupies a separate root slot. The

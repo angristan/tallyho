@@ -1,0 +1,34 @@
+namespace tallyho
+
+// Called in decode order with one manifest. The preceding row has already
+// passed all name, collision and repetition checks under the same rules.
+priv fn check_next_row(rows: Vec<Row>, i: u64, repeated: RepeatedFields) fails { Error } {
+    let row = rows[i]
+    let text = row.lengths.len()
+    let numbers = row.numbers.len()
+    let tags = row.tags.len()
+    // Keep the single-text path and bound speculative work on a mismatch.
+    if i == 0 || (text <= 1 && numbers == 0 && tags == 0) || text + numbers + tags > 32 {
+        return check_row(row, repeated)?
+    }
+    let prev = rows[i - 1]
+    if text != prev.lengths.len() || numbers != prev.numbers.len() || tags != prev.tags.len() {
+        return check_row(row, repeated)?
+    }
+    if row.length == 0 || row.length > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    for j in 0..text {
+        let length = row.lengths[j]
+        if length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+        if length.name.len() > 64 || length.name != prev.lengths[j].name {
+            return check_row(row, repeated)?
+        }
+    }
+    for j in 0..numbers {
+        let name = row.numbers[j].name
+        if name.len() > 64 || name != prev.numbers[j].name { return check_row(row, repeated)? }
+    }
+    for j in 0..tags {
+        let name = row.tags[j].name
+        if name.len() > 64 || name != prev.tags[j].name { return check_row(row, repeated)? }
+    }
+}

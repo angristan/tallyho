@@ -1,32 +1,67 @@
-# Segment formats 3 and 4
+# Manifest and segment formats
 
-The row directory holds IDs, field lengths, tags and numbers. Search can
-use these and the term dictionary without decoding stored text. Fetching
-a document reads its text and application string from one stored record.
+`CURRENT` describes the snapshot. Each `seg-<id>.th` contains a directory,
+posting lists, stored records and a term transducer. Search and
+[fast JSON reads](json-fast.md) can use directory data without fetching
+stored records.
 
 ## Compatibility
 
-`CURRENT` and `seg-<id>.th` have separate version numbers. Current writers
-choose the segment format from the analyzer and the manifest version from
-the following rules:
+The [manifest writer](../tallyho/storage.blood) and
+[segment writer](../tallyho/directory.blood) choose versions separately.
+Use the highest applicable base version in each column:
 
-| Index | `CURRENT` | Segments written |
+| Feature | `CURRENT` | New segments |
 | --- | --- | --- |
-| Schemaless, no explicit tokenizer | 3 | 3 |
-| Schemaless, explicit tokenizer | 4 | 4 |
-| Typed, all fields single-valued or only `Keyword` and `Facet` allowed to repeat | 5 | 3 or 4 |
-| Typed, any `I64`, `U64`, `F64`, `Bool`, `Date`, `Ip` or `Bytes` allowed to repeat | 6 | 3 or 4 |
+| Base index | 3 | 3 |
+| Explicit default tokenizer | 4 | 4 |
+| Typed schema, including repeated keywords or facets | 5 | 3 or 4 |
+| Repeated numeric, IP or byte field | 6 | 3 or 4 |
+| [Repeated text](repeated-text.md) | 7 | 7 if indexed, otherwise 3 or 4 |
+| Field analyzer, default `raw` that emits empty strings, compounds, shingles, ordered filters or phrase aliases | 8 | 8 |
+| Explicit `stored`, `fast` or [text options](text-options.md), or a `FacetEscaped` field | 9 | 9 |
+| Any [registered JSON field](typed-json-design.md) | 10 | 10 |
+| Any `Json` field with `fast: true` | 11 | 11 |
 
-For either typed version, an explicit tokenizer selects format 4.
-The declaration alone selects version 6, even for a stored-only field
-or an empty index. Both segment formats already store counted sequences.
-A missing schema or a schema that disagrees with version 5 or 6 is corrupt.
+The [frame version](../tallyho/analysis_format.blood) is the base ORed
+with the applicable extension bits:
+
+| Bit | `CURRENT` bases | Segment bases | Meaning |
+| --- | --- | --- | --- |
+| `FILTER_FORMAT` (`0x100`) | 8–11 | 8–11 | [Compounds or shingles](filter-tokens.md) on any analyzer |
+| `RECORD_FORMAT` (`0x200`) | 3–11 | 3, 4, 7–11 | Downgrade guard in `CURRENT`; at least one [record block](record-blocks.md) in a segment |
+| `TEXT_OPTIONS_FORMAT` (`0x400`) | 9–11 | 9–11 | Explicit `index_option` or `fieldnorms`, including defaults |
+| `FACET_FORMAT` (`0x800`) | 9–11 | 9–11 | At least one [escaped facet](facet-collector.md#literal-components) declaration |
+| `CHAIN_FORMAT` (`0x1000`) | 8–11 | 8–11 | [Ordered token filters or phrase aliases](ordered-filters.md) on any analyzer |
+| `JSON_PATH_FORMAT` (`0x2000`) | 10–11 | 10–11 | Downgrade guard in `CURRENT`; [path dictionary](#json-path-dictionary) in a segment |
+| `GREEDY_FORMAT` (`0x4000`) | 8–11 | 8–11 | [Greedy compound splitting](filter-tokens.md#choosing-a-compound-rule); requires `0x100` |
+
+For example, `0x308` combines `FILTER_FORMAT` and `RECORD_FORMAT` on base 8.
+Bases 5 and 6
+are manifest-only. Unknown bits, unknown bases and disallowed combinations
+return `Unsupported`. On a supported version, inconsistent analyzer
+declarations or malformed metadata return `Corrupt`.
+
+The manifest guards for record blocks and JSON path dictionaries protect
+against older writers that read only `CURRENT` before appending. Each bit
+is independent and lives in the frame version. [Publication](../tallyho/transaction.blood)
+adds the bits for every new segment and retains the old bits if any old
+segment survives. A partial merge can therefore leave a guard set after
+the last use of that encoding. A full rewrite derives both guards from
+the output, which may use the same encodings again. See
+[downgrading](record-blocks.md#downgrading) before using an older writer.
+
+Formats 9–11 mirror the entire field layout in each segment, including
+delete-only segments. Declarations select the version even when no row
+supplies a value. A fast numeric field alongside ordinary JSON still
+selects 10. Enabling fast access on one JSON field selects 11 without
+granting fast access to the others. A mismatched layout or JSON version
+gives `Error.Corrupt`. Reindex to change capabilities.
 
 Readers also accept legacy segments 1 and 2 with compatible analysis.
-Version 1 requires the default analysis. An explicit tokenizer requires
-version 4 throughout, and indexed repeated numbers require at least
-version 3. Appends leave old segments intact. Compaction rewrites the
-selected live rows in the current format for the analyzer.
+Version 1 requires default analysis. Indexed repeated numbers require at
+least version 3. Appends leave old segments intact. Compaction rewrites
+selected live rows in the current format for the schema and analyzer.
 
 ## Framing
 
@@ -63,6 +98,7 @@ A fixed-width generation lets the writer encode metadata and check the
 full size before taking the publication lock. The variable area follows:
 
 1. Rows, in insertion order. Each starts with the ID string,
+   an optional [block descriptor](record-blocks.md#directory-and-data),
    `(length << 1) | gzip` and u32 record CRC. Then come three counted
    sequences: field and signed token count, field and tag string, field
    and signed number. Field names are strings.
@@ -71,20 +107,107 @@ full size before taking the publication lock. The variable area follows:
    recorded start of stored records.
 3. Deleted ID strings.
 4. Analyzer language, synonym count, then pairs of source and target strings.
-5. Format 4 only: the packed `Tokenizer` configuration, then one unsigned
-   position extent per text field in row order. The extent is zero for no
-   tokens or the last token position plus one. It can differ from the
-   token count. Both are limited to 262,144.
+5. Tokenizer and layout: format 3 ends after the synonyms. Format 4 packs
+   a `Tokenizer`; 7 packs an optional tokenizer. Formats 8–11 pack an
+   optional tokenizer, a repeated-text flag and field analyzer declarations.
+   The declaration count (at most 1,024) precedes unchanged tuples of
+   field name, language, synonyms and optional tokenizer. Names must be
+   valid, unique and at most 1,024 bytes. With `0x100`, append one
+   [filter record](../tallyho/analysis_format.blood) for the default,
+   then one per tuple in order, including unfiltered analyzers. Each
+   record packs a count (0–1,024), that many nonempty dictionary strings
+   (up to 256 bytes each) and a width (0 for off, otherwise 2–4).
+   With `0x1000`, append one [chain record](../tallyho/chain_format.blood)
+   for each analyzer in the same order, after all `0x100` records if present.
+   Each chain begins with a count (0–16) of ordered filters. Tags 0, 1
+   and 2 mean lowercase, ASCII folding and alphanumeric-only. Tag 3 carries
+   an unsigned byte limit, 4 a counted list of stopwords and 5 a stemmer
+   name. An analyzer may contain up to 1,024 literal stopwords of at most
+   256 bytes each. A count (0–256) of phrase aliases follows. Each has
+   2–8 counted input strings and one output string, all nonempty and at
+   most 256 bytes each. The declarations preserve the original spellings.
+   With `0x4000`, append one Boolean per analyzer after the filter and
+   optional chain records. The default comes first, then the field
+   declarations in order. A `1` enables greedy splitting with literal
+   dictionary entries; `0` keeps the default rule. At least one flag must
+   be `1`. The manifest derives this bit from analyzer declarations even
+   when no row uses the analyzer.
+   Formats 9–11 then pack the [field layout](../tallyho/capabilities.blood),
+   preserving explicit flags separately from omissions. With `0x400`,
+   [indexed text flags](../tallyho/text_options.blood) use bits 9–10 for
+   `index_option` (0 omitted, 1 basic, 2 freq, 3 position) and bits 11–12
+   for `fieldnorms` (0 omitted, 1 false, 2 true). Bits 0–8 are unchanged.
+   The frame bit must agree with the presence of these declarations.
+   `0x800` must agree with the presence of `FacetEscaped` in the manifest
+   schema and each segment's field layout. It adds no payload. Encoded
+   tag keys use `%25` and `%2F` for literal percent and slash. The guard
+   also applies to delete-only segments.
+6. From format 4, each row has one unsigned position extent per text field.
+   The extent is zero for no tokens or the greatest token start plus its
+   field's shingle width (one without shingles). Configured analysis allows
+   262,144 tokens and 262,144 positions plus one separator per additional
+   value. A nonempty shingled field needs at least count + width − 1
+   positions. Positional postings store starts; the full span must
+   fit the extent. Reduced lists keep the same row extents.
+   When repeated text is enabled, each row's value order follows its extents.
+7. Formats 10 and 11 append the optional [path dictionary](#json-path-dictionary),
+   then a packed vector of
+   [JSON projections](../tallyho/json_projection.blood) per row, prefixed
+   by its byte length as a varint. Rows without projected JSON have an
+   empty vector.
+
+Each present indexed or fast JSON field appears in schema order with its
+name, positive root count and sorted path groups. `{}` adds one root
+without adding a group. A group records the encoded path, a null flag,
+four scalar key sequences (signed, unsigned, floating-point and Boolean)
+and decoded strings with source ordinals, position extents and tokens.
+Fast-only strings have zero extent and no tokens. Indexed and fast access
+share one projection when both are enabled. Stored-only JSON has no entry.
+
+## JSON path dictionary
+
+Without `0x2000`, every group carries its length-prefixed path. With the
+bit set, the segment stores a varint count followed by that many distinct
+length-prefixed paths. Each group replaces its path with a zero-based
+varint ID. All other fields keep their inline encodings. IDs follow first
+use across rows, fields and groups. Groups within each field still sort
+by encoded path. IDs have no meaning outside their segment.
+
+The [writer](../tallyho/json_path_table.blood) considers segments with
+at least eight rows. It falls back to inline paths if the table exceeds
+16,384 entries or 1 MiB of length-prefixed strings, or if replacing paths
+would save less than 64 bytes after allowing for the table and a three-byte
+count. It ignores any additional savings from shorter row lengths. Each ID
+fits in one or two bytes. A snapshot can contain both encodings.
+
+Open rejects an empty table, duplicate paths, out-of-range IDs, gaps in
+first-use order, unused entries and a dictionary segment without the
+manifest guard. Each encoded path is limited to 1,024 bytes. Open checks
+parent groups and key encoding and charges each reference at its full
+inline size before expanding it. The packed projections may expand to at
+most 16 MiB per row and 256 MiB minus the 16 framing bytes in aggregate.
+The physical file limit still applies. Source replay compares expanded
+paths, so remapping an ID to another valid path cannot pass `verify`.
+See the [storage measurements](json-study.md#path-dictionary-results).
 
 ## Data
 
 Concatenate [posting lists](blocks.md), stored records and the [FST](fst.md).
 Derive individual offsets by accumulating lengths after checking against
-the section sizes. A stored record starts with byte 1, followed by one
-string per text field in row order, then the application's stored string.
-Reconstruct ID, field names, tags and numbers from the row. Check the CRC
-of the ID bytes followed by the on-disk record before decoding. Gzip is
-optional per record and decompression is bounded by the document limit.
+the section sizes. Through format 8 a record starts with byte 1 followed
+by one string per text occurrence. Formats 9–11 use byte 2 and omit text
+already available from shared fast tags. The final string holds the
+application data or a typed envelope. With `retain_source` the envelope
+contains the full typed document. Without it, formats 9–11 keep the
+application string, stored-only fields and every original JSON object,
+even when `stored: false`.
+
+Reconstruct ID, field names, tags and numbers from the row. For standalone
+records, check the CRC of the ID bytes followed by the on-disk record
+before decoding. Gzip is optional per standalone record and decompression
+is bounded by the document limit. [Record blocks](record-blocks.md) add
+a checksum over shared compressed bytes and bind each ID to its
+uncompressed record.
 
 ## Verification
 
@@ -95,6 +218,14 @@ one stored record can leave searches and other records usable.
 
 `verify(index)` (CLI: `th verify INDEX`) validates the FST against the term
 directory, decodes all posting lists and reads every stored record. It
-checks retained typed source against the indexed fields. For format 4 it
-also reanalyzes the text and compares token counts and position extents.
+checks retained typed source against the indexed fields. From format 4
+it also reanalyzes text and compares token counts and position extents.
 It does not rebuild every posting from source.
+
+For formats 10 and 11, open checks [JSON structure](../tallyho/json_directory.blood),
+including required projected roots and the absence of tokens on fast-only
+strings. `get`, `get_typed` and live merges [replay](../tallyho/json_index.blood)
+each selected row from source. `verify` replays every row, including
+superseded ones. Replay uses the pinned analyzers for indexed strings
+and compares the packed projection byte for byte. A mismatch gives
+`Error.Corrupt`.

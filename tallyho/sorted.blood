@@ -7,27 +7,50 @@ pub struct SortKey {
     pub ascending: bool = false
     pub missing_first: bool = false
     pub mode: str = ""
+    @std.Json(omit_empty: true) pub json: Option<JsonFastField> = .None
 }
 
-priv fn check_sort_keys(schema: Option<Schema>, query: Query, keys: Vec<SortKey>) fails { Error } {
+priv fn check_sort_keys(schema: Option<Schema>, query: Query, keys: Vec<SortKey>) -> Vec<JsonSortPlan> fails { Error } {
+    plan_sort_keys(schema, query, keys, false)?
+}
+
+// Only a tree reducer lacks a snapshot against which to check fast access.
+priv fn plan_sort_keys(schema: Option<Schema>, query: Query, keys: Vec<SortKey>, reducing: bool)
+    -> Vec<JsonSortPlan> fails { Error } {
     if keys.is_empty() || !query.sort.is_empty() || query.ascending || !query.tie_break.is_empty() {
         fail .Invalid
     }
     if keys.len() > 8 { fail .Limit }
+    let plans: Vec<JsonSortPlan> = []
     for key in keys {
-        if !key.mode.is_empty() && (key.kind != "number" ||
+        if key.kind != "json" && key.json.is_some() { fail .Invalid }
+        if !key.mode.is_empty() && ((key.kind != "number" && key.kind != "keyword" && key.kind != "json") ||
             (key.mode != "first" && key.mode != "min" && key.mode != "max")) { fail .Invalid }
-        if key.kind == "number" || key.kind == "keyword" {
+        if key.kind == "json" {
+            let .Some(selector) = key.json else { fail .Invalid }
+            if !key.field.is_empty() || selector.keys.is_empty() { fail .Invalid }
+            let path = if reducing { unbound_json_path(key.field, selector)? } else { json_fast_path(schema, selector)? }
+            plans.push(JsonSortPlan { field: selector.field.clone(), path: move path, kind: selector.kind,
+                first: key.mode == "first", minimum: key.mode == "min" || (key.mode.is_empty() && key.ascending) })
+        } else if key.kind == "number" || key.kind == "keyword" {
             if !valid_name(key.field) { fail .Invalid }
             check_access(schema, key.field, if key.kind == "number" { .FastNumber } else { .FastTag })?
         } else if key.kind == "score" || key.kind == "id" {
             if !key.field.is_empty() || key.missing_first { fail .Invalid }
         } else { fail .Invalid }
     }
+    move plans
 }
 
 @derive(Copy)
-priv struct SortRow { segment: u64, row: u64, score: f64 }
+priv struct SortRow { segment: u64, row: u64, score: f64, slot: u64 }
+
+// Only meaningful inside the cursor's pinned snapshot. A saved row's JSON
+// keys start at slot zero and can borrow strings from that row indefinitely.
+priv struct SortBoundary {
+    row: Option<SortRow> = .None
+    values: Vec<JsonSortValue> = []
+}
 
 priv fn sort_keyword(columns: Columns, row: u64, key: SortKey) -> Option<view str> {
     let .Some(col) = columns.tags.get_view(key.field) else { return .None }
@@ -35,10 +58,13 @@ priv fn sort_keyword(columns: Columns, row: u64, key: SortKey) -> Option<view st
     if codes.len() == 0 { return .None }
     let values = col.dictionary.keys_view()
     let best = codes[0].to_u64()
+    // The column keeps the first occurrence of each distinct value.
+    if key.mode == "first" { return .Some(values[best]) }
+    let minimum = key.mode == "min" || (key.mode.is_empty() && key.ascending)
     for code in codes {
         let i = code.to_u64()
         let order = values[i].cmp(values[best])
-        if (key.ascending && order is .Less) || (!key.ascending && order is .Greater) { best = i }
+        if (minimum && order is .Less) || (!minimum && order is .Greater) { best = i }
     }
     .Some(values[best])
 }
@@ -77,9 +103,14 @@ priv fn sort_order(index: Index, a: SortRow, b: SortRow, key: SortKey) -> Orderi
     else { right.meta.rows[b.row].id.cmp(left.meta.rows[a.row].id) }
 }
 
-priv fn compare_sorted(index: Index, keys: Vec<SortKey>, a: SortRow, b: SortRow) -> Ordering {
+priv fn compare_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortValue>, a: SortRow, b: SortRow) -> Ordering {
+    let j: u64 = 0
     for key in keys {
-        let order = sort_order(index, a, b, key)
+        let order = if key.kind == "json" {
+            let result = json_sort_order(index, a, b, values[a.slot + j], values[b.slot + j], key)
+            j += 1
+            result
+        } else { sort_order(index, a, b, key) }
         if !(order is .Equal) { return order }
     }
     index.segments[a.segment].meta.rows[a.row].id.cmp(index.segments[b.segment].meta.rows[b.row].id)
@@ -87,15 +118,15 @@ priv fn compare_sorted(index: Index, keys: Vec<SortKey>, a: SortRow, b: SortRow)
 
 // The worst retained row sits at the root. Keep addresses so comparisons
 // can borrow long keywords across segment dictionaries.
-priv fn sift_sorted(index: Index, keys: Vec<SortKey>, mut heap: Vec<SortRow>, root: u64) {
+priv fn sift_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortValue>, mut heap: Vec<SortRow>, root: u64) {
     let at = root
     let item = heap[at]
     while at < heap.len() / 2 {
         let child = 2 * at + 1
-        if child + 1 < heap.len() && compare_sorted(index, keys, heap[child], heap[child + 1]) is .Less {
+        if child + 1 < heap.len() && compare_sorted(index, keys, values, heap[child], heap[child + 1]) is .Less {
             child += 1
         }
-        if !(compare_sorted(index, keys, item, heap[child]) is .Less) { break }
+        if !(compare_sorted(index, keys, values, item, heap[child]) is .Less) { break }
         heap[at] = heap[child]
         at = child
     }
@@ -103,14 +134,26 @@ priv fn sift_sorted(index: Index, keys: Vec<SortKey>, mut heap: Vec<SortRow>, ro
 }
 
 /// Compare one to eight keys in order, then stable ID ascending.
-/// Include a score key wherever the decayed score should break ties.
+/// Include a score key wherever the final score should break ties.
 pub fn search_sorted(index: Index, query: Query, keys: Vec<SortKey>) -> Page fails { Error } {
-    check_sort_keys(index.schema, query, keys)?
+    let (page, _) = collect_sorted(index, query, keys, SortBoundary {}, false)?
+    move page
+}
+
+priv fn collect_sorted(index: Index, query: Query, keys: Vec<SortKey>, after: SortBoundary, paging: bool)
+    -> (Page, SortBoundary) fails { Error } {
+    let plans = check_sort_keys(index.schema, query, keys)?
     let plan = plan_index(index, query, index.count)?
-    let fields = collect_stats(index, plan)?
+    let json_work = JSON_QUERY_WORK
+    let fields = ranking_stats(index, plan, mut json_work)?
+    // Each retained row owns a contiguous block of JSON keys. Recycle the
+    // rejected candidate's block (or the evicted root's) on the next match.
+    // Keep the exclusive boundary outside the recycled candidate slots.
+    let values = after.values.clone()
+    let slot = values.len()
     let heap: Vec<SortRow> = []
     let total: u64 = 0
-    let json_work = JSON_QUERY_WORK
+    let remaining: u64 = 0
     for s in 0..index.segments.len() {
         let seg = index.segments[s]
         let rows = match_rows(seg, query, plan, fields, mut json_work)?
@@ -118,30 +161,48 @@ pub fn search_sorted(index: Index, query: Query, keys: Vec<SortKey>) -> Page fai
             if rows[i].blocked { continue }
             total += 1
             if plan.k == 0 { continue }
-            let score = checked_score(seg, i, query, rows[i].score)?
-            let item = SortRow { segment: s, row: i, score }
+            let score = checked_score(seg, i, query, plan, rows[i].score)?
+            for j in 0..plans.len() {
+                let value = json_sort_value(seg.meta.json_rows[i], plans[j], mut json_work)?
+                if slot + j == values.len() { values.push(value) }
+                else { values[slot + j] = value }
+            }
+            let item = SortRow { segment: s, row: i, score, slot }
+            if after.row is .Some(previous) && !(compare_sorted(index, keys, values, item, previous) is .Greater) {
+                continue
+            }
+            remaining += 1
             if heap.len() < plan.k {
+                slot = values.len()
                 heap.push(item)
                 if heap.len() == plan.k {
                     let parent = plan.k / 2
                     while parent > 0 {
                         parent -= 1
-                        sift_sorted(index, keys, mut heap, parent)
+                        sift_sorted(index, keys, values, mut heap, parent)
                     }
                 }
-            } else if compare_sorted(index, keys, item, heap[0]) is .Less {
+            } else if compare_sorted(index, keys, values, item, heap[0]) is .Less {
+                slot = heap[0].slot
                 heap[0] = item
-                sift_sorted(index, keys, mut heap, 0)
+                sift_sorted(index, keys, values, mut heap, 0)
             }
         }
     }
     let hits: Vec<Hit> = []
     if query.offset < heap.len() {
-        heap.sort_unstable_by { a, b => compare_sorted(index, keys, a, b) }
+        heap.sort_unstable_by { a, b => compare_sorted(index, keys, values, a, b) }
         for i in query.offset..heap.len() {
             let item = heap[i]
             hits.push(Hit { id: index.segments[item.segment].meta.rows[item.row].id.clone(), score: item.score })
         }
     }
-    Page { generation: index.generation, total, hits: move hits }
+    let next = SortBoundary {}
+    if paging && remaining > heap.len() && !heap.is_empty() {
+        let last = heap[heap.len() - 1]
+        next.values = values.slice(last.slot, last.slot + plans.len())
+        last.slot = 0
+        next.row = .Some(last)
+    }
+    (Page { generation: index.generation, total, hits: move hits }, move next)
 }

@@ -1,0 +1,230 @@
+namespace tallyho
+
+test "metric missing adds one sample per empty visit and preserves reduction identity" {
+    let index = multi_metric_index([multi_metric_doc("a", [2, 4], [], []), TypedDocument { id: "b" }])?
+    defer close(move index)
+    for kind in ["avg", "sum", "min", "max", "count", "value_count", "stats", "extended_stats", "percentiles", "numeric_cardinality"] {
+        let level = Level { kind: kind.clone(), field: "n", missing: .Some("6") }
+        if kind == "value_count" { level.numeric_type = "i64" }
+        if kind == "percentiles" { level.percentiles = [50.0, 100.0] }
+        let request = Aggregation { levels: [move level] }
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 1 && rows[0].count == 3
+        if kind == "sum" || kind == "stats" { assert rows[0].sum == 12.0 }
+        if kind == "avg" { assert rows[0].avg == 4.0 }
+        if kind == "min" { assert rows[0].min is .Some(2) }
+        if kind == "max" { assert rows[0].max is .Some(6) }
+        if kind == "extended_stats" { assert (rows[0].variance_sampling ?? 0.0) == 4.0 }
+        if kind == "percentiles" { assert rows[0].percentiles == [4.0, 6.0] }
+        let shards: Vec<ShardAggregation> = [
+            aggregate_shard(index, Query { allowed_ids: .Some(["a"]) }, request)?,
+            aggregate_shard(index, Query { allowed_ids: .Some(["b"]) }, request)?,
+        ]
+        assert std.json.encode(rows) == std.json.encode(reduce_aggregations(shards, request)?)
+        let none = aggregate(index, Query { allowed_ids: .Some([]) }, request)?
+        if kind == "value_count" { assert none[0].count == 0 } else { assert none.is_empty() }
+        request.levels[0].missing = .Some("2")
+        assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+        if kind == "numeric_cardinality" { assert aggregate(index, Query {}, request)?[0].count == 2 }
+    }
+}
+
+test "metric missing respects typed keys and complete strings including empty text" {
+    let index = in_memory_typed(TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "u", kind: .U64 }, SchemaField { name: "f", kind: .F64 },
+        SchemaField { name: "d", kind: .Date }, SchemaField { name: "b", kind: .Bool },
+        SchemaField { name: "s", kind: .Text, fast: .Some(true), multiple: true },
+        SchemaField { name: "k", kind: .Keyword },
+    ] }, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "s", value: .Text("") }, TypedField { name: "s", value: .Text("") },
+            TypedField { name: "b", value: .Bool(true) },
+        ] }, TypedDocument { id: "b" },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "min", field: "u", missing: .Some("18446744073709551615") }] }
+    assert aggregate(index, Query {}, request)?[0].min_u64 is .Some(std.u64.MAX)
+    request.levels[0] = Level { kind: "sum", field: "f", missing: .Some("-1.25") }
+    assert aggregate(index, Query {}, request)?[0].sum == -2.5
+    request.levels[0] = Level { kind: "max", field: "d", missing: .Some("-123") }
+    assert aggregate(index, Query {}, request)?[0].max is .Some(-123)
+    for kind in ["count", "value_count", "numeric_cardinality"] {
+        request.levels[0] = Level { kind: kind.clone(), field: "b", missing: .Some("false") }
+        assert aggregate(index, Query {}, request)?[0].count == 2
+    }
+    request.levels[0] = Level { kind: "value_count", field: "s", missing: .Some("raw") }
+    assert aggregate(index, Query {}, request)?[0].count == 3
+    request.levels[0].kind = "cardinality"
+    assert aggregate(index, Query {}, request)?[0].count == 2
+    request.levels[0].missing = .Some("")
+    assert aggregate(index, Query {}, request)?[0].count == 1
+    request.levels[0].field = "k"
+    assert aggregate(index, Query {}, request)?[0].count == 1
+}
+
+test "metric missing selects JSON domains across roots and absent paths" {
+    let a = json_agg_doc("a", r#"{"a.b":[2,4,"x","x",true]}"#)
+    a.fields.push(TypedField { name: "j", value: .Json(r#"{"a.b":null}"#) })
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        move a, json_agg_doc("b", r#"{"a.b":[null,false]}"#), json_agg_doc("c", "{}"), TypedDocument { id: "d" },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [json_agg_level("stats", .I64)] }
+    request.levels[0].missing = .Some("6")
+    let rows = aggregate(index, Query {}, request)?
+    assert rows.len() == 1 && rows[0].path == ["j"] && rows[0].sum == 24.0 && rows[0].count == 5
+    request.levels[0] = json_agg_level("numeric_cardinality", .Bool)
+    request.levels[0].missing = .Some("false")
+    assert aggregate(index, Query {}, request)?[0].count == 2
+    request.levels[0] = json_agg_level("value_count", .Text)
+    request.levels[0].missing = .Some("y")
+    assert aggregate(index, Query {}, request)?[0].count == 5
+    request.levels[0].kind = "cardinality"
+    assert aggregate(index, Query {}, request)?[0].count == 2
+}
+
+test "metric missing validates literals and incompatible levels before collection" {
+    let index = in_memory_typed(TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "u", kind: .U64 }, SchemaField { name: "f", kind: .F64 },
+        SchemaField { name: "d", kind: .Date }, SchemaField { name: "b", kind: .Bool },
+        SchemaField { name: "ip", kind: .Ip }, SchemaField { name: "s", kind: .Text, fast: .Some(true) },
+    ] } })?
+    defer close(move index)
+    for level in [
+        Level { kind: "value_count", field: "u", missing: .Some("-1") },
+        Level { kind: "avg", field: "f", missing: .Some("NaN") },
+        Level { kind: "numeric_cardinality", field: "b", missing: .Some("1") },
+        Level { kind: "count", field: "d", missing: .Some("1.2") },
+        Level { kind: "histogram", field: "u", missing: .Some("1") },
+        Level { kind: "cardinality", field: "ip", missing: .Some("x") },
+        Level { kind: "terms", field: "s", missing: .Some("x") },
+    ] {
+        assert (try aggregate(index, Query {}, Aggregation { levels: [level.clone()] })) is .Err(.Invalid)
+        assert (try aggregate_tree(index, Query {}, json_agg_root(level))) is .Err(.Invalid)
+    }
+    let raw = in_memory(Batch { documents: [analytics_doc("a", 2, [])] })?
+    defer close(move raw)
+    let boolean = Level { kind: "value_count", field: "n", numeric_type: "bool", missing: .Some("false") }
+    assert (try aggregate(raw, Query {}, Aggregation { levels: [move boolean] })) is .Err(.Invalid)
+    let req = Aggregation { levels: [Level { kind: "sum", field: "n", missing: .Some("oops") }] }
+    assert (try reduce_aggregations([], req)) is .Err(.Invalid)
+    req.levels[0].missing = .Some(std.text.repeat("1", 65537))
+    assert (try reduce_aggregations([], req)) is .Err(.Limit)
+}
+
+test "metric missing follows filter and repeated parent visits before pagination" {
+    let metric = Level { kind: "sum", field: "when", missing: .Some("9") }
+    let sparse = multi_metric_index([multi_metric_doc("a", [1, 2, 12], [], []), multi_metric_doc("b", [2, 2], [], [])])?
+    defer close(move sparse)
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "small", level: Level { kind: "range", field: "n", count_values: true,
+            ranges: [BucketRange { key: "small", to_value: .Some(5) }] } },
+        AggSpec { name: "a", parent: .Some(0), level: Level { kind: "filter" }, filter: .Some(Query { allowed_ids: .Some(["a"]) }) },
+        AggSpec { name: "total", parent: .Some(1), level: metric.clone() },
+    ] }
+    let request = Aggregation { levels: [metric.clone()] }
+    let multi = MultiRequest { query: Query { limit: 0 }, tree: .Some(tree.clone()),
+        aggregations: [NamedAggregation { name: "total", aggregation: request.clone() }] }
+    let result = multi_collect(sparse, multi)?
+    assert result.aggregations[0].buckets[0].sum == 18.0
+    let rows = result.tree ?? []
+    assert rows.len() == 3 && rows[0].count == 4 && rows[1].count == 2 && rows[2].sum == 18.0
+    let parts: Vec<ShardAggregationTree> = [aggregate_tree_shard(sparse, Query {}, tree)?]
+    assert std.json.encode(reduce_aggregation_trees(parts, tree)?) == std.json.encode(rows)
+    tree.specs[2].level.missing = .None
+    assert (try reduce_aggregation_trees(parts, tree)) is .Err(.Invalid)
+    multi.max_buckets = 3
+    assert (try multi_collect(sparse, multi)) is .Err(.Limit)
+    let filters = FilterBuckets { filters: [NamedFilter { name: "a", query: Query { allowed_ids: .Some(["a"]) } }],
+        nested: .Some(request.clone()) }
+    assert filter_buckets(sparse, Query {}, filters)?[0].buckets[0].sum == 9.0
+}
+
+test "metric missing charges sample distinct and work limits on absent columns" {
+    let index = in_memory(Batch { documents: [Document { id: "a" }] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "percentiles", field: "n", missing: .Some("0"), percentiles: [50.0] }] }
+    let state = new_collector(request)
+    let seg = index.segments[0]
+    state.samples = 1_000_000
+    let plan = aggregation_plan(.None, request)?
+    assert (try collect_groups(mut state, plan, 0, 0, seg.columns, [], [], 0)) is .Err(.Limit)
+    request.levels[0] = Level { kind: "numeric_cardinality", field: "n", missing: .Some("2") }
+    let distinct = aggregation_plan(.None, request)?
+    state = new_collector(request)
+    state.distinct = AGG_BUCKET_LIMIT
+    assert (try collect_groups(mut state, distinct, 0, 0, seg.columns, [], [], 0)) is .Err(.Limit)
+    state = new_collector(request)
+    state.work = 1
+    assert (try collect_groups(mut state, distinct, 0, 0, seg.columns, [], [], 0)) is .Err(.Limit)
+}
+
+test "Bool metrics resolve legacy signed declarations and validate raw keys with or without missing" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .Bool }] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "n", value: .Bool(true) }] },
+        TypedDocument { id: "b" },
+    ] })?
+    defer close(move index)
+    let raw = in_memory(Batch { documents: [analytics_doc("a", 2, [])] })?
+    defer close(move raw)
+    for kind in ["count", "value_count", "numeric_cardinality"] {
+        for fallback in [false, true] {
+            let level = Level { kind: kind.clone(), field: "n", numeric_type: "i64" }
+            if fallback { level.missing = .Some("false") }
+            let legacy = Aggregation { levels: [level.clone()] }
+            let resolved = typed_aggregation(schema, legacy)?
+            assert resolved.levels[0].numeric_type == "bool"
+            let _ = reduce_aggregations([], resolved)?
+            let _ = reduce_aggregation_trees([], json_agg_root(resolved.levels[0]))?
+            assert (try aggregate(raw, Query {}, resolved)) is .Err(.Invalid)
+            assert (try typed_aggregate(raw, schema, Query {}, legacy)) is .Err(.Invalid)
+            let expected: u64 = if fallback { 2 } else { 1 }
+            let shards: Vec<ShardAggregation> = [
+                aggregate_shard(index, Query { allowed_ids: .Some(["a"]) }, legacy)?,
+                aggregate_shard(index, Query { allowed_ids: .Some(["b"]) }, resolved)?,
+            ]
+            let trees: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, json_agg_root(level))?]
+            for number in ["", "i64", "bool"] {
+                level.numeric_type = number.clone()
+                assert reduce_aggregations(shards, Aggregation { levels: [level.clone()] })?[0].count == expected
+                assert reduce_aggregation_trees(trees, json_agg_root(level))?[0].count == expected
+            }
+        }
+    }
+}
+
+test "numeric terms and metrics retain the parsed key and charge the original literal per visit" {
+    let columns = budget_columns("other")
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "t", numeric_type: "u64", missing: .Some("18446744073709551615") },
+        Level { kind: "sum", field: "n", missing: .Some("-12") },
+    ] }
+    let plan = aggregation_plan(.None, request)?
+    assert plan.sources[0].missing_key is .Some(key) && key == std.i64.MAX
+    assert plan.sources[1].missing_key is .Some(-12)
+    let state = new_collector(request)
+    // Two column names, both literals, the formatted term and the metric field.
+    state.bytes = 2 * (2 + 20 + 3 + 20 + 1)
+    for _i in 0..2 { collect_groups(mut state, plan, 0, 0, columns, [], [], 0)? }
+    assert state.bytes == 0
+    assert finish_groups(mut state, request)?[1].sum == -24.0
+}
+
+test "JSON Bool selectors normalize signed metric aliases for empty and populated reductions" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":true}"#), json_agg_doc("b", "{}"),
+    ] })?
+    defer close(move index)
+    let level = json_agg_level("numeric_cardinality", .Bool)
+    level.numeric_type = "i64"
+    level.missing = .Some("false")
+    let request = Aggregation { levels: [level.clone()] }
+    let plan = aggregation_plan(index.schema, request)?
+    assert plan.request.levels[0].numeric_type == "bool" && plan.sources[0].missing_key is .Some(0)
+    let tree = json_agg_root(level)
+    assert reduce_aggregations([], request)?.is_empty()
+    assert reduce_aggregation_trees([], tree)?.is_empty()
+    assert reduce_aggregations([aggregate_shard(index, Query {}, request)?], request)?[0].count == 2
+    assert reduce_aggregation_trees([aggregate_tree_shard(index, Query {}, tree)?], tree)?[0].count == 2
+}

@@ -1,0 +1,95 @@
+namespace tallyho
+
+test "tree tuples preserve escaped boundaries, deduplicate and charge before expansion" {
+    let doc = pair_doc("a", "a\",", "b")
+    doc.tags.push(Field { name: "a", value: "a\"," })
+    doc.tags.push(Field { name: "b", value: "b\n" })
+    let index = in_memory(Batch { documents: [move doc, pair_doc("b", "a\",", "b\n")] })?
+    defer close(move index)
+    let plans = tuple_plans(.None, ["a", "b"])?
+    let state = new_collector(Aggregation { levels: [], max_buckets: 2 })
+    let seg = index.segments[0]
+    state.bytes = 10
+    assert (try collect_tuples(mut state, plans, 0, "p", seg.columns, 0, true)) is .Err(.Limit)
+    assert state.pending.is_empty() && state.groups.len() == 1
+    state.bytes = AGG_BYTES
+    collect_tuples(mut state, plans, 0, "p", seg.columns, 0, true)?
+    assert state.pending.len() == 2
+    collect_tuples(mut state, plans, 0, "p", seg.columns, 1, false)?
+    assert state.pending.len() == 2
+    let level = Level { kind: "multi_terms" }
+    let root = state.groups[0].children.get("p")?
+    let order = tuple_order(state.groups, root, level, plans)?
+    let keys = state.groups[root].children.keys_view()
+    assert order.len() == 2
+    let expected: Vec<str> = ["a\",", "b\n"]
+    assert keys[order[0]] == std.json.encode(expected)
+    level.order = "count_asc"
+    assert tuple_order(state.groups, root, level, plans)?[0] == order[1]
+    level.min_doc_count = .Some(2)
+    assert tuple_order(state.groups, root, level, plans)?.len() == 1
+}
+
+test "tuple keys retain exact values and sort by numeric and address order" {
+    let schema = Schema { fields: [
+        SchemaField { name: "u", kind: .U64, multiple: true },
+        SchemaField { name: "ip", kind: .Ip, multiple: true },
+        SchemaField { name: "raw", kind: .Text, fast: .Some(true) },
+        SchemaField { name: "bytes", kind: .Bytes },
+        SchemaField { name: "b", kind: .Bool },
+        SchemaField { name: "date", kind: .Date },
+        SchemaField { name: "x", kind: .F64 },
+        SchemaField { name: "i", kind: .I64 },
+    ] }
+    let doc = TypedDocument { id: "one", fields: [
+        TypedField { name: "u", value: .U64(std.u64.MAX) },
+        TypedField { name: "u", value: .U64(9) },
+        TypedField { name: "u", value: .U64(9) },
+        TypedField { name: "ip", value: .Ip("192.0.2.10") },
+        TypedField { name: "ip", value: .Ip("192.0.2.9") },
+        TypedField { name: "raw", value: .Text("Raw Text") },
+        TypedField { name: "bytes", value: .Bytes([0, 255]) },
+        TypedField { name: "b", value: .Bool(false) },
+        TypedField { name: "date", value: .Date(-1) },
+        TypedField { name: "x", value: .F64(-10.5) },
+        TypedField { name: "i", value: .I64(std.i64.MIN) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let plans = tuple_plans(index.schema, ["u", "ip", "raw", "bytes", "b", "date", "x", "i"])?
+    let state = new_collector(Aggregation { levels: [], max_buckets: 4 })
+    collect_tuples(mut state, plans, 0, "p", index.segments[0].columns, 0, true)?
+    assert state.pending.len() == 4
+    let level = Level { kind: "multi_terms", order: "key_asc" }
+    let root = state.groups[0].children.get("p")?
+    let order = tuple_order(state.groups, root, level, plans)?
+    level.order = "key_desc"
+    let reverse = tuple_order(state.groups, root, level, plans)?
+    for i in 0..4u64 {
+        let u = if i < 2 { "9" } else { "18446744073709551615" }
+        let ip = if i % 2 == 0 { "192.0.2.9" } else { "192.0.2.10" }
+        let expected: Vec<str> = [u, ip, "Raw Text", "00ff", "false", "-1", "-10.5", "-9223372036854775808"]
+        assert state.groups[root].children.keys_view()[order[i]] == std.json.encode(expected)
+        assert reverse[3 - i] == order[i]
+    }
+}
+
+test "tuple expansion respects missing dimensions and shared work, bucket and output limits" {
+    let doc = pair_doc("a", "x", "y")
+    doc.tags.push(Field { name: "a", value: "z" })
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let seg = index.segments[0]
+    let state = new_collector(Aggregation { levels: [], max_buckets: 1 })
+    let missing = tuple_plans(.None, ["a", "b", "missing"])?
+    collect_tuples(mut state, missing, 0, "p", seg.columns, 0, true)?
+    let plans = tuple_plans(.None, ["a", "b"])?
+    assert (try collect_tuples(mut state, plans, 0, "p", seg.columns, 0, true)) is .Err(.Limit)
+    state.limit = 2
+    state.work = 6
+    assert (try collect_tuples(mut state, plans, 0, "p", seg.columns, 0, true)) is .Err(.Limit)
+    state.work = AGG_WORK
+    state.output = 10
+    assert (try collect_tuples(mut state, plans, 0, "p", seg.columns, 0, true)) is .Err(.Limit)
+    assert state.groups.len() == 1 && state.pending.is_empty()
+}

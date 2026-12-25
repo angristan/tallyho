@@ -1,50 +1,125 @@
 namespace tallyho
 
+// Keep the declaration separate from the sortable key encoding. A date
+// and a signed integer have identical keys but different meanings.
+priv struct LevelSource {
+    declared: str = ""
+    path: str = ""
+    missing_key: Option<i64> = .None
+}
+
+priv struct AggregationPlan {
+    request: Aggregation
+    sources: Vec<LevelSource> = []
+}
+
+priv fn aggregation_plan(schema: Option<Schema>, request: Aggregation) -> AggregationPlan fails { Error } {
+    if schema is .Some(s) { return typed_levels(s, request)? }
+    let keys = validate_aggregation(request)?
+    let sources: Vec<LevelSource> = []
+    for key in keys { sources.push(LevelSource { missing_key: key }) }
+    AggregationPlan { request: request.clone(), sources: move sources }
+}
+
 /// Resolve level types once when collecting and reducing multiple shards.
 pub fn typed_aggregation(schema: Schema, request: Aggregation) -> Aggregation fails { Error } {
+    let plan = typed_levels(schema, request)?
+    move plan.request
+}
+
+priv fn typed_levels(schema: Schema, request: Aggregation) -> AggregationPlan fails { Error } {
     if request.levels.len() > AGG_DEPTH_LIMIT { fail .Limit }
     let names = schema_lookup(schema)?
     let types: Vec<str> = []
+    let sources: Vec<LevelSource> = []
     for level in request.levels {
-        types.push(typed_level_kind(schema, names, level)?)
+        let (number, source) = typed_level_source(schema, names, level)?
+        types.push(move number)
+        sources.push(move source)
     }
-    resolve_levels(request, types)?
+    let keys = validate_levels(request, types)?
+    for i in 0..keys.len() { sources[i].missing_key = keys[i] }
+    AggregationPlan { request: resolved_request(request, types), sources: move sources }
 }
 
-priv fn typed_level_kind(schema: Schema, names: Map<str, u64>, level: Level) -> str fails { Error } {
+priv fn aggregation_json_path(level: Level, selector: JsonFastField) -> str fails { Error } {
+    unbound_json_path(level.field, selector)?
+}
+
+priv fn unbound_json_path(field: str, selector: JsonFastField) -> str fails { Error } {
+    if selector.field.len() > 1024 { fail .Limit }
+    if !field.is_empty() || !valid_name(selector.field) { fail .Invalid }
+    if !(selector.kind is .Text || selector.kind is .Bool || selector.kind is .I64 ||
+         selector.kind is .U64 || selector.kind is .F64) { fail .Invalid }
+    json_path(selector.keys)?
+}
+
+priv fn typed_level_source(schema: Schema, names: Map<str, u64>, level: Level)
+    -> (str, LevelSource) fails { Error } {
     if level.field.len() > 1024 { fail .Limit }
+    if level.json is .Some(selector) {
+        let path = aggregation_json_path(level, selector)?
+        let i = names.get(selector.field) catch { _ => fail .Invalid }
+        let .Some(field) = schema.fields.get_view(i) else { fail .Invalid }
+        if !(field.kind is .Json) || !fast_enabled(field) { fail .Invalid }
+        let number = level_number(selector.kind, level)?
+        return (move number, LevelSource { declared: std.json.encode(field.kind), path: move path })
+    }
     let i = names.get(level.field) catch { _ => fail .Invalid }
     let .Some(field) = schema.fields.get_view(i) else { fail .Invalid }
     if !fast_enabled(field) { fail .Invalid }
-    if level.missing.is_some() && !(field.kind is .Keyword) { fail .Invalid }
-    let tag = level.kind == "terms" || level.kind == "cardinality"
-    let number = match field.kind {
+    (level_number(field.kind, level)?, LevelSource { declared: std.json.encode(field.kind) })
+}
+
+priv fn bool_metric(kind: str) -> bool {
+    kind == "count" || kind == "value_count" || kind == "numeric_cardinality"
+}
+
+// Older typed requests used signed keys for Bool metrics. Only the
+// resolved domain can disambiguate this spelling from real i64 data.
+priv fn infer_level_type(level: Level, number: str) -> bool {
+    level.numeric_type.is_empty() || (number == "bool" && level.numeric_type == "i64" && bool_metric(level.kind))
+}
+
+priv fn level_number(kind: FieldKind, level: Level) -> str fails { Error } {
+    let tag = level.kind == "terms" || level.kind == "cardinality" || level.kind == "value_count"
+    let number = match kind {
         .Json => fail .Invalid,
         .Text | .Keyword | .Ip | .Bytes => {
             if !tag { fail .Invalid }
             ""
         },
-        .Facet => {
+        .Facet | .FacetEscaped => {
             if !tag && level.kind != "facet" { fail .Invalid }
+            if kind is .FacetEscaped && !level.prefix.is_empty() && level.prefix != "/" {
+                escaped_path(level.prefix)?
+            }
             ""
         },
         .Bool => {
-            if level.kind != "numeric_cardinality" && level.kind != "count" { fail .Invalid }
-            "i64"
+            if level.kind != "terms" && !bool_metric(level.kind) { fail .Invalid }
+            "bool"
         },
         .I64 | .Date | .U64 | .F64 => {
-            if tag || level.kind == "facet" { fail .Invalid }
-            if level.kind == "date_histogram" && !(field.kind is .Date) { fail .Invalid }
-            if field.kind is .U64 { "u64" } else if field.kind is .F64 { "f64" } else { "i64" }
+            if level.kind == "cardinality" || level.kind == "facet" { fail .Invalid }
+            if level.kind == "date_histogram" && !(kind is .Date) { fail .Invalid }
+            if kind is .U64 { "u64" } else if kind is .F64 { "f64" } else { "i64" }
         },
     }
-    if !level.numeric_type.is_empty() && level.numeric_type != number { fail .Invalid }
+    if level.missing.is_some() && number.is_empty() && !(kind is .Keyword) && level.json.is_none() {
+        if !(kind is .Text) || level.kind == "terms" { fail .Invalid }
+    }
+    if level.numeric_type != number && !infer_level_type(level, number) { fail .Invalid }
     number
 }
 
 // Check limits on borrowed levels before copying any ranges or ranks.
 priv fn resolve_levels(request: Aggregation, types: Vec<str>) -> Aggregation fails { Error } {
-    validate_levels(request, types)?
+    let _ = validate_levels(request, types)?
+    resolved_request(request, types)
+}
+
+priv fn resolved_request(request: Aggregation, types: Vec<str>) -> Aggregation {
     let resolved = request.clone()
     for i in 0..types.len() { resolved.levels[i].numeric_type = types[i].clone() }
     move resolved
@@ -53,7 +128,7 @@ priv fn resolve_levels(request: Aggregation, types: Vec<str>) -> Aggregation fai
 pub fn typed_aggregate(index: Index, schema: Schema, query: Query, request: Aggregation) -> Vec<Bucket> fails { Error } {
     if index.schema is .Some(registered) {
         validate_schema(schema)?
-        if std.json.encode(registered) != std.json.encode(schema) { fail .Invalid }
+        if !same_fields(registered, schema) { fail .Invalid }
         return aggregate(index, query, request)?
     }
     aggregate(index, query, typed_aggregation(schema, request)?)?
@@ -63,15 +138,35 @@ priv fn signed_metric(number: str) -> bool {
     number.is_empty() || number == "i64"
 }
 
-priv fn validate_numeric_level(kind: str, number: str) fails { Error } {
-    if number.is_empty() { return }
+priv fn validate_numeric_level(level: Level, number: str) -> Option<i64> fails { Error } {
+    if level.tantivy_metrics == .Some(true) && level.kind == "value_count" && number.is_empty() {
+        if level.missing is .Some(text) { let _ = numeric_term_literal(.F64, text)? }
+    }
+    let key: Option<i64> = .None
+    if level.missing is .Some(text) {
+        match level.kind {
+            "terms" | "cardinality" | "value_count" if number.is_empty() => return .None,
+            "terms" | "avg" | "sum" | "min" | "max" | "count" | "value_count" | "stats" |
+            "extended_stats" | "percentiles" | "numeric_cardinality" => {
+                key = .Some(numeric_term_literal(metric_literal_kind(number)?, text)?)
+            },
+            _ => fail .Invalid,
+        }
+    }
+    if number.is_empty() { return key }
+    if level.kind == "terms" {
+        let _ = numeric_term_kind(number)?
+        return key
+    }
+    if number == "bool" && bool_metric(level.kind) { return key }
     if number != "i64" && number != "u64" && number != "f64" { fail .Invalid }
-    match kind {
-        "terms" | "facet" | "cardinality" => fail .Invalid,
+    match level.kind {
+        "facet" | "cardinality" => fail .Invalid,
         "date_histogram" if number != "i64" => fail .Invalid,
-        "histogram" if number == "f64" => fail .Invalid,
+        "histogram" if number == "f64" && level.interval_f64.is_none() => fail .Invalid,
         _ => (),
     }
+    key
 }
 
 priv fn validate_bucket_range(r: BucketRange, number: str) fails { Error } {
@@ -137,6 +232,35 @@ priv fn add_float(mut total: FloatTotal, value: f64, scale: f64) {
     total.sum = next
 }
 
+// Accumulate squares in the same units as M2. Each product contributes
+// its FMA residual, and Neumaier summation retains the addition error.
+@derive(Copy)
+priv struct SquareSum {
+    sum: f64 = 0.0
+    correction: f64 = 0.0
+}
+
+priv fn add_square(mut total: SquareSum, value: f64, residual: f64) {
+    let next = total.sum + value
+    let error = if total.sum >= value { (total.sum - next) + value } else { (value - next) + total.sum }
+    total.correction += error + residual
+    total.sum = next
+}
+
+priv fn square_total(total: SquareSum, scale: f64) -> Option<f64> {
+    let sum = total.sum + total.correction
+    if scale < 1.0 {
+        // Shift subnormal results into the first normal binade before
+        // rounding. Its spacing is exactly one subnormal unit.
+        let bias = std.f64.from_bits(0x0010_0000_0000_0000) / scale / scale
+        if sum < bias {
+            // Keep the correction separate until halfway ties are resolved.
+            sum = percentile_sum([bias, total.sum, total.correction, 0.0, 0.0, 0.0]) - bias
+        }
+    }
+    finite_stat(sum * scale * scale)
+}
+
 // Keep float moments in units of the largest input's binary exponent.
 // Squaring before division can otherwise overflow even for finite variances.
 priv fn moment_scale(key: i64) -> f64 {
@@ -148,7 +272,10 @@ priv fn rescale_moments(mut group: Group, scale: f64) {
     if scale <= group.scale { return }
     let ratio = group.scale / scale
     group.mean *= ratio
-    group.m2 *= ratio * ratio
+    let factor = ratio * ratio
+    group.m2 *= factor
+    group.squares.sum *= factor
+    group.squares.correction *= factor
     group.scale = scale
 }
 
@@ -158,19 +285,40 @@ priv fn metric_delta(a: i64, b: i64, number: str, scale: f64) -> f64 {
     numeric_delta(a, b)
 }
 
-priv fn emit_moments(mut bucket: Bucket, group: Group) fails { Error } {
+priv fn finite_stat(value: f64) -> Option<f64> {
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+priv fn emit_moments(mut bucket: Bucket, group: Group, level: Level) fails { Error } {
+    bucket.sum_of_squares = square_total(group.squares, group.scale)
+    if bucket.count == 1 && level.tantivy_metrics == .Some(true) { return }
+    let sigma = level.sigma ?? 2.0
     let pop = group.m2 / bucket.count.to_f64()
     let variance = pop * group.scale * group.scale
     if !variance.is_finite() || pop < 0.0 { fail .Limit }
     bucket.variance = .Some(variance)
-    bucket.std_deviation = .Some(pop.sqrt() * group.scale)
+    let deviation = pop.sqrt() * group.scale
+    bucket.std_deviation = .Some(deviation)
+    bucket.variance_population = bucket.variance
+    bucket.std_deviation_population = bucket.std_deviation
+    let width = sigma * deviation
+    let upper = finite_stat(bucket.avg + width)
+    let lower = finite_stat(bucket.avg - width)
+    let bounds = StdDeviationBounds {
+        upper, lower, upper_population: upper, lower_population: lower,
+    }
     if bucket.count > 1 {
         let sample = group.m2 / (bucket.count - 1).to_f64()
         let sampling = sample * group.scale * group.scale
         if !sampling.is_finite() { fail .Limit }
         bucket.variance_sampling = .Some(sampling)
-        bucket.std_deviation_sampling = .Some(sample.sqrt() * group.scale)
+        let sample_deviation = sample.sqrt() * group.scale
+        bucket.std_deviation_sampling = .Some(sample_deviation)
+        let sample_width = sigma * sample_deviation
+        bounds.upper_sampling = finite_stat(bucket.avg + sample_width)
+        bounds.lower_sampling = finite_stat(bucket.avg - sample_width)
     }
+    bucket.std_deviation_bounds = .Some(move bounds)
 }
 
 priv fn metric_value(key: i64, number: str) -> f64 {

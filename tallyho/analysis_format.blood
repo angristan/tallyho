@@ -1,0 +1,163 @@
+namespace tallyho
+
+// Required extension to layouts 8..11. Only the frame carries this bit.
+priv const FILTER_FORMAT: u32 = 0x100
+
+// CURRENT protects append-only writers that never open the old segments.
+// Each segment still advertises its own encoding independently.
+priv const RECORD_FORMAT: u32 = 0x200
+
+// Field layout bits for text posting detail and length normalization.
+priv const TEXT_OPTIONS_FORMAT: u32 = 0x400
+
+// FacetEscaped requires canonical paths in the field layout and tag columns.
+priv const FACET_FORMAT: u32 = 0x800
+
+// Ordered filters and phrase aliases follow the original filter records.
+priv const CHAIN_FORMAT: u32 = 0x1000
+
+// An optional segment-local dictionary for the paths in JSON projections.
+priv const JSON_PATH_FORMAT: u32 = 0x2000
+priv const SEGMENT_GUARDS: u32 = RECORD_FORMAT | JSON_PATH_FORMAT
+
+// Required by the analyzer declaration itself, even in an empty index.
+priv const GREEDY_FORMAT: u32 = 0x4000
+
+priv fn base_format(frame: u32) -> u32 fails { Error } {
+    if (frame & GREEDY_FORMAT) != 0 && (frame & FILTER_FORMAT) == 0 { fail .Unsupported }
+    let extensions = SEGMENT_GUARDS | FILTER_FORMAT | TEXT_OPTIONS_FORMAT | FACET_FORMAT | CHAIN_FORMAT | GREEDY_FORMAT
+    let version = frame - (frame & extensions)
+    if (frame & JSON_PATH_FORMAT) != 0 && version < JSON_FORMAT { fail .Unsupported }
+    if version == 0 || version > FAST_JSON_FORMAT { fail .Unsupported }
+    if (frame & RECORD_FORMAT) != 0 && version < FORMAT { fail .Unsupported }
+    if (frame & (FILTER_FORMAT | CHAIN_FORMAT)) != 0 && version < ANALYSIS_FORMAT { fail .Unsupported }
+    if (frame & (TEXT_OPTIONS_FORMAT | FACET_FORMAT)) != 0 && version < CAPABILITY_FORMAT { fail .Unsupported }
+    version
+}
+
+// Layouts 5 and 6 are manifest-only, even with an extension.
+priv fn segment_format(wire: u32) -> u32 fails { Error } {
+    let version = base_format(wire)?
+    if version > POSITION_FORMAT && version < TEXT_FORMAT { fail .Unsupported }
+    version
+}
+
+priv fn directory_format(meta: Metadata) -> u32 {
+    let version = storage_version(meta)
+    if !meta.record_blocks.is_empty() { version |= RECORD_FORMAT }
+    if meta.path_ids { version |= JSON_PATH_FORMAT }
+    if filtered_directory(meta) { version |= FILTER_FORMAT }
+    if greedy_directory(meta) { version |= GREEDY_FORMAT }
+    if extended_directory(meta) { version |= CHAIN_FORMAT }
+    if layout_text_options(meta.layout) { version |= TEXT_OPTIONS_FORMAT }
+    if layout_escaped_facets(meta.layout) { version |= FACET_FORMAT }
+    version
+}
+
+priv fn filtered_directory(meta: Metadata) -> bool {
+    if filtered_analysis(meta.analyzer) { return true }
+    for field in meta.field_analyzers {
+        if filtered_analysis(field.analyzer) { return true }
+    }
+    false
+}
+
+priv fn greedy_directory(meta: Metadata) -> bool {
+    if greedy_compounds(meta.analyzer) { return true }
+    for field in meta.field_analyzers {
+        if greedy_compounds(field.analyzer) { return true }
+    }
+    false
+}
+
+priv fn extended_directory(meta: Metadata) -> bool {
+    if extended_analysis(meta.analyzer) { return true }
+    for field in meta.field_analyzers {
+        if extended_analysis(field.analyzer) { return true }
+    }
+    false
+}
+
+// The original declaration tuple is frozen even as Analyzer grows.
+priv fn pack_declarations(meta: Metadata, mut out: Vec<u8>) fails { Error } {
+    bind.Pack.pack(meta.field_analyzers.len(), mut out.items)
+    for field in meta.field_analyzers {
+        bind.Pack.pack(field.name, mut out.items)
+        bind.Pack.pack(field.analyzer.language, mut out.items)
+        bind.Pack.pack(field.analyzer.synonyms, mut out.items)
+        bind.Pack.pack(field.analyzer.tokenizer, mut out.items)
+    }
+    if filtered_directory(meta) {
+        pack_filters(meta.analyzer, mut out)?
+        for field in meta.field_analyzers { pack_filters(field.analyzer, mut out)? }
+    }
+    if extended_directory(meta) {
+        pack_chain(meta.analyzer, mut out)?
+        for field in meta.field_analyzers { pack_chain(field.analyzer, mut out)? }
+    }
+    if greedy_directory(meta) {
+        bind.Pack.pack(greedy_compounds(meta.analyzer), mut out.items)
+        for field in meta.field_analyzers { bind.Pack.pack(greedy_compounds(field.analyzer), mut out.items) }
+    }
+}
+
+priv fn pack_filters(a: Analyzer, mut out: Vec<u8>) fails { Error } {
+    if a.compounds.len() > 1024 { fail .Limit }
+    for word in a.compounds { if word.len() > 256 { fail .Limit } }
+    if a.shingle_width is .Some(width) {
+        if width < 2 || width > 4 { fail .Invalid }
+    }
+    bind.Pack.pack(a.compounds, mut out.items)
+    bind.Pack.pack(a.shingle_width ?? 0, mut out.items)
+}
+
+priv fn read_filters(bytes: [u8], mut r: bind.Reader, mut a: Analyzer) fails { Error } {
+    let n = json_row_count(bytes, mut r, 1024, 1)?
+    for _ in 0..n { a.compounds.push(json_row_text(bytes, mut r, 256)?) }
+    let width = posting_uint(bytes, mut r, 4)?
+    if width == 1 { fail .Corrupt }
+    if width != 0 { a.shingle_width = .Some(width) }
+}
+
+priv fn read_declarations(bytes: [u8], mut r: bind.Reader, mut analyzer: Analyzer,
+                          filtered: bool, extended: bool, greedy: bool) -> Vec<FieldAnalysis> fails { Error } {
+    let count = posting_uint(bytes, mut r, 1024)?
+    let declarations: Vec<FieldAnalysis> = []
+    let names = Set.new<str>()
+    for _ in 0..count {
+        let name = json_row_text(bytes, mut r, 1024)?
+        if !valid_name(name) || !names.insert_str_view(name) { fail .Corrupt }
+        let language: str = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+        let synonyms: Vec<Field> = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+        if r.at >= bytes.len || bytes[r.at] > 1 { fail .Corrupt }
+        let tokenizer: Option<Tokenizer> = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+        declarations.push(FieldAnalysis { name: move name,
+            analyzer: Analyzer { language: move language, synonyms: move synonyms, tokenizer: move tokenizer } })
+    }
+    if filtered {
+        read_filters(bytes, mut r, mut analyzer)?
+        for field in mut declarations { read_filters(bytes, mut r, mut field.analyzer)? }
+    }
+    if extended {
+        read_chain(bytes, mut r, mut analyzer)?
+        for field in mut declarations { read_chain(bytes, mut r, mut field.analyzer)? }
+    }
+    if greedy {
+        if posting_uint(bytes, mut r, 1)? == 1 { analyzer.tantivy_compounds = .Some(true) }
+        let enabled = greedy_compounds(analyzer)
+        for field in mut declarations {
+            if posting_uint(bytes, mut r, 1)? == 1 { field.analyzer.tantivy_compounds = .Some(true) }
+            if greedy_compounds(field.analyzer) { enabled = true }
+        }
+        if !enabled { fail .Corrupt }
+    }
+    let found = filtered_analysis(analyzer)
+    let chain = extended_analysis(analyzer)
+    for field in declarations {
+        validate_analyzer(field.analyzer) catch { _ => fail .Corrupt }
+        if filtered_analysis(field.analyzer) { found = true }
+        if extended_analysis(field.analyzer) { chain = true }
+    }
+    if filtered != found || extended != chain { fail .Corrupt }
+    move declarations
+}

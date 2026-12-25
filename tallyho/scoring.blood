@@ -1,11 +1,13 @@
 namespace tallyho
 
 priv struct FieldStats {
+    no_norms: bool = false
     documents: u64 = 0
     tantivy_norms: bool = false
     length: u64 = 0
     physical_length: u64 = 0
     frequency: Map<str, u64>
+    json_weights: Map<u64, Weight> = Map.new()
 }
 
 // A suffix constrains phrase membership. Only the complete words score.
@@ -15,9 +17,35 @@ priv fn scoring_terms(c: SearchClause) -> [str] {
     c.words.view_of()
 }
 
+// Internal, infallible row visitors only: callers discard the accumulator
+// on error. Cached v2/v3 lengths also bound positions. The frame decoder
+// already proved count <= last + 1 and that every row is in this segment.
+@inline
+priv fn scan_cached_rows(seg: Segment, term: u64, visit: u64 -> ()) fails { Error } {
+    let data = term_bytes(seg, term)?
+    let table = open_blocks(data, seg.meta.rows.len())?
+    if table.df != seg.meta.terms[term].df { fail .Corrupt }
+    let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    for b in 0..table.blocks {
+        let frame = block_frame(data, table, b)?
+        frame_counts(data, frame, mut items)?
+        for i in 0..frame.n {
+            let item = items[i]
+            if item.last >= seg.lengths[item.row].to_u64() { fail .Corrupt }
+            visit(item.row)
+        }
+    }
+}
+
 priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { Error } {
     if all_live { return seg.meta.terms[term].df }
     let count: u64 = 0
+    if !seg.lengths.is_empty() {
+        scan_cached_rows(seg, term) { row =>
+            if seg.live[row] { count += 1 }
+        }?
+        return count
+    }
     let _ = scan_frequencies(seg, term, .None) { item =>
         if seg.live[item.row] { count += 1 }
         true
@@ -29,40 +57,66 @@ priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { E
 priv fn collect_stats(index: Index, plan: SearchPlan) -> Map<str, FieldStats> fails { Error } {
     if !plan.needs_bm25 { return Map.new() }
     let fields = Map.new<str, FieldStats>()
+    let bytes = std.u64.MAX
+    add_text_frequencies(index, plan, mut fields, mut bytes)?
+    for i in 0..fields.len() {
+        let .Some(info) = index.fields.get_view(fields.keys_view()[i]) else { fail .Corrupt }
+        let stats = fields.values_view_mut()
+        add_population(mut stats[i], info, index.physical_rows, plan)?
+    }
+    move fields
+}
+
+priv fn add_population(mut stats: FieldStats, info: FieldTotals, rows: u64, plan: SearchPlan) fails { Error } {
+    let n = if plan.tantivy_stats { rows } else { info.documents }
+    let length = if plan.tantivy_stats { info.physical_length } else { info.length }
+    if n > std.u64.MAX - stats.documents || length > std.u64.MAX - stats.length { fail .Limit }
+    stats.documents += n
+    stats.length += length
+    stats.tantivy_norms = plan.tantivy_norms
+    stats.no_norms = stats.no_norms || info.no_norms
+}
+
+priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str, FieldStats>, mut bytes: u64) fails { Error } {
+    // Tantivy looks up the literal pattern strings for IDF. Even when
+    // none occurs verbatim, expanded matches need the field population.
+    for clause in plan.clauses {
+        if clause.kind != "regex_phrase" || !clause.lexical || clause.boost == 0.0 { continue }
+        if index.fields.get_view(clause.field).is_none() || fields.get_view(clause.field).is_some() { continue }
+        if bytes != std.u64.MAX { json_charge(mut bytes, 128 + clause.field.len())? }
+        let _ = fields.ensure_str(clause.field, FieldStats { frequency: Map.new() })
+    }
     for seg in index.segments {
         if !seg.has_live { continue }
         let seen: Set<u64> = Set.new()
         for leaf in plan.clauses {
             for k in 0..part_count(leaf) {
                 let clause = clause_part(leaf, k)
-                if !clause.lexical || clause.boost == 0.0 { continue }
+                if !clause.lexical || clause.boost == 0.0 || clause.json.is_some() { continue }
                 for word in scoring_terms(clause) {
                     for term in lookup_terms(seg, clause.field, word, "term")? {
                         if !seen.insert(term) { continue }
                         let df = live_frequency(seg, term, seg.all_live || plan.tantivy_stats)?
                         if df == 0 { continue }
                         let field = seg.meta.terms[term].field
+                        if bytes != std.u64.MAX { json_charge(mut bytes, 128 + field.len() + word.len())? }
                         let slot = fields.ensure_str(field, FieldStats { frequency: Map.new() })
                         let values = fields.values_view_mut()
-                        if values[slot].documents == 0 {
-                            let .Some(info) = index.fields.get_view(field) else { fail .Corrupt }
-                            values[slot].documents = if plan.tantivy_stats { index.physical_rows } else { info.documents }
-                            values[slot].length = if plan.tantivy_stats { info.physical_length } else { info.length }
-                            values[slot].tantivy_norms = plan.tantivy_norms
-                        }
                         let at = values[slot].frequency.ensure_str(word, 0)
                         let counts = values[slot].frequency.values_view_mut()
+                        if df > std.u64.MAX - counts[at] { fail .Limit }
                         counts[at] += df
                     }
                 }
             }
         }
     }
-    fields
 }
 
 @derive(Copy)
 priv struct Weight {
+    no_norms: bool = false
+    basic: bool = false
     idf: f64 = 0.0
     average: f64 = 0.0
     tantivy_norms: bool = false
@@ -71,13 +125,35 @@ priv struct Weight {
 priv fn field_weight(fields: Map<str, FieldStats>, field: str, words: [str]) -> Weight fails { Error } {
     // A term can survive in the dictionary after all its rows have been deleted.
     let .Some(stats) = fields.get_view(field) else { return Weight {} }
+    stats_weight(stats, words)?
+}
+
+priv fn stats_weight(stats: FieldStats, words: [str]) -> Weight fails { Error } {
     let idf: f64 = 0.0
     for word in words {
         let df = stats.frequency.lookup(word) ?? 0
         if df > stats.documents { fail .Corrupt }
         idf += std.f64.log1p(((stats.documents - df).to_f64() + 0.5) / (df.to_f64() + 0.5))
     }
-    Weight { idf, tantivy_norms: stats.tantivy_norms, average: stats.length.to_f64() / stats.documents.to_f64() }
+    Weight { idf, no_norms: stats.no_norms, tantivy_norms: stats.tantivy_norms,
+             average: stats.length.to_f64() / stats.documents.to_f64() }
+}
+
+priv fn clause_weight(fields: Map<str, FieldStats>, field: str, clause: SearchClause) -> Weight fails { Error } {
+    let weight = field_weight(fields, field, scoring_terms(clause))?
+    weight.basic = clause.basic
+    weight
+}
+
+@inline
+priv fn score_tf(weight: Weight, frequency: u64) -> f64 {
+    if weight.basic { 1.0 } else { frequency.to_f64() }
+}
+
+@inline
+priv fn score_length(weight: Weight, length: u64) -> u64 {
+    if weight.no_norms { return 1 }
+    if weight.tantivy_norms { tantivy_norm(length) } else { length }
 }
 
 priv fn bm25(weight: Weight, row: Row, field: str, frequency: u64) -> f64 fails { Error } {
@@ -89,8 +165,8 @@ priv fn bm25(weight: Weight, row: Row, field: str, frequency: u64) -> f64 fails 
 @inline
 priv fn bm25_length(weight: Weight, length: u64, frequency: u64) -> f64 fails { Error } {
     if weight.average <= 0.0 { fail .Corrupt }
-    let tf = frequency.to_f64()
-    let dl = if weight.tantivy_norms { tantivy_norm(length) } else { length }
+    let tf = score_tf(weight, frequency)
+    let dl = score_length(weight, length)
     let norm = 1.2 * (0.25 + 0.75 * dl.to_f64() / weight.average)
     weight.idf * (tf * 2.2 / (tf + norm))
 }
@@ -145,6 +221,38 @@ priv fn offer(mut heap: std.BinaryHeap<Ranked>, k: u64, row: Row, sort: str, sco
     retain_hit(mut heap, k, row.id, key, .None, score)?
 }
 
+priv fn plain_rank(query: Query) -> bool {
+    query.sort.is_empty() && query.tie_break.is_empty() && query.decay.field.is_empty() &&
+        query.weight_by_field.is_none()
+}
+
+// Bind once per plan, even when no rows will be scored. Raw numeric keys
+// carry no declaration to distinguish signed, unsigned and floating values.
+priv fn weight_kind(schema: Option<Schema>, name: str) -> FieldKind fails { Error } {
+    let .Some(s) = schema else { fail .Invalid }
+    for field in s.fields {
+        if field.name != name { continue }
+        if fast_enabled(field) && (field.kind is .I64 || field.kind is .U64 || field.kind is .F64) {
+            return field.kind
+        }
+        fail .Invalid
+    }
+    fail .Invalid
+}
+
+priv fn weight_factor(seg: Segment, row: u64, query: Query, plan: SearchPlan) -> Option<f64> fails { Error } {
+    let .Some(name) = query.weight_by_field else { return .None }
+    let .Some(key) = column_number(seg.columns, row, name) else { return .Some(1.0) }
+    let value = match plan.weight_kind {
+        .I64 => key.to_f64(),
+        .U64 => agg_unsigned(key).to_f64(),
+        .F64 => agg_float(key),
+        _ => fail .Invalid,
+    }
+    if !value.is_finite() { fail .Corrupt }
+    .Some(std.f64.log2(2.0 + std.num.max<f64>(0.0, value)))
+}
+
 priv fn decay_factor(seg: Segment, row: u64, query: Query) -> f64 {
     if query.decay.field.is_empty() || query.decay.amplitude == 0.0 { return 1.0 }
     let .Some(timestamp) = column_sort_number(seg.columns, row, query.decay.field, false) else { return 1.0 }
@@ -152,8 +260,13 @@ priv fn decay_factor(seg: Segment, row: u64, query: Query) -> f64 {
     1.0 + query.decay.amplitude * std.f64.exp2(-age / query.decay.half_life)
 }
 
-priv fn checked_score(seg: Segment, row: u64, query: Query, base: f64) -> f64 fails { Error } {
-    let score = base * decay_factor(seg, row, query)
+priv fn checked_score(seg: Segment, row: u64, query: Query, plan: SearchPlan, base: f64) -> f64 fails { Error } {
+    final_score(base, decay_factor(seg, row, query), weight_factor(seg, row, query, plan)?)?
+}
+
+priv fn final_score(base: f64, decay: f64, weight: Option<f64>) -> f64 fails { Error } {
+    let score = base * decay
+    if weight is .Some(factor) { score *= factor }
     if !score.is_finite() { fail .Invalid }
     score
 }
@@ -173,10 +286,11 @@ priv fn ranked_row(seg: Segment, row: u64, query: Query, score: f64) -> Ranked {
     Ranked { sort: key, tie, hit: Hit { id: seg.meta.rows[row].id.clone(), score } }
 }
 
-priv fn offer_row(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u64, query: Query, base: f64) fails { Error } {
-    let score = base * decay_factor(seg, row, query)
+priv fn offer_row(mut heap: std.BinaryHeap<Ranked>, plan: SearchPlan, seg: Segment, row: u64, query: Query,
+                  base: f64) fails { Error } {
+    let score = checked_score(seg, row, query, plan, base)?
     let (key, tie) = rank_keys(seg, row, query)
-    retain_hit(mut heap, k, seg.meta.rows[row].id, key, tie, score)?
+    retain_hit(mut heap, plan.k, seg.meta.rows[row].id, key, tie, score)?
 }
 
 priv fn page_hits(move heap: std.BinaryHeap<Ranked>, offset: u64) -> Vec<Hit> {
@@ -192,4 +306,53 @@ priv fn page_hits(move heap: std.BinaryHeap<Ranked>, offset: u64) -> Vec<Hit> {
         }
     }
     hits
+}
+
+// Discover text fields first: even shards with no query term contribute
+// to the average length, and physical statistics count absent fields.
+priv fn combined_stats(shards: Vec<Index>, plan: SearchPlan, mut work: u64, mut bytes: u64) -> Map<str, FieldStats> fails { Error } {
+    let fields = Map.new<str, FieldStats>()
+    if plan.needs_bm25 {
+        for index in shards { add_text_frequencies(index, plan, mut fields, mut bytes)? }
+        for i in 0..fields.len() {
+            for index in shards {
+                json_charge(mut bytes, 1 + fields.keys_view()[i].len())?
+                let info = index.fields.lookup(fields.keys_view()[i]) ?? FieldTotals {}
+                let stats = fields.values_view_mut()
+                add_population(mut stats[i], info, index.physical_rows, plan)?
+            }
+        }
+    }
+    if plan.needs_exact_stats {
+        for clause in plan.clauses {
+            if !clause.exact_slot.is_empty() && clause.boost > 0.0 { json_charge(mut bytes, 256)? }
+        }
+        for index in shards { add_exact_stats(index, plan, mut fields, mut work)? }
+    }
+    if plan.needs_json_stats {
+        for index in shards {
+            let paths = Map.new<str, FieldStats>()
+            collect_json_stats(index, plan, mut paths, mut work)?
+            for i in 0..paths.len() {
+                let path = paths.values_view()[i]
+                json_charge(mut bytes, 128 + paths.keys_view()[i].len())?
+                let slot = fields.ensure_str(paths.keys_view()[i], FieldStats { frequency: Map.new() })
+                let stats = fields.values_view_mut()
+                if path.documents > std.u64.MAX - stats[slot].documents ||
+                   path.length > std.u64.MAX - stats[slot].length { fail .Limit }
+                stats[slot].documents += path.documents
+                stats[slot].length += path.length
+                for j in 0..path.frequency.len() {
+                    json_charge(mut bytes, 64 + path.frequency.keys_view()[j].len())?
+                    let at = stats[slot].frequency.ensure_str(path.frequency.keys_view()[j], 0)
+                    let counts = stats[slot].frequency.values_view_mut()
+                    let df = path.frequency.values_view()[j]
+                    if df > std.u64.MAX - counts[at] { fail .Limit }
+                    counts[at] += df
+                }
+            }
+        }
+        finish_json_stats(plan, mut fields, mut work)?
+    }
+    move fields
 }

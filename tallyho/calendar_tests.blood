@@ -56,6 +56,9 @@ test "calendar keys retain millisecond precision at both signed limits" {
     for i in 0..units.len() {
         let rows = aggregate(index, Query {}, calendar_request(units[i]))?
         assert rows.len() == 2 && rows[0].path[0] == low[i] && rows[1].path[0] == high[i]
+        let request = calendar_request(units[i])
+        request.levels[0].min_doc_count = .Some(0)
+        assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
     }
 }
 

@@ -1,0 +1,290 @@
+namespace tallyho
+
+// Region boundaries stay fixed throughout the suffix passes. The classic
+// filter uses literal uppercase I, U and Y as temporary consonants. Its
+// final pass therefore folds these three letters even on uncased input.
+priv const FR_I: u32 = 'I'
+priv const FR_U: u32 = 'U'
+priv const FR_Y: u32 = 'Y'
+
+priv struct FrenchRegions {
+    rv: u64
+    r1: u64
+    r2: u64
+}
+
+priv fn french_vowel(c: u32) -> bool {
+    // à â è é ê ë î ï ô ù û
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' ||
+    c == 224 || c == 226 || (c >= 232 && c <= 235) || c == 238 || c == 239 ||
+    c == 244 || c == 249 || c == 251
+}
+
+priv fn french_mark(mut w: Vec<u32>) {
+    for i in 0..w.len() {
+        if i + 1 == w.len() { break }
+        // A vowel followed by a glide takes priority over marking the
+        // current y. In particular, "yier" starts with yI and "yy" with yY.
+        let next = w[i + 1]
+        if w[i] == 'q' && next == 'u' {
+            w[i + 1] = FR_U
+        } else if french_vowel(w[i]) {
+            let between = i + 2 < w.len() && french_vowel(w[i + 2])
+            if between && next == 'u' { w[i + 1] = FR_U }
+            else if between && next == 'i' { w[i + 1] = FR_I }
+            else if next == 'y' { w[i + 1] = FR_Y }
+            else if w[i] == 'y' && french_vowel(next) { w[i] = FR_Y }
+        }
+    }
+}
+
+priv fn french_region(w: Vec<u32>, start: u64) -> u64 {
+    for i in start..w.len() {
+        if i > start && french_vowel(w[i - 1]) && !french_vowel(w[i]) { return i + 1 }
+    }
+    w.len()
+}
+
+priv fn french_rv(w: Vec<u32>, word: str) -> u64 {
+    if w.len() < 3 { return w.len() }
+    if (french_vowel(w[0]) && french_vowel(w[1])) ||
+       word.starts_with("par") || word.starts_with("col") || word.starts_with("tap") {
+        return 3
+    }
+    for i in 1..w.len() {
+        if french_vowel(w[i]) { return i + 1 }
+    }
+    w.len()
+}
+
+// Return the length of the match, or zero. Each suffix is short and nonempty.
+priv fn french_tail(w: Vec<u32>, suffix: str) -> u64 {
+    let last = suffix.byte(suffix.len() - 1)
+    if w.len() == 0 { return 0 }
+    if last < 128 && w[w.len() - 1] != last.to_u32() { return 0 }
+    let size: u64 = 0
+    for _: u32 in suffix.chars() { size += 1 }
+    if size > w.len() { return 0 }
+    let i = w.len() - size
+    for c: u32 in suffix.chars() {
+        if w[i] != c { return 0 }
+        i += 1
+    }
+    size
+}
+
+priv fn french_replace(mut w: Vec<u32>, start: u64, replacement: str) {
+    w.truncate(start)
+    for c: u32 in replacement.chars() { w.push(c) }
+}
+
+priv fn french_ic(mut w: Vec<u32>, r2: u64) {
+    if french_tail(w, "ic") == 0 { return }
+    let at = w.len() - 2
+    if at >= r2 { w.truncate(at) } else { french_replace(mut w, at, "iqU") }
+}
+
+priv fn french_euse(mut w: Vec<u32>, at: u64, r: FrenchRegions) -> bool {
+    if at < r.r1 { return false }
+    if at >= r.r2 { w.truncate(at) } else { french_replace(mut w, at, "eux") }
+    true
+}
+
+priv fn french_ement(mut w: Vec<u32>, r: FrenchRegions) {
+    let n = w.len()
+    if french_tail(w, "iv") > 0 && n - 2 >= r.r2 {
+        w.truncate(n - 2)
+        if french_tail(w, "at") > 0 && n - 4 >= r.r2 { w.truncate(n - 4) }
+    } else if french_tail(w, "eus") > 0 {
+        let _ = french_euse(mut w, n - 3, r)
+    } else if (french_tail(w, "abl") > 0 || french_tail(w, "iqU") > 0) && n - 3 >= r.r2 {
+        w.truncate(n - 3)
+    } else if (french_tail(w, "ièr") > 0 || french_tail(w, "Ièr") > 0) && n - 3 >= r.rv {
+        french_replace(mut w, n - 3, "i")
+    }
+}
+
+// Longest suffix wins even if its region test fails. The three adverb
+// rules deliberately continue into the verb passes after editing the word.
+priv fn french_standard(mut w: Vec<u32>, r: FrenchRegions) -> bool {
+    let standard: [str; 43] = [
+        "issements", "issement", "atrices", "ateurs", "ations", "logies", "usions",
+        "utions", "ements", "amment", "emment", "ances", "iqUes", "ismes", "ables",
+        "istes", "ateur", "ation", "atrice", "logie", "usion", "ution", "ences",
+        "ement", "euses", "ments", "ance", "iqUe", "isme", "able", "iste", "ence",
+        "ités", "ives", "eaux", "euse", "ment", "eux", "ité", "ive", "ifs", "aux", "if"
+    ]
+    for suffix in standard {
+        let size = french_tail(w, suffix)
+        if size == 0 { continue }
+        let at = w.len() - size
+        if suffix == "eaux" {
+            w.truncate(at + 3)
+            return true
+        }
+        if suffix == "aux" {
+            if at < r.r1 { return false }
+            french_replace(mut w, at, "al")
+            return true
+        }
+        if suffix == "euse" || suffix == "euses" { return french_euse(mut w, at, r) }
+        if suffix == "issement" || suffix == "issements" {
+            if at < r.r1 || at == 0 || french_vowel(w[at - 1]) { return false }
+            w.truncate(at)
+            return true
+        }
+        if suffix == "ement" || suffix == "ements" {
+            if at < r.rv { return false }
+            w.truncate(at)
+            french_ement(mut w, r)
+            return true
+        }
+        if suffix == "amment" || suffix == "emment" {
+            if at >= r.rv {
+                if suffix == "amment" { french_replace(mut w, at, "ant") }
+                else { french_replace(mut w, at, "ent") }
+            }
+            return false
+        }
+        if suffix == "ment" || suffix == "ments" {
+            if at > r.rv && french_vowel(w[at - 1]) { w.truncate(at) }
+            return false
+        }
+        if at < r.r2 { return false }
+        w.truncate(at)
+        if suffix.starts_with("atric") || suffix.starts_with("ateur") || suffix.starts_with("ation") {
+            french_ic(mut w, r.r2)
+        } else if suffix.starts_with("logie") {
+            french_replace(mut w, at, "log")
+        } else if suffix.starts_with("usion") || suffix.starts_with("ution") {
+            french_replace(mut w, at, "u")
+        } else if suffix.starts_with("ence") {
+            french_replace(mut w, at, "ent")
+        } else if suffix.starts_with("ité") {
+            if french_tail(w, "abil") > 0 {
+                if at - 4 >= r.r2 { w.truncate(at - 4) }
+                else { french_replace(mut w, at - 4, "abl") }
+            } else if french_tail(w, "iv") > 0 && at - 2 >= r.r2 {
+                w.truncate(at - 2)
+            } else {
+                french_ic(mut w, r.r2)
+            }
+        } else if suffix.starts_with("if") || suffix.starts_with("ive") {
+            if french_tail(w, "at") > 0 && at - 2 >= r.r2 {
+                w.truncate(at - 2)
+                french_ic(mut w, r.r2)
+            }
+        }
+        return true
+    }
+    false
+}
+
+// Verb matching is restricted to RV *before* selecting the longest rule.
+// For -ir forms the preceding consonant must itself be inside RV.
+priv fn french_verbs(mut w: Vec<u32>, r: FrenchRegions) -> bool {
+    let n = w.len()
+    if n <= r.rv { return false }
+    let ir_forms: [str; 35] = [
+        "issaIent", "issantes", "iraIent", "issante", "issants", "issions",
+        "irions", "issais", "issait", "issant", "issent", "issiez", "issons",
+        "irais", "irait", "irent", "iriez", "irons", "iront", "isses", "issez",
+        "îmes", "îtes", "irai", "iras", "irez", "isse", "ies", "ira", "ît",
+        "ie", "ir", "is", "it", "i"
+    ]
+    for suffix in ir_forms {
+        let size = french_tail(w, suffix)
+        if size == 0 || n - size < r.rv { continue }
+        let at = n - size
+        if at == r.rv || french_vowel(w[at - 1]) { break }
+        w.truncate(at)
+        return true
+    }
+    let other_forms: [str; 38] = [
+        "eraIent", "assions", "erions", "assent", "assiez", "èrent", "erais", "erait",
+        "eriez", "erons", "eront", "aIent", "antes", "asses", "ions", "erai", "eras",
+        "erez", "âmes", "âtes", "ante", "ants", "asse", "ées", "era", "iez", "ais",
+        "ait", "ant", "ée", "és", "er", "ez", "ât", "ai", "as", "é", "a"
+    ]
+    for suffix in other_forms {
+        let size = french_tail(w, suffix)
+        if size == 0 || n - size < r.rv { continue }
+        let at = n - size
+        if suffix == "ions" && at < r.r2 { return false }
+        w.truncate(at)
+        if (suffix.starts_with("a") || suffix.starts_with("â")) && at > r.rv && w[at - 1] == 'e' {
+            w.truncate(at - 1)
+        }
+        return true
+    }
+    false
+}
+
+priv fn french_residual(mut w: Vec<u32>, r: FrenchRegions) {
+    let n = w.len()
+    if n >= 2 && w[n - 1] == 's' {
+        let c = w[n - 2]
+        if c != 'a' && c != 'i' && c != 'o' && c != 'u' && c != 232 && c != 's' {
+            w.truncate(n - 1)
+        }
+    }
+    let residual: [str; 7] = ["ion", "ier", "Ier", "ière", "Ière", "e", "ë"]
+    for suffix in residual {
+        let size = french_tail(w, suffix)
+        if size == 0 || w.len() - size < r.rv { continue }
+        let at = w.len() - size
+        if suffix == "ion" {
+            if at >= r.r2 && at > r.rv && (w[at - 1] == 's' || w[at - 1] == 't') {
+                w.truncate(at)
+            }
+        } else if suffix == "e" {
+            w.truncate(at)
+        } else if suffix == "ë" {
+            if at >= r.rv + 2 && french_tail(w, "guë") > 0 { w.truncate(at) }
+        } else {
+            french_replace(mut w, at, "i")
+        }
+        return
+    }
+}
+
+priv fn french_finish(mut w: Vec<u32>) {
+    let doubles: [str; 5] = ["enn", "onn", "ett", "ell", "eill"]
+    for suffix in doubles {
+        if french_tail(w, suffix) > 0 {
+            let end = w.len() - 1
+            w.truncate(end)
+            break
+        }
+    }
+    // Only the last vowel, and only before a nonempty consonant tail.
+    let i = w.len()
+    while i > 0 && !french_vowel(w[i - 1]) { i -= 1 }
+    if i > 0 && i < w.len() && (w[i - 1] == 233 || w[i - 1] == 232) {
+        w[i - 1] = 'e'
+    }
+}
+
+priv fn french_snowball(word: str) -> str {
+    let w: Vec<u32> = Vec.with_capacity(word.len())
+    for c: u32 in word.chars() { w.push(c) }
+    french_mark(mut w)
+    let r1 = french_region(w, 0)
+    let r = FrenchRegions { rv: french_rv(w, word), r1, r2: french_region(w, r1) }
+    if french_standard(mut w, r) || french_verbs(mut w, r) {
+        let n = w.len()
+        if n > 0 && w[n - 1] == FR_Y { w[n - 1] = 'i' }
+        if n > 0 && w[n - 1] == 231 { w[n - 1] = 'c' }
+    } else {
+        french_residual(mut w, r)
+    }
+    french_finish(mut w)
+    let result: str = ""
+    for c in w {
+        if c == FR_I { result.push("i") }
+        else if c == FR_U { result.push("u") }
+        else if c == FR_Y { result.push("y") }
+        else { result.push_char(std.text.Char(c)) }
+    }
+    result
+}

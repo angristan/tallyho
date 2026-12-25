@@ -1,0 +1,91 @@
+namespace tallyho
+
+/// Borrowed by the callback in with_auto_merges.
+pub linear struct AutoCommits {
+    priv root: str
+    priv pending: std.sync.Sink<bool>
+}
+
+@derive(Copy)
+pub struct MergeReport {
+    pub attempts: u64 = 0
+    pub published: u64 = 0
+    pub failures: u64 = 0
+    pub first_error: Option<Error> = .None
+}
+
+/// Publish an ordinary batch. Only a successful publication signals maintenance.
+pub fn auto_commit(commits: AutoCommits, batch: Batch, checkpoint: Option<str>)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let generation = if checkpoint is .Some(value) {
+        commit_with_payload(commits.root, batch, value)?
+    } else {
+        commit(commits.root, batch)?
+    }
+    signal_merge(commits, generation)
+}
+
+/// A typed batch uses the same schema and analysis checks as commit_typed.
+pub fn auto_commit_typed(commits: AutoCommits, batch: TypedBatch, checkpoint: Option<str>)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let generation = if checkpoint is .Some(value) {
+        commit_typed_with_payload(commits.root, batch, value)?
+    } else {
+        commit_typed(commits.root, batch)?
+    }
+    signal_merge(commits, generation)
+}
+
+/// Only a confirmed publication signals the worker. Reconcile Uncertain before retrying.
+pub fn auto_commit_json(commits: AutoCommits, batch: JsonBatch, checkpoint: Option<str>)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let generation = if checkpoint is .Some(value) {
+        commit_json_with_payload(commits.root, batch, value)?
+    } else {
+        commit_json(commits.root, batch)?
+    }
+    signal_merge(commits, generation)
+}
+
+priv fn signal_merge(commits: AutoCommits, generation: u64) -> u64 {
+    // Only the scope owner closes this channel, after the callback returns.
+    // A full channel already covers this publication.
+    let _ = commits.pending.try_send(true)
+    generation
+}
+
+priv fn drain_merges(root: str, pending: std.sync.Channel<bool>) -> MergeReport needs { std.sys.Fs } {
+    let report = MergeReport {}
+    loop {
+        if (try pending.recv()).is_err() { break }
+        report.attempts += 1
+        match (try maintain(root)) {
+            .Ok(generation) => {
+                if generation.is_some() { report.published += 1 }
+            }
+            .Err(e) => {
+                report.failures += 1
+                if report.first_error.is_none() { report.first_error = .Some(e) }
+            }
+        }
+    }
+    report
+}
+
+/// Run one merge worker with at most one pending request. Return foreground
+/// results (including typed errors captured with try) and merge status separately.
+pub fn with_auto_merges<T>(root: str, work: AutoCommits -> T from { work })
+    -> (T, MergeReport) needs { std.sys.Fs, std.tasks.Tasks } {
+    let channel = std.sync.Channel.new<bool>(1)
+    let commits = AutoCommits { root: root.clone(), pending: channel.sink() }
+    let result = scope {
+        let task = fork { drain_merges(root, channel) }
+        let value = work(commits)
+        let AutoCommits { pending, .. } = move commits
+        std.sync.Sink.release(move pending)
+        let report = task.join_ok()
+        (move value, report)
+    }
+    std.sync.Channel.release(move channel)
+    move result
+}

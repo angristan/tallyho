@@ -12,7 +12,8 @@ priv fn stored_enabled(schema: Schema, field: SchemaField) -> bool {
 
 priv fn has_capabilities(schema: Schema) -> bool {
     for field in schema.fields {
-        if field.stored.is_some() || field.fast.is_some() || field.kind is .Json { return true }
+        if field.stored.is_some() || field.fast.is_some() || field.kind is .Json ||
+           field.kind is .FacetEscaped || has_text_options(field) { return true }
     }
     false
 }
@@ -26,6 +27,7 @@ priv fn numeric_kind(kind: FieldKind) -> bool {
 @derive(Copy)
 priv enum FieldAccess {
     TextIndex, JsonIndex, TagIndex, NumberIndex, Exists, FastNumber, FastTag, FastFacet, StoredText,
+    KeywordIndex, FacetIndex, FastExists, FastJson,
 }
 
 priv fn require_access(schema: Schema, name: str, access: FieldAccess) fails { Error } {
@@ -34,12 +36,16 @@ priv fn require_access(schema: Schema, name: str, access: FieldAccess) fails { E
         let valid = match access {
             .TextIndex => f.indexed && f.kind is .Text,
             .JsonIndex => f.indexed && f.kind is .Json,
+            .KeywordIndex => f.indexed && f.kind is .Keyword,
+            .FacetIndex => f.indexed && facet_component_kind(f.kind),
             .TagIndex => f.indexed && !(f.kind is .Text || f.kind is .Json) && !numeric_kind(f.kind),
             .NumberIndex => f.indexed && numeric_kind(f.kind),
             .Exists => f.indexed && !(f.kind is .Json),
+            .FastExists => fast_enabled(f),
+            .FastJson => fast_enabled(f) && f.kind is .Json,
             .FastNumber => fast_enabled(f) && numeric_kind(f.kind),
-            .FastTag => fast_enabled(f) && !numeric_kind(f.kind),
-            .FastFacet => fast_enabled(f) && f.kind is .Facet,
+            .FastTag => fast_enabled(f) && !(f.kind is .Json) && !numeric_kind(f.kind),
+            .FastFacet => fast_enabled(f) && facet_component_kind(f.kind),
             .StoredText => f.indexed && f.kind is .Text && stored_enabled(schema, f),
         }
         if !valid { fail .Invalid }
@@ -55,22 +61,42 @@ priv fn check_access(schema: Option<Schema>, name: str, access: FieldAccess) fai
 }
 
 priv fn check_query_access(schema: Schema, query: Query) fails { Error } {
-    if !has_capabilities(schema) { return }
-    for tag in query.tags { require_access(schema, tag.name, .TagIndex)? }
+    if !has_capabilities(schema) {
+        // These operators have no legacy selectors to preserve.
+        for c in query.clauses {
+            if c.kind == "fast_exists" { require_access(schema, c.field, .FastExists)? }
+            if fast_range_kind(c.kind) { check_fast_range(schema, c)? }
+            if c.kind == "facet_prefix" { require_access(schema, c.field, .FacetIndex)? }
+            if keyword_kind(c.kind) { require_access(schema, c.field, .KeywordIndex)? }
+        }
+        return
+    }
+    for tag in query.tags {
+        require_access(schema, tag.name, .TagIndex)?
+        if escaped_facet_field(schema, tag.name) { escaped_path(tag.value)? }
+    }
     for r in query.ranges { require_access(schema, r.name, .NumberIndex)? }
     if !query.sort.is_empty() { require_access(schema, query.sort, .FastNumber)? }
     if !query.tie_break.is_empty() { require_access(schema, query.tie_break, .FastNumber)? }
     if !query.decay.field.is_empty() { require_access(schema, query.decay.field, .FastNumber)? }
     for c in query.clauses {
         if c.field.is_empty() { continue }
+        if fast_range_kind(c.kind) {
+            check_fast_range(schema, c)?
+            continue
+        }
         let access: FieldAccess = match c.kind {
             "exists" => .Exists,
-            "json" => .JsonIndex,
-            "tag" | "tag_range" | "tag_contains" => .TagIndex,
-            "number_range" => .NumberIndex,
+            "fast_exists" => .FastExists,
+            "json" => json_predicate_access(c),
+            "facet_prefix" => .FacetIndex,
+            "tag_prefix" | "tag_regex" | "tag_fuzzy" | "tag_fuzzy_prefix" => .KeywordIndex,
+            "scored_tag" | "tag" | "tag_range" | "tag_contains" | "tag_set" => .TagIndex,
+            "scored_number" | "number_range" | "number_set" => .NumberIndex,
             _ => .TextIndex,
         }
         require_access(schema, c.field, access)?
+        if access is .FacetIndex || access is .TagIndex { check_facet_clause(schema, c)? }
     }
 }
 
@@ -96,6 +122,7 @@ priv fn field_layout(schema: Option<Schema>) -> Vec<FieldLayout> {
         if f.required { flags |= 64 }
         if s.retain_source { flags |= 128 }
         if f.kind is .Json { flags |= 256 }
+        flags |= text_option_bits(f)
         layout.push(FieldLayout { name: f.name.clone(), kind: std.json.encode(f.kind), flags })
     }
     move layout

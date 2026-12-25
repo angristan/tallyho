@@ -27,19 +27,35 @@ def stream(*args, **request):
 
 def check_text():
     help_text = invoke("--help")
-    for op in ("search-after", "commit-typed", "get-typed", "schema", "analyzer",
-               "typed-aggregate", "tokenize", "analyze-tokens", "parse", "parse-lenient",
-               "commit-with-payload", "commit-typed-with-payload", "query-typed", "parse-typed",
-               "fast-values", "fast-stats", "top-hits", "search-sorted", "numeric-buckets",
+    for op in ("search-after", "search-sorted-after", "search-highlighted", "commit-typed", "get-typed", "schema", "analyzer",
+               "typed-aggregate", "tokenize", "with-stopwords", "analyze-tokens", "parse", "parse-lenient",
+               "commit-with-payload", "commit-typed-with-payload", "import-json-with-payload", "append INDEX",
+               "query-typed", "parse-typed",
+               "fast-values", "fast-field-values", "terms-with-prefix", "fast-stats",
+               "top-hits", "search-sorted", "numeric-buckets",
+               "fast-json", "fast-json-stats", "visit-fast-json", "typed-fast-range", "import-json",
                "split-compounds", "shingles", "filter-buckets", "missing-bucket", "multi-terms",
-               "multi-collect", "collect-facets", "facet-filter", "best-passage", "parse-typed-lenient",
-               "similar-text", "aggregate-tree"):
+               "multi-collect", "collect-facets", "facet-filter", "encode-facet", "decode-facet",
+               "best-passage", "parse-typed-lenient",
+               "similar-text", "aggregate-tree", "parse-index", "parse-index-lenient", "query-index", "gc INDEX"):
         assert op in help_text
+    for parts, path in [([], "/"), (["a/b", "%", "%2F", "海\\島"], "/a%2Fb/%25/%252F/海\\島")]:
+        assert json.loads(invoke("encode-facet", data=parts)) == path
+        assert json.loads(invoke("decode-facet", data=json.dumps(path))) == parts
+    for path in ["/%2f", "/%2", "/%海", "/%2é", "/a//b", "/a\x00b"]:
+        invoke("decode-facet", data=json.dumps(path), reject=True)
+    invoke("encode-facet", data=["a", ""], reject=True)
     tokens = value("tokenize", text="Red fox")
     assert tokens == value("analyze-tokens", text="Red fox")
     assert tokens[1] == dict(text="fox", start=4, end=7, position=1, position_length=1)
     raw = value("tokenize", text="Red fox", tokenizer=dict(kind="raw", lowercase=False))
     assert [t["text"] for t in raw] == ["Red fox"]
+    config = value("with-stopwords", preset="de", tokenizer=dict(language="de_snowball", stopwords=["Rot"]))
+    assert len(config["stopwords"]) == 232 and "rot" in config["stopwords"]
+    assert value("tokenize", text="Rot und Häuser", tokenizer=config) == [
+        dict(text="haus", start=8, end=15, position=2, position_length=1)]
+    invoke("with-stopwords", data=dict(preset="es", tokenizer=dict(language="de_snowball")), reject=True)
+    invoke("with-stopwords", data=dict(preset="unknown"), reject=True)
     analyzer = dict(synonyms=[dict(name="fox", value="vixen")])
     assert value("analyze_tokens", text="Red fox", analyzer=analyzer)[1]["text"] == "vixen"
     assert value("parse", text="body:red")["clauses"][0]["field"] == "body"
@@ -63,6 +79,9 @@ def check_filters():
     parts = value("split-compounds", **request)
     assert [t["text"] for t in parts] == ["rain", "coat", "sale"]
     pairs = value("shingles", tokens=parts, width=2)
+    analyzer = dict(compounds=request["dictionary"], shingle_width=2)
+    assert value("analyze-tokens", text=request["text"], analyzer=analyzer) == pairs
+    invoke("analyze-tokens", data=dict(text="x", analyzer=dict(shingle_width=1)), reject=True)
     assert pairs == [dict(text="rain coat", start=0, end=8, position=0, position_length=2),
                      dict(text="coat sale", start=4, end=13, position=1, position_length=2)]
     assert value("shingles", tokens=parts, width=3, preserve_original=True)[0] == parts[0]
@@ -73,6 +92,26 @@ def check_filters():
     invoke("shingles", data=dict(tokens=parts, width=5), reject=True)
     invoke("split-compounds", data=dict(request, text="wrong", tokens=tokens), reject=True)
     invoke("split-compounds", data=dict(request, dictionary=[]), reject=True)
+
+
+def check_index_parse(index):
+    schema = dict(fields=[dict(name="body", kind="Text")])
+    docs = [dict(id=key, fields=[dict(name="body", value=dict(Text=dict(value=body)))])
+            for key, body in [("a", "red fox"), ("b", "blue fox")]]
+    value("commit-typed", index, schema=schema,
+          analyzer=dict(tokenizer=dict(stopwords=["the"])), documents=docs)
+    text = "+body:the body:red"
+    query = value("parse-index", index, text=text)
+    assert [c["text"] for c in query["clauses"]] == ["red"]
+    page = value("query-index", index, text)
+    assert page == value("search", index, **query) and page["total"] == 1
+    assert value("query-index", index, "the -body:red")["total"] == 0
+    result = value("parse-index-lenient", index, text="the wrong:x red",
+                   options=dict(default_fields=["body"]))
+    assert [w["offset"] for w in result["warnings"]] == [4]
+    assert value("search", index, **result["query"]) == page
+    invoke("parse-index", index, data=dict(text="wrong:x"), reject=True)
+    invoke("query-typed", index, text, reject=True)
 
 
 def check_typed(index):
@@ -93,6 +132,8 @@ def check_typed(index):
     skipped = value("parse-typed-lenient", schema=schema, text="price:-1")
     assert value("count", index, **skipped["query"])["total"] == 0
     assert value("fast-values", index, field="price", id="a") == [document["fields"][0]["value"]]
+    assert value("fast-field-values", index, field="price", ids=["a", "a"]) == [document["fields"][0]["value"]] * 2
+    invoke("fast-field-values", index, data=dict(field="price", ids=["a", "unknown"]), reject=True)
     assert value("fast-stats", index, field="price")["max"] == document["fields"][0]["value"]
     invoke("missing-bucket", index, data=dict(field="unknown"), reject=True)
     invoke("parse-typed", data=dict(schema=schema, text="price:-1"), reject=True)
@@ -118,6 +159,80 @@ def check_typed(index):
     assert value("commit-typed", index, schema=schema, analyzer=analyzer, deletes=["a"]) == dict(generation=3)
     assert value("payload", index) == "p2"
     invoke("get-typed", index, "a", reject=True)
+
+
+def check_import_json(index):
+    schema = dict(fields=[dict(name="title", kind="Text", required=True),
+                          dict(name="score", kind="I64", indexed=False, fast=True, multiple=True),
+                          dict(name="address", kind="Ip", indexed=False, fast=True),
+                          dict(name="j", kind="Json", stored=False, fast=True, indexed=False)])
+    docs = [dict(id="a", source='{"title":"Map","score":[1,9],"address":"::1","j":{"a.b":false}}'),
+            dict(id="b", source='{"title":"Guide","score":5,"score":5,"j":{"a":{"b":"private"}}}')]
+    assert value("import-json", index, schema=schema, documents=docs) == dict(generation=1)
+    assert [f["name"] for f in value("get-typed", index, "b")["fields"]] == ["title"]
+    assert "private" not in invoke("get", index, "b")
+    for source in ('{"title":55}', '{"title":"late","score":[[7]]}', '{"title":"x","missing":null}', '{}'):
+        late = [dict(id="b", source='{"title":"Changed"}'), dict(id="c", source=source)]
+        invoke("import-json", index, data=dict(schema=schema, documents=late, deletes=["a"]), reject=True)
+    assert value("stats", index)["generation"] == 1
+    assert value("query-index", index, "guide")["total"] == 1
+    opts = dict(extended_operators=True)
+    for field, literal, args, expected in [
+            ("score", "{1 TO 9}", dict(lower={"I64": dict(value=1)}, upper={"I64": dict(value=9)},
+                                      include_lower=False, include_upper=False), "b"),
+            ("address", "<=::1", dict(upper={"Ip": dict(value="::1")}), "a")]:
+        bound = value("typed-fast-range", schema=schema, field=field, **args)
+        query = value("parse-index", index, text=f"{field}:FAST_RANGE({literal})", options=opts)
+        assert query["clauses"] == [bound]
+        assert [h["id"] for h in value("search", index, **query)["hits"]] == [expected]
+        invoke("typed-range", data=dict(schema=schema, field=field, **args), reject=True)
+    for args, ids in [('["a.b"]', ["a"]), ('["a"]', []), ('["a"], true', ["b"]), ('[], true', ["a", "b"])]:
+        query = value("parse-index", index, text=f"j:FAST_EXISTS({args})", options=opts)
+        assert [h["id"] for h in value("search", index, **query)["hits"]] == ids
+    replacement = dict(schema=schema, documents=docs[1:])
+    assert value("import-json-with-payload", index, batch=replacement, payload="feed:9") == dict(generation=2)
+    invoke("import-json-with-payload", index, data=dict(batch=dict(schema=schema, documents=late,
+           deletes=["a"]), payload="feed:10"), reject=True)
+    assert value("payload", index) == "feed:9"
+    assert value("query-index", index, "map")["total"] == 1
+    assert value("import-json", index, schema=schema, deletes=["a"]) == dict(generation=3)
+    assert value("payload", index) == "feed:9"
+    assert value("import-json-with-payload", index, batch=replacement, payload="") == dict(generation=4)
+    assert value("payload", index) == ""
+    assert value("verify", index)["documents"] == 1
+
+
+def check_fast_json(index):
+    schema = dict(fields=[dict(name="meta", kind="Json", fast=True, stored=False)])
+    def doc(id_, **obj):
+        return dict(id=id_, fields=[dict(name="meta", value={"Json": dict(value=json.dumps(obj))})])
+    docs = [doc('a"\n', x=[7, None, 7], title="red red red"),
+            doc("b", x=[8, "7"], title="red red"), doc("c", x={}), doc("d")]
+    assert value("commit-typed", index, schema=schema, documents=docs) == dict(generation=1)
+    selector = dict(field="meta", keys=["x"], kind="U64")
+    seven = {"U64": dict(value=7)}
+    row = value("fast-json", index, id=docs[0]["id"], **selector)
+    assert row == dict(present=True, has_null=True, values=[seven, seven])
+    summary = value("fast-json-stats", index, **selector)
+    assert summary == dict(present=3, has_null=1, values=dict(documents=4, missing=2, count=3,
+                           cardinality=2, max_per_document=2, min=seven, max={"U64": dict(value=8)}))
+    rows = stream("visit-fast-json", index, selector=selector)
+    assert [r["id"] for r in rows] == [d["id"] for d in docs]
+    for r in rows:
+        assert r["projection"] == value("fast-json", index, id=r["id"], **selector)
+    q = value("parse-index", index, text='meta:["title"]@scored_phrase:"red red"')
+    assert stream("visit_fast_json", index, selector=selector, query=dict(q, limit=0)) == rows[:2]
+    assert stream("visit-fast-json", index, selector=selector, query=dict(allowed_ids=[])) == []
+    assert value("search", index, **q)["hits"][0]["id"] == docs[0]["id"]
+    keys = [dict(kind="json", field="", json=selector)]
+    assert [h["id"] for h in value("search-sorted", index, keys=keys, query=q)["hits"]] == ["b", docs[0]["id"]]
+    full = value("search-sorted", index, keys=keys, query=q)
+    assert stream("search-sorted-after", index, keys=keys, query=dict(q, limit=1)) == [
+        dict(full, hits=[hit]) for hit in full["hits"]]
+    bad = dict(selector, kind="Keyword")
+    invoke("fast-json-stats", index, data=bad, reject=True)
+    invoke("visit-fast-json", index, data=dict(selector=bad, query=dict(allowed_ids=[])), reject=True)
+    invoke("search-sorted", index, data=dict(keys=[dict(keys[0], json=dict(selector, keys=[]))]), reject=True)
 
 
 def check_multiple(index):
@@ -156,6 +271,12 @@ def check_buckets(index):
     assert teams(missing="other", order="key_desc") == [(["other"], 1), (["alpha"], 2)]
     assert teams(missing="other", order="count_asc", min_doc_count=2, size=1) == [(["alpha"], 2)]
     assert teams(missing="alpha") == [(["alpha"], 3)]
+    level = dict(kind="terms", field="team", missing="other", size=1, terms_metadata=True)
+    summary, bucket = value("aggregate", index, aggregation=dict(levels=[level]))
+    assert (summary["path"], summary["count"]) == ([], 0)
+    assert summary["sum_other_doc_count"] == 1 and summary["doc_count_error_upper_bound"] == 0
+    assert (bucket["path"], bucket["count"]) == (["alpha"], 2)
+    assert "sum_other_doc_count" not in bucket and "doc_count_error_upper_bound" not in bucket
     a = dict(name="first", query=dict(allowed_ids=["a"]))
     base = dict(allowed_ids=["a", "b"], limit=0)
     buckets = dict(filters=[a], other="rest")
@@ -168,6 +289,19 @@ def check_buckets(index):
     fields = ["team", "region"]
     assert value("multi-terms", index, buckets=dict(fields=fields), query=base) == [
         dict(key=[{"Keyword": {"value": "alpha"}}, {"Keyword": {"value": "west"}}], count=2)]
+    tree = dict(specs=[
+        dict(name="split", level=dict(kind="filters"), **buckets),
+        dict(name="pair", parent=0, level=dict(kind="multi_terms"), fields=fields),
+        dict(name="only_a", parent=1, level=dict(kind="filter"), filter=a["query"]),
+        dict(name="absent", parent=0, level=dict(kind="missing", field="team"))])
+    rows = value("aggregate-tree", index, query=base, tree=tree)
+    pair = '["alpha","west"]'
+    assert [(r["path"], r["count"]) for r in rows] == [
+        (["split", part] + path, count) for part in ["first", "rest"] for path, count in [
+            ([], 1), (["pair", pair], 1), (["pair", pair, "only_a", "match"], int(part == "first")),
+            (["absent", "team"], 0)]]
+    assert value("multi-collect", index, query=base, tree=tree)["tree"] == rows
+    invoke("aggregate-tree", index, data=dict(query=base, tree=dict(tree, max_buckets=7)), reject=True)
     invoke("filter-buckets", index, data=dict(buckets=dict(buckets, other="first")), reject=True)
     invoke("multi-terms", index, data=dict(buckets=dict(fields=["team", "team"])), reject=True)
     invoke("multi-terms", index, data=dict(buckets=dict(fields=fields, max_work=1)), reject=True)
@@ -191,6 +325,18 @@ def check_tree(index):
     assert (rows[0]["count"], rows[1]["sum"], rows[2]["avg"]) == (1, 6, 6)
     invoke("aggregate-tree", index, data=dict(tree=dict(tree, max_buckets=2)), reject=True)
     invoke("aggregate-tree", index, data=dict(tree=dict(specs=[specs[1]])), reject=True)
+    ranked = dict(name="best", parent=0, level=dict(kind="top_hits", field="n", size=1))
+    empty = dict(name="count", parent=0, level=dict(kind="top_hits", field="", size=0))
+    request = dict(specs=[specs[0], ranked, empty])
+    rows = value("aggregate-tree", index, tree=request, query=dict(limit=0, offset=100))
+    assert "hits" not in rows[0]
+    assert rows[1]["path"] == ["by_topic", "rust", "best", "hits"]
+    assert rows[1]["count"] == 2 and rows[1]["hits"] == [dict(id="b", score=0)]
+    assert rows[2]["count"] == 2 and rows[2]["hits"] == []
+    combined = value("multi-collect", index, query=dict(limit=0), tree=request)
+    assert combined["tree"] == rows and combined["page"]["total"] == 2 and not combined["page"]["hits"]
+    ranked["level"]["order"] = "asc"
+    assert value("aggregate-tree", index, tree=request)[1]["hits"] == [dict(id="a", score=0)]
 
 
 def check_collectors(index):
@@ -226,6 +372,27 @@ def check_collectors(index):
     invoke("best-passage", index, data=dict(text, width=0), reject=True)
 
 
+def check_text_options(index):
+    schema = dict(fields=[dict(name="body", kind="Text", index_option="freq", fieldnorms=False),
+                          dict(name="hidden", kind="Text", index_option="basic", stored=False)])
+    docs = [dict(id=key, source=json.dumps(dict(body=text, hidden=text)))
+            for key, text in [("a", "red red"), ("b", "red")]]
+    value("import-json", index, schema=schema, documents=docs)
+    for field, frequency in [("body", 2), ("hidden", 1)]:
+        assert stream("postings", index, field=field, term="red") == [
+            dict(id="a", frequency=frequency, positions=[]), dict(id="b", frequency=1, positions=[])]
+    term = dict(field="body", text="red")
+    a, b = value("search", index, clauses=[term])["hits"]
+    assert a["id"] == "a" and a["score"] > b["score"]
+    capped = value("search", index, clauses=[dict(term, index_option="basic")])
+    assert [h["score"] for h in capped["hits"]] == [b["score"], b["score"]]
+    invoke("search", index, data=dict(clauses=[dict(field="body", kind="phrase", text="red red")]), reject=True)
+    for query in [dict(limit=0), dict(clauses=[dict(text="absent")])]:
+        assert value("search-highlighted", index, query=query, fields=[dict(field="body")])["hits"] == []
+        for field in ("hidden", "unknown"):
+            invoke("search-highlighted", index, data=dict(query=query, fields=[dict(field=field)]), reject=True)
+
+
 def check_repeated_text(index):
     schema = dict(fields=[dict(name="body", kind="Text", multiple=True)])
     def doc(key, *values):
@@ -241,6 +408,14 @@ def check_repeated_text(index):
         assert (first["value_index"], first["text"]) == (1, "fox")
         assert (best["value_index"], best["text"], best["start"], best["end"]) == (2, "fox fox", 4, 11)
 
+        query = request["query"]
+        page = value("search", index, **query)
+        for options, passage, snippet in [({}, best, None), (dict(mode="snippet"), None, first)]:
+            field = dict(field="body", width=7, **options)
+            result = value("search-highlighted", index, query=query, fields=[field])
+            highlight = dict(field="body", passage=passage, snippet=snippet)
+            assert result == dict(page, hits=[dict(hit=page["hits"][0], highlights=[highlight])])
+
     highlights()
     value("compact", index)
     highlights()
@@ -251,6 +426,10 @@ def check_similar_text(index):
     page = value("similar-text", index, text=text)
     assert page["total"] == 2 and {h["id"] for h in page["hits"]} == {"a", "b"}
     assert [h["id"] for h in value("similar", index, "a")["hits"]] == ["b"]
+    compatibility = dict(tantivy_mlt=True, min_df=1)
+    indexed = value("similar", index, "a", **compatibility)
+    assert indexed == value("similar-text", index, text=text, options=compatibility)
+    assert [h["id"] for h in indexed["hits"]] == ["a", "b"]
     seed = [dict(name="body", value="Red fox rose")]
     options = dict(min_df=1, max_word_len=3, exclude_terms=["red"], boost=0)
     hit, = value("similar-text", index, text=seed, options=options)["hits"]
@@ -281,6 +460,10 @@ def check(index):
     check_similar_text(index)
     assert value("schema", index) is None
     invoke("query-typed", index, "price:950", reject=True)
+    invoke("parse-index", index, data=dict(text="anything"), reject=True)
+    prefix = dict(field="body", kind="prefix", text="r")
+    assert value("search", index, clauses=[dict(prefix, max_expansions=2)])["total"] == 2
+    invoke("search", index, data=dict(clauses=[dict(prefix, max_expansions=1)]), reject=True)
     rx = dict(clauses=[dict(field="body", kind="regex_phrase", terms=["r.d", "fo.*"])])
     assert [r["id"] for r in value("search", index, **rx)["hits"]] == ["a"]
     groups = value("top-hits", index, field="team", per_group=1, query=dict(limit=0))
@@ -292,6 +475,16 @@ def check(index):
     assert [h["id"] for h in value("search-sorted", index, keys=keys)["hits"]] == ["b", "a", "c"]
     invoke("fast-values", index, data=dict(field="price", kind="number"), reject=True)
     invoke("fast-stats", index, data=dict(field="price"), reject=True)
+    full = value("search-sorted", index, keys=keys)
+    assert stream("search-sorted-after", index, keys=keys) == [full]
+    assert stream("search-sorted-after", index, keys=keys, query=dict(limit=2)) == [
+        dict(full, hits=full["hits"][:2]), dict(full, hits=full["hits"][2:])]
+    for query in (dict(limit=0), dict(allowed_ids=[])):
+        assert stream("search-sorted-after", index, keys=keys, query=query) == [
+            value("search-sorted", index, keys=keys, query=query)]
+    for request in ({}, dict(keys=[]), dict(keys=keys, query=dict(offset=1)),
+                    dict(keys=keys, query=dict(sort="price")), dict(keys=keys * 5)):
+        invoke("search-sorted-after", index, data=request, reject=True)
     invoke("search-sorted", index, data=dict(keys=[]), reject=True)
     assert value("payload", index) == ""
     invoke("get-typed", index, "a", reject=True)
@@ -305,6 +498,11 @@ def check(index):
     assert stats == dict(term="red", documents=2, occurrences=3)
     assert value("terms", index, field="body", prefix="r", limit=1) == [stats]
     assert value("terms", index, field="body", prefix="r", after="red")[0]["term"] == "rose"
+    assert value("terms-with-prefix", index, field="body", limit=1) == [stats]
+    assert value("terms_with_prefix", index, field="body", prefix="r", filter=dict(allowed_ids=["b"])) == [
+        dict(term="red", documents=1, occurrences=1), dict(term="rose", documents=1, occurrences=1)]
+    assert value("fast-field-values", index, field="price", ids=["b", "c", "a"]) == [
+        {"I64": {"value": 950 - 2**63}}, None, {"I64": {"value": 950 - 2**63}}]
     rows = stream("postings", index, **red)
     assert rows == [dict(id="a", frequency=2, positions=[0, 2]),
                     dict(id="b", frequency=1, positions=[0])]
@@ -334,13 +532,46 @@ def check(index):
     invoke("get", index, "a", reject=True)
 
 
+def check_append(root):
+    plain = root + "/events"
+    event = dict(Plain=dict(document=dict(id="", stored="one")))
+    receipt = value("append", plain, documents=[event, event], expected_generation=0, payload="2")
+    first, second = receipt["ids"]
+    assert first != second and receipt["generation"] == 1
+    for key in receipt["ids"]:
+        assert value("get", plain, key)["stored"] == "one"
+    for args in (dict(documents=[]), dict(documents=[event], expected_generation=0),
+                 dict(documents=[event, dict(Plain=dict(document=dict(id=first)))])):
+        invoke("append", plain, data=dict(args, payload="wrong"), reject=True)
+    assert value("stats", plain)["generation"] == 1 and value("payload", plain) == "2"
+    more = value("append", plain, documents=[event], expected_generation=1)
+    assert more["generation"] == 2 and more["ids"][0] not in receipt["ids"]
+    assert value("payload", plain) == "2" and value("count", plain) == dict(total=3)
+    typed = root + "/typed-events"
+    schema = dict(fields=[dict(name="name", kind="Keyword", required=True)])
+    fields = [dict(name="name", value=dict(Keyword=dict(value="shared")))]
+    inputs = [dict(Typed=dict(document=dict(id="", fields=fields))),
+              dict(Json=dict(source='{"name":"shared"}'))]
+    ids = value("append", typed, schema=schema, documents=inputs)["ids"]
+    assert len(set(ids)) == 2
+    for key in ids:
+        assert value("get-typed", typed, key)["fields"] == fields
+    invoke("append", typed, data=dict(schema=schema, documents=[inputs[0], dict(Json=dict(source="{}"))]), reject=True)
+    assert value("stats", typed)["generation"] == 1
+
+
 with TemporaryDirectory() as root:
+    check_append(root)
     check_text()
     check_filters()
     check_typed(root + "/typed")
+    check_import_json(root + "/import")
+    check_fast_json(root + "/json")
     check_multiple(root + "/multiple")
     check_tree(root + "/tree")
+    check_index_parse(root + "/index_parse")
     check_collectors(root + "/collectors")
+    check_text_options(root + "/text_options")
     check_repeated_text(root + "/repeated")
     check(root + "/index")
 print("CLI tools passed")

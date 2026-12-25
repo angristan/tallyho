@@ -31,11 +31,11 @@ priv fn score_cursors(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStat
             for term in lookup_terms(seg, clause.field, clause.words[0], "term")? {
                 // Validate the entire list CRC once, even if every block loses.
                 let data = term_bytes(seg, term)?
-                let table = open_blocks(data, seg.meta.rows.len())?
+                let table = open_blocks_mode(data, seg.meta.rows.len(), term_mode(seg, term))?
                 if table.df == 0 || table.df != seg.meta.terms[term].df { fail .Corrupt }
                 let frame = block_frame(data, table, 0)?
                 let weight = if clause.boost > 0.0 {
-                    field_weight(fields, seg.meta.terms[term].field, clause.words)?
+                    clause_weight(fields, seg.meta.terms[term].field, clause)?
                 } else { Weight {} }
                 cursors.push(ScoreCursor { term, weight, boost: clause.boost, table, frame })
             }
@@ -60,9 +60,9 @@ priv fn load_score_block(seg: Segment, mut cursor: ScoreCursor, mut execution: E
 
 // The smallest possible BM25 norm is 0.3. Round the bound outward before
 // multiplying by IDF and boost, including when those products are subnormal.
-priv fn block_ceiling(cursor: ScoreCursor) -> f64 {
+priv fn block_ceiling(cursor: ScoreCursor, frame: BlockFrame) -> f64 {
     if cursor.boost == 0.0 { return 0.0 }
-    let tf = cursor.frame.bound.max_tf.to_f64()
+    let tf = score_tf(cursor.weight, frame.bound.max_tf)
     let factor = (tf * 2.2 / (tf + 0.3)) * 1.000000000001
     cursor.weight.idf * factor * cursor.boost
 }
@@ -121,7 +121,7 @@ priv fn score_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query,
             }
             boundary = std.num.min(boundary, b.last + 1)
             if k == 0 { continue }
-            let bound = weak + block_ceiling(c)
+            let bound = weak + block_ceiling(c, c.frame)
             if bound < threshold {
                 weak = bound
             } else {
@@ -198,7 +198,7 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool) -> Option
     if !same_analysis(index.analyzer, Analyzer {}) ||
        query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
        !query.tie_break.is_empty() || query.allowed_ids.is_some() || !query.tags.is_empty() ||
-       !query.ranges.is_empty() || !query.decay.field.is_empty() || query.decay.now != 0 ||
+       query.weight_by_field.is_some() || !query.ranges.is_empty() || !query.decay.field.is_empty() || query.decay.now != 0 ||
        query.decay.amplitude != 0.0 || query.decay.half_life != 1.0 { return .None }
     for clause in query.clauses {
         if clause.kind != "term" || clause.occur != "should" || clause.slop != 0 { return .None }
@@ -212,7 +212,7 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool) -> Option
     let execution = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
     for seg in index.segments {
         let cursors = score_cursors(seg, plan, fields)?
-        if exact && dense_segment(seg, mut cursors, plan, mut heap, mut execution)? { continue }
+        if dense_segment(seg, mut cursors, plan, exact, mut heap, mut execution)? { continue }
         score_segment(seg, mut cursors, query, plan.k, exact, mut heap, mut execution)?
     }
     execution.page.hits = page_hits(move heap, query.offset)

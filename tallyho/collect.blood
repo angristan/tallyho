@@ -8,11 +8,13 @@ pub fn visit_ids(index: Index, query: Query, visit: str -> bool) -> u64 fails { 
 }
 
 priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -> bool) -> u64 fails { Error } {
+    if bitmap_membership(query, plan) { return visit_members(index, query, plan, false, visit)? }
     let fields = Map.new<str, FieldStats>()
     let total: u64 = 0
     let single = query.nodes.is_empty() && plan.clauses.len() == 1 &&
         plan.clauses[0].kind == "term" && plan.clauses[0].words.len() == 1 &&
         !(plan.clauses[0].occur is .Prohibited)
+    let one = query.nodes.is_empty() && plan.clauses.len() == 1 && !(plan.clauses[0].occur is .Prohibited)
     let json_work = JSON_QUERY_WORK
     for seg in index.segments {
         if plan.clauses.is_empty() && query.nodes.is_empty() {
@@ -21,6 +23,15 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
                 total += 1
                 if !visit(seg.meta.rows[i].id) { return total }
             }
+            continue
+        }
+        if one && plan.clauses[0].json is .Some(json) && json_posting_op(json.op) {
+            let complete = scan_json_term(seg, plan.clauses[0].field, json, .None, false, mut json_work) { i, _tf =>
+                if !allowed(seg, i, query, plan) { return true }
+                total += 1
+                visit(seg.meta.rows[i].id)
+            }?
+            if !complete { return total }
             continue
         }
         if single {
@@ -55,6 +66,7 @@ pub fn count(index: Index, query: Query) -> u64 fails { Error } {
     let plan = plan_index(index, query, 0)?
     if plan.clauses.is_empty() && query.nodes.is_empty() && query.allowed_ids.is_none() &&
         query.tags.is_empty() && query.ranges.is_empty() { return index.count }
+    if bitmap_membership(query, plan) { return visit_members(index, query, plan, true) { _id => true }? }
     visit_planned(index, query, plan) { _id => true }?
 }
 
@@ -64,6 +76,8 @@ pub linear struct SearchCursor {
     priv index: Index
     priv query: Query
     priv after: Option<Ranked> = .None
+    priv keys: Option<Vec<SortKey>> = .None
+    priv boundary: SortBoundary = SortBoundary {}
     priv done: bool = false
     priv total: u64 = 0
 }
@@ -71,6 +85,12 @@ pub linear struct SearchCursor {
 /// Start before the first hit. The first search_after validates the query.
 pub fn pages(move index: Index, query: Query) -> SearchCursor {
     SearchCursor { index: move index, query: query.clone() }
+}
+
+/// Page in search_sorted order. The first search_after validates both
+/// the captured query and keys, including an explicitly empty key list.
+pub fn sorted_pages(move index: Index, query: Query, keys: Vec<SortKey>) -> SearchCursor {
+    SearchCursor { index: move index, query: query.clone(), keys: .Some(keys.clone()) }
 }
 
 /// Borrow the captured reader for lookups between pages.
@@ -87,12 +107,19 @@ pub fn search_after(mut cursor: SearchCursor) -> Page fails { Error } {
     let generation = cursor.index.generation
     if cursor.done { return Page { generation, total: cursor.total, hits: [] } }
     if cursor.query.offset != 0 { fail .Invalid }
+    if cursor.keys is .Some(keys) {
+        let (page, next) = collect_sorted(cursor.index, cursor.query, keys, cursor.boundary, true)?
+        cursor.total = page.total
+        cursor.done = next.row.is_none()
+        cursor.boundary = move next
+        return move page
+    }
     let plan = plan_index(cursor.index, cursor.query, cursor.index.count)?
-    let fields = collect_stats(cursor.index, plan)?
+    let json_work = JSON_QUERY_WORK
+    let fields = ranking_stats(cursor.index, plan, mut json_work)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let total: u64 = 0
     let remaining: u64 = 0
-    let json_work = JSON_QUERY_WORK
     for seg in cursor.index.segments {
         let rows = match_rows(seg, cursor.query, plan, fields, mut json_work)?
         for i in 0..rows.len() {
@@ -101,10 +128,10 @@ pub fn search_after(mut cursor: SearchCursor) -> Page fails { Error } {
             if plan.k == 0 { continue }
             let .Some(key) = cursor.after else {
                 remaining += 1
-                offer_row(mut heap, plan.k, seg, i, cursor.query, rows[i].score)?
+                offer_row(mut heap, plan, seg, i, cursor.query, rows[i].score)?
                 continue
             }
-            let score = checked_score(seg, i, cursor.query, rows[i].score)?
+            let score = checked_score(seg, i, cursor.query, plan, rows[i].score)?
             let item = ranked_row(seg, i, cursor.query, score)
             if !(item.cmp(key) is .Greater) { continue }
             remaining += 1
@@ -148,19 +175,19 @@ pub fn collapse(index: Index, query: Query, by: CollapseBy) -> CollapsedPage fai
     if !valid_name(field) { fail .Invalid }
     check_access(index.schema, field, if by is .Keyword(_) { .FastTag } else { .FastNumber })?
     let plan = plan_index(index, query, index.count)?
-    let fields = collect_stats(index, plan)?
+    let json_work = JSON_QUERY_WORK
+    let fields = ranking_stats(index, plan, mut json_work)?
     let slots: Map<str, u64> = Map.new()
     let bytes: u64 = 16_777_216
     let winners: Vec<Ranked> = []
     let total: u64 = 0
-    let json_work = JSON_QUERY_WORK
     for seg in index.segments {
         let rows = match_rows(seg, query, plan, fields, mut json_work)?
         for i in 0..rows.len() {
             if rows[i].blocked { continue }
             total += 1
             // Unkeyed matches still contribute to the ranked page's total.
-            let score = if plan.k > 0 { checked_score(seg, i, query, rows[i].score)? } else { 0.0 }
+            let score = if plan.k > 0 { checked_score(seg, i, query, plan, rows[i].score)? } else { 0.0 }
             let slot = if by is .Keyword(_) {
                 let .Some(col) = seg.columns.tags.get_view(field) else { continue }
                 let codes = tag_ordinals(col, i)

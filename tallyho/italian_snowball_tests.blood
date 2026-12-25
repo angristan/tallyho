@@ -1,0 +1,89 @@
+namespace tallyho
+
+test "Italian Snowball restores infinitives and removes gerund pronouns only in RV" {
+    assert italian_snowball("mangiandoglielo") == "mang"
+    assert italian_snowball("leggendoli") == "legg"
+    assert italian_snowball("vederla") == "ved"
+    assert italian_snowball("finirglielo") == "fin"
+    assert italian_snowball("andarci") == "andarc"
+    assert italian_snowball("dandolo") == "dandol"
+}
+
+test "Italian Snowball keeps regions fixed through standard and verb suffixes" {
+    assert italian_snowball("organizzazioni") == "organizz"
+    assert italian_snowball("generativamente") == "gener"
+    assert italian_snowball("genericativo") == "gener"
+    assert italian_snowball("generlogie") == "generlog"
+    assert italian_snowball("generuzione") == "generu"
+    assert italian_snowball("generenze") == "generent"
+    assert italian_snowball("università") == "univers"
+    assert italian_snowball("qualità") == "qualit"
+    assert italian_snowball("generice") == "gener"
+    assert italian_snowball("cantiste") == "cantist"
+    assert italian_snowball("cantabiste") == "cantab"
+    assert italian_snowball("credYamo") == "cred"
+    assert italian_snowball("credIamo") == "crediam"
+    assert italian_snowball("giochi") == "gioc"
+    assert italian_snowball("laghi") == "lagh"
+}
+
+test "Italian Snowball handles glides and lower-case acute vowels" {
+    for word in ["", "a", "猫", "𐐀", "é", "ÁÉÍÓÚ"] {
+        assert italian_snowball(word) == word
+    }
+    assert italian_snowball("áéíóú") == "àèìòù"
+    assert italian_snowball("aiuole") == "aiuol"
+    assert italian_snowball("quaglie") == "quagl"
+    assert italian_snowball("cittá") == "citt"
+}
+
+test "Italian Snowball preserves source bytes through casing and accent changes" {
+    let folded = analyze_tokens("CAFFÉ MANGIANDOGLIELO", Analyzer { language: "it_snowball" })?
+    assert folded.len() == 2 && folded[0].text == "caff" && folded[1].text == "mang"
+    assert folded[0].start == 0 && folded[0].end == "CAFFÉ".len()
+    assert folded[1].position == 1 && folded[1].start == "CAFFÉ ".len()
+    let exact = Analyzer { tokenizer: .Some(Tokenizer { language: "it_snowball", lowercase: false }) }
+    let tokens = analyze_tokens("QUADRI CITTÀ più", exact)?
+    assert tokens.len() == 3 && tokens[0].text == "QuADRi" && tokens[1].text == "CiTTÀ"
+    assert tokens[2].text == "più" && tokens[2].end == "QUADRI CITTÀ più".len()
+}
+
+priv fn italian_snapshot(index: Index) fails { Error } {
+    verify(index)?
+    let vec = term_vector(index, VectorRequest { id: "page" })?
+    let expected: Vec<VectorTerm> = [
+        VectorTerm { field: "title", term: "caff", frequency: 1, positions: [0] },
+        VectorTerm { field: "title", term: "gioc", frequency: 1, positions: [2] },
+    ]
+    assert vec.tokens == 2 && std.json.encode(vec.terms) == std.json.encode(expected)
+    let query = Query { clauses: [Clause { kind: "phrase", text: "caffè e giocando" }] }
+    assert count(index, query)? == 1
+    assert snippet(index, "page", "title", query, 100)?.html == "<mark>Caffé</mark> e <mark>giochi</mark>"
+    query.clauses[0].text = "caffè giocando"
+    assert count(index, query)? == 0
+}
+
+test "Italian Snowball replays stopword gaps and source spans after compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-italian")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let config = with_stopwords(Tokenizer { language: "it_snowball" }, "it")?
+        let input = TypedBatch {
+            analyzer: Analyzer { tokenizer: .Some(move config) },
+            schema: Schema { fields: [SchemaField { name: "title", kind: .Text }] },
+            documents: [TypedDocument { id: "page", fields: [text_value("title", "Caffé e giochi")] }],
+        }
+        assert commit_typed(root, input)? == 1
+        let first = open_index(root)?
+        defer close(move first)
+        italian_snapshot(first)?
+        input.documents = [TypedDocument { id: "other", fields: [text_value("title", "ragazzi")] }]
+        assert commit_typed(root, input)? == 2
+        assert compact(root)? == 3
+        let merged = open_index(root)?
+        defer close(move merged)
+        italian_snapshot(merged)?
+        italian_snapshot(first)?
+    }
+}

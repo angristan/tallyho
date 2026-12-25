@@ -1,0 +1,25 @@
+namespace measure
+
+test "repeated rankings preserve every ID, tie order and score" {
+    let a = tallyho.Hit { id: "a", score: 1.0 }
+    let b = tallyho.Hit { id: "b", score: 1.0 }
+    let expected: Vec<tallyho.Hit> = [a.clone(), b.clone()]
+    assert same_ranking(expected, expected)
+    assert !same_ranking(expected, [b.clone(), a.clone()])
+    assert !same_ranking(expected, [a.clone(), a.clone()])
+    assert !same_ranking(expected, [a.clone()])
+    assert !same_ranking(expected, [a, tallyho.Hit { id: "b", score: 1.01 }])
+}
+
+test "first calls are separate from the single warm sample for both collectors" {
+    let index = tallyho.in_memory(corpus(100))?
+    defer tallyho.close(move index)
+    let q = tallyho.parse("migration")?
+    let exact = measure_query(index, q, 1, true, true)?
+    let top = measure_query(index, q, 1, false, false)?
+    assert exact.first_cold && !top.first_cold
+    assert exact.total == .Some(10) && top.total == .None
+    assert same_ranking(exact.hits, top.hits)
+    assert exact.p50_ns == exact.p95_ns && exact.p95_ns == exact.p99_ns
+    assert top.p50_ns == top.p95_ns && top.p95_ns == top.p99_ns
+}

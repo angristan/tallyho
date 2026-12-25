@@ -122,11 +122,12 @@ test "sibling work, input bytes and output paths draw from shared counters" {
     let agg = Aggregation { levels: [Level { kind: "terms", field: "team" }] }
     for initial in [MultiBudget { buckets: 2, work: 3 }, MultiBudget { buckets: 2, bytes: 9 },
                     MultiBudget { buckets: 2, output: 1 }] {
-        let budget = initial.clone()
+        let budget = initial
+        let plan = aggregation_plan(index.schema, agg)?
         let first = new_collector(agg)
         let second = new_collector(agg)
-        collect_sibling(mut first, agg, mut budget, index.segments[0].columns, 0)?
-        assert (try collect_sibling(mut second, agg, mut budget, index.segments[0].columns, 0)) is .Err(.Limit)
+        collect_sibling(mut first, plan, mut budget, index.segments[0].columns, [], [], 0)?
+        assert (try collect_sibling(mut second, plan, mut budget, index.segments[0].columns, [], [], 0)) is .Err(.Limit)
     }
 }
 
@@ -137,9 +138,10 @@ test "sibling metrics share sample and distinct entry limits" {
                   Level { kind: "cardinality", field: "team" }] {
         let agg = Aggregation { levels: [level.clone()] }
         let budget = MultiBudget { buckets: 2, samples: 999_999, distinct: AGG_BUCKET_LIMIT - 1 }
+        let plan = aggregation_plan(index.schema, agg)?
         let first = new_collector(agg)
         let second = new_collector(agg)
-        collect_sibling(mut first, agg, mut budget, index.segments[0].columns, 0)?
-        assert (try collect_sibling(mut second, agg, mut budget, index.segments[0].columns, 0)) is .Err(.Limit)
+        collect_sibling(mut first, plan, mut budget, index.segments[0].columns, [], [], 0)?
+        assert (try collect_sibling(mut second, plan, mut budget, index.segments[0].columns, [], [], 0)) is .Err(.Limit)
     }
 }

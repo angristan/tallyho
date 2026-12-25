@@ -194,3 +194,85 @@ test "typed IP and byte reads keep occurrences while tag filters and terms see d
         assert fast_stats(index, .Typed(name.clone()))?.count == 1
     }
 }
+
+priv fn occurrence_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "key", kind: .Keyword, multiple: true, indexed: false, fast: .Some(true) },
+        SchemaField { name: "path", kind: .Facet, multiple: true },
+        SchemaField { name: "absent", kind: .Keyword, multiple: true },
+        SchemaField { name: "hidden", kind: .Keyword, fast: .Some(false) },
+        SchemaField { name: "json", kind: .Json, fast: .Some(true) },
+    ] }
+}
+
+priv fn occurrence_doc() -> TypedDocument {
+    TypedDocument { id: "x", fields: [
+        TypedField { name: "key", value: .Keyword("z") },
+        TypedField { name: "path", value: .Facet("/b") },
+        TypedField { name: "key", value: .Keyword("") },
+        TypedField { name: "path", value: .Facet("/a") },
+        TypedField { name: "key", value: .Keyword("z") },
+        TypedField { name: "path", value: .Facet("/b") },
+    ] }
+}
+
+test "typed occurrences preserve repeated FAST tags without changing distinct buckets" {
+    let index = in_memory_typed(TypedBatch { schema: occurrence_schema(), documents: [
+        occurrence_doc(), TypedDocument { id: "missing" },
+    ] })?
+    defer close(move index)
+    let keys = fast_values(index, "x", .TypedOccurrences("key"))?
+    assert keys.len() == 3 && keys[0] is .Keyword("z") && keys[1] is .Keyword("") && keys[2] is .Keyword("z")
+    let paths = fast_values(index, "x", .TypedOccurrences("path"))?
+    assert paths.len() == 3 && paths[0] is .Facet("/b") && paths[1] is .Facet("/a") && paths[2] is .Facet("/b")
+    for name in ["key", "path"] {
+        let field: FastField = .TypedOccurrences(name.clone())
+        let stats = fast_stats(index, field)?
+        let distinct = fast_stats(index, .Typed(name.clone()))?
+        assert stats.count == 3 && stats.cardinality == 2 && stats.max_per_document == 3 && stats.missing == 1
+        assert distinct.count == 2 && fast_values(index, "x", .Typed(name.clone()))?.len() == 2
+        assert std.json.encode(stats.min) == std.json.encode(distinct.min)
+        assert std.json.encode(stats.max) == std.json.encode(distinct.max)
+        let visited = visit_fast(index, Query {}, field) { id, values =>
+            if id == "x" { assert values.len() == 3 } else { assert values.is_empty() }
+            true
+        }?
+        assert visited == 2
+    }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "keys", level: Level { kind: "terms", field: "key" } },
+        AggSpec { name: "pairs", level: Level { kind: "multi_terms" }, fields: ["key", "path"] },
+    ] }
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 6
+    for row in rows { assert row.count == 1 }
+    for name in ["hidden", "unknown", "json"] {
+        assert (try fast_stats(index, .TypedOccurrences(name.clone()))) is .Err(.Invalid)
+    }
+    assert (try fast_values(index, "gone", .TypedOccurrences("key"))) is .Err(.Missing)
+}
+
+test "reopened FAST occurrence scans share work and bytes including unrelated tags" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-occurrences")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_typed(root, TypedBatch { schema: occurrence_schema(), documents: [occurrence_doc()] })? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[0]
+        assert seg.meta.rows[0].tags.len() == 6
+        let key = fast_plan(index, .TypedOccurrences("key"))?
+        let absent = fast_plan(index, .TypedOccurrences("absent"))?
+        let values: Vec<TypedValue> = []
+        let budget = FastTagBudget { work: 12, bytes: 44 }
+        read_fast_row(seg, 0, key, mut budget, mut values)?
+        assert values.len() == 3 && budget.work == 6 && budget.bytes == 21
+        read_fast_row(seg, 0, absent, mut budget, mut values)?
+        assert values.is_empty() && budget.work == 0 && budget.bytes == 0
+        budget = FastTagBudget { work: 5 }
+        assert (try read_fast_row(seg, 0, absent, mut budget, mut values)) is .Err(.Limit)
+        budget = FastTagBudget { bytes: 22 }
+        assert (try read_fast_row(seg, 0, key, mut budget, mut values)) is .Err(.Limit)
+    }
+}

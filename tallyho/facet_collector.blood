@@ -23,14 +23,7 @@ priv fn check_facet_field(index: Index, field: str, filter: bool) fails { Error 
     if field.len() > 1024 { fail .Limit }
     inspect_field(field)?
     if index.schema is .Some(schema) {
-        if !filter {
-            require_access(schema, field, .FastFacet)?
-            return
-        }
-        for f in schema.fields {
-            if f.name == field && f.indexed && f.kind is .Facet { return }
-        }
-        fail .Invalid
+        require_access(schema, field, if filter { .FacetIndex } else { .FastFacet })?
     }
 }
 
@@ -43,6 +36,11 @@ priv fn check_facet_root(path: str) fails { Error } {
 pub fn facet_filter(index: Index, field: str, path: str) -> Query fails { Error } {
     check_facet_field(index, field, true)?
     check_facet_root(path)?
+    if index.schema is .Some(schema) && escaped_facet_field(schema, field) {
+        // A raw descendant range has noncanonical endpoints. A prefix leaf
+        // keeps the original path and counts each document once.
+        return Query { clauses: [facet_prefix(schema, field, path)?] }
+    }
     let query = Query {}
     let base = if path == "/" { "" } else { path.clone() }
     if path != "/" {
@@ -116,10 +114,12 @@ pub fn collect_facets(index: Index, query: Query, request: FacetRequest) -> Vec<
         fail .Limit
     }
     check_facet_field(index, request.field, false)?
+    let escaped = if index.schema is .Some(schema) { escaped_facet_field(schema, request.field) } else { false }
     let seen = Set.new<str>()
     let states: Vec<FacetState> = []
     for root in request.roots {
         check_facet_root(root)?
+        if escaped && root != "/" { escaped_path(root)? }
         if !seen.insert_str_view(root) { fail .Invalid }
         states.push(FacetState { group: FacetGroup { root: root.clone() }, visits: Map.new() })
     }

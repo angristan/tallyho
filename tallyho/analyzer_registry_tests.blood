@@ -1,0 +1,110 @@
+namespace tallyho
+
+priv fn registry_fixture() -> Vec<NamedAnalyzer> {
+    [
+        NamedAnalyzer { name: "english", analyzer: Analyzer { language: "en" } },
+        NamedAnalyzer { name: "words", analyzer: Analyzer {
+            tokenizer: .Some(Tokenizer { stopwords: ["THE", "the"] }),
+            synonyms: [Field { name: "Quick", value: "Fast" }],
+        } },
+    ]
+}
+
+test "standalone lookup preserves spelling and validates unused declarations" {
+    let declarations = registry_fixture()
+    let a = named_analyzer(declarations, "words")?
+    assert std.json.encode(a) == std.json.encode(declarations[1].analyzer)
+    assert analyze_tokens("The quick", a)?[0].text == "fast"
+    assert (try named_analyzer(declarations, "Words")) is .Err(.Invalid)
+    declarations[0].name = "words"
+    assert (try named_analyzer(declarations, "words")) is .Err(.Invalid)
+    declarations[0].name = "bad-name"
+    assert (try named_analyzer(declarations, "words")) is .Err(.Invalid)
+    declarations[0].name = "unused"
+    declarations[0].analyzer.shingle_width = .Some(1)
+    assert (try named_analyzer(declarations, "words")) is .Err(.Invalid)
+    assert (try resolve_analyzers(Schema { fields: [] }, declarations, [])) is .Err(.Invalid)
+}
+
+test "reopened text and JSON fields share a declaration and inherit a reusable default" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-registry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let declarations = registry_fixture()
+        let schema = Schema { fields: [
+            SchemaField { name: "title", kind: .Text },
+            SchemaField { name: "meta", kind: .Json },
+            SchemaField { name: "note", kind: .Text },
+        ] }
+        let resolved = resolve_analyzers(schema, declarations, [
+            AnalyzerBinding { field: "meta", name: "words" },
+            AnalyzerBinding { field: "title", name: "words" },
+        ])?
+        assert !schema.fields[0].analyzer.is_some() && !resolved.fields[2].analyzer.is_some()
+        let batch = TypedBatch { analyzer: named_analyzer(declarations, "english")?, schema: move resolved,
+            documents: [TypedDocument { id: "a", fields: [
+                text_value("title", "The quick"), text_value("note", "running"),
+                TypedField { name: "meta", value: .Json("{\"key\":\"quick\"}") },
+            ] }] }
+        assert commit_typed(root, batch)? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert index_analyzer(index).language == "en"
+        assert term_stats(index, "note", "run")?.documents == 1
+        assert term_stats(index, "title", "fast")?.documents == 1
+        for field in ["title", "meta"] {
+            assert std.json.encode(field_analyzer(index, field)?) == std.json.encode(declarations[1].analyzer)
+        }
+    }
+}
+
+test "bindings reject ambiguity, missing names and unsupported fields" {
+    let d = registry_fixture()
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .Text }] }
+    let b = AnalyzerBinding { field: "x", name: "words" }
+    assert (try resolve_analyzers(schema, d, [b.clone(), b.clone()])) is .Err(.Invalid)
+    assert (try resolve_analyzers(schema, d, [AnalyzerBinding { field: "y", name: "words" }])) is .Err(.Invalid)
+    assert (try resolve_analyzers(schema, d, [AnalyzerBinding { field: "x", name: "other" }])) is .Err(.Invalid)
+    schema.fields[0].analyzer = .Some(d[1].analyzer.clone())
+    assert (try resolve_analyzers(schema, d, [b.clone()])) is .Err(.Invalid)
+    schema.fields[0].analyzer = .None
+    schema.fields[0].kind = .Keyword
+    assert (try resolve_analyzers(schema, d, [b.clone()])) is .Err(.Invalid)
+    schema.fields[0].kind = .Json
+    schema.fields[0].indexed = false
+    assert (try resolve_analyzers(schema, d, [b.clone()])) is .Err(.Invalid)
+}
+
+test "registry limits count declared and expanded dictionaries before validation" {
+    let a = Analyzer {}
+    for _ in 0..1024 { a.compounds.push("sun") }
+    let d: Vec<NamedAnalyzer> = [NamedAnalyzer { name: "dict", analyzer: a.clone() }]
+    let schema = Schema { fields: [] }
+    let bindings: Vec<AnalyzerBinding> = []
+    for i in 0..64 {
+        schema.fields.push(SchemaField { name: "f$i", kind: .Text })
+        bindings.push(AnalyzerBinding { field: "f$i", name: "dict" })
+    }
+    let _ = named_analyzer(d, "dict")?
+    assert (try resolve_analyzers(schema, d, bindings)) is .Err(.Limit)
+    for i in 0..64 {
+        schema.fields[i].analyzer = .Some(a.clone())
+        d.push(NamedAnalyzer { name: "d$i", analyzer: a.clone() })
+    }
+    assert (try resolve_analyzers(schema, [], [])) is .Err(.Limit)
+    assert (try named_analyzer(d, "dict")) is .Err(.Limit)
+}
+
+test "registry limits reject excessive nested inputs even on unused declarations" {
+    let d = registry_fixture()
+    let t = Tokenizer {}
+    for _ in 0..1025 { t.stopwords.push("a") }
+    d[0].analyzer.tokenizer = .Some(move t)
+    assert (try named_analyzer(d, "words")) is .Err(.Limit)
+    let word: str = ""
+    for _ in 0..257 { word.push("x") }
+    d[0].analyzer = Analyzer { synonyms: [Field { name: "x", value: move word }] }
+    assert (try named_analyzer(d, "words")) is .Err(.Limit)
+}

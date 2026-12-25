@@ -17,6 +17,24 @@ A live document without the field returns `.None` or `[]`. An empty
 keyword returns `[.Keyword("")]`. The column format has no separate marker
 for an explicitly empty list.
 
+Use [`fast_field_values(index, "price", ids)`](inspection-compatibility.md)
+to read the first numeric value for each live ID in caller order. It returns
+`Vec<Option<TypedValue>>`, preserving duplicate IDs. A missing value gives
+`.None`; a missing document fails the whole request with `Error.Missing`.
+Typed reads decode signed and unsigned integers, floats, Booleans or dates.
+Schemaless reads use `.I64`. A batch can include up to 100,000 IDs and
+16 MiB of lookup keys, counting the field name once per ID.
+
+On a typed index, `fast` defaults to true for indexed fields other than
+`Text` and `Json`. Set `fast: .Some(true)` to read whole text strings or
+to enable fast access on an unindexed field.
+[`stored`](field-capabilities-design.md) controls retrieval separately.
+
+For [fast JSON](json-fast.md), use a path and scalar kind, for example
+`fast_json(index, hit.id, "meta", ["price"], .U64)?`. The result keeps
+duplicates in source order and reports path presence and nulls separately.
+Both typed selectors reject `Json` in all three operations below.
+
 Choose a `FastField` for `fast_values`, `visit_fast` and `fast_stats`:
 
 - `.Number(name)` returns all `.I64` sortable keys in input order,
@@ -24,25 +42,34 @@ Choose a `FastField` for `fast_values`, `visit_fast` and `fast_stats`:
   Repeated numbers require a typed field with `multiple: true`.
 - `.Keyword(name)` returns distinct raw tags in first-occurrence order.
   For example, `["b", "", "b", "a"]` gives `["b", "", "a"]`.
-- `.Typed(name)` resolves an indexed field in the snapshot's schema and
+- `.Typed(name)` resolves a fast field in the snapshot's schema and
   decodes its keys as [typed values](typed-index.md). A scan resolves the
-  field once. Numeric fields, `Ip` and `Bytes` preserve input order
+  field once. Numeric fields, `Text`, `Ip` and `Bytes` preserve input order
   and duplicates with `multiple: true`. Equivalent IP spellings return the
   same canonical address once per occurrence. Floating-point zeros decode
-  as positive zero. `Keyword` and `Facet` keep the first occurrence of each key.
+  as positive zero. `Keyword`, `Facet` and `FacetEscaped` keep the first
+  occurrence of each key. Both facet kinds return `.Facet` values.
+- `.TypedOccurrences(name)` also preserves duplicate keyword and
+  facet values in input order. For `["b", "", "b"]`, `count` is 3
+  and `cardinality` is 2. This changes neither terms nor tuple buckets.
+  When recovering repeated tags from row metadata, one call shares
+  16,777,216 tag visits and 256 MiB of scanned names and matching
+  values across segments. Exceeding either limit returns `Error.Limit`.
 
-For repeated typed `Ip` and `Bytes` fields, fast reads scan the row's tags
-to recover every occurrence. Tag filters and terms aggregations still use
-the distinct keys in the tag column. Each document contributes at most once
-to a given term.
+For repeated typed `Text`, `Ip` and `Bytes`, fast reads scan the row's tags
+to recover every occurrence. For text values `["Red", "", "Red"]`,
+`.Typed` returns all three original strings. `.Keyword` returns the two
+distinct strings as keywords. Terms aggregations count each document once
+per key. Raw tag filters require an indexed tag field and reject `Text`.
 
-Raw selectors treat an absent column of the requested kind as missing.
-Typed selection requires a schema and rejects unknown, text and stored-only
-fields with `Error.Invalid`. Field names follow the index naming rules.
+In formats 9–11, raw selectors reject unknown names, incompatible
+kinds and disabled fast access with `Error.Invalid`. Earlier formats treat
+an absent raw column as missing. Typed selection always requires a schema
+and a declared fast field. Field names follow the index naming rules.
 Invalid names fail with `Error.Invalid`; names over 65,536 bytes fail with
 `Error.Limit`.
 
-A numeric range matches when one value satisfies both inclusive bounds.
+On an indexed numeric field, a range matches when one value satisfies both inclusive bounds.
 For example, `[2, 7]` misses the range `3..=6`. Separate predicates can
 match different values.
 
@@ -91,7 +118,7 @@ can also allocate state for a segment.
 
 - `documents` counts all live IDs. `missing` counts those without a value.
 - `count` sums the lengths returned by `fast_values`, including repeated
-  numbers, IP addresses and byte strings. `max_per_document` is the largest
+  numbers, typed text, IP addresses and byte strings. `max_per_document` is the largest
   such length, or zero for an empty column.
 - `cardinality` counts distinct keys across all live documents.
 - `min` and `max` are optional `TypedValue` bounds. Numbers use sortable key

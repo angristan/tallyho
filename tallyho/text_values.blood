@@ -28,7 +28,7 @@ priv fn next_text(mut cursor: TextCursor, value: str, plan: AnalysisPlan) -> Vec
 }
 
 // Store an explicit sequence only if at least one field actually repeats.
-priv fn build_text_values(doc: Document, row: u64, plans: AnalysisPlans,
+priv fn build_text_values(doc: Document, row: u64, plans: AnalysisPlans, modes: Map<str, PostingMode>,
                           mut lists: Map<str, Map<str, Vec<u64>>>,
                           mut lengths: Vec<Number>, mut bounds: Vec<u64>) -> Vec<u64> fails { Error } {
     let names = Map.new<str, u64>()
@@ -44,10 +44,7 @@ priv fn build_text_values(doc: Document, row: u64, plans: AnalysisPlans,
         let items = next_text(mut cursors[ordinal], value.value, plan)?
         let slot = lists.ensure_str(value.name, Map.new())
         let fields = lists.values_view_mut()
-        for item in move items {
-            let Token { text, position, .. } = move item
-            fields[slot].push_entry(move text, (row << 32) | position)
-        }
+        collect_tokens(move items, row, value.name, modes, mut fields[slot])
     }
     for i in 0..cursors.len() {
         lengths.push(Number { name: names.keys_view()[i].clone(), value: cursors[i].tokens.to_i64() })

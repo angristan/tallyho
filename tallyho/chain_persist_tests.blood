@@ -1,0 +1,100 @@
+namespace tallyho
+
+priv fn district_analysis() -> Analyzer {
+    Analyzer { tokenizer: .Some(Tokenizer { lowercase: false }),
+        filters: [.Lowercase, .AsciiFold, .StopWords(["de", "da"])],
+        phrase_synonyms: [
+            PhraseSynonym { words: ["São", "Paulo"], value: "SP" },
+            PhraseSynonym { words: ["São", "Paulo", "Centro"], value: "Cidade" },
+        ] }
+}
+
+priv fn district_schema(a: Analyzer) -> Schema fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "body", kind: .Text, multiple: true },
+        SchemaField { name: "meta", kind: .Json, fast: .Some(true), stored: .Some(false) },
+    ] }
+    resolve_analyzers(schema, [NamedAnalyzer { name: "district", analyzer: a.clone() }], [
+        AnalyzerBinding { field: "body", name: "district" },
+        AnalyzerBinding { field: "meta", name: "district" },
+    ])?
+}
+
+priv fn district_doc(id: str, first: str, second: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [
+        text_value("body", first),
+        TypedField { name: "meta", value: .Json("{\"x\":[\"$first\",\"$second\"]}") },
+        text_value("body", second),
+    ] }
+}
+
+priv fn check_district_reader(index: Index, docs: u64) fails { Error } {
+    verify(index)?
+    assert stats(index).documents == docs
+    for field in ["body", "meta"] {
+        assert std.json.encode(field_analyzer(index, field)?) == std.json.encode(district_analysis())
+    }
+    let opts = ParseOptions {}
+    for text in [r#"body:"sao paulo centro norte""#, "body:cidade", "body:sp",
+                 r#"meta:["x"]@scored_phrase:"São Paulo Centro norte""#,
+                 r#"meta:["x"]@scored_phrase:"cidade norte""#] {
+        check_count_ids(index, parse_index(index, text, opts)?, ["a"])?
+    }
+    let query = parse_index(index, "body:cidade", opts)?
+    let preview = snippet(index, "a", "body", query, 64)?
+    assert preview.value_index == 1 && preview.html == "<mark>SÃO–Paulo Centro</mark> norte"
+    let vector = term_vector(index, VectorRequest { id: "a", fields: ["body"] })?
+    assert vector.tokens == 3 && vector.terms.len() == 3
+    assert vector.terms[0].term == "cidade" && vector.terms[0].positions == [2]
+    assert vector.terms[1].term == "norte" && vector.terms[1].positions == [3]
+    assert vector.terms[2].term == "sp" && vector.terms[2].positions == [0]
+    if docs == 2 {
+        let fast = fast_json(index, "b", "meta", ["x"], .Text)?
+        assert fast.values.len() == 2 && fast.values[0] is .Text("São")
+        assert fast.values[1] is .Text("Paulo Centro norte")
+        check_count_ids(index, parse_index(index, "body:sao", opts)?, ["b"])?
+    }
+}
+
+test "ordered filters and longest aliases survive equivalent append and compaction without joining values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-district")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let a = district_analysis()
+        let batch = TypedBatch { schema: district_schema(a)?,
+            documents: [district_doc("a", "São Paulo", "SÃO–Paulo Centro norte")] }
+        assert commit_typed(root, batch)? == 1
+        let first = open_index(root)?
+        defer close(move first)
+
+        let equivalent = a.clone()
+        equivalent.filters[2] = .StopWords(["da", "de", "da"])
+        equivalent.phrase_synonyms.reverse()
+        equivalent.phrase_synonyms.push(PhraseSynonym { words: ["SAO", "paulo"], value: "sp" })
+        let changed = equivalent.clone()
+        changed.filters.reverse()
+        let schema = district_schema(a)?
+        schema.fields[0].analyzer = .Some(move changed)
+        assert (try open_typed_writer(root, Analyzer {}, schema)) is .Err(.Invalid)
+        changed = equivalent.clone()
+        changed.phrase_synonyms[0].value = "other"
+        schema = district_schema(a)?
+        schema.fields[1].analyzer = .Some(move changed)
+        assert (try open_typed_writer(root, Analyzer {}, schema)) is .Err(.Invalid)
+
+        // Joining the two values would create a second match for "cidade norte".
+        let next = TypedBatch { schema: district_schema(equivalent)?,
+            documents: [district_doc("b", "São", "Paulo Centro norte")] }
+        assert commit_typed(root, next)? == 2
+        let appended = open_index(root)?
+        defer close(move appended)
+        assert compact(root)? == 3
+        let merged = open_index(root)?
+        defer close(move merged)
+        assert stats(appended).segments == 2 && stats(merged).segments == 1
+        check_district_reader(first, 1)?
+        check_district_reader(appended, 2)?
+        check_district_reader(merged, 2)?
+    }
+}

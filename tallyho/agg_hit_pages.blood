@@ -1,0 +1,122 @@
+namespace tallyho
+
+priv fn validate_hit_page(spec: AggSpec, schema: Option<Schema>, reducing: bool) -> Vec<JsonSortPlan> fails { Error } {
+    if spec.hit_offset.is_none() && spec.hit_sort.is_empty() { return [] }
+    if spec.level.kind != "top_hits" { fail .Invalid }
+    let offset = spec.hit_offset ?? 0
+    if offset > AGG_BUCKET_LIMIT || spec.level.size > AGG_BUCKET_LIMIT - offset { fail .Limit }
+    if spec.hit_sort.is_empty() { return [] }
+    if !spec.level.field.is_empty() || !spec.level.order.is_empty() { fail .Invalid }
+    if spec.hit_sort.len() > 8 { fail .Limit }
+    for key in spec.hit_sort {
+        if key.field.len() > 1024 || key.kind.len() > 32 || key.mode.len() > 32 { fail .Limit }
+        if key.json is .Some(selector) && selector.field.len() > 1024 { fail .Limit }
+    }
+    // A leaf has its own order, independent of the outer query's page.
+    if reducing { return plan_sort_keys(.None, Query {}, spec.hit_sort, true)? }
+    check_sort_keys(schema, Query {}, spec.hit_sort)?
+}
+
+priv fn same_hit_sort(mut state: Collector, left: Vec<SortKey>, right: Vec<SortKey>) -> bool fails { Error } {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let a = left[i]
+        let b = right[i]
+        charge_group(mut state, a.field.len() + a.kind.len() + a.mode.len())?
+        if a.kind != b.kind || a.field != b.field || a.mode != b.mode ||
+           a.ascending != b.ascending || a.missing_first != b.missing_first { return false }
+        if !same_json_selector(mut state, a.json, b.json)? { return false }
+    }
+    true
+}
+
+// Shards can outlive their indexes. Own selected string bytes and use
+// the ranked hit itself for ID and score, even for repeated sort keys.
+@derive(Copy)
+priv enum TreeKeyKind { Number, Keyword, Id, Score }
+
+priv struct TreeHitKey {
+    kind: TreeKeyKind
+    ascending: bool
+    missing_first: bool
+    missing: bool = false
+    number: i64 = 0
+    text: str = ""
+}
+
+priv fn tree_hit_keys(mut state: Collector, keys: Vec<SortKey>, columns: Columns, row: u64)
+    -> (Vec<TreeHitKey>, u64) fails { Error } {
+    let values: Vec<TreeHitKey> = []
+    let bytes = 64 * keys.len()
+    charge_aggregation(mut state, keys.len(), bytes)?
+    for key in keys {
+        let value = TreeHitKey { kind: .Number, ascending: key.ascending, missing_first: key.missing_first }
+        if key.kind == "number" {
+            charge_rank_field(columns, row, key.field, mut state.work, mut state.bytes)?
+            if sort_number(columns, row, key) is .Some(n) { value.number = n }
+            else { value.missing = true }
+        } else if key.kind == "keyword" {
+            value.kind = .Keyword
+            charge_aggregation(mut state, 0, key.field.len())?
+            if columns.tags.get_view(key.field) is .Some(col) {
+                for code in tag_ordinals(col, row) {
+                    charge_group(mut state, col.dictionary.keys_view()[code.to_u64()].len())?
+                }
+            }
+            if sort_keyword(columns, row, key) is .Some(text) {
+                charge_aggregation(mut state, 0, text.len())?
+                bytes += text.len()
+                value.text = text.to_owned()
+            } else { value.missing = true }
+        } else if key.kind == "id" { value.kind = .Id }
+        else if key.kind == "score" { value.kind = .Score }
+        // JSON slots are filled from the row projection before heap insertion.
+        values.push(move value)
+    }
+    (move values, bytes)
+}
+
+priv fn fill_json_hit_keys(mut state: Collector, node: TreeNode, fields: Vec<TypedJsonProjection>,
+                           mut values: Vec<TreeHitKey>, mut bytes: u64) fails { Error } {
+    let j: u64 = 0
+    for i in 0..node.hit_sort.len() {
+        if node.hit_sort[i].kind != "json" { continue }
+        charge_aggregation(mut state, 0, node.hit_json[j].field.len() + node.hit_json[j].path.len())?
+        match json_sort_value(fields, node.hit_json[j], mut state.json_work)? {
+            .Missing => values[i].missing = true,
+            .Number(n) => values[i].number = n,
+            .Text { field, group, item } => {
+                let text = fields[field].groups[group].strings[item].value
+                charge_aggregation(mut state, 0, text.len())?
+                bytes += text.len()
+                values[i].kind = .Keyword
+                values[i].text = text.clone()
+            },
+        }
+        j += 1
+    }
+}
+
+priv fn compare_tree_hit(keys: Vec<TreeHitKey>, sort: Option<i64>, score: f64, tie: Option<i64>,
+                         id: str, other: TreeHit) -> Ordering {
+    if keys.is_empty() { return compare_hit(sort, score, tie, id, other.ranked) }
+    let hit = other.ranked.hit
+    for i in 0..keys.len() {
+        let a = keys[i]
+        let b = other.keys[i]
+        if a.missing || b.missing {
+            if a.missing != b.missing { return missing_order(a.missing, b.missing, a.missing_first) }
+            continue
+        }
+        let order: Ordering = match a.kind {
+            .Number => a.number.cmp(b.number),
+            .Keyword => a.text.cmp(b.text),
+            .Id => id.cmp(hit.id),
+            .Score => if score == hit.score { Ordering.Equal } else if score < hit.score { .Less } else { .Greater },
+        }
+        if order is .Equal { continue }
+        if a.ascending { return order }
+        return if order is .Less { .Greater } else { .Less }
+    }
+    id.cmp(hit.id)
+}

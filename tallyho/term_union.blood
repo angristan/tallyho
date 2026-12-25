@@ -1,0 +1,68 @@
+namespace tallyho
+
+priv fn mark_term_rows(seg: Segment, term: u64, mut marks: Vec<u64>) fails { Error } {
+    if marks.is_empty() { marks = Vec.filled<u64>((seg.meta.rows.len() + 63) / 64, 0) }
+    if !seg.lengths.is_empty() {
+        scan_cached_rows(seg, term) { row =>
+            let bit: u64 = 1 << (row % 64)
+            marks[row / 64] |= bit
+        }?
+        return
+    }
+    let _ = scan_frequencies(seg, term, .None) { hit =>
+        let bit: u64 = 1 << (hit.row % 64)
+        marks[hit.row / 64] |= bit
+        true
+    }?
+}
+
+// Each field contributes its boost once per matching row. With a single
+// named field we need only one bit per row, regardless of expansion size.
+priv fn term_union(seg: Segment, clause: SearchClause, query: Query, plan: SearchPlan,
+                   mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
+    if clause.field.is_empty() || !clause.variants.is_empty() || clause.lexical ||
+       clause.occur is .Prohibited || !query.nodes.is_empty() || plan.clauses.len() != 1 { return .None }
+    let marks: Vec<u64> = []
+    match clause.kind {
+        "prefix" | "fuzzy" | "fuzzy_prefix" | "regex" => {
+            for term in clause_terms(seg, clause)? { mark_term_rows(seg, term, mut marks)? }
+        },
+        "term_set" => {
+            for word in clause.words {
+                for term in lookup_terms(seg, clause.field, word, "term")? {
+                    mark_term_rows(seg, term, mut marks)?
+                }
+            }
+        },
+        "text_range" => {
+            let (start, end) = text_interval(seg.meta.terms, clause)
+            for term in start..end { mark_term_rows(seg, term, mut marks)? }
+        },
+        _ => { return .None },
+    }
+
+    let count: u64 = 0
+    let plain = plain_rank(query)
+    let score = if clause.boost == 0.0 { 0.0 } else { clause.boost }
+    // Equal scores rank by ID. With monotone IDs the first k surviving
+    // rows dominate all later rows of this segment, even across segments.
+    let ordered = plain && seg.ordered_ids
+    let unfiltered = seg.all_live && query.allowed_ids.is_none() && query.ranges.is_empty() && query.tags.is_empty()
+    for page in 0..marks.len() {
+        let bits = marks[page]
+        if unfiltered && (plan.k == 0 || (ordered && count >= plan.k)) {
+            count += bits.popcount()
+            continue
+        }
+        while bits != 0 {
+            let i = page * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            if !allowed(seg, i, query, plan) { continue }
+            count += 1
+            if plan.k == 0 || (ordered && count > plan.k) { continue }
+            if plain { dense_hit(mut heap, plan.k, seg, i, score)? }
+            else { offer_row(mut heap, plan, seg, i, query, score)? }
+        }
+    }
+    .Some(count)
+}

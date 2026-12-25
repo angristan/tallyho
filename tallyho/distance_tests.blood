@@ -78,8 +78,8 @@ test "distance compares both segment formats and highlights with an independent 
                             expected.push(i)
                         }
                     }
-                    assert distance_expand(old, field, q, prefix, radius, swaps)? == expected
-                    assert distance_expand(current, field, q, prefix, radius, swaps)? == expected
+                    assert distance_expand(old, field, q, prefix, radius, swaps, std.u64.MAX)? == expected
+                    assert distance_expand(current, field, q, prefix, radius, swaps, std.u64.MAX)? == expected
                 }
             }
         }
@@ -98,8 +98,8 @@ test "distance handles disjoint swaps, OSA restrictions and empty prefixes" {
     assert !distance_matches("a", "a", true, std.u64.MAX, true)
     let empty = distance_fixture([], FORMAT)?
     defer close_segment(move empty)
-    assert distance_expand(empty, "", "", true, 2, true)?.is_empty()
-    assert (try distance_expand(empty, "", "", false, 3, true)) is .Err(.Invalid)
+    assert distance_expand(empty, "", "", true, 2, true, std.u64.MAX)?.is_empty()
+    assert (try distance_expand(empty, "", "", false, 3, true, std.u64.MAX)) is .Err(.Invalid)
 }
 
 test "distance keeps long unary paths and a terminal with children bounded" {
@@ -107,8 +107,8 @@ test "distance keeps long unary paths and a terminal with children bounded" {
     for _ in 0..16384 { q.push("猫") }
     let seg = distance_fixture([q.clone(), "${q}ab", "${q}abc"], FORMAT)?
     defer close_segment(move seg)
-    assert distance_expand(seg, "a", q, false, 2, false)? == [0, 1]
-    assert distance_expand(seg, "", "${q}ba", true, 2, true)? == [0, 1, 2, 3, 4, 5]
+    assert distance_expand(seg, "a", q, false, 2, false, std.u64.MAX)? == [0, 1]
+    assert distance_expand(seg, "", "${q}ba", true, 2, true, std.u64.MAX)? == [0, 1, 2, 3, 4, 5]
     assert !distance_matches(q, "", true, 2, false)
     assert !distance_matches("", q, false, 2, true)
 }

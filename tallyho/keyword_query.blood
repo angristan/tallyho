@@ -1,0 +1,88 @@
+namespace tallyho
+
+priv fn keyword_fuzzy_kind(kind: str) -> bool {
+    kind == "tag_fuzzy" || kind == "tag_fuzzy_prefix"
+}
+
+priv fn keyword_kind(kind: str) -> bool {
+    kind == "tag_prefix" || kind == "tag_regex" || keyword_fuzzy_kind(kind)
+}
+
+priv fn check_keyword_value(kind: str, text: str, distance: u64) fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    if text.is_empty() || distance > 2 { fail .Invalid }
+    if kind == "facet_prefix" { check_facet_root(text)? }
+}
+
+priv fn keyword_clause(f: SchemaField, kind: str, text: str, distance: u64, transpose: bool)
+    -> Clause fails { Error } {
+    if kind == "facet_prefix" {
+        if !facet_component_kind(f.kind) { fail .Invalid }
+        if f.kind is .FacetEscaped && text != "/" { escaped_path(text)? }
+    } else if !(f.kind is .Keyword) { fail .Invalid }
+    check_keyword_value(kind, text, distance)?
+    Clause { field: f.name.clone(), kind: kind.clone(), text: text.clone(), distance, transpose }
+}
+
+/// Match a literal prefix of any indexed Keyword value.
+pub fn keyword_prefix(schema: Schema, name: str, prefix: str) -> Clause fails { Error } {
+    keyword_clause(schema_query_field(schema, name)?, "tag_prefix", prefix, 1, true)?
+}
+
+/// Match a whole Keyword value. Planning compiles and validates the pattern.
+pub fn keyword_regex(schema: Schema, name: str, pattern: str) -> Clause fails { Error } {
+    keyword_clause(schema_query_field(schema, name)?, "tag_regex", pattern, 1, true)?
+}
+
+/// Match a whole Keyword value within zero to two Unicode scalar edits.
+pub fn keyword_fuzzy(schema: Schema, name: str, text: str, distance: u64, transpose: bool)
+    -> Clause fails { Error } {
+    keyword_clause(schema_query_field(schema, name)?, "tag_fuzzy", text, distance, transpose)?
+}
+
+/// Match a prefix within the given edit distance, allowing any suffix.
+pub fn keyword_fuzzy_prefix(schema: Schema, name: str, text: str, distance: u64, transpose: bool)
+    -> Clause fails { Error } {
+    keyword_clause(schema_query_field(schema, name)?, "tag_fuzzy_prefix", text, distance, transpose)?
+}
+
+/// Match a Facet path and its descendants. The root "/" selects every path.
+pub fn facet_prefix(schema: Schema, name: str, path: str) -> Clause fails { Error } {
+    keyword_clause(schema_query_field(schema, name)?, "facet_prefix", path, 1, true)?
+}
+
+priv fn keyword_operand(f: SchemaField, text: str, mut at: u64) -> Clause fails { Error } {
+    if f.kind is .Keyword && query_take(text, mut at, '/') {
+        return keyword_clause(f, "tag_regex", query_regex(text, mut at)?, 1, true)?
+    }
+    let value = typed_spelling(text, mut at, true)?
+    let fuzzy = f.kind is .Keyword && query_take(text, mut at, '~')
+    let distance: u64 = 1
+    if fuzzy && at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '2' {
+        distance = (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    let prefix = query_take(text, mut at, '*')
+    if !fuzzy && !prefix { return schema_clause(f, typed_literal(f.kind, value)?)? }
+    let kind = if facet_component_kind(f.kind) { "facet_prefix" }
+        else if fuzzy && prefix { "tag_fuzzy_prefix" }
+        else if fuzzy { "tag_fuzzy" }
+        else { "tag_prefix" }
+    keyword_clause(f, kind, value, distance, true)?
+}
+
+// Store the compiled query on the leaf so segments and dictionary entries
+// share it. Keyword fuzzy clauses never enter the text highlight machinery.
+priv fn plan_keyword(c: Clause, mut clause: SearchClause) fails { Error } {
+    if c.field.is_empty() { fail .Invalid }
+    check_keyword_value(c.kind, c.text, c.distance)?
+    clause.words.push(c.text.clone())
+    if c.kind == "tag_regex" {
+        let pattern = regex.Matcher.compile(c.text, regex.CompileOptions { budget: .Runtime }) catch {
+            regex.Refused { .. } => fail .Invalid,
+        }
+        clause.tag_patterns.push(move pattern)
+    } else if keyword_fuzzy_kind(c.kind) {
+        clause.tag_scalars = distance_scalars(c.text)
+    }
+}

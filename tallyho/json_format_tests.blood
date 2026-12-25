@@ -1,0 +1,125 @@
+namespace tallyho
+
+priv fn json_format_batch() -> TypedBatch {
+    let schema = Schema { fields: [
+        SchemaField { name: "plain", kind: .Json, fast: .Some(false) },
+        SchemaField { name: "meta", kind: .Json, indexed: false, required: true,
+                      multiple: true, stored: .Some(false), fast: .Some(true) },
+    ] }
+    let doc = json_query_doc("a", "{\"x\":[\" \\u0041 Fox \",-1,7,1.25,true,null]}")
+    doc.fields.push(TypedField { name: "meta", value: .Json("{\"x\":\"\"}") })
+    TypedBatch { schema: move schema, documents: [move doc] }
+}
+
+priv fn check_json_format_batch(index: Index) fails { Error } {
+    verify(index)?
+    assert index.segments[0].version == 11
+    let row = index.segments[0].meta.json_rows[0][0]
+    assert row.name == "meta" && row.roots == 2
+    let g = row.groups[0]
+    assert g.has_null && g.strings.len() == 2
+    assert g.strings[0].value == " A Fox " && g.strings[1].value == ""
+    assert g.strings[0].ordinal == 0 && g.strings[1].ordinal == 1
+    for item in g.strings { assert item.tokens.is_empty() && item.extent == 0 }
+    assert g.signed.len() == 2 && g.signed[0] == -1 && g.signed[1] == 7
+    assert g.unsigned.len() == 1 && g.unsigned[0] == json_scalar_key(.U64, .U64(7))?
+    assert g.floats.len() == 1 && g.floats[0] == json_scalar_key(.F64, .F64(1.25))?
+    assert g.booleans.len() == 1 && g.booleans[0] == 1
+    assert get_typed(index, "a")?.fields.is_empty() && get(index, "a")?.text.is_empty()
+}
+
+test "fast JSON preserves decoded strings without spending analysis budgets" {
+    let input = json_format_batch()
+    let index = in_memory_typed(input)?
+    defer close(move index)
+    check_json_format_batch(index)?
+    let budget = JsonBudget { tokens: 0, candidates: 0 }
+    let plan = analysis_plan(Analyzer {})?
+    let _ = project_json_groups("meta", ["{\"x\":\"red fox\"}"], plan, false, mut budget)?
+    let bad = input.schema.clone()
+    bad.fields[1].analyzer = .Some(Analyzer {})
+    assert (try validate_schema(bad)) is .Err(.Invalid)
+    input.schema.fields[1].indexed = true
+    let both = in_memory_typed(input)?
+    defer close(move both)
+    verify(both)?
+    assert both.segments[0].version == 11
+    let item = both.segments[0].meta.json_rows[0][0].groups[0].strings[0]
+    assert item.value == " A Fox " && !item.tokens.is_empty() && item.extent > 0
+}
+
+test "only fast JSON permits format eleven in both frames even without any values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-version")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for fast in [false, true] {
+            let root = std.r#test.TempDir.join(temp, if fast { "fast" } else { "plain" })?
+            let schema = Schema { fields: [
+                SchemaField { name: "plain", kind: .Json },
+                SchemaField { name: "number", kind: .I64, fast: .Some(true) },
+                SchemaField { name: "meta", kind: .Json, fast: .Some(fast) },
+            ] }
+            let input = TypedBatch { schema: move schema, documents: [TypedDocument { id: "empty" }] }
+            assert commit_typed(root, input)? == 1
+            let expected = if fast { FAST_JSON_FORMAT } else { JSON_FORMAT }
+            let wrong = if fast { JSON_FORMAT } else { FAST_JSON_FORMAT }
+            for name in ["CURRENT", "seg-1.th"] {
+                let path = "$root/$name"
+                let magic = if name == "CURRENT" { LIST_MAGIC } else { SEG_MAGIC }
+                let original = std.sys.Fs.read(path)?
+                let raw = original.view_of()
+                let start = check_frame(raw, magic)?
+                assert std.bytes.load_u32_le(raw, 4) == expected
+                let forged = seal_version(magic, wrong, raw[12..start], raw[start..raw.len - 4], MAX_FILE)?
+                std.sys.Fs.write(path, forged)?
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+                std.sys.Fs.write(path, original)?
+            }
+            assert pin_stats(root)?.documents == 1
+        }
+    }
+}
+
+test "fast JSON checks required roots, layout and tokens before replay and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-fast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_typed(root, json_format_batch())? == 1
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        let raw = original.view_of()
+        let start = check_frame(raw, SEG_MAGIC)?
+        let data = raw[start..raw.len - 4]
+        for mode in 0..4 {
+            let meta = decode_directory(raw[12..start], data.len, FAST_JSON_FORMAT)?
+            match mode {
+                0 => meta.json_rows[0] = [],
+                1 => meta.layout[1].flags ^= 16,
+                2 => {
+                    meta.json_rows[0][0].groups[0].strings[0].extent = 1
+                    meta.json_rows[0][0].groups[0].strings[0].tokens.push(JsonToken { text: "fox", position: 0 })
+                },
+                _ => meta.json_rows[0][0].groups[0].strings[0].value = "different",
+            }
+            let header = encode_metadata(meta, MAX_FILE)?
+            let forged = seal_version(SEG_MAGIC, FAST_JSON_FORMAT, header.view_of(), data, MAX_FILE)?
+            std.sys.Fs.write(path, forged)?
+            if mode != 3 {
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+                continue
+            }
+            let reader = open_index(root)?
+            defer close(move reader)
+            assert (try get(reader, "a")) is .Err(.Corrupt)
+            assert (try get_typed(reader, "a")) is .Err(.Corrupt)
+            assert (try verify(reader)) is .Err(.Corrupt)
+            assert (try compact(root)) is .Err(.Corrupt)
+        }
+        std.sys.Fs.write(path, original)?
+        assert compact(root)? == 2
+        let compacted = open_index(root)?
+        defer close(move compacted)
+        check_json_format_batch(compacted)?
+    }
+}

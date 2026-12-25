@@ -1,0 +1,109 @@
+namespace tallyho
+
+@derive(std.Json)
+pub struct CombinedPage {
+    pub generations: Vec<u64>
+    pub total: u64
+    pub hits: Vec<Hit>
+}
+
+// Probe the smaller live directory for each pair. Bound both the number
+// of lookups and the ID bytes without copying all IDs into a new map.
+priv fn disjoint_ids(small: Index, large: Index, mut work: u64, mut bytes: u64) fails { Error } {
+    json_charge(mut work, small.count)?
+    if small.direct_ids {
+        for seg in small.segments {
+            for row in seg.meta.rows { check_disjoint_id(large, row.id, mut bytes)? }
+        }
+    } else {
+        for id in small.locations.keys_view() { check_disjoint_id(large, id, mut bytes)? }
+    }
+}
+
+priv fn check_disjoint_id(large: Index, id: str, mut bytes: u64) fails { Error } {
+    json_charge(mut bytes, id.len())?
+    if locate_id(large, id).is_some() { fail .Invalid }
+}
+
+priv fn combined_count(shards: Vec<Index>, mut work: u64, mut bytes: u64) -> u64 fails { Error } {
+    if shards.is_empty() { fail .Invalid }
+    if shards.len() > 256 { fail .Limit }
+    let count: u64 = 0
+    for i in 0..shards.len() {
+        if i != 0 {
+            json_charge(mut bytes, builder_json_size(shards[i].schema) + builder_json_size(shards[i].analyzer))?
+            if !same_schema(shards[0].schema, shards[i].schema) ||
+               !same_analysis(shards[0].analyzer, shards[i].analyzer) { fail .Invalid }
+        }
+        if shards[i].count > std.u64.MAX - count { fail .Limit }
+        count += shards[i].count
+        for j in 0..i {
+            if shards[i].count < shards[j].count {
+                disjoint_ids(shards[i], shards[j], mut work, mut bytes)?
+            } else {
+                disjoint_ids(shards[j], shards[i], mut work, mut bytes)?
+            }
+        }
+    }
+    count
+}
+
+/// Rank a single page across compatible snapshots with disjoint live IDs.
+pub fn search_combined(shards: Vec<Index>, query: Query) -> CombinedPage fails { Error } {
+    let budget = HitBudget {}
+    let count = combined_count(shards, mut budget.work, mut budget.bytes)?
+    if builder_json_size(query) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    let plan = plan_index(shards[0], query, count)?
+    let json_work = JSON_QUERY_WORK
+    let fields = combined_stats(shards, plan, mut json_work, mut budget.bytes)?
+    let generations: Vec<u64> = []
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    for index in shards {
+        generations.push(index.generation)
+        for seg in index.segments {
+            let rows = match_rows(seg, query, plan, fields, mut json_work)?
+            for i in 0..rows.len() {
+                if rows[i].blocked { continue }
+                total += 1
+                if plan.k == 0 { continue }
+                let id = seg.meta.rows[i].id
+                charge_hit(mut budget, id.len())?
+                charge_tree_rank(seg.columns, i, query, mut budget.work, mut budget.bytes)?
+                let (sort, tie) = rank_keys(seg, i, query)
+                let score = checked_score(seg, i, query, plan, rows[i].score)?
+                keep_ranked(mut heap, plan.k, id, score, sort, tie, mut budget)?
+            }
+        }
+    }
+    CombinedPage { generations: move generations, total, hits: page_hits(move heap, query.offset) }
+}
+
+/// Collect one tree over all snapshots. Every ranked leaf uses combined statistics.
+pub fn aggregate_tree_combined(shards: Vec<Index>, query: Query, tree: AggregationTree) -> Vec<Bucket> fails { Error } {
+    if shards.is_empty() { fail .Invalid }
+    let plan = tree_plan(tree, shards[0].schema, [], false)?
+    let state = new_collector(plan.nodes[0].request)
+    let _ = combined_count(shards, mut state.work, mut state.bytes)?
+    if !plan.ranked && builder_json_size(query) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    // tree_search enables scoring on a nonempty snapshot even for a suppressed page.
+    let first = for i in 0..shards.len() {
+        if shards[i].count != 0 { break i }
+    } else { 0u64 }
+    let budget = VariantBudget {}
+    let search = tree_search(shards[first], query, mut plan, 0, mut budget)?
+    let filters = tree_filters(shards[first], tree, plan, mut budget)?
+    let fields = combined_stats(shards, search, mut state.json_work, mut state.bytes)?
+    for index in shards {
+        collect_tree_index(mut state, plan, index, query, search, filters, fields)?
+    }
+    project_winners(mut state, plan) { mut collector, mut item, projections =>
+        for index in shards {
+            charge_group(mut collector, item.ranked.hit.id.len())?
+            if locate_id(index, item.ranked.hit.id).is_some() {
+                break project_document(mut collector, index, mut item, projections)?
+            }
+        } else { fail Error.Missing }
+    }?
+    finish_tree(mut state, plan)?
+}

@@ -1,0 +1,94 @@
+namespace tallyho
+
+// A repeated zero-boost clause forces the ordinary row matcher without
+// changing membership or scores for a single positive clause.
+priv fn check_term_union(index: Index, query: Query) -> Page fails { Error } {
+    let plan = plan_index(index, query, index.count)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    for seg in index.segments {
+        let .Some(n) = term_union(seg, plan.clauses[0], query, plan, mut heap)? else { fail .Invalid }
+        total += n
+    }
+    let page = Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) }
+    assert std.json.encode(page) == std.json.encode(search(index, query)?)
+    let reference = query.clone()
+    let repeated = query.clauses[0].clone()
+    repeated.boost = 0.0
+    reference.clauses.push(move repeated)
+    assert std.json.encode(page) == std.json.encode(search_exhaustive(index, reference)?)
+    move page
+}
+
+test "term union scores overlapping expansions once across bitmap boundaries" {
+    let docs: Vec<Document> = []
+    for i in 0..129u64 {
+        let text = if i == 63 || i == 128 { "cat cat car" } else if i == 64 { "car" } else { "owl" }
+        docs.push(search_doc("d${999 - i}", text))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    for c in [
+        Clause { kind: "prefix", text: "ca" },
+        Clause { kind: "fuzzy", text: "cat", transpose: false },
+        Clause { kind: "fuzzy_prefix", text: "cat" },
+        Clause { kind: "regex", text: "ca[rt]" },
+        Clause { kind: "term_set", terms: ["cat", "car", "cat", "CAT"] },
+        Clause { kind: "text_range", lower: .Some("car"), upper: .Some("owl"), include_upper: false },
+    ] {
+        let clause = c.clone()
+        clause.field = "title"
+        clause.boost = 2.5
+        let page = check_term_union(index, Query { clauses: [move clause], limit: 1 })?
+        assert page.total == 3 && page.hits[0].id == "d871" && page.hits[0].score == 2.5
+    }
+}
+
+test "term union applies live mask, filters and ranking before pagination" {
+    let docs: Vec<Document> = []
+    for i in 0..6u64 {
+        let doc = search_doc("d$i", "cat car")
+        doc.numbers.push(Number { name: "rank", value: i.to_i64() })
+        docs.push(move doc)
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    index.segments[0].live[4] = false
+    index.segments[0].all_live = false
+    let q = Query {
+        clauses: [Clause { kind: "prefix", field: "title", text: "ca", occur: "must" }],
+        allowed_ids: .Some(["d0", "d1", "d2", "d3", "d4"]),
+        ranges: [Range { name: "rank", low: 1, high: 5 }],
+        sort: "rank", decay: Decay { field: "rank", now: 3, amplitude: 1.0 }, offset: 1, limit: 1,
+    }
+    let page = check_term_union(index, q)?
+    assert page.total == 3 && page.hits[0].id == "d2" && page.hits[0].score == 1.5
+    q.limit = 0
+    let count_only = check_term_union(index, q)?
+    assert count_only.total == 3 && count_only.hits.is_empty()
+}
+
+test "term union validates later lists even after every row matched at zero limit" {
+    let index = in_memory(Batch { documents: [search_doc("a", "car cat")] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "prefix", field: "title", text: "ca" }], limit: 0 }
+    let plan = plan_index(index, q, index.count)?
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    index.segments[0].meta.terms[1].df += 1
+    assert (try term_union(index.segments[0], plan.clauses[0], q, plan, mut heap)) is .Err(.Corrupt)
+}
+
+test "term union declines fieldless expansions and positional clauses" {
+    let index = in_memory(Batch { documents: [search_doc("a", "cat car")] })?
+    defer close(move index)
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    for c in [
+        Clause { kind: "prefix", text: "ca" },
+        Clause { kind: "phrase_prefix", field: "title", text: "cat ca" },
+    ] {
+        let q = Query { clauses: [c.clone()] }
+        let plan = plan_index(index, q, index.count)?
+        assert term_union(index.segments[0], plan.clauses[0], q, plan, mut heap)? is .None
+        assert heap.len() == 0
+    }
+}

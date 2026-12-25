@@ -1,0 +1,204 @@
+namespace tallyho
+
+priv fn detail_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "b", kind: .Text, multiple: true, index_option: .Some("basic"), stored: .Some(false) },
+        SchemaField { name: "f", kind: .Text, multiple: true, index_option: .Some("freq"), fieldnorms: .Some(false) },
+        SchemaField { name: "p", kind: .Text, multiple: true, index_option: .Some("position") },
+        SchemaField { name: "i", kind: .Text },
+    ] }
+}
+
+priv fn detail_doc(id: str, text: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), fields: [
+        text_value("b", text), text_value("f", text), text_value("p", text), text_value("i", text),
+    ] }
+}
+
+test "only indexed text accepts explicit record and normalization settings" {
+    let s = detail_schema()
+    validate_schema(s)?
+    assert same_fields(s, std.json.decode<Schema>(std.json.encode(s))?)
+    assert !std.json.encode(s.fields[3]).contains("index_option")
+    assert !std.json.encode(s.fields[3]).contains("fieldnorms")
+    for kind in [FieldKind.Json, .Keyword, .Facet, .F64, .Bytes] {
+        let schema = Schema { fields: [SchemaField { name: "a", kind, index_option: .Some("position") }] }
+        assert (try validate_schema(schema)) is .Err(.Invalid)
+        schema.fields[0].index_option = .None
+        schema.fields[0].fieldnorms = .Some(true)
+        assert (try validate_schema(schema)) is .Err(.Invalid)
+    }
+    s.fields[0].stored = .Some(true)
+    s.fields[0].indexed = false
+    assert (try validate_schema(s)) is .Err(.Invalid)
+    s.fields[0].indexed = true
+    for option in ["", "positions", "frequency", "Basic"] {
+        s.fields[0].index_option = .Some(option.clone())
+        assert (try validate_schema(s)) is .Err(.Invalid)
+    }
+    let idx = empty()
+    defer close(move idx)
+    for kind in ["phrase", "prefix", "term_set", "tag", "all", "json"] {
+        let q = Query { clauses: [Clause { kind: kind.clone(), text: "word", index_option: .Some("freq") }] }
+        assert (try search(idx, q)) is .Err(.Invalid)
+    }
+    assert (try count(idx, Query { clauses: [Clause { text: "red", index_option: .Some("typo") }] })) is .Err(.Invalid)
+}
+
+test "basic and freq lists omit positions and report only their indexed frequencies" {
+    let a = detail_doc("a", "red red")
+    for name in ["b", "f", "p"] { a.fields.push(text_value(name, "red blue")) }
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        move a, detail_doc("b", "red"), detail_doc("c", "blue"),
+    ] })?
+    defer close(move index)
+    verify(index)?
+    for name in ["b", "f", "p"] {
+        let field = field_stats(index, name)?
+        assert field.documents == 3 && field.tokens == 6
+        let stats = term_stats(index, name, "red")?
+        assert stats.documents == 2 && stats.occurrences == (if name == "b" { 2u64 } else { 4u64 })
+        let rows: Vec<LivePosting> = []
+        assert visit_postings(index, name, "red") { hit => rows.push(hit.clone()); true }? == 2
+        assert rows[0].id == "a" && rows[0].frequency == stats.occurrences - 1
+        assert rows[1].id == "b" && rows[1].frequency == 1
+        if name == "p" {
+            assert rows[0].positions.len() == 3 && rows[0].positions[0] == 0
+            assert rows[0].positions[1] == 1 && rows[0].positions[2] == 3
+            assert rows[1].positions.len() == 1 && rows[1].positions[0] == 0
+        } else { assert rows[0].positions.is_empty() && rows[1].positions.is_empty() }
+        assert visit_postings(index, name, "red") { _hit => false }? == 1
+        assert terms(index, TermQuery { field: name.clone(), after: .Some("blue") })?[0].occurrences == stats.occurrences
+        let replay = term_vector(index, VectorRequest { id: "a", fields: [name.clone()] })?
+        assert replay.tokens == 4 && replay.terms[1].positions.len() == 3
+        assert replay.terms[1].positions[0] == 0 && replay.terms[1].positions[1] == 1 && replay.terms[1].positions[2] == 3
+        assert replay.terms[1].frequency == 3
+    }
+    for f in get(index, "a")?.text { assert f.name != "b" }
+    assert (try snippet(index, "a", "b", Query {}, 32)) is .Err(.Invalid)
+    let q = Query { clauses: [Clause { field: "f", text: "red" }] }
+    assert snippet(index, "a", "f", q, 32)?.spans.len() == 2
+}
+
+test "multi-token position requirements apply after analysis and before collecting" {
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        detail_doc("a", "red fox"), TypedDocument { id: "b", fields: [text_value("b", "red fox")] },
+        TypedDocument { id: "f", fields: [text_value("f", "red fox")] },
+    ] })?
+    defer close(move index)
+    for name in ["b", "f"] {
+        for clause in [
+            Clause { kind: "phrase", text: "red fox" }, Clause { kind: "raw_phrase", terms: ["red", "fox"] },
+            Clause { kind: "phrase_prefix", text: "red fo" }, Clause { kind: "raw_phrase_prefix", terms: ["red", "fo"] },
+            Clause { kind: "regex_phrase", terms: ["r.*", "f.*"] },
+        ] {
+            let q = Query { clauses: [clause.clone()], limit: 0 }
+            q.clauses[0].field = name.clone()
+            assert (try count(index, q)) is .Err(.Invalid)
+            assert (try search(index, q)) is .Err(.Invalid)
+            assert (try explain(index, q, "a")) is .Err(.Invalid)
+            if clause.kind != "regex_phrase" {
+                q.clauses[0].field = ""
+                check_count_ids(index, q, ["a"])?
+            }
+        }
+        for kind in ["phrase", "phrase_prefix", "prefix", "regex", "fuzzy"] {
+            let q = Query { clauses: [Clause { field: name.clone(), kind: kind.clone(), text: "red" }] }
+            assert count(index, q)? == 2
+        }
+    }
+    let q = Query { clauses: [Clause { kind: "phrase", text: "red fox" }] }
+    let page = search_highlighted(index, q, [HighlightField { field: "f" }, HighlightField { field: "p" }])?
+    let .Some(flat) = page.hits[0].highlights[0].passage else { fail Error.Invalid }
+    let .Some(phrase) = page.hits[0].highlights[1].passage else { fail Error.Invalid }
+    assert flat.spans.is_empty() && phrase.spans.len() == 2
+}
+
+test "parsed phrases drop unavailable alternatives and report byte offsets when none remain" {
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        detail_doc("a", "red fox"), TypedDocument { id: "b", fields: [text_value("b", "red fox")] },
+    ] })?
+    defer close(move index)
+    let o = ParseOptions { default_fields: ["b", "f"] }
+    for syntax in ["\"red fox\"", "\"red fo\"*", "red-fox"] {
+        assert (try parse_index(index, syntax, o)) is .Err(.Invalid)
+        let r = parse_index_lenient(index, syntax, o)?
+        assert count(index, r.query)? == 0 && r.warnings.len() == 2
+        assert r.warnings[0].offset == 0 && r.warnings[1].offset == 0
+        let mixed = ParseOptions { default_fields: ["f", "p"] }
+        let ok = parse_index_lenient(index, syntax, mixed)?
+        assert ok.warnings.is_empty() && ok.query.clauses.len() == 1 && ok.query.clauses[0].field == "p"
+        check_count_ids(index, ok.query, ["a"])?
+        assert (try parse_index(index, "b:$syntax", mixed)) is .Err(.Invalid)
+        check_count_ids(index, parse_index(index, syntax, ParseOptions {})?, ["a"])?
+    }
+    let result = parse_index_lenient(index, "é b:\"red fox\" bad:x p:fox", ParseOptions {})?
+    assert result.warnings.len() == 2 && result.warnings[0].offset == 3 && result.warnings[1].offset == 15
+    check_count_ids(index, result.query, ["a"])?
+    let q = parse_index_lenient(index, "b:\"red fox\" AND NOT p:red", ParseOptions {})?
+    check_count_ids(index, q.query, [])?
+    let schema = detail_schema()
+    schema.fields.truncate(2)
+    let reduced = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move reduced)
+    assert (try parse_index(reduced, "red-fox", ParseOptions {})) is .Err(.Invalid)
+    assert parse_index_lenient(reduced, "red-fox", ParseOptions {})?.warnings.len() == 2
+    assert (try search(reduced, Query { clauses: [Clause { kind: "phrase", text: "red fox" }] })) is .Err(.Invalid)
+}
+
+test "length one normalization retains true corpus lengths and term options cap tf" {
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        detail_doc("a", "red red red"), detail_doc("b", "red"), detail_doc("c", "other"),
+    ] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "f", text: "red" }] }
+    let full = search(index, q)?
+    assert full.hits[0].id == "a" && full.hits[0].score > full.hits[1].score
+    let idf = std.f64.log1p(1.5 / 2.5)
+    let norm = 1.2 * (0.25 + 0.75 / (5.0 / 3.0))
+    assert full.hits[0].score == idf * (3.0 * 2.2 / (3.0 + norm))
+    q.clauses[0].index_option = .Some("basic")
+    let basic = search(index, q)?
+    assert basic.hits[0].score == basic.hits[1].score && basic.hits[0].score == full.hits[1].score
+    q.clauses[0].field = "p"
+    let capped = search(index, q)?
+    assert capped.hits[0].id == "b"
+    for setting in ["basic", "freq", "position"] {
+        q.clauses[0].field = "b"
+        q.clauses[0].index_option = .Some(setting.clone())
+        assert std.json.encode(search(index, q)?) == std.json.encode(capped)
+    }
+    q.clauses[0].field = "f"
+    assert std.json.encode(search(index, q)?) == std.json.encode(full)
+}
+
+test "MaxScore, nested queries, combined snapshots, and explain honor each text option" {
+    let batch = TypedBatch { schema: detail_schema() }
+    for i in 0..525u64 {
+        let text = if i == 0 || i == 524 { "rare red" } else if i % 3 == 0 { "red" } else { "red red blue" }
+        batch.documents.push(detail_doc("$i", text))
+    }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move s => close(move s) }
+    shards.push_linear(in_memory_typed(TypedBatch { schema: detail_schema(), documents: batch.documents.slice(0, 257) })?)
+    shards.push_linear(in_memory_typed(TypedBatch { schema: detail_schema(), documents: batch.documents.slice(257, 525) })?)
+    shards.push_linear(in_memory_typed(TypedBatch { schema: detail_schema() })?)
+    for setting in ["basic", "freq", "position"] {
+        let q = Query { clauses: [Clause { text: "red", index_option: .Some(setting.clone()) },
+            Clause { field: "f", text: "rare", boost: 2.0 }, Clause { field: "b", text: "blue" }], limit: 3 }
+        let _ = check_competitive(index, q, true)?
+        let _ = check_competitive(index, q, false)?
+        check_combined(shards, index, q)?
+        let flat = search(index, q)?
+        assert flat.hits[0].id == "0" && flat.hits[1].id == "524"
+        for hit in flat.hits { assert explain(index, q, hit.id)?.score == hit.score }
+        q.nodes = [Node { kind: "leaf", clause: 0 }, Node { kind: "leaf", clause: 1 },
+                   Node { kind: "leaf", clause: 2 }, Node { kind: "or", children: [0, 1, 2] }]
+        let nested = search(index, q)?
+        assert nested.total == flat.total && nested.hits[0].id == flat.hits[0].id
+        for hit in nested.hits { assert explain(index, q, hit.id)?.score == hit.score }
+        check_combined(shards, index, q)?
+    }
+}

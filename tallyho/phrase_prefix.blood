@@ -1,7 +1,7 @@
 namespace tallyho
 
 // Limit the final dictionary interval before allocating or decoding the suffixes.
-priv fn prefix_interval(seg: Segment, field: str, prefix: str) -> (u64, u64) fails { Error } {
+priv fn prefix_interval(seg: Segment, field: str, prefix: str, maximum: u64) -> (u64, u64) fails { Error } {
     let dict = seg.meta.terms.view_of()
     let start = dict.partition_point { t =>
         std.text.cmp(t.field, field) is .Less ||
@@ -9,7 +9,7 @@ priv fn prefix_interval(seg: Segment, field: str, prefix: str) -> (u64, u64) fai
     }
     let end = start
     while end < dict.len() && dict[end].field == field && dict[end].word.starts_with(prefix) {
-        if end - start == 1024 { fail .Limit }
+        if end - start == std.num.min(maximum, 1024) { fail .Limit }
         end += 1
     }
     (start, end)
@@ -29,7 +29,7 @@ priv fn matches_suffix(starts: PhraseStarts, i: u64, next: Vec<u64>, distance: u
 
 priv fn phrase_prefix_rows(seg: Segment, first: u64, c: SearchClause) -> Vec<Frequency> fails { Error } {
     let n = c.words.len() - 1
-    let (begin, end) = prefix_interval(seg, seg.meta.terms[first].field, c.words[n])?
+    let (begin, end) = prefix_interval(seg, seg.meta.terms[first].field, c.words[n], c.max_expansions)?
     if begin == end { return [] }
     let starts = phrase_starts(seg, first, c.words, c.positions, c.slop, n)?
     if starts.hits.is_empty() { return [] }

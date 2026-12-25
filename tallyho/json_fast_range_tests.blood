@@ -1,0 +1,115 @@
+namespace tallyho
+
+test "fast JSON ranges require one scalar to satisfy both bounds" {
+    let s = fast_json_schema(false)
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        json_query_doc("a", r#"{"x":[null,1,[2,2],true]}"#),
+        json_query_doc("b", r#"{"x":[2.0,2.5,false]}"#),
+        json_query_doc("c", r#"{"x":[1,3.0,3,"2",null,{"x":2}]}"#),
+        json_query_doc("d", r#"{"x":null}"#), TypedDocument { id: "e" },
+    ] })?
+    defer close(move index)
+    let ints = typed_json_fast_range(s, "meta", ["x"], .Some(.I64(1)), .Some(.I64(3)), false, false)?
+    let nums = typed_json_fast_number_range(s, "meta", ["x"], .Some(.U64(1)), .Some(.F64(3.0)), false, false)?
+    let flags = typed_json_fast_range(s, "meta", ["x"], .Some(.Bool(false)), .None, false, true)?
+    assert clause_ids(index, ints)? == ["a"]
+    assert clause_ids(index, flags)? == ["a"]
+    assert clause_ids(index, typed_json_fast_range(s, "meta", ["x"], .None, .Some(.Bool(false)), true, true)?)? == ["b"]
+    let indexed = in_memory_typed(TypedBatch { schema: fast_json_schema(true) })?
+    defer close(move indexed)
+    for c in [ints, nums] {
+        let q = Query { clauses: [std.json.decode<Clause>(std.json.encode(c))?] }
+        let ids: Vec<str> = ["a"]
+        if c.json is .Some(.FastNumberRange { .. }) { ids.push("b") }
+        check_count_ids(index, q, ids)?
+        assert explain(index, q, "a")?.score == 1.0
+        assert aggregate_tree(index, Query {}, identity_filter(q))?[0].count == ids.len()
+        assert !identity_rejected(index, indexed, Query {}, identity_filter(q))?
+        let plan = plan_json(c, Analyzer {})?
+        let row = index.segments[0].meta.json_rows[2]
+        let work: u64 = 100
+        assert !matches_json_with_budget(row, "meta", plan, mut work)?
+        let cost = 100 - work
+        assert cost >= 5
+        work = cost - 1
+        assert (try matches_json_with_budget(row, "meta", plan, mut work)) is .Err(.Limit)
+    }
+}
+
+test "fast JSON ranges keep integer precision across binary64 boundaries" {
+    let s = fast_json_schema(false)
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        json_query_doc("a", r#"{"x":9007199254740992.0}"#),
+        json_query_doc("b", r#"{"x":9007199254740993}"#),
+        json_query_doc("c", r#"{"x":18446744073709551615}"#),
+        json_query_doc("d", r#"{"x":18446744073709551616.0}"#),
+        json_query_doc("e", r#"{"x":-9223372036854775808}"#),
+    ] })?
+    defer close(move index)
+    let between = typed_json_fast_number_range(s, "meta", ["x"], .Some(.F64(9007199254740992.0)),
+                                               .Some(.U64(std.u64.MAX)), false, true)?
+    assert clause_ids(index, between)? == ["b", "c"]
+    let above = typed_json_fast_number_range(s, "meta", ["x"], .Some(.U64(std.u64.MAX)), .None, false, true)?
+    assert clause_ids(index, above)? == ["d"]
+    let min = typed_json_fast_range(s, "meta", ["x"], .None, .Some(.I64(std.i64.MIN)), true, true)?
+    let max = typed_json_fast_range(s, "meta", ["x"], .Some(.U64(std.u64.MAX)), .None, true, true)?
+    assert clause_ids(index, min)? == ["e"]
+    assert clause_ids(index, max)? == ["c"]
+}
+
+test "fast JSON ranges validate direct predicates and access before empty collection" {
+    let s = fast_json_schema(false)
+    let index = in_memory_typed(TypedBatch { schema: s.clone() })?
+    defer close(move index)
+    let lo: Option<TypedValue> = .Some(.I64(1))
+    assert (try typed_json_range(s, "meta", ["x"], lo, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_json_number_range(s, "meta", ["x"], lo, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_json_fast_range(s, "other", ["x"], lo, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_json_fast_number_range(s, "label", ["x"], lo, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_json_fast_range(s, "meta", [], lo, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_json_fast_number_range(s, "meta", ["x"], .None, .None, true, true)) is .Err(.Invalid)
+    let both = fast_json_schema(true)
+    for c in [typed_json_range(both, "meta", ["x"], lo, .None, true, true)?,
+              typed_json_number_range(both, "meta", ["x"], lo, .None, true, true)?,
+              typed_json_fast_range(s, "meta", ["x"], lo, .None, true, true)?,
+              typed_json_fast_number_range(s, "meta", ["x"], lo, .None, true, true)?] {
+        let bad = c.clone()
+        if json_predicate_access(c) is .FastJson { bad.field = "other" }
+        assert (try count(index, Query { clauses: [bad], limit: 0 })) is .Err(.Invalid)
+    }
+    let invalid: Vec<JsonPredicate> = [
+        .FastRange { keys: ["x"], lower: lo.clone(), upper: .Some(.U64(2)), include_lower: true, include_upper: true },
+        .FastRange { keys: [], lower: lo.clone(), upper: .None, include_lower: true, include_upper: true },
+        .FastNumberRange { keys: ["x"], lower: lo.clone(), upper: .Some(.F64(0.5)), include_lower: true, include_upper: true },
+        .FastNumberRange { keys: ["x"], lower: .Some(.Bool(true)), upper: .None, include_lower: true, include_upper: true },
+        .FastNumberRange { keys: ["x"], lower: .None, upper: .None, include_lower: true, include_upper: true },
+    ]
+    for p in move invalid {
+        let q = Query { clauses: [Clause { kind: "json", field: "meta", json: .Some(move p) }], limit: 0 }
+        assert (try search(index, q)) is .Err(.Invalid)
+        assert (try aggregate_tree(index, Query {}, identity_filter(q))) is .Err(.Invalid)
+    }
+}
+
+test "fast JSON ranges delete and compact unstored unindexed values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-fast-range")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let s = fast_json_schema(false)
+        assert commit_typed(root, TypedBatch { schema: s.clone(), documents: [
+            json_query_doc("a", r#"{"x":[true,2]}"#), json_query_doc("b", r#"{"x":[true,3.0]}"#),
+        ] })? == 1
+        let writer = open_typed_writer(root, Analyzer {}, s)?
+        let nums = typed_json_fast_number_range(s, "meta", ["x"], .Some(.I64(2)), .Some(.F64(3.0)), true, false)?
+        assert delete_query(mut writer, Query { clauses: [nums], limit: 0 })? is .Some(1)
+        assert commit_writer(mut writer)? is .Some(2)
+        assert compact(root)? == 3
+        let index = open_index(root)?
+        defer close(move index)
+        let flags = typed_json_fast_range(s, "meta", ["x"], .Some(.Bool(true)), .None, true, true)?
+        assert clause_ids(index, flags)? == ["b"]
+        let floats = typed_json_fast_range(s, "meta", ["x"], .Some(.F64(3.0)), .None, true, true)?
+        assert clause_ids(index, floats)? == ["b"]
+    }
+}

@@ -1,0 +1,112 @@
+namespace tallyho
+
+// Compare the ordered list with the ordinary accumulator, including
+// reuse of the same row scratch by the next leaf.
+priv fn compare_nested_lists(index: Index, q: Query) fails { Error } {
+    let seg = index.segments[0]
+    let plan = plan_index(index, q, index.count)?
+    let fields = collect_stats(index, plan)?
+    let rows = Vec.filled<RowMatch>(seg.meta.rows.len(), RowMatch { blocked: false })
+    for i in 0..rows.len() { rows[i].blocked = !allowed(seg, i, q, plan) }
+    let work = JSON_QUERY_WORK
+    for k in 0..plan.clauses.len() {
+        let c = plan.clauses[k]
+        let reference = rows.clone()
+        apply_clause(seg, c, k + 1, fields, mut reference, mut work)?
+        let list = nested_hits(seg, c, k + 1, fields, mut rows, reference.len(), mut work)?
+        let n: u64 = 0
+        for i in 0..rows.len() {
+            assert rows[i].optional == 0 && rows[i].score == 0.0
+            assert rows[i].last_clause == reference[i].last_clause
+            if reference[i].optional == 0 { continue }
+            assert n < list.len() && list[n].row == i && list[n].score == reference[i].score
+            n += 1
+        }
+        assert n == list.len()
+        if n > 0 {
+            let scratch = rows.clone()
+            assert (try nested_hits(seg, c, k + 2, fields, mut scratch, n - 1, mut work)) is .Err(.Limit)
+        }
+    }
+}
+
+test "nested mapped expansions retain field sums, path matches and empty rows across bitmap words" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("nested-bits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..321u64 {
+            let text = if i == 63 || i == 320 { "silver silver silky" }
+                       else if i == 64 || i == 127 { "silvr" } else { "gold" }
+            let doc = example_text("r$i", text)
+            doc.text.push(Field { name: "body", value: if i == 0 || i == 320 { "silver silk" } else { "iron" } })
+            if i == 128 || i == 255 || i == 320 {
+                doc.tags.push(Field { name: "dir_lower", value: "/src/silver" })
+                doc.tags.push(Field { name: "dir_lower", value: "/silver" })
+            }
+            doc.numbers.push(Number { name: "stamp", value: i.to_i64() })
+            batch.documents.push(move doc)
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query {
+            tantivy_stats: true, tantivy_norms: true, tie_break: "stamp",
+            decay: Decay { field: "stamp", now: 321, half_life: 100.0, amplitude: 1.5 },
+            allowed_ids: .Some(["r0", "r63", "r64", "r128", "r200", "r320"]),
+            clauses: [Clause { text: "silver" }, Clause { kind: "raw_fuzzy_prefix", text: "silver" },
+                      Clause { kind: "tag_contains", field: "dir_lower", text: "silver" }],
+            nodes: [Node { kind: "leaf", boost: 5.0 }, Node { kind: "leaf", clause: 1 },
+                    Node { kind: "leaf", clause: 1, boost: 0.5 }, Node { kind: "and", children: [1, 2] },
+                    Node { kind: "leaf", clause: 2 }, Node { kind: "or", children: [0, 3, 4] }]
+        }
+        compare_nested_lists(index, q)?
+        let page = search(index, q)?
+        assert page.total == 5 && count(index, q)? == 5
+        for hit in page.hits { assert hit.score == explain(index, q, hit.id)?.score }
+        q.nodes.push(Node { kind: "not", children: [5] })
+        compare_nested_lists(index, q)?
+        let inverse = search(index, q)?
+        assert inverse.total == 1 && inverse.hits[0].id == "r200"
+    }
+}
+
+test "nested variant spellings keep dictionary order on dense and sparse leaves" {
+    let batch = variant_batch()
+    for i in 0..300 { batch.documents.push(variant_doc("d$i", "Other", "other", "other")) }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { text: "Alias" }, Clause { kind: "prefix", text: "Other" },
+                  Clause { kind: "fuzzy_prefix", text: "Alias" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "leaf", clause: 2 },
+                Node { kind: "and", children: [0, 2] }, Node { kind: "or", children: [3, 1] }]
+    }
+    compare_nested_lists(index, q)?
+}
+
+test "nested single and overlapping posting lists agree with dense accumulation through filters" {
+    let batch = Batch {}
+    for i in 0..257u64 {
+        let doc = example_text("id$i", if i % 2 == 0 { "cargo car car" } else { "cart" })
+        doc.text.push(Field { name: "body", value: if i % 3 == 0 { "car cart" } else { "cart" } })
+        batch.documents.push(move doc)
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query {
+        clauses: [Clause { kind: "prefix", text: "ca", boost: 1.3 },
+                  Clause { kind: "regex", field: "title", text: "carg.*", boost: 2.5 },
+                  Clause { kind: "raw_fuzzy_prefix", text: "car", boost: 0.0 },
+                  Clause { text: "car", boost: 3.1 }, Clause { kind: "prefix", text: "absent" }],
+        nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "leaf", clause: 2 },
+                Node { kind: "leaf", clause: 3 }, Node { kind: "leaf", clause: 4 },
+                Node { kind: "or", children: [0, 1, 2, 3, 4] }]
+    }
+    compare_nested_lists(index, q)?
+    q.allowed_ids = .Some(["id63", "id128", "id256"])
+    compare_nested_lists(index, q)?
+    q.allowed_ids = .Some([])
+    compare_nested_lists(index, q)?
+}

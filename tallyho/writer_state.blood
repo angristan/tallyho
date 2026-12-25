@@ -1,0 +1,58 @@
+namespace tallyho
+
+/// Local buffer accounting. The base generation may already be stale.
+@derive(Copy)
+pub struct WriterStats {
+    pub base_generation: u64
+    pub pending_documents: u64
+    pub pending_deletes: u64
+    pub charged_bytes: u64
+    pub reset: bool
+    pub dirty: bool
+}
+
+/// Borrow the checkpoint captured with the writer's base generation.
+pub fn writer_payload(writer: Writer) -> view str { writer.base.payload }
+
+priv fn writer_dirty(writer: Writer) -> bool {
+    writer.reset || writer.changes.len() != 0
+}
+
+/// Scan distinct buffered IDs without reading the index.
+pub fn writer_stats(writer: Writer) -> WriterStats {
+    let documents: u64 = 0
+    for change in writer.changes.values_view() {
+        if change.document.is_some() { documents += 1 }
+    }
+    WriterStats {
+        base_generation: last_id(writer.base),
+        pending_documents: documents,
+        pending_deletes: writer.changes.len() - documents,
+        charged_bytes: writer.used,
+        reset: writer.reset,
+        dirty: writer_dirty(writer),
+    }
+}
+
+@derive(Copy)
+pub enum WriterCommit {
+    Clean,
+    Stale,
+    Published(u64),
+}
+
+/// Clean skips all filesystem access. Stale leaves pending changes intact.
+pub fn commit_if_dirty(mut writer: Writer) -> WriterCommit needs { std.sys.Fs } fails { Error } {
+    if !writer_dirty(writer) { return .Clean }
+    let .Some(generation) = commit_writer(mut writer)? else { return .Stale }
+    .Published(generation)
+}
+
+/// Adopt a compatible manifest only when clean. Return the new base generation.
+pub fn refresh_writer(mut writer: Writer) -> u64 needs { std.sys.Fs } fails { Error } {
+    if writer_dirty(writer) { fail .Invalid }
+    // Schema compatibility includes field order, so the existing projection still applies.
+    let base = reload_writer_base(writer)?
+    writer.base = move base
+    last_id(writer.base)
+}

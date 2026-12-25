@@ -156,8 +156,11 @@ priv fn fst_uint(data: [u8], mut r: bind.Reader, limit: u64) -> u64 fails { Erro
 // A frame resumes at the next sibling. Unary chains use constant stack
 // space. Each child consumes a nonempty interval of its parent's ranks.
 priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
-                          fuzzy: bool, prefix: bool, mut hits: Vec<u64>, initial: T,
+                          fuzzy: bool, prefix: bool, maximum: u64, mut hits: Vec<u64>, initial: T,
                           accepts: (T) -> bool, step: (T, u32) -> Option<T>) fails { Error } {
+    // Each walk covers one field. Charge a whole accepted subtree before
+    // materializing any of its ranks.
+    let remaining = maximum
     let stack: Vec<FstCursor<T>> = []
     let r = bind.reader_with_budget(root, 0, 0)
     let header = fst_uint(data, mut r, (end - base) * 2 + 1)?
@@ -175,11 +178,18 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
                 return
             }
             if accepted && prefix {
+                let size = frame.end - frame.rank
+                if size > remaining { fail .Limit }
+                remaining -= size
                 for i in frame.rank..frame.end { hits.push(i) }
                 frame.rank = frame.end
             } else {
                 if header % 2 == 1 {
-                    if accepted { hits.push(frame.rank) }
+                    if accepted {
+                        if remaining == 0 { fail .Limit }
+                        remaining -= 1
+                        hits.push(frame.rank)
+                    }
                     frame.rank += 1
                 }
                 r.at = frame.at
@@ -220,13 +230,14 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
     }
 }
 
-priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: str) -> Vec<u64> fails { Error } {
+priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: str,
+                   maximum: u64) -> Vec<u64> fails { Error } {
     let q: Vec<u32> = []
     for c: u32 in word.chars() { q.push(c) }
     let fuzzy = kind == "fuzzy" || kind == "fuzzy_prefix"
     let prefix = kind == "prefix" || kind == "fuzzy_prefix"
     let initial = FstEdit { ahead: fuzzy && !q.is_empty() }
-    fst_traverse(data, terms, field, fuzzy, prefix, initial,
+    fst_traverse(data, terms, field, fuzzy, prefix, maximum, initial,
         { state => fst_accepts(state, q.len()) },
         { state, c =>
             let next = fst_step(state, q, c, fuzzy)
@@ -235,7 +246,7 @@ priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: st
 }
 
 priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, field: str, fuzzy: bool,
-                              prefix: bool, initial: T, accepts: (T) -> bool,
+                              prefix: bool, maximum: u64, initial: T, accepts: (T) -> bool,
                               step: (T, u32) -> Option<T>) -> Vec<u64> fails { Error } {
     if terms.is_empty() && data.len() == 0 { return [] }
     if data.len() < 4 || data.len() > MAX_FILE || terms.len() > MAX_FILE { fail .Corrupt }
@@ -258,7 +269,7 @@ priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, field: str, fuzzy: b
             fail .Corrupt
         }
         if field.is_empty() || field == terms[base].field {
-            fst_walk(data[0..stop], root, base, end, fuzzy, prefix, mut hits, initial, accepts, step)?
+            fst_walk(data[0..stop], root, base, end, fuzzy, prefix, maximum, mut hits, initial, accepts, step)?
         }
         base = end
     }

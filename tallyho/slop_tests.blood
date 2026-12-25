@@ -81,11 +81,13 @@ test "Tantivy slop highlights only tokens on completed paths" {
     }
     let marks = Vec.filled<bool>(items.len(), false)
     marks[2] = true
-    slop_marks(seg, "title", items, clause, mut marks)?
+    let work = HIGHLIGHT_WORK
+    let preview = prepare_slop(seg, "title", clause, mut work)?
+    slop_marks(preview, items, clause.slop, mut marks, mut work)?
     for i in 0..items.len() { assert marks[i] == (i == 2 || (i >= 5 && i <= 7)) }
     clause.slop = 1
     marks = Vec.filled<bool>(items.len(), false)
-    slop_marks(seg, "title", items, clause, mut marks)?
+    slop_marks(preview, items, clause.slop, mut marks, mut work)?
     assert !marks.contains(true)
 }
 
@@ -129,7 +131,9 @@ test "Tantivy slop marks the selected left occurrence and respects segment df" {
         ] }, 1)?
         defer close_segment(move seg)
         let marks = Vec.filled<bool>(items.len(), false)
-        slop_marks(seg, "title", items, clause, mut marks)?
+        let work = HIGHLIGHT_WORK
+        let preview = prepare_slop(seg, "title", clause, mut work)?
+        slop_marks(preview, items, clause.slop, mut marks, mut work)?
         assert marks == [extra == "a", true, true, extra == "a"]
     }
 }

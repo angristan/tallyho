@@ -1,0 +1,183 @@
+namespace tallyho
+
+priv fn json_agg_root(level: Level) -> AggregationTree {
+    AggregationTree { specs: [AggSpec { name: "root", level: level.clone() }] }
+}
+
+priv fn check_bad_json_level(index: Index, level: Level) fails { Error } {
+    let request = Aggregation { levels: [level.clone()] }
+    let tree = json_agg_root(level)
+    assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}
+
+test "JSON aggregation validates paths, scalar domains and combinations without matches" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema() })?
+    defer close(move index)
+    let invalid: Vec<FieldKind> = [.Bytes, .Date, .Ip, .Json, .Facet, .Keyword]
+    for kind in invalid {
+        check_bad_json_level(index, json_agg_level("terms", kind))?
+    }
+    for level in [
+        json_agg_level("stats", .Text), json_agg_level("numeric_cardinality", .Text),
+        json_agg_level("sum", .Bool), json_agg_level("cardinality", .Bool),
+        json_agg_level("date_histogram", .I64), json_agg_level("facet", .Text),
+        json_agg_level("cardinality", .U64), json_agg_level("histogram", .F64),
+    ] { check_bad_json_level(index, level)? }
+    let level = json_agg_level("terms", .U64)
+    level.field = "j"
+    check_bad_json_level(index, level)?
+    level.field = ""
+    level.numeric_type = "i64"
+    check_bad_json_level(index, level)?
+    level.numeric_type = ""
+    level.missing = .Some("-1")
+    check_bad_json_level(index, level)?
+    level.missing = .None
+    level.json = .Some(JsonFastField { field: "j", keys: [], kind: .Text })
+    check_bad_json_level(index, level)?
+    for keys in [Vec.filled(33, ""), [std.text.repeat("é", 256)]] {
+        level.json = .Some(JsonFastField { field: "j", keys: keys.clone(), kind: .I64 })
+        let request = Aggregation { levels: [level.clone()] }
+        let tree = json_agg_root(level)
+        assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+        assert (try reduce_aggregations([], request)) is .Err(.Limit)
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    }
+    for kind in ["top_hits", "filter", "filters", "missing", "multi_terms"] {
+        let tree = json_agg_root(json_agg_level(kind, .I64))
+        if kind == "filter" { tree.specs[0].filter = .Some(Query {}) }
+        if kind == "filters" { tree.specs[0].filters = [NamedFilter { name: "a", query: Query {} }] }
+        if kind == "multi_terms" { tree.specs[0].fields = ["one", "two"] }
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    }
+}
+
+test "JSON aggregation requires a registered fast JSON field, even through typed and nested APIs" {
+    let raw = empty()
+    defer close(move raw)
+    let request = Aggregation { levels: [json_agg_level("terms", .Text)] }
+    let tree = json_agg_root(request.levels[0])
+    let schema = json_agg_schema()
+    assert (try typed_aggregate(raw, schema, Query {}, request)) is .Err(.Invalid)
+    assert (try aggregate(raw, Query {}, request)) is .Err(.Invalid)
+    assert (try aggregate_tree(raw, Query {}, tree)) is .Err(.Invalid)
+    for field in [
+        SchemaField { name: "other", kind: .Json, fast: .Some(true) },
+        SchemaField { name: "j", kind: .Json, fast: .Some(false) },
+        SchemaField { name: "j", kind: .Text, fast: .Some(true) },
+    ] {
+        let idx = in_memory_typed(TypedBatch { schema: Schema { fields: [field.clone()] } })?
+        defer close(move idx)
+        assert (try aggregate(idx, Query {}, request)) is .Err(.Invalid)
+        assert (try aggregate_tree(idx, Query {}, tree)) is .Err(.Invalid)
+        let filters = FilterBuckets { filters: [NamedFilter { name: "all", query: Query {} }], nested: .Some(request.clone()) }
+        assert (try filter_buckets(idx, Query {}, filters)) is .Err(.Invalid)
+        let multi = MultiRequest { query: Query { limit: 0 }, tree: .Some(tree.clone()) }
+        assert (try multi_collect(idx, multi)) is .Err(.Invalid)
+    }
+}
+
+test "empty JSON object keys and zero-shard ranges resolve their explicit domain" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"":18446744073709551615,"a.b":-1}"#),
+    ] })?
+    defer close(move index)
+    let level = Level { kind: "range", min_doc_count: .Some(0),
+        json: .Some(JsonFastField { field: "j", keys: [""], kind: .U64 }),
+        ranges: [BucketRange { key: "last", from_u64: .Some(std.u64.MAX) }] }
+    let agg = Aggregation { levels: [level.clone()] }
+    let tree = json_agg_root(level)
+    assert aggregate(index, Query {}, agg)?[0].count == 1
+    assert reduce_aggregations([], agg)?[0].count == 0
+    assert reduce_aggregation_trees([], tree)?[0].path == ["root", "last"]
+    assert reduce_aggregation_trees([], tree)?[0].count == 0
+    level.ranges[0].from_value = .Some(-1)
+    check_bad_json_level(index, level)?
+}
+
+priv fn check_source_compatibility(left: Index, right: Index, level: Level, compatible: bool) fails { Error } {
+    let request = Aggregation { levels: [level.clone()] }
+    let tree = json_agg_root(level)
+    let shards: Vec<ShardAggregation> = [
+        aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?,
+    ]
+    let trees: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(right, Query {}, tree)?, aggregate_tree_shard(left, Query {}, tree)?,
+    ]
+    if compatible {
+        let _ = reduce_aggregations(shards, request)?
+        let _ = reduce_aggregation_trees(trees, tree)?
+    } else {
+        assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+        assert (try reduce_aggregation_trees(trees, tree)) is .Err(.Invalid)
+    }
+}
+
+priv fn source_fixture(kind: FieldKind, value: TypedValue, id: str, filled: bool, extra: FieldKind) -> Index fails { Error } {
+    let batch = TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "v", kind, fast: .Some(true) }, SchemaField { name: "other", kind: extra },
+    ] } }
+    if filled {
+        batch.documents.push(TypedDocument { id: id.clone(), fields: [TypedField { name: "v", value: value.clone() }] })
+    }
+    in_memory_typed(batch)?
+}
+
+test "shard identity checks the registered input kind even on empty shards with identical key encodings" {
+    for filled in [false, true] {
+        let bytes = source_fixture(.Bytes, .Bytes([0]), "b", filled, .Date)?
+        defer close(move bytes)
+        let tag = source_fixture(.Keyword, .Keyword("00"), "k", filled, .Date)?
+        defer close(move tag)
+        let text = source_fixture(.Text, .Text("00"), "t", filled, .Date)?
+        defer close(move text)
+        let compatible = source_fixture(.Keyword, .Keyword("00"), "k2", filled, .Text)?
+        defer close(move compatible)
+        for kind in ["terms", "cardinality"] {
+            let level = Level { kind: kind.clone(), field: "v" }
+            check_source_compatibility(bytes, tag, level, false)?
+            check_source_compatibility(tag, text, level, false)?
+            check_source_compatibility(tag, compatible, level, true)?
+        }
+        let dates = source_fixture(.Date, .Date(1), "d", filled, .Text)?
+        defer close(move dates)
+        let ints = source_fixture(.I64, .I64(1), "i", filled, .Text)?
+        defer close(move ints)
+        for kind in ["terms", "numeric_cardinality", "stats"] {
+            check_source_compatibility(dates, ints, Level { kind: kind.clone(), field: "v" }, false)?
+        }
+    }
+}
+
+test "JSON shard identity includes base field, decoded components and domain for empty results" {
+    let schema = json_agg_schema()
+    schema.fields.push(SchemaField { name: "other", kind: .Json, fast: .Some(true) })
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let first = json_agg_level("count", .I64)
+    let original = Aggregation { levels: [first.clone()] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, original)?]
+    let trees: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, json_agg_root(first))?]
+    for selector in [
+        JsonFastField { field: "other", keys: ["a.b"], kind: .I64 },
+        JsonFastField { field: "j", keys: ["a", "b"], kind: .I64 },
+        JsonFastField { field: "j", keys: ["a.b"], kind: .Bool },
+    ] {
+        let other = Level { kind: "count", json: .Some(selector.clone()) }
+        let request = Aggregation { levels: [other.clone()] }
+        let tree = json_agg_root(other)
+        assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+        assert (try reduce_aggregation_trees(trees, tree)) is .Err(.Invalid)
+        shards.push(aggregate_shard(index, Query {}, request)?)
+        trees.push(aggregate_tree_shard(index, Query {}, tree)?)
+        assert (try reduce_aggregations(shards, original)) is .Err(.Invalid)
+        assert (try reduce_aggregation_trees(trees, json_agg_root(first))) is .Err(.Invalid)
+        shards.truncate(1)
+        trees.truncate(1)
+    }
+}

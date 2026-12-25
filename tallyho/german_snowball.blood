@@ -1,0 +1,106 @@
+namespace tallyho
+
+priv fn german_vowel(c: u32) -> bool {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' ||
+    c == 228 || c == 246 || c == 252
+}
+
+priv fn german_region(w: Vec<u32>, start: u64) -> u64 {
+    for i in start..w.len() {
+        if i > start && german_vowel(w[i - 1]) && !german_vowel(w[i]) { return i + 1 }
+    }
+    w.len()
+}
+
+// All endings are ASCII. Select the longest match before testing the region.
+priv fn german_tail(w: Vec<u32>, suffix: str) -> bool {
+    if w.len() < suffix.len() { return false }
+    let at = w.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if w[at + i] != suffix.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+priv fn german_st_letter(c: u32) -> bool {
+    c == 'b' || c == 'd' || c == 'f' || c == 'g' || c == 'h' ||
+    c == 'k' || c == 'l' || c == 'm' || c == 'n' || c == 't'
+}
+
+priv fn german_first(mut w: Vec<u32>, r1: u64) {
+    for suffix in ["ern", "em", "en", "er", "es", "e", "s"] {
+        if !german_tail(w, suffix) { continue }
+        let at = w.len() - suffix.len()
+        if at < r1 { return }
+        if suffix == "s" && w[at - 1] != 'r' && !german_st_letter(w[at - 1]) { return }
+        w.truncate(at)
+        if (suffix == "e" || suffix == "en" || suffix == "es") && german_tail(w, "niss") {
+            w.truncate(at - 1)
+        }
+        return
+    }
+}
+
+priv fn german_second(mut w: Vec<u32>, r1: u64) {
+    for suffix in ["est", "en", "er", "st"] {
+        if !german_tail(w, suffix) { continue }
+        let at = w.len() - suffix.len()
+        if at < r1 { return }
+        if suffix == "st" && (at < 4 || !german_st_letter(w[at - 1])) { return }
+        w.truncate(at)
+        return
+    }
+}
+
+priv fn german_third(mut w: Vec<u32>, r1: u64, r2: u64) {
+    for suffix in ["isch", "lich", "heit", "keit", "end", "ung", "ig", "ik"] {
+        if !german_tail(w, suffix) { continue }
+        let at = w.len() - suffix.len()
+        if at < r2 { return }
+        if (suffix == "ig" || suffix == "ik" || suffix == "isch") && w[at - 1] == 'e' { return }
+        w.truncate(at)
+        if suffix == "end" || suffix == "ung" {
+            if at >= r2 + 2 && german_tail(w, "ig") && w[at - 3] != 'e' { w.truncate(at - 2) }
+        } else if suffix == "lich" || suffix == "heit" {
+            if at >= r1 + 2 && (german_tail(w, "er") || german_tail(w, "en")) { w.truncate(at - 2) }
+        } else if suffix == "keit" {
+            if at >= r2 + 4 && german_tail(w, "lich") { w.truncate(at - 4) }
+            else if at >= r2 + 2 && german_tail(w, "ig") { w.truncate(at - 2) }
+        }
+        return
+    }
+}
+
+priv fn german_snowball(word: str) -> str {
+    let w: Vec<u32> = Vec.with_capacity(word.len())
+    for c: u32 in word.chars() {
+        if c == 223 {
+            w.push('s')
+            w.push('s')
+        } else { w.push(c) }
+    }
+    // Intervocalic u and y act as consonants, including for the next mark.
+    for i in 1..w.len() {
+        if i + 1 == w.len() { break }
+        if german_vowel(w[i - 1]) && german_vowel(w[i + 1]) {
+            if w[i] == 'u' { w[i] = 'U' }
+            else if w[i] == 'y' { w[i] = 'Y' }
+        }
+    }
+    // R2 starts from the original R1, before the three-letter minimum.
+    let first = german_region(w, 0)
+    let r2 = german_region(w, first)
+    let r1: u64 = if first < 3 { 3 } else { first }
+    german_first(mut w, r1)
+    german_second(mut w, r1)
+    german_third(mut w, r1, r2)
+    let result: str = ""
+    for c in w {
+        if c == 'U' || c == 252 { result.push("u") }
+        else if c == 'Y' { result.push("y") }
+        else if c == 228 { result.push("a") }
+        else if c == 246 { result.push("o") }
+        else { result.push_char(std.text.Char(c)) }
+    }
+    result
+}

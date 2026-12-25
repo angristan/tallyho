@@ -1,0 +1,100 @@
+namespace tallyho
+
+/// Score an exact indexed scalar term. Use typed_clause for a constant score.
+pub fn typed_scored_term(schema: Schema, name: str, value: TypedValue) -> Clause fails { Error } {
+    let field = schema_query_field(schema, name)?
+    if facet_component_kind(field.kind) { fail .Invalid }
+    scored_literal(schema_clause(field, value)?)?
+}
+
+// Called only on literals, before numeric equality loses its identity to
+// a pair of inclusive bounds. Never promote a user-supplied range.
+priv fn scored_literal(move literal: Clause) -> Clause fails { Error } {
+    if literal.kind == "number_range" {
+        let .Some(n) = literal.low else { fail .Invalid }
+        literal.kind = "scored_number"
+        literal.numbers = [n]
+        literal.low = .None
+        literal.high = .None
+    } else if literal.kind == "tag" {
+        literal.kind = "scored_tag"
+    } else { fail .Invalid }
+    move literal
+}
+
+// Even legacy typed schemas must declare the indexed scalar kind.
+priv fn exact_keyword(schema: Schema, c: Clause) -> bool fails { Error } {
+    for f in schema.fields {
+        if f.name != c.field { continue }
+        if !f.indexed { fail .Invalid }
+        if c.kind == "scored_number" && numeric_kind(f.kind) { return false }
+        if c.kind == "scored_tag" {
+            if f.kind is .Keyword { return true }
+            if f.kind is .Ip || f.kind is .Bytes { return false }
+        }
+        fail .Invalid
+    }
+    fail .Invalid
+}
+
+// Row metadata preserves repeats. Tag column ordinals deduplicate them.
+// Count every occurrence in the average, but each row at most once in DF.
+priv fn exact_values(row: Row, clause: SearchClause, mut work: u64) -> (u64, bool) fails { Error } {
+    let length: u64 = 0
+    let matched = false
+    // Charge for field name comparisons in 16-byte chunks.
+    let units = 1 + clause.field.len() / 16
+    if clause.kind == "scored_number" {
+        json_charge(mut work, row.numbers.len() * units)?
+        for n in row.numbers {
+            if n.name != clause.field { continue }
+            length += 1
+            if n.value == clause.numbers[0] { matched = true }
+        }
+    } else {
+        json_charge(mut work, row.tags.len() * units)?
+        for tag in row.tags {
+            if tag.name != clause.field { continue }
+            length += 1
+            if matched || tag.value.len() != clause.words[0].len() { continue }
+            json_charge(mut work, tag.value.len())?
+            if tag.value == clause.words[0] { matched = true }
+        }
+    }
+    (length, matched)
+}
+
+// One bounded slot per scored clause. The leading # cannot collide with
+// a text field or a JSON path. Accumulate across shards before taking IDF.
+priv fn add_exact_stats(index: Index, plan: SearchPlan, mut fields: Map<str, FieldStats>,
+                        mut work: u64) fails { Error } {
+    for clause in plan.clauses {
+        if clause.exact_slot.is_empty() || clause.boost == 0.0 { continue }
+        let slot = fields.ensure_str(clause.exact_slot, FieldStats { frequency: Map.new() })
+        let stats = fields.values_view_mut()
+        // The slot represents a single key; use the empty spelling for stats_weight.
+        let df = stats[slot].frequency.lookup("") ?? 0
+        stats[slot].no_norms = !clause.keyword_length
+        stats[slot].tantivy_norms = plan.tantivy_norms
+        for seg in index.segments {
+            json_charge(mut work, 1)?
+            if !seg.has_live { continue }
+            json_charge(mut work, seg.meta.rows.len())?
+            for i in 0..seg.meta.rows.len() {
+                if !plan.tantivy_stats && !seg.live[i] { continue }
+                let (length, matched) = exact_values(seg.meta.rows[i], clause, mut work)?
+                if plan.tantivy_stats || length != 0 { stats[slot].documents += 1 }
+                stats[slot].length += length
+                if matched { df += 1 }
+            }
+        }
+        stats[slot].frequency.insert("", df)
+    }
+}
+
+priv fn exact_weight(fields: Map<str, FieldStats>, clause: SearchClause) -> Weight fails { Error } {
+    if clause.boost == 0.0 { return Weight {} }
+    let .Some(stats) = fields.get_view(clause.exact_slot) else { fail .Corrupt }
+    if stats.documents == 0 { return Weight {} }
+    stats_weight(stats, [""])?
+}

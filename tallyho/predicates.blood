@@ -5,10 +5,11 @@ priv fn fuzzy_kind(kind: str) -> bool {
 }
 
 priv fn check_bounds(c: Clause) fails { Error } {
-    let strings = c.kind == "tag_range" || c.kind == "text_range" || c.kind == "raw_text_range"
-    if c.kind != "number_range" && (c.low.is_some() || c.high.is_some()) { fail .Invalid }
+    let strings = c.kind == "tag_range" || c.kind == "fast_tag_range" || c.kind == "text_range" || c.kind == "raw_text_range"
+    let numbers = c.kind == "number_range" || c.kind == "fast_number_range"
+    if !numbers && (c.low.is_some() || c.high.is_some()) { fail .Invalid }
     if !strings && (c.lower.is_some() || c.upper.is_some()) { fail .Invalid }
-    if c.kind != "number_range" && !strings && (!c.include_lower || !c.include_upper) {
+    if !numbers && !strings && (!c.include_lower || !c.include_upper) {
         fail .Invalid
     }
     if c.low is .Some(lo) && c.high is .Some(hi) && lo > hi { fail .Invalid }
@@ -18,11 +19,12 @@ priv fn check_bounds(c: Clause) fails { Error } {
         if c.kind != "text_range" && c.upper is .Some(hi) && std.text.cmp(lo, hi) is .Greater { fail .Invalid }
     }
     if c.upper is .Some(hi) && hi.len() > 65536 { fail .Limit }
+    if fast_range_kind(c.kind) { fast_range_bounds(c)? }
 }
 
-priv fn text_bound(bound: Option<str>, analyzer: Analyzer) -> Option<str> fails { Error } {
+priv fn text_bound(bound: Option<str>, analyzer: Analyzer, mut work: u64) -> Option<str> fails { Error } {
     let .Some(s) = bound else { return .None }
-    let words = analyze(s, analyzer)?
+    let words = filter_query_words(s, analyzer, mut work)?
     if words.len() != 1 { fail .Invalid }
     .Some(words[0].clone())
 }
@@ -52,19 +54,20 @@ priv fn validate_positions(positions: Vec<u64>, n: u64) fails { Error } {
     }
 }
 
-priv fn plan_set(c: Clause, analyzer: Analyzer) -> Vec<str> fails { Error } {
+priv fn plan_set(c: Clause, analyzer: Analyzer, mode: PlanMode, mut work: u64) -> Vec<str> fails { Error } {
     if c.field.is_empty() || !c.text.is_empty() { fail .Invalid }
     let words: Vec<str> = []
     let remaining: u64 = 65536
     for term in c.terms {
         if term.len() > remaining { fail .Limit }
         remaining -= term.len()
+        if mode is .Unbound { continue }
         if c.kind == "raw_term_set" {
             if term.is_empty() && !raw_empty(analyzer) { fail .Invalid }
             words.push(term.clone())
             continue
         }
-        let analyzed = analyze(term, analyzer)?
+        let analyzed = filter_query_words(term, analyzer, mut work)?
         if analyzed.len() != 1 { fail .Invalid }
         words.push(analyzed[0].clone())
     }
@@ -73,20 +76,26 @@ priv fn plan_set(c: Clause, analyzer: Analyzer) -> Vec<str> fails { Error } {
     words
 }
 
-priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer) -> SearchClause fails { Error } {
-    if c.json.is_some() { fail .Invalid }
+priv fn plan_operand(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer, mode: PlanMode, mut work: u64)
+    -> SearchClause fails { Error } {
+    if c.json.is_some() || c.tantivy_json_positions.is_some() { fail .Invalid }
     let raw_phrase = c.kind == "raw_phrase" || c.kind == "raw_phrase_prefix" || c.kind == "regex_phrase"
-    let phrase = c.kind == "phrase" || c.kind == "phrase_prefix" || raw_phrase
+    let parsed = mode is .Parsing && (c.kind == "term" || c.kind == "phrase")
+    let phrase = parsed || c.kind == "phrase" || c.kind == "phrase_prefix" || raw_phrase
     let lexical = c.kind == "term" || c.kind == "phrase" || c.kind == "raw_term" || c.kind == "raw_phrase"
-    if c.tantivy_slop && (!phrase || !lexical) { fail .Invalid }
+    if c.tantivy_slop && (!phrase || (!lexical && c.kind != "regex_phrase")) { fail .Invalid }
     if !phrase && (c.slop != 0 || !c.positions.is_empty()) { fail .Invalid }
     if c.slop > 1024 || c.text.len() > 65536 || c.terms.len() > 1024 || c.positions.len() > 1024 {
         fail .Limit
     }
-    if c.kind != "term_set" && c.kind != "raw_term_set" && !raw_phrase && !c.terms.is_empty() { fail .Invalid }
-    if c.distance > 2 || (!fuzzy_kind(c.kind) && (c.distance != 1 || !c.transpose)) { fail .Invalid }
+    if c.kind != "term_set" && c.kind != "raw_term_set" && c.kind != "tag_set" &&
+       !raw_phrase && !c.terms.is_empty() { fail .Invalid }
+    if c.distance > 2 || (!fuzzy_kind(c.kind) && !keyword_fuzzy_kind(c.kind) &&
+        (c.distance != 1 || !c.transpose)) { fail .Invalid }
     check_bounds(c)?
     let clause = SearchClause {
+        max_expansions: c.max_expansions ?? std.u64.MAX,
+        basic: c.index_option is .Some("basic"),
         field: c.field.clone(), kind: c.kind.clone(), words: [], occur, boost, lexical, slop: c.slop,
         distance: c.distance, transpose: c.transpose, tantivy_slop: c.tantivy_slop
     }
@@ -94,13 +103,16 @@ priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer
         "all" | "none" => {
             if !c.field.is_empty() || !c.text.is_empty() { fail .Invalid }
         },
-        "exists" | "number_range" | "tag_range" | "text_range" | "raw_text_range" => {
+        "exists" | "fast_exists" | "number_range" | "tag_range" | "text_range" | "raw_text_range" |
+        "fast_number_range" | "fast_tag_range" => {
             if c.field.is_empty() || !c.text.is_empty() { fail .Invalid }
+            if c.kind == "fast_number_range" { clause.kind = "number_range" }
+            if c.kind == "fast_tag_range" { clause.kind = "tag_range" }
             clause.low = c.low
             clause.high = c.high
-            if c.kind == "text_range" {
-                clause.lower = text_bound(c.lower, analyzer)?
-                clause.upper = text_bound(c.upper, analyzer)?
+            if c.kind == "text_range" && !(mode is .Unbound) {
+                clause.lower = text_bound(c.lower, analyzer, mut work)?
+                clause.upper = text_bound(c.upper, analyzer, mut work)?
                 if clause.lower is .Some(lo) && clause.upper is .Some(hi) && std.text.cmp(lo, hi) is .Greater {
                     fail .Invalid
                 }
@@ -112,15 +124,22 @@ priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer
             clause.include_lower = c.include_lower
             clause.include_upper = c.include_upper
         },
-        "id" | "tag" | "tag_contains" => {
+        "scored_number" => {
+            if c.field.is_empty() || !c.text.is_empty() || c.numbers.len() != 1 { fail .Invalid }
+            clause.numbers = c.numbers.clone()
+        },
+        "id" | "tag" | "tag_contains" | "scored_tag" => {
             if c.kind == "id" {
                 if c.text.is_empty() || !c.field.is_empty() { fail .Invalid }
             } else if c.field.is_empty() { fail .Invalid }
             clause.words.push(c.text.clone())
         },
+        "tag_set" | "number_set" => plan_typed_set(c, mut clause)?,
+        "tag_prefix" | "tag_regex" | "tag_fuzzy" | "tag_fuzzy_prefix" | "facet_prefix" =>
+            plan_keyword(c, mut clause)?,
         "term_set" | "raw_term_set" => {
             clause.kind = "term_set"
-            clause.words = plan_set(c, analyzer)?
+            clause.words = plan_set(c, analyzer, mode, mut work)?
         },
         "regex" => {
             if c.text.is_empty() { fail .Invalid }
@@ -128,7 +147,7 @@ priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer
             clause.words.push(c.text.clone())
         },
         "raw_term" | "raw_prefix" | "raw_fuzzy" | "raw_fuzzy_prefix" => {
-            if c.text.is_empty() && (c.kind != "raw_term" || !raw_empty(analyzer)) { fail .Invalid }
+            if c.text.is_empty() && (c.kind != "raw_term" || (!(mode is .Unbound) && !raw_empty(analyzer))) { fail .Invalid }
             clause.words.push(c.text.clone())
         },
         "raw_phrase" | "raw_phrase_prefix" | "regex_phrase" => {
@@ -139,7 +158,7 @@ priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer
             }
             let left: u64 = 65536
             for term in c.terms {
-                if term.is_empty() && (c.kind == "regex_phrase" || !raw_empty(analyzer)) { fail .Invalid }
+                if term.is_empty() && (c.kind == "regex_phrase" || (!(mode is .Unbound) && !raw_empty(analyzer))) { fail .Invalid }
                 if term.len() > left { fail .Limit }
                 left -= term.len()
                 if c.kind == "regex_phrase" { let _ = regex_phrase_matcher(term)? }
@@ -147,20 +166,25 @@ priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer
             clause.words = c.terms.clone()
         },
         "term" | "phrase" | "prefix" | "fuzzy" | "fuzzy_prefix" | "phrase_prefix" => {
-            if phrase && analyzer.tokenizer.is_some() && c.positions.is_empty() {
-                let items = analyze_tokens(c.text, analyzer)?
+            if mode is .Unbound {
+                if c.text.is_empty() && !lexical { fail .Invalid }
+                validate_positions(c.positions, c.positions.len())?
+                if c.tantivy_slop && c.positions.len() > 2 && c.slop > 255 { fail .Limit }
+                return move clause
+            }
+            if phrase && configured_analysis(analyzer) && c.positions.is_empty() {
+                let items = filter_query_tokens(c.text, analyzer, mut work)?
                 if items.len() > 1024 { fail .Limit }
-                if items.is_empty() { fail .Invalid }
-                let start = items[0].position
+                let start: u64 = if items.is_empty() { 0 } else { items[0].position }
                 for item in move items {
                     let Token { text, position, .. } = move item
                     clause.words.push(move text)
                     clause.positions.push(position - start)
                 }
             } else {
-                clause.words = analyze(c.text, analyzer)?
+                clause.words = filter_query_words(c.text, analyzer, mut work)?
             }
-            if clause.words.is_empty() || (!phrase && clause.words.len() != 1) { fail .Invalid }
+            if (!parsed && clause.words.is_empty()) || (!phrase && clause.words.len() != 1) { fail .Invalid }
             if clause.words.len() > 1024 { fail .Limit }
         },
         _ => fail .Invalid,
@@ -185,6 +209,15 @@ priv fn plan_clause(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyzer
 priv fn matches_predicate(seg: Segment, i: u64, c: SearchClause) -> bool {
     if c.kind == "all" { return true }
     if c.kind == "id" { return seg.meta.rows[i].id == c.words[0] }
+    if c.kind == "number_set" {
+        let .Some(col) = seg.columns.numbers.get_view(c.field) else { return false }
+        let span = numeric_span(col, i)
+        for j in 0..span.len {
+            if (try c.numbers.binary_search(numeric_at(col, span, j))).is_ok() { return true }
+        }
+        return false
+    }
+    if c.kind == "fast_exists" { return fast_present(seg, i, c.field) }
     if c.kind == "exists" {
         if column_number(seg.columns, i, c.field).is_some() || number_value(seg.meta.rows[i].lengths, c.field).is_some() {
             return true
@@ -207,7 +240,16 @@ priv fn matches_predicate(seg: Segment, i: u64, c: SearchClause) -> bool {
 
 priv fn matches_tag(c: SearchClause, key: str) -> bool {
     if c.kind == "tag" { return key == c.words[0] }
+    if c.kind == "tag_set" { return (try c.words.binary_search(key)).is_ok() }
     if c.kind == "tag_contains" { return key.contains(c.words[0]) }
+    if c.kind == "tag_prefix" { return key.starts_with(c.words[0]) }
+    if c.kind == "facet_prefix" {
+        return (key == c.words[0] && key != "/") || facet_end(key, c.words[0]) != 0
+    }
+    if c.kind == "tag_regex" { return c.tag_patterns[0].matches(key) }
+    if keyword_fuzzy_kind(c.kind) {
+        return distance_word(c.tag_scalars, key, c.kind == "tag_fuzzy_prefix", c.distance, c.transpose)
+    }
     if c.lower is .Some(lo) && (std.text.cmp(key, lo) is .Less || (!c.include_lower && key == lo)) { return false }
     if c.upper is .Some(hi) && (std.text.cmp(key, hi) is .Greater || (!c.include_upper && key == hi)) { return false }
     true
@@ -216,7 +258,7 @@ priv fn matches_tag(c: SearchClause, key: str) -> bool {
 priv fn clause_terms(seg: Segment, c: SearchClause) -> Vec<u64> fails { Error } {
     if c.kind == "phrase_prefix" { return lookup_terms(seg, c.field, c.words[0], "term")? }
     if fuzzy_kind(c.kind) && (c.distance != 1 || !c.transpose) {
-        return distance_expand(seg, c.field, c.words[0], c.kind == "fuzzy_prefix", c.distance, c.transpose)?
+        return distance_expand(seg, c.field, c.words[0], c.kind == "fuzzy_prefix", c.distance, c.transpose, c.max_expansions)?
     }
-    lookup_terms(seg, c.field, c.words[0], c.kind)?
+    bounded_lookup(seg, c.field, c.words[0], c.kind, c.max_expansions)?
 }

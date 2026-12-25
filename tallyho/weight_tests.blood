@@ -1,0 +1,180 @@
+namespace tallyho
+
+priv fn weighted_doc(id: str, values: Vec<i64>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone(), fields: [
+        TypedField { name: "body", value: .Text("red fox") },
+        TypedField { name: "team", value: .Keyword("shared") },
+    ] }
+    for value in values { doc.fields.push(TypedField { name: "votes", value: .I64(value) }) }
+    move doc
+}
+
+priv fn weighted_index(docs: Vec<TypedDocument>) -> Index fails { Error } {
+    let schema = Schema { fields: [
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "team", kind: .Keyword },
+        SchemaField { name: "votes", kind: .I64, multiple: true, indexed: false,
+                      fast: .Some(true), stored: .Some(false) },
+        SchemaField { name: "hidden", kind: .U64, fast: .Some(false) },
+        SchemaField { name: "flag", kind: .Bool },
+        SchemaField { name: "stamp", kind: .Date },
+    ] }
+    in_memory_typed(TypedBatch { schema: move schema, documents: docs.clone() })?
+}
+
+priv fn weighted_query() -> Query {
+    Query { clauses: [Clause { kind: "all" }], weight_by_field: .Some("votes") }
+}
+
+test "weighting requires a declared fast numeric field even without hits" {
+    let index = weighted_index([])?
+    defer close(move index)
+    let query = weighted_query()
+    query.limit = 0
+    assert count(index, query)? == 0
+    for name in ["", "bad.name", "absent", "body", "team", "hidden", "flag", "stamp"] {
+        query.weight_by_field = .Some(name.clone())
+        assert (try search(index, query)) is .Err(.Invalid)
+        assert (try count(index, query)) is .Err(.Invalid)
+    }
+    query.weight_by_field = .Some(std.text.repeat("x", 1025))
+    assert (try count(index, query)) is .Err(.Limit)
+    let raw = in_memory(Batch { documents: [Document { id: "x", numbers: [Number { name: "votes", value: 6 }] }] })?
+    defer close(move raw)
+    assert (try top_k(raw, weighted_query())) is .Err(.Invalid)
+}
+
+test "weighting is opt in and reads the first occurrence before sorting or decay" {
+    let index = weighted_index([weighted_doc("a", [-5, 14]), weighted_doc("b", []),
+                                weighted_doc("c", [0]), weighted_doc("z", [6, 2, 14])])?
+    defer close(move index)
+    let q = weighted_query()
+    q.weight_by_field = .None
+    assert !std.json.encode(q).contains("weight_by_field")
+    assert !std.json.encode(explain(index, q, "z")?).contains("weight_factor")
+    assert search(index, q)?.hits[0].id == "a"
+    q.weight_by_field = .Some("votes")
+    let page = search(index, std.json.decode<Query>(std.json.encode(q))?)?
+    assert page.total == 4 && page.hits[0].id == "z" && page.hits[0].score == 3.0
+    for i in 1..4 { assert page.hits[i].score == 1.0 }
+    q.sort = "votes"
+    q.decay = Decay { field: "votes", now: 15, amplitude: 1.0 }
+    q.nodes = [Node { kind: "leaf" }, Node { kind: "constant", children: [0], boost: 2.0 }]
+    let why = explain(index, q, "z")?
+    assert why.base == 2.0 && why.decay_factor == 1.5 && (why.weight_factor ?? 0.0) == 3.0
+    assert why.score == 9.0 && search(index, q)?.hits[0].score == why.score
+    let custom = search_custom(index, q) { _id, score => .Some(score) }?
+    assert custom.hits[0].score == why.score
+    assert collapse(index, q, .Keyword("team"))?.hits[0].score == why.score
+}
+
+test "late weighted hits survive lexical, union, intersection and nested ranking" {
+    let docs: Vec<TypedDocument> = []
+    for i in 0..300 { docs.push(weighted_doc("a${1000 + i}", [0])) }
+    docs.push(weighted_doc("z", [14]))
+    let index = weighted_index(docs)?
+    defer close(move index)
+    let q = weighted_query()
+    q.limit = 1
+    for kind in ["term", "prefix", "must", "nested"] {
+        q.clauses = [Clause { field: "body", text: "red" }]
+        if kind == "prefix" { q.clauses[0].kind = "prefix" }
+        if kind == "must" {
+            q.clauses[0].occur = "must"
+            q.clauses.push(Clause { field: "body", text: "fox", occur: "must" })
+        }
+        if kind == "nested" { q.nodes = [Node { kind: "leaf" }] }
+        let page = search(index, q)?
+        assert page.total == 301 && page.hits[0].id == "z"
+        assert top_k(index, q)?[0].id == "z"
+        assert page.hits[0].score == explain(index, q, "a1000")?.base * 4.0
+    }
+    q.nodes.clear()
+    let cursor = pages(weighted_index(docs)?, q)
+    defer close(into_index(move cursor))
+    assert search_after(mut cursor)?.hits[0].id == "z"
+    assert search_after(mut cursor)?.hits[0].id == "a1000"
+}
+
+test "weighted group winners ignore page offsets and merge across compatible shards" {
+    let q = weighted_query()
+    q.offset = 1
+    q.limit = 1
+    let tree = AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size: 1 } }] }
+    let index = weighted_index([weighted_doc("a", []), weighted_doc("z", [6])])?
+    defer close(move index)
+    let result = multi_collect(index, MultiRequest { query: q.clone(), tree: .Some(tree.clone()) })?
+    assert result.page.total == 2 && result.page.hits[0].id == "a"
+    let .Some(rows) = result.tree else { fail Error.Invalid }
+    let .Some(hits) = rows[0].hits else { fail Error.Invalid }
+    assert hits[0].id == "z" && hits[0].score == 3.0
+    assert top_hits(index, q, "team", 1, 1)?[0].hits[0].id == "z"
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move shard => close(move shard) }
+    shards.push_linear(weighted_index([weighted_doc("a", [])])?)
+    shards.push_linear(weighted_index([weighted_doc("z", [6])])?)
+    q.offset = 0
+    assert search_combined(shards, q)?.hits[0].id == "z"
+    let .Some(best) = aggregate_tree_combined(shards, q, tree)?[0].hits else { fail Error.Invalid }
+    assert best[0].score == 3.0
+    let local: Vec<ShardAggregationTree> = [aggregate_tree_shard(shards[0], q, tree)?, aggregate_tree_shard(shards[1], q, tree)?]
+    let .Some(merged) = reduce_aggregation_trees(local, tree)?[0].hits else { fail Error.Invalid }
+    assert merged[0].id == "z"
+    q.weight_by_field = .None
+    local[0] = aggregate_tree_shard(shards[0], q, tree)?
+    assert (try reduce_aggregation_trees(local, tree)) is .Err(.Invalid)
+}
+
+test "weighted overflow fails ranked requests but leaves membership intact" {
+    let index = weighted_index([weighted_doc("a", []), weighted_doc("z", [6])])?
+    defer close(move index)
+    let query = weighted_query()
+    query.clauses[0].boost = 1.0e308
+    query.limit = 1
+    assert (try search(index, query)) is .Err(.Invalid)
+    assert (try explain(index, query, "z")) is .Err(.Invalid)
+    assert count(index, query)? == 2
+    query.limit = 0
+    assert search(index, query)?.total == 2
+    query.allowed_ids = .Some(["a"])
+    query.limit = 1
+    assert search(index, query)?.hits[0].score == 1.0e308
+}
+
+test "typed weights decode full unsigned and floating keys with JSON term scoring" {
+    let schema = Schema { fields: [SchemaField { name: "meta", kind: .Json },
+        SchemaField { name: "u", kind: .U64 }, SchemaField { name: "f", kind: .F64 }] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "x", fields: [
+            TypedField { name: "meta", value: .Json(r#"{"x":"red"}"#) },
+            TypedField { name: "u", value: .U64(std.u64.MAX) },
+            TypedField { name: "f", value: .F64(std.f64.from_bits(0x7fef_ffff_ffff_ffff)) },
+        ] },
+    ] })?
+    defer close(move index)
+    let query = Query { clauses: [typed_json_scored_term(schema, "meta", ["x"], "red")?] }
+    let base = search(index, query)?.hits[0].score
+    assert base > 0.0
+    query.weight_by_field = .Some("u")
+    assert search(index, query)?.hits[0].score == base * 64.0
+    query.weight_by_field = .Some("f")
+    assert search(index, query)?.hits[0].score == base * 1024.0
+    query.weight_by_field = .Some("meta")
+    assert (try search(index, query)) is .Err(.Invalid)
+}
+
+test "tree ranking binds numeric types across shards and charges one lookup per document" {
+    let tree = AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size: 1 } }] }
+    let q = weighted_query()
+    let left = weighted_index([weighted_doc("a", [6, 14])])?
+    defer close(move left)
+    let right = in_memory_typed(TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "votes", kind: .U64 }] }, documents: [] })?
+    defer close(move right)
+    let local: Vec<ShardAggregationTree> = [aggregate_tree_shard(left, q, tree)?, aggregate_tree_shard(right, q, tree)?]
+    assert (try reduce_aggregation_trees(local, tree)) is .Err(.Invalid)
+    let work: u64 = 1
+    let bytes: u64 = 5
+    charge_tree_rank(left.segments[0].columns, 0, q, mut work, mut bytes)?
+    assert work == 0 && bytes == 0
+}

@@ -1,25 +1,29 @@
 # Tallyho
 
-Tallyho is an embedded full-text search library in [Blood](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34).
-It indexes named text fields, ranks with BM25 and returns an exact match
-count with each page. An open reader keeps its view of the data across
-updates, deletes and compaction.
+Tallyho is an experimental embedded search library in Blood. Index documents
+by stable ID, search with BM25 and fetch a preview from the same snapshot.
+Readers keep their view across updates, deletes and compaction. The `th`
+CLI exposes the engine through JSON and needs no running service.
 
-This is an experimental engine. Tantivy is the behavior reference. Tallyho
-uses its own format and cannot open Tantivy indexes. Keep the source data
-so you can rebuild.
-
-[Design](docs/design.md) · [API and module contracts](docs/contracts.md) ·
-[Posting format](docs/postings.md) · [Measurements](docs/performance.md)
+Keep the original data so you can rebuild. Tallyho uses its own
+[formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
+[Conformance tests](docs/conformance.md) compare selected behaviors.
 
 ## Try it
 
-On x86-64-v3 Linux, the Nix build pins Blood 0.0.19 and runs the tests.
-The `th` binary needs neither Python nor Rust at runtime.
+Run this script from the repository root with Nix. The [default build](default.nix)
+uses Blood from [pinned nixpkgs](pkgs.nix), copies the matching `regex` and
+`verify` packages, runs Blood tests, checks and lint, and builds the CLI and
+benchmark in release mode. The output contains `bin/th` and the
+[third-party notices](THIRD_PARTY_NOTICES.md) under `share/doc/tallyho`.
 
 ```sh
-th="$(nix-build --no-out-link)/bin/th"
+(
+set -eu
+out=$(nix-build --no-out-link)
+th="$out/bin/th"
 tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
 idx="$tmp/index"
 
 "$th" commit "$idx" <<'JSON'
@@ -34,17 +38,8 @@ JSON
 "$th" query "$idx" '"database migration"'
 "$th" query "$idx" 'migart~*'
 "$th" get "$idx" a
-```
 
-Each query above returns `a`. In the third query, `~*` permits one edit
-against a prefix, including the transposition in `migart`. Plain words
-are alternatives. `+` requires a clause, `-` excludes it, `*` matches a
-prefix and `~` allows one edit against a whole word. Text analysis splits
-on non-alphanumeric characters and lowercases Unicode scalars.
-
-For filtering and pagination, pass a typed query as JSON:
-
-```sh
+# Filter, sort and page using a JSON Query.
 "$th" search "$idx" <<'JSON'
 {"clauses":[{"text":"database","boost":2}],
  "tags":[{"name":"team","value":"infra"}],
@@ -54,17 +49,37 @@ JSON
 echo '{"deletes":["b"]}' | "$th" commit "$idx"
 "$th" compact "$idx"
 "$th" stats "$idx"
+"$th" verify "$idx"
+)
 ```
 
-`limit: 0` returns the count alone. Numeric sorting is descending, with
-missing values last. Ties use score, then ID in ascending order. `stats.bytes`
-counts encoded postings and stored documents, excluding headers and metadata.
+Each text query returns `a`. Plain words are alternatives. `+` requires a
+clause, `-` excludes it and `*` matches a prefix. `~*` permits one edit
+against a prefix, including the transposition in `migart`. The default
+analyzer splits on non-alphanumeric characters and lowercases words.
+
+`search` returns the generation, exact `total` and `hits`. The JSON request
+above matches only `a`. A zero limit keeps the total and returns no hits.
+Numeric sorting defaults to descending with missing values last, then score
+and ascending ID. `th top` returns just the hits. See the [CLI guide](docs/cli.md)
+for request shapes and streaming commands.
+
+Use [`th import-json`](docs/import-json.md) to map an object's top-level
+keys to typed fields. For nested objects, see the
+[JSON path example](docs/cli.md#search-and-read-json-paths).
+Index a `Json` field to rank [terms and phrases](docs/json-scoring.md)
+at a path. Set `fast: true` on that field to [read, stream and summarize
+values](docs/json-fast.md), [filter by range](docs/json-fast-range.md),
+[aggregate a path](docs/json-fast.md#aggregate-an-exact-path)
+or [sort by them](docs/sorted.md). This selects
+format 11 even if you disable indexing on the field.
 
 ## Embed the library
 
-Add `tallyho/` to a Blood workspace and `Dep { name: "tallyho", caps: [.Fs] }`
-to the application's package. [The CLI](cli/main.blood) shows the filesystem
-and error handling. For a transient index, no filesystem service is needed:
+Use the [workspace](workspace.blood) and [CLI package](cli/package.blood)
+as templates. Include `tallyho` and its `regex` dependency, and declare
+`Dep { name: "tallyho", caps: [.Fs, .Scheduler] }` in the application.
+A transient search needs no filesystem service:
 
 ```blood
 priv fn example() -> tallyho.Page fails { tallyho.Error } {
@@ -73,49 +88,78 @@ priv fn example() -> tallyho.Page fails { tallyho.Error } {
             tallyho.Field { name: "title", value: "Database migration" }
         ] }
     ] })?
+    defer tallyho.close(move index)
     tallyho.search(index, tallyho.parse("migart~*")?)?
 }
 ```
 
-For persistence, use `commit(root, batch)` and `open_index(root)`. Reuse the
-returned `Index` for both `search` and `get`. Reopen to see a later generation.
-The CLI opens a new reader per invocation, so separate commands can observe
-different generations. A write with an existing ID replaces the whole document.
+For persistence, use `commit(root, batch)?` and `open_index(root)?`.
+Replacing an ID replaces the whole document. Close every reader, including
+in-memory readers, as above. Reuse it for `search` and `get`, then call
+`reload_if_changed(root, mut index)?` between requests. Each CLI command
+opens its own snapshot. See the [API guide](docs/contracts.md) for a
+persistent example, failure handling and limits.
 
-Use a dedicated, trusted local directory with an existing parent. Writers
-create the directory with mode `0700`. They use advisory locks, atomic rename
-and directory sync. Readers also need access to the writable `LOCK` file.
-A commit reporting `Uncertain` requires reopening to check what was published.
-A failed cleanup after compaction can leave unreferenced files. The index
-contains complete documents and has no encryption or secure erasure.
+## Choose a feature
 
-## Current limits
+- **Indexing:** [typed indexes](docs/typed-index.md), [repeated text](docs/repeated-text.md),
+  [field analyzers](docs/field-analysis.md), [named analyzers](docs/analyzer-registry.md),
+  [ordered filters and phrase aliases](docs/ordered-filters.md),
+  [stopword presets](docs/stopwords.md),
+  [recording options and field norms](docs/text-options.md),
+  [text posting benchmark](docs/text-benchmark.md), [fast fields](docs/fast-fields.md)
+  and [registered JSON paths](docs/typed-json-design.md).
+  [Compare flat and JSON storage](docs/json-study.md) on the same data.
+- **Queries:** [Boolean groups, ranges, boosts, regex and phrases](docs/query.md),
+  [fuzzy matching](docs/distance.md), [typed parsing with the index](docs/index-parse.md),
+  [fast ranges and presence tests](docs/parse-operators.md), [expansion limits](docs/expansion.md)
+  and [scoring](docs/scoring.md). Find [similar documents](docs/relevance.md#finding-similar-documents)
+  from an indexed ID or external text.
+- **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
+  [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
+  and [facets](docs/facet-collector.md).
+  [Rank across snapshots](docs/combined.md) using shared BM25 statistics.
+- **Inspection:** [live terms and postings](docs/inspect.md),
+  [prefix suggestions and batch reads](docs/inspection-compatibility.md)
+  and [document term vectors](docs/terms.md).
+- **Analytics:** [named aggregation trees](docs/aggregation-tree.md) with
+  [paged hits per bucket](docs/tree-hit-pages.md), [terms summaries](docs/terms-metadata.md),
+  [value counts](docs/value-count.md), [missing values](docs/metric-missing.md)
+  and [extended statistics](docs/extended-stats.md).
+  [Collect hits and aggregations together](docs/multi-collect.md).
+- **Storage:** [buffered writes and retries](docs/writer.md),
+  [appending documents with generated IDs](docs/writer.md#append-independent-documents),
+  [writer limits](docs/writer.md#choosing-limits), [atomic transactions](docs/transactions.md),
+  [deletes with pending writes](docs/ordered-delete.md), [maintenance](docs/maintenance.md),
+  [automatic merges during ingestion](docs/automatic-maintenance.md),
+  [stored-record benchmark](docs/storage-bench.md) and [design history](docs/design.md).
 
-- Each serialized document is capped at 16 MiB before compression. Each
-  segment, including metadata, is capped at 256 MiB. The manifest is limited
-  to 1 MiB. Compaction currently has to fit all live documents into one segment.
-- Readers load segments into memory. Compaction holds the writer lock while
-  rebuilding. Size limits on files do not bound total working memory.
-- Prefix search seeks into a sorted dictionary. Fuzzy search scans the chosen
-  fields' vocabulary. Complex Boolean queries allocate per-row state.
-- The grammar covers flat clauses and contiguous phrases. FST lookup, mapped
-  segments, automatic merging, language analyzers, nested queries, aggregations
-  and Tantivy binary compatibility are outside this first implementation.
+## Operate a local index
 
-## Validate
+Use a dedicated, trusted directory under an existing parent. Readers need
+read access to `LOCK`. Writers need write access. Leave mapped files intact. Even fields
+hidden from retrieval may remain on disk. There is no encryption or secure
+erasure. After `Uncertain`, reopen and check the generation and application
+checkpoint before retrying. A crash can leave unreferenced files.
+Use [`th gc INDEX`](docs/garbage-collection.md) to verify and remove
+orphaned segments. Keep backups outside the index directory.
 
-With Blood 0.0.19 and Clang available:
+A projected document must fit in 16 MiB before compression. Framed segments
+are limited to 256 MiB each and `CURRENT` to 1 MiB. Disk commits and
+compaction can split their output across segments. Readers map files and
+keep metadata in memory. Large queries and merges need additional memory,
+and old maps can hold disk space until readers close.
+
+## Run the integration checks
 
 ```sh
-blood test
-blood check
-blood lint
-blood build --release --opt 3 th.main -o ./th
-python3 -ISB tests/recovery.py ./th
-python3 -ISB tests/oracle.py ./th
+nix-build checks.nix --no-out-link
 ```
 
-Add `--rust /path/to/fr` to the last command for the synthetic fast-resume
-2.17.0 comparison. Both test programs create temporary indexes. The exhaustive
-Python model checks scores and membership independently; the Rust comparison
-covers the subset of behavior exposed by that application.
+[checks.nix](checks.nix) uses the built `th` for the Python oracle,
+expression, recovery and CLI tests. Comparisons with external engines are
+separate. See [conformance](docs/conformance.md) for their scope and
+[persistent search benchmarks](docs/benchmark.md) for the comparison
+with the Tantivy Python binding. The native
+[session search benchmark](docs/nested-execution.md#reproduce-the-session-search-benchmark)
+checks nested exact, fuzzy and directory queries against exhaustive search.

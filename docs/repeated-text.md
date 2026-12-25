@@ -10,8 +10,8 @@ text value per field name.
 
 Each field has its own cursor, initially zero. Analyze each value on its
 own, add the cursor to every emitted position and start the next value
-one position after the greatest emitted end. An empty or fully filtered
-value advances the cursor by one. Filters at the beginning of a value can
+one position after the greatest emitted end. A value with no emitted tokens
+advances the cursor by one. Filters at the beginning of a value can
 leave gaps; filtered words after the last token do not advance the end.
 These rules follow [Tantivy's postings writer](https://github.com/quickwit-oss/tantivy/blob/72d1ef9a6468aa68bbc69dcc80cdf60aaf64364d/src/postings/postings_writer.rs#L134-L159).
 
@@ -26,22 +26,28 @@ With `the` configured as a stopword:
 | `["a the the", "b"]` | 0 | 2 | 2 |
 | `["a", "the the b"]` | 0 | 4 | 2 |
 
+[Shingles](filter-tokens.md) stay within a value. At width 2, `["a b", "c d"]`
+emits `a b` at 0 and `c d` at 3. The first window ends at 2 (exclusive),
+leaving position 2 free. The field has length 2 and extent 5. A value
+with no complete window advances the cursor by one.
+
 A contiguous phrase cannot cross this gap. Explicit offsets or slop
 can bridge it. A snippet or [passage](passages.md) always shows a single
 value; a cross-value phrase alone supplies no local highlight. The result
 includes `value_index`, counted from zero among values of that field.
 
 BM25 sums the emitted tokens across the field. Each document contributes
-at most once to its document frequency and field statistics. A present,
-empty field contributes length zero. All values in a field share the
-tokenizer's candidate and byte budgets. Term vectors and postings report
+at most once to its document frequency and field statistics. The `raw`
+tokenizer counts an empty value once. All values in a field share the
+candidate, byte and [filter work budgets](filter-tokens.md#work-limits). Term vectors and postings report
 the same field-local positions.
 
 ## Storage contract
 
-Any repeated `Text` declaration selects manifest 7. Indexed repeated
-text requires segment 7, including deletion-only segments. Stored-only
-declarations use the existing segment format if no indexed text repeats.
+Repeated `Text` requires at least manifest 7. Indexed repeated text also
+requires at least segment 7, including deletion-only segments. Stored-only
+repetitions do not raise the segment version. Compounds or shingles require
+[flagged formats 8–11](format-v3.md#compatibility).
 Earlier readers reject the manifest before appending. The row directory
 continues to store one token count and one position extent per distinct
 field, in order of first appearance. The extent ends at the last emitted

@@ -49,7 +49,7 @@ The test compares both opt-in settings directly with Tantivy and checks
 the defaults independently against the generated values.
 
 - **Sort:** Use [`search-sorted`](sorted.md) with `mode: "first"` to match
-  Tantivy's `order_by_field` for signed integers, unsigned integers and floats
+  Tantivy's `order_by_field` for raw keywords, signed integers, unsigned integers and floats
   in both directions. The default uses the minimum ascending and maximum
   descending. Both engines must return every live ID once and place missing
   values last. The test compares key sequences so tied IDs may differ in order.

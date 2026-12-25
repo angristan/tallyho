@@ -1,0 +1,191 @@
+namespace tallyho
+
+priv fn hit_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "groups", level: Level { kind: "terms", field: "topic" } },
+        AggSpec { name: "best", parent: .Some(0), level: Level { kind: "top_hits", field: "", size: 2 } },
+    ] }
+}
+
+priv fn bucket_hits(row: Bucket) -> Vec<Hit> fails { Error } {
+    let .Some(hits) = row.hits else { fail .Invalid }
+    hits.clone()
+}
+
+test "tree top hits match standalone scoring and ignore pagination" {
+    let index = collector_index()?
+    defer close(move index)
+    let tree = hit_tree()
+    tree.specs[0].level.field = "team"
+    let q = collector_query()
+    q.ascending = true
+    q.offset = std.u64.MAX
+    q.limit = 0
+    let groups = top_hits(index, q, "team", 0, 2)?
+    let rows = aggregate_tree(index, q, tree)?
+    assert groups.len() == 4 && rows.len() == 2 * groups.len()
+    for i in 0..groups.len() {
+        let parent = 2 * i
+        assert rows[parent].hits is .None
+        assert rows[parent + 1].path == ["groups", groups[i].key.clone(), "best", "hits"]
+        assert rows[parent + 1].count == groups[i].count
+        assert std.json.encode(bucket_hits(rows[parent + 1])?) == std.json.encode(groups[i].hits)
+    }
+}
+
+priv fn hit_team_doc(id: str, key: i64, tick: i64, tie: i64) -> Document {
+    let doc = collected_doc(id, "shared", key, tick)
+    doc.numbers.push(Number { name: "tie", value: tie })
+    move doc
+}
+
+test "tree top hits rank by numeric key then decayed score tie break and stable ID" {
+    let index = in_memory(Batch { documents: [
+        hit_team_doc("c", 2, 10, 5),
+        hit_team_doc("b", 2, 10, 5),
+        hit_team_doc("a", 2, 10, 1),
+        hit_team_doc("old", 2, 0, 9),
+        hit_team_doc("low", 1, 0, 0),
+        Document { id: "absent", tags: [Field { name: "team", value: "shared" }] },
+    ] })?
+    defer close(move index)
+    let tree = hit_tree()
+    tree.specs[0].level.field = "team"
+    tree.specs[1].level.size = 6
+    let q = Query { clauses: [Clause { kind: "all" }], sort: "key", ascending: true, tie_break: "tie",
+        decay: Decay { field: "tick", now: 10, half_life: 10.0, amplitude: 2.0 } }
+    for order in ["query", "", "desc", "asc"] {
+        if order != "query" {
+            q.sort = "tick"
+            tree.specs[1].level.field = "key"
+            tree.specs[1].level.order = order.clone()
+        }
+        let rows = aggregate_tree(index, q, tree)?
+        assert rows.len() == 2 && rows[1].count == 6
+        let hits = bucket_hits(rows[1])?
+        let expected = if order == "query" || order == "asc" { ["low", "b", "c", "a", "old", "absent"] }
+            else { ["b", "c", "a", "old", "low", "absent"] }
+        assert hits.len() == expected.len()
+        for i in 0..hits.len() { assert hits[i].id == expected[i] }
+    }
+}
+
+test "tree top hits count distinct facet memberships and preserve empty hit lists" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["/art/x/1", "/art/x/2", "/art/y"]),
+        analytics_doc("b", 2, ["/art/x", "/art", "/arts/z"]),
+    ] })?
+    defer close(move index)
+    let tree = hit_tree()
+    tree.specs[0].level = Level { kind: "facet", field: "topic", prefix: "/art" }
+    let q = Query { sort: "n" }
+    let rows = aggregate_tree(index, q, tree)?
+    assert rows.len() == 4 && rows[1].path == ["groups", "/art/x", "best", "hits"]
+    let hits = bucket_hits(rows[1])?
+    assert rows[1].count == 2 && hits.len() == 2 && hits[0].id == "b" && hits[1].id == "a"
+    assert rows[3].path == ["groups", "/art/y", "best", "hits"] && rows[3].count == 1
+    let other = bucket_hits(rows[3])?
+    assert other.len() == 1 && other[0].id == "a"
+    tree.specs[1].level.size = 0
+    let counts = aggregate_tree(index, q, tree)?
+    assert counts.len() == 4 && counts[1].count == 2 && bucket_hits(counts[1])?.is_empty()
+    tree.specs[0].level.prefix = "/absent"
+    assert aggregate_tree(index, q, tree)?.is_empty()
+}
+
+test "tree top hits merge disjoint shards before trimming parents and hits" {
+    // Each local leader has three documents. Only winner has four globally.
+    let a = Batch { documents: [
+        analytics_doc("a", 4, ["x", "winner", "winner"]),
+        analytics_doc("b", 1, ["x", "winner"]),
+        analytics_doc("c", 8, ["x"]),
+    ] }
+    let b = Batch { documents: [
+        analytics_doc("d", 3, ["y", "winner"]),
+        analytics_doc("e", 2, ["y", "winner"]),
+        analytics_doc("f", 9, ["y"]),
+    ] }
+    let left = in_memory(a)?
+    defer close(move left)
+    let right = in_memory(b)?
+    defer close(move right)
+    for doc in b.documents { a.documents.push(doc.clone()) }
+    let all = in_memory(a)?
+    defer close(move all)
+    let tree = hit_tree()
+    tree.specs[0].level.size = 1
+    tree.specs[1].level.field = "n"
+    let q = Query { clauses: [Clause { kind: "all" }] }
+    let direct = aggregate_tree(all, q, tree)?
+    assert direct.len() == 2 && direct[1].count == 4 && bucket_hits(direct[1])?.len() == 2
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(right, q, tree)?, aggregate_tree_shard(left, q, tree)?]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert std.json.encode(rows) == std.json.encode(direct)
+    assert rows.len() == 2 && rows[0].path == ["groups", "winner"] && rows[0].count == 4
+    assert rows[1].path == ["groups", "winner", "best", "hits"] && rows[1].count == 4
+    let hits = bucket_hits(rows[1])?
+    assert hits.len() == 2 && hits[0].id == "a" && hits[1].id == "d"
+}
+
+test "tree top hits reject changed shard size order or selector" {
+    let index = in_memory(Batch { documents: [collected_doc("a", "one", 1, 2)] })?
+    defer close(move index)
+    let tree = hit_tree()
+    tree.specs[0].level.field = "team"
+    tree.specs[1].level = Level { kind: "top_hits", field: "key", order: "asc", size: 2 }
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    assert reduce_aggregation_trees(shards, tree)?.len() == 2
+    tree.specs[1].level.size = 1
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree.specs[1].level.size = 2
+    tree.specs[1].level.order = "desc"
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree.specs[1].level.order = "asc"
+    tree.specs[1].level.field = "tick"
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+}
+
+test "tree top hits validate fast selectors options and leaf topology before collection" {
+    let schema = Schema { fields: [
+        SchemaField { name: "topic", kind: .Keyword },
+        SchemaField { name: "off", kind: .I64, fast: .Some(false) },
+        SchemaField { name: "n", kind: .I64 },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema })?
+    defer close(move index)
+    let tree = hit_tree()
+    for level in [
+        Level { kind: "top_hits", field: "topic" },
+        Level { kind: "top_hits", field: "off" },
+        Level { kind: "top_hits", field: "", order: "asc" },
+        Level { kind: "top_hits", field: "n", order: "key_asc" },
+        Level { kind: "top_hits", field: "n", missing: .Some("none") },
+    ] {
+        tree.specs[1].level = level.clone()
+        assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+    }
+    tree.specs[1].level = Level { kind: "top_hits", field: "n", size: 100_001 }
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Limit)
+    tree.specs[1].level.size = 100_000
+    assert aggregate_tree(index, Query {}, tree)?.is_empty()
+    let flat = Aggregation { levels: [Level { kind: "top_hits", field: "n" }] }
+    assert (try aggregate(index, Query {}, flat)) is .Err(.Invalid)
+    tree.specs.push(AggSpec { name: "child", parent: .Some(1), level: Level { kind: "sum", field: "n" } })
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Unsupported)
+}
+
+test "tree top hits charge one bucket per leaf regardless of retained hit count" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["x"]), analytics_doc("b", 2, ["x"]),
+    ] })?
+    defer close(move index)
+    let tree = hit_tree()
+    let q = Query {}
+    tree.max_buckets = 2
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, q, tree)?]
+    let rows = aggregate_tree(index, q, tree)?
+    assert rows.len() == 2 && bucket_hits(rows[1])?.len() == 2
+    tree.max_buckets = 1
+    assert (try aggregate_tree(index, q, tree)) is .Err(.Limit)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+}

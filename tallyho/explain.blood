@@ -34,18 +34,19 @@ pub struct Explanation {
     pub clauses: Vec<Contribution> = []
     pub nodes: Vec<NodeScore> = []
     pub base: f64 = 0.0
+    @std.Json(omit_empty: true) pub weight_factor: Option<f64> = .None
     pub decay_factor: f64 = 1.0
     pub score: f64 = 0.0
 }
 
 priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
-                        fields: Map<str, FieldStats>, generation: u64) -> Explanation fails { Error } {
+                        fields: Map<str, FieldStats>, generation: u64, mut json_work: u64) -> Explanation fails { Error } {
     let out = Explanation {
         generation, id: seg.meta.rows[row].id.clone(), passed_filters: allowed(seg, row, query, plan),
+        weight_factor: weight_factor(seg, row, query, plan)?,
         matched: false, decay_factor: decay_factor(seg, row, query)
     }
     let flat = RowMatch { blocked: false }
-    let json_work = JSON_QUERY_WORK
     let hits: Vec<Vec<LeafHit>> = []
     for i in 0..plan.clauses.len() {
         let state = RowMatch { blocked: false }
@@ -67,8 +68,12 @@ priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
             }?
         }
         let matched = state.blocked || state.required > 0 || state.optional != 0
+        let words = c.words.clone()
+        if c.json is .Some(json) && c.lexical {
+            for word in json_scoring_words(json) { words.push(word.clone()) }
+        }
         out.clauses.push(Contribution {
-            clause: query.clauses[i].clone(), words: c.words.clone(), field_words: move analyzed, matched,
+            clause: query.clauses[i].clone(), words: move words, field_words: move analyzed, matched,
             score: if state.score.is_finite() { state.score } else { 0.0 },
             overflowed: !state.score.is_finite()
         })
@@ -93,25 +98,26 @@ priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
     out.matched = out.passed_filters && result.matched
     if out.matched {
         out.base = result.score
-        out.score = out.base * out.decay_factor
-        if !out.score.is_finite() { fail .Invalid }
+        out.score = final_score(out.base, out.decay_factor, out.weight_factor)?
     }
     out
 }
 
 /// Explain membership and relevance in this snapshot, independently of pagination.
 pub fn explain(index: Index, query: Query, id: str) -> Explanation fails { Error } {
-    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
     let ranked = query.clone()
     ranked.offset = 0
     ranked.limit = 1
     let plan = plan_index(index, ranked, index.count)?
-    let fields = collect_stats(index, plan)?
-    explain_segment(index.segments[at.segment], at.row, ranked, plan, fields, index.generation)?
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
+    let json_work = JSON_QUERY_WORK
+    let fields = ranking_stats(index, plan, mut json_work)?
+    explain_segment(index.segments[at.segment], at.row, ranked, plan, fields, index.generation, mut json_work)?
 }
 
 @derive(std.Json)
 pub struct Similarity {
+    pub tantivy_mlt: bool = false
     pub fields: Vec<str> = []
     pub max_terms: u64 = 12
     pub min_tf: u64 = 1
@@ -129,7 +135,7 @@ priv fn similarity_order(a: Clause, b: Clause) -> Ordering {
     a.field.cmp(b.field).then(a.text.cmp(b.text))
 }
 
-/// Build a field-specific disjunction weighted by seed term frequency and live IDF.
+/// Build a field-specific disjunction weighted by seed frequency and IDF.
 pub fn more_like_this(index: Index, id: str, options: Similarity) -> Query fails { Error } {
     let excluded = similarity_exclusions(options)?
     let vector = vector_for(index, id, options.fields)?
@@ -138,7 +144,7 @@ pub fn more_like_this(index: Index, id: str, options: Similarity) -> Query fails
 
 priv fn similarity_query(index: Index, vector: TermVector, options: Similarity,
                          excluded: Set<str>) -> Query fails { Error } {
-    let plan = SearchPlan { allowed: Set.new(), needs_bm25: true }
+    let plan = SearchPlan { allowed: Set.new(), needs_bm25: true, tantivy_stats: options.tantivy_mlt }
     vector_clauses(vector, mut plan)
     let fields = collect_stats(index, plan)?
     let clauses: Vec<Clause> = []
@@ -154,16 +160,33 @@ priv fn similarity_query(index: Index, vector: TermVector, options: Similarity,
         }
         let df = stats.frequency.lookup(c.words[0]) ?? 0
         if df < options.min_df || df > options.max_df { continue }
-        let weight = field_weight(fields, c.field, c.words)?
-        let boost = (1.0 + std.f64.ln(term.frequency.to_f64())) * weight.idf
+        let tf = term.frequency.to_f64()
+        let boost = if options.tantivy_mlt {
+            // Tantivy selects terms using live N and physical DF, then scores
+            // targets using physical N. A partially deleted segment can make
+            // DF exceed live N. Treat such a term as present in every live row.
+            let seen = std.num.min(index.count, df)
+            tf * std.f64.log1p(((index.count - seen).to_f64() + 0.5) / (seen.to_f64() + 0.5))
+        } else {
+            (1.0 + std.f64.ln(tf)) * field_weight(fields, c.field, c.words)?.idf
+        }
         clauses.push(Clause { kind: "raw_term", field: c.field.clone(), text: term.term.clone(), boost })
     }
     clauses.sort_unstable_by(similarity_order)
     if clauses.len() > options.max_terms { clauses.truncate(options.max_terms) }
-    for clause in mut clauses { clause.boost *= options.boost }
+    // Normalize after selection, before scaling (even a zero boost keeps matches).
+    let peak = if options.tantivy_mlt && !clauses.is_empty() { clauses[0].boost } else { 1.0 }
+    for clause in mut clauses {
+        if options.tantivy_mlt {
+            clause.index_option = .Some("basic")
+            clause.boost /= peak
+        }
+        clause.boost *= options.boost
+    }
 
-    let query = Query { clauses: move clauses }
-    query.allowed_ids = .Some(similar_ids(index, vector.id, query)?)
+    let query = Query { clauses: move clauses, tantivy_stats: options.tantivy_mlt, tantivy_norms: options.tantivy_mlt }
+    let omit = if options.tantivy_mlt { "" } else { vector.id.clone() }
+    query.allowed_ids = .Some(similar_ids(index, omit, query)?)
     query
 }
 

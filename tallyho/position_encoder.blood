@@ -1,0 +1,81 @@
+namespace tallyho
+
+// Packed hits sort by row, then by position. Charge both parts of the
+// expanded list before reserving space for the block directory.
+priv fn position_table(df: u64, total: u64) -> BlockTable fails { Error } {
+    if total > POSTING_UNITS || df > (POSTING_UNITS - total) / POSTING_COST { fail .Limit }
+    let table = block_table(df, std.u64.MAX)
+    // Each 32-bit position or delta costs at most five bytes, each row
+    // at most four gap bytes and four count bytes under the unit limit.
+    if table.payload + table.blocks + 8 * df + 5 * total > POSTING_BYTES { fail .Limit }
+    table
+}
+
+priv fn encode_positions(hits: Vec<u64>, mut out: Vec<u8>) -> u64 fails { Error } {
+    let total = hits.len()
+    if total > POSTING_UNITS { fail .Limit }
+    let df: u64 = 0
+    for i in 0..total {
+        if i > 0 && hits[i] <= hits[i - 1] { fail .Invalid }
+        if i == 0 || (hits[i] >> 32) != (hits[i - 1] >> 32) { df += 1 }
+    }
+    let table = position_table(df, total)?
+    let small = df > 0 && df <= 128
+    out.clear()
+    if !small {
+        out.reserve(table.payload + table.blocks + df + total)
+        start_blocks(mut out, table)
+    }
+    // Keep only the row boundaries for the current block. The count
+    // stream carries the absolute last position; deltas exclude it.
+    let starts: [u64; 129] = [0; 129]
+    let end: u64 = 0
+    for b in 0..table.blocks {
+        let n = std.num.min(128, df - b * 128)
+        let first = hits[end] >> 32
+        let last = first
+        let peak: u64 = 0
+        let bits: u64 = 0
+        let counts: u64 = 1
+        starts[0] = end
+        for i in 0..n {
+            let row = hits[end] >> 32
+            if i > 0 { bits |= row - last - 1 }
+            last = row
+            end += 1
+            while end < total && (hits[end] >> 32) == row { end += 1 }
+            starts[i + 1] = end
+            let count = end - starts[i]
+            peak = std.num.max(peak, count)
+            if small { counts += bind.varint_len(count) + bind.varint_len(hits[end - 1] & 0xffff_ffff) }
+        }
+        let width = gap_width(bits)
+        let occurrences = end - starts[0]
+        if small {
+            start_small(mut out, .Position, n, first, last, peak, occurrences)
+            bind.Pack.pack(counts + ((n - 1) * width + 7) / 8, mut out.items)
+        }
+        out.push(width.to_u8())
+        pack_gaps(mut out, n, width) { i => hits[starts[i]] >> 32 }
+        for i in 0..n {
+            bind.Pack.pack(starts[i + 1] - starts[i], mut out.items)
+            bind.Pack.pack(hits[starts[i + 1] - 1] & 0xffff_ffff, mut out.items)
+        }
+        let pos = out.len()
+        if occurrences > n {
+            for i in 0..n {
+                let prev: u64 = 0
+                for j in starts[i]..(starts[i + 1] - 1) {
+                    let p = hits[j] & 0xffff_ffff
+                    bind.Pack.pack(p - prev, mut out.items)
+                    prev = p
+                }
+            }
+        }
+        if !small {
+            let stats = PayloadStats { peak, pos, total: occurrences }
+            finish_block(mut out, table, b, first, last, stats, end)
+        }
+    }
+    df
+}

@@ -1,0 +1,127 @@
+namespace tallyho
+
+priv fn check_json_lexical(index: Index, schema: Schema, operand: str, move clause: Clause,
+                           ids: Vec<str>) fails { Error, std.json.Bad } {
+    let source = "meta:[\"a\\u002eb\"]@$operand"
+    let parsed = parse_typed(schema, source, ParseOptions {})?
+    assert parsed.clauses.len() == 1
+    assert std.json.encode(parsed.clauses[0]) == std.json.encode(clause)
+    let query = Query { clauses: [move clause] }
+    let copy = std.json.decode<Query>(std.json.encode(query))?
+    check_count_ids(index, copy, ids)?
+    let result = parse_index_lenient(index, source, ParseOptions {})?
+    assert result.warnings.is_empty()
+    assert std.json.encode(result.query) == std.json.encode(parsed)
+    check_count_ids(index, result.query, ids)?
+}
+
+test "JSON token helpers and selectors agree on decoded paths and field analysis" {
+    let s = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        json_query_doc("a", r#"{"a.b":["Ruby fox","RED",17]}"#),
+        json_query_doc("b", r#"{"a.b":"reddish"}"#),
+        json_query_doc("c", r#"{"a.b":["r","ed",true],"a":{"b":"red"}}"#),
+        json_query_doc("d", r#"{"a.b":["the",null,17],"A.b":"red"}"#),
+    ] })?
+    defer close(move index)
+    let keys: Vec<str> = ["a.b"]
+    check_json_lexical(index, s, "term:\"RUBY\"", typed_json_term(s, "meta", keys, "RUBY")?, ["a"])?
+    check_json_lexical(index, s, "prefix:\"RUBY\"", typed_json_prefix(s, "meta", keys, "RUBY")?, ["a","b"])?
+    check_json_lexical(index, s, "regex:\"r.d\"", typed_json_regex(s, "meta", keys, "r.d")?, ["a"])?
+    check_json_lexical(index, s, "regex:\"RED\"", typed_json_regex(s, "meta", keys, "RED")?, [])?
+    check_json_lexical(index, s, "fuzzy:\"RDE\"", typed_json_fuzzy(s, "meta", keys, "RDE", 1, true)?, ["a"])?
+    check_json_lexical(index, s, "fuzzy_prefix:\"rde\"~1",
+        typed_json_fuzzy_prefix(s, "meta", keys, "rde", 1, true)?, ["a","b"])?
+    check_json_lexical(index, s, "fuzzy:\"ruby\"~0",
+        typed_json_fuzzy(s, "meta", keys, "ruby", 0, true)?, ["a"])?
+    check_json_lexical(index, s, "text_range:[ruby TO REDDISH}",
+        typed_json_text_range(s, "meta", keys, .Some("ruby"), .Some("REDDISH"), true, false)?, ["a"])?
+    check_json_lexical(index, s, "text_range:>ruby",
+        typed_json_text_range(s, "meta", keys, .Some("ruby"), .None, false, true)?, ["b"])?
+    check_json_lexical(index, s, "term_set:[ruby \"RED\" 17]",
+        typed_json_term_set(s, "meta", keys, ["ruby","RED","17"])?, ["a"])?
+    assert json_query_count(index, typed_json_fuzzy(s, "meta", keys, "rde", 1, false)?)? == 0
+}
+
+test "JSON token ranges and regexes cannot join strings or repeated roots" {
+    let s = json_query_schema()
+    let doc = json_query_doc("a", r#"{"x":["ant","zoo"],"x":"red"}"#)
+    doc.fields.push(TypedField { name: "meta", value: .Json(r#"{"x":"fox"}"#) })
+    doc.fields.push(TypedField { name: "raw", value: .Json(r#"{"x":["red fox",""]}"#) })
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [move doc] })?
+    defer close(move index)
+    for source in ["meta:[\"x\"]@text_range:{fox TO red}", "meta:[\"x\"]@regex:\"red.*fox\"",
+                   "raw:[\"x\"]@term:\"red\"", "meta:[\"x\"]@prefix:\"redfox\""] {
+        assert count(index, parse_index(index, source, ParseOptions {})?)? == 0
+    }
+    for source in ["raw:[\"x\"]@term:\"red fox\"", "raw:[\"x\"]@term_set:[\"\"]",
+                   "raw:[\"x\"]@prefix:\"red f\"", "raw:[\"x\"]@regex:\"red fox\""] {
+        assert count(index, parse_index(index, source, ParseOptions {})?)? == 1
+    }
+}
+
+test "JSON token clauses score once and preserve boosts and Boolean exclusion" {
+    let s = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        json_query_doc("a", r#"{"x":["red red","ruby"]}"#),
+        json_query_doc("b", r#"{"x":"red fox"}"#),
+        json_query_doc("c", r#"{"y":"red"}"#),
+    ] })?
+    defer close(move index)
+    let options = ParseOptions { field_boosts: [FieldBoost { field: "meta", boost: 2.0 }] }
+    let q = parse_index(index, "+meta:[\"x\"]@term_set:[red ruby]^3 -meta:[\"x\"]@prefix:\"fo\"", options)?
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a" && page.hits[0].score == 6.0
+    assert explain(index, q, "a")?.score == 6.0
+    let nested = parse_index(index,
+        "(meta:[\"x\"]@regex:\"r.d\" OR meta:[\"y\"]@term:\"red\") AND NOT meta:[\"x\"]@fuzzy:\"fox\"",
+        ParseOptions {})?
+    check_count_ids(index, nested, ["a", "c"])?
+}
+
+test "JSON lexical selectors keep other operands strict and reject unusable plans on empty indexes" {
+    let s = json_query_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [] })?
+    defer close(move index)
+    for op in ["term:foo", "term:\"a\"*", "text:\"a\"*", "prefix:\"a\"~1", "fuzzy:\"a\"~3",
+               "regex:/a/", "regex:\"\"", "fuzzy_prefix:\"a\"~", "term_set:[]", "term_set:[a,b]",
+               "text_range:[* TO *]", "text_range:abc", "exact:\"a\"*", "i64:[a TO z]"] {
+        assert (try parse_typed(s, "meta:[\"x\"]@$op", ParseOptions {})) is .Err(.Invalid)
+    }
+    for op in ["term:\"the\"", "prefix:\"a b\"", "fuzzy:\"the\"", "regex:\"[\"",
+               "text_range:[z TO A]", "term_set:[abc the]"] {
+        assert (try parse_index(index, "meta:[\"x\"]@$op", ParseOptions {})) is .Err(.Invalid)
+    }
+    let bad = typed_json_prefix(s, "meta", ["x"], "re")?
+    bad.slop = 1
+    assert (try json_query_count(index, bad)) is .Err(.Invalid)
+    bad.slop = 0
+    bad.json = .Some(.Fuzzy { keys: ["x"], text: "abc", distance: 3, transpose: true })
+    assert (try json_query_count(index, bad)) is .Err(.Invalid)
+    bad.json = .Some(.TermSet { keys: ["x"], terms: [] })
+    assert (try json_query_count(index, bad)) is .Err(.Invalid)
+    assert (try typed_json_prefix(s, "saved", ["x"], "a")) is .Err(.Invalid)
+    assert (try typed_json_regex(s, "meta", [], "a")) is .Err(.Invalid)
+    assert (try typed_json_term_set(s, "meta", ["x"], Vec.filled<str>(1025, "a"))) is .Err(.Limit)
+    let input = std.text.repeat("a ", 257)
+    assert (try parse_typed_lenient(s, "meta:[\"x\"]@term_set:[$input]", ParseOptions {})) is .Err(.Limit)
+}
+
+test "JSON fuzzy and regex token work is charged before matching and shared across clauses" {
+    let s = json_query_schema()
+    let a = Analyzer {}
+    let fields: Vec<TypedJsonProjection> = [project_json("meta", [r#"{"x":["a","red"]}"#], analysis_plan(a)?)?]
+    let regex_plan = plan_json(typed_json_regex(s, "meta", ["x"], "r.d")?, a)?
+    let fuzzy = plan_json(typed_json_fuzzy(s, "meta", ["x"], "red", 1, true)?, a)?
+    // Three lookup units, two strings and six token units (weighted by 4 and 3).
+    let work: u64 = 52
+    assert matches_json_with_budget(fields, "meta", regex_plan, mut work)?
+    assert work == 23
+    assert matches_json_with_budget(fields, "meta", fuzzy, mut work)?
+    assert work == 0
+    work = 28
+    assert (try matches_json_with_budget(fields, "meta", regex_plan, mut work)) is .Err(.Limit)
+    work = 22
+    assert (try matches_json_with_budget(fields, "meta", fuzzy, mut work)) is .Err(.Limit)
+    assert json_plan_bytes(fuzzy) == fuzzy.path.len() + 12
+}

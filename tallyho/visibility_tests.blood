@@ -1,0 +1,220 @@
+namespace tallyho
+
+test "duplicate rows and tombstones remain corrupt even behind replacements and deletes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-shadow")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [competitive_doc("x", "red"), competitive_doc("y", "blue")],
+                            deletes: ["w", "z"] }
+        assert commit(root, batch)? == 1
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        let raw = original.view_of()
+        let start = check_frame(raw, SEG_MAGIC)?
+        let data = raw[start..raw.len - 4]
+        for newer in [0u64, 1u64, 2u64] {
+            if newer == 1 {
+                assert commit(root, Batch { documents: [
+                    competitive_doc("x", "replacement"), competitive_doc("w", "restored"),
+                ] })? == 2
+            } else if newer == 2 {
+                assert commit(root, Batch { deletes: ["x", "w"] })? == 3
+            }
+            for mode in 0..3 {
+                let meta = decode_metadata(raw[12..start], data.len)?
+                if mode == 0 { meta.rows[1].id = "x" }
+                else if mode == 1 { meta.deletes[0] = "x" }
+                else { meta.deletes[1] = "w" }
+                let header = encode_metadata(meta, MAX_FILE)?
+                let forged = seal_version(SEG_MAGIC, FORMAT, header.view_of(), data, MAX_FILE)?
+                std.sys.Fs.write(path, forged)?
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+            }
+            std.sys.Fs.write(path, original)?
+            let count = if newer == 0 { 2u64 } else if newer == 1 { 3u64 } else { 1u64 }
+            assert pin_stats(root)?.documents == count
+        }
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert get(reader, "y")?.text[0].value == "blue"
+        assert (try get(reader, "x")) is .Err(.Missing)
+        verify(reader)?
+    }
+}
+
+test "text only row validation keeps name length and record checks" {
+    let row = Row { id: "x", tags: [], numbers: [], offset: 0, length: 1, compressed: false,
+                    lengths: [Number { name: "body", value: 0 }] }
+    let declared = RepeatedFields {}
+    check_row(row, declared)?
+    let _ = declared.numbers.insert("body")
+    assert (try check_row(row, declared)) is .Err(.Corrupt)
+    row.lengths[0].name = "1"
+    assert (try check_row(row, declared)) is .Err(.Corrupt)
+    row.lengths[0].name = "valid"
+    for n in [-1i64, BUILDER_DOCUMENT_LIMIT.to_i64() + 1] {
+        row.lengths[0].value = n
+        assert (try check_row(row, declared)) is .Err(.Corrupt)
+    }
+    row.lengths[0].value = 1
+    row.length = 0
+    assert (try check_row(row, declared)) is .Err(.Corrupt)
+}
+
+test "single mapped directory resolves every ordered ID including crowded hint windows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-id")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..1024u64 {
+            batch.documents.push(competitive_doc("long-identifier-for-directory-${1000 + i}", "cat"))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids && index.locations.len() == 0 && !index.segments[0].id_hints.is_empty()
+        assert index.count == 1024
+        for i in 0..index.count {
+            let at = fast_location(index, batch.documents[i].id)?
+            assert at.segment == 0 && at.row == i
+        }
+        // Force a saturated, nonmatching window for both a hit and misses.
+        index.segments[0].id_hints = Vec.filled(index.segments[0].id_hints.len(), 2u32)
+        for i in [0u64, 511, 1023] {
+            let id = batch.documents[i].id
+            assert get(index, id)?.id == id
+            assert (try get(index, "${id}a")) is .Err(.Missing)
+        }
+        assert (try get(index, "a")) is .Err(.Missing)
+        let _ = commit(root, Batch { deletes: [batch.documents[0].id.clone()] })?
+        let dirty = open_index(root)?
+        defer close(move dirty)
+        assert !dirty.direct_ids && dirty.locations.len() == 1023
+        assert (try get(dirty, batch.documents[0].id)) is .Err(.Missing)
+        assert get(index, batch.documents[0].id)?.id == batch.documents[0].id
+    }
+}
+
+test "combined lookups cover ordered rows and map keys in both directions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-disjoint")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [competitive_doc("a", "cat"), competitive_doc("猫", "cat")] }
+        let _ = commit(root, batch)?
+        // An equal adjacent pair must still reach duplicate validation.
+        let raw = snapshot(pin(root)?)?
+        raw.segments[0].meta.rows[1].id = "a"
+        let duplicate = finish_index(move raw) catch {
+            Error.Corrupt => empty(),
+            e => fail e,
+        }
+        defer close(move duplicate)
+        assert duplicate.segments.is_empty()
+        let q = Query { clauses: [Clause { text: "cat" }] }
+        let shards = Vec.new_linear<Index>()
+        defer shards.drain_with { move index => close(move index) }
+        shards.push_linear(open_index(root)?)
+        assert shards[0].direct_ids && shards[0].segments[0].id_hints.is_empty()
+        assert get(shards[0], "猫")?.id == "猫"
+        assert (try get(shards[0], "b")) is .Err(.Missing)
+        shards.push_linear(in_memory(Batch { documents: [competitive_doc("b", "cat")] })?)
+        assert search_combined(shards, q)?.total == 3
+        shards.push_linear(open_index(root)?)
+        assert (try search_combined(shards, q)) is .Err(.Invalid)
+        for mode in 0..2 {
+            let other = std.r#test.TempDir.join(temp, "other$mode")?
+            let input = batch.clone()
+            if mode == 0 { input.documents[0].id = "鳥" }
+            else { input.deletes.push("gone") }
+            let _ = commit(other, input)?
+            let mapped = open_index(other)?
+            defer close(move mapped)
+            assert !mapped.direct_ids && mapped.locations.len() == 2
+            let work: u64 = 10
+            let bytes: u64 = 100
+            assert (try disjoint_ids(mapped, shards[0], mut work, mut bytes)) is .Err(.Invalid)
+            assert (try disjoint_ids(shards[0], mapped, mut work, mut bytes)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "disjoint mapped ranges match map addresses across reload, replacement and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ranges")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..1024u64 {
+            batch.documents.push(competitive_doc("m${1000 + i}", "old"))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let _ = commit(root, Batch { documents: [competitive_doc("a", "cat"), competitive_doc("b", "cat")] })?
+        let _ = commit(root, Batch { documents: [competitive_doc("猫", "cat")] })?
+        assert reload_if_changed(root, mut index)?
+        assert index.direct_ids && index.locations.len() == 0 && index.physical_rows == 1027
+        assert !index.segments[2].id_hints.is_empty()
+        // A tombstone for an absent ID forces the map on the same snapshot.
+        let raw = snapshot(pin(root)?)?
+        raw.segments[0].meta.deletes.push("absent")
+        let reference = finish_index(move raw)?
+        defer close(move reference)
+        assert !reference.direct_ids && reference.locations.len() == 1027
+        assert std.json.encode(stats(index)) == std.json.encode(stats(reference))
+        for id in reference.locations.keys_view() {
+            let at = fast_location(index, id)?
+            let expected = fast_location(reference, id)?
+            assert at.segment == expected.segment && at.row == expected.row
+            assert index.segments[at.segment].live[at.row]
+        }
+        for id in ["0", "c", "m2024", "鳥"] { assert locate_id(index, id).is_none() }
+        let _ = commit(root, Batch { documents: [competitive_doc("m2023", "new")] })?
+        assert reload_if_changed(root, mut index)?
+        assert !index.direct_ids && index.count == 1027
+        assert get(index, "m2023")?.text[0].value == "new"
+        let _ = commit(root, Batch { deletes: ["a"] })?
+        let _ = compact(root)?
+        assert reload_if_changed(root, mut index)?
+        assert index.count == 1026 && locate_id(index, "a").is_none()
+        assert get(index, "m2023")?.text[0].value == "new"
+        assert get(reference, "m2023")?.text[0].value == "old"
+        verify(index)?
+    }
+}
+
+test "combined checks visit every direct segment and charge live IDs exactly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ranges")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [competitive_doc("ab", "cat"), competitive_doc("ef", "cat")] })?
+        let _ = commit(root, Batch { documents: [competitive_doc("z", "cat")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids
+        let other = in_memory(Batch { documents: [competitive_doc("cd", "cat")] })?
+        defer close(move other)
+        let work: u64 = 3
+        let bytes: u64 = 5
+        disjoint_ids(index, other, mut work, mut bytes)?
+        assert work == 0 && bytes == 0
+        assert (try disjoint_ids(index, other, mut work, mut bytes)) is .Err(.Limit)
+        work = 3
+        bytes = 4
+        assert (try disjoint_ids(index, other, mut work, mut bytes)) is .Err(.Limit)
+        let duplicate = in_memory(Batch { documents: [competitive_doc("ef", "cat")] })?
+        defer close(move duplicate)
+        work = 4
+        bytes = 7
+        assert (try disjoint_ids(index, duplicate, mut work, mut bytes)) is .Err(.Invalid)
+        assert (try disjoint_ids(duplicate, index, mut work, mut bytes)) is .Err(.Invalid)
+        let _ = commit(root, Batch { documents: [competitive_doc("cd", "cat")] })?
+        let overlap = open_index(root)?
+        defer close(move overlap)
+        assert !overlap.direct_ids && overlap.locations.len() == 4
+    }
+}

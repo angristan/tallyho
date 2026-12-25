@@ -1,0 +1,198 @@
+namespace tallyho
+
+test "ordinary JSON preserves occurrence order, decoded keys and exact object text" {
+    let schema = Schema { fields: [
+        SchemaField { name: "tag", kind: .Keyword, multiple: true, required: true },
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "meta", kind: .Json, multiple: true },
+    ], retain_source: true }
+    let obj = "{ \"x\":null, \"x\":[[1]], \"k\":\"\\u0061\" }"
+    let source = " {\"tag\":[null,\"a\",\"b\"],\"body\":\"\\ud83c\\udf31\",\"\\u0074ag\":\"a\",\"meta\": [ $obj , {} ]} \n"
+    let doc = typed_json_document(schema, "row", source)?
+    assert doc.id == "row" && doc.stored == "" && doc.fields.len() == 6
+    assert doc.fields[0].value is .Keyword(a) && a == "a"
+    assert doc.fields[1].value is .Keyword(b) && b == "b"
+    assert doc.fields[2].value is .Text(body) && body == "🌱"
+    assert doc.fields[3].value is .Keyword(again) && again == "a"
+    assert doc.fields[4].value is .Json(raw) && raw == obj
+    assert doc.fields[5].value is .Json(empty) && empty == "{}"
+    let index = in_memory_typed(TypedBatch { schema, documents: [doc.clone()] })?
+    defer close(move index)
+    assert std.json.encode(get_typed(index, "row")?) == std.json.encode(doc)
+}
+
+test "ordinary JSON uses strict typed scalar domains" {
+    let schema = Schema { fields: [
+        SchemaField { name: "i", kind: .I64 }, SchemaField { name: "u", kind: .U64 },
+        SchemaField { name: "f", kind: .F64 }, SchemaField { name: "b", kind: .Bool },
+        SchemaField { name: "d", kind: .Date, multiple: true }, SchemaField { name: "ip", kind: .Ip },
+        SchemaField { name: "bin", kind: .Bytes }, SchemaField { name: "path", kind: .Facet },
+    ] }
+    let source = "{\"i\":-9223372036854775808,\"u\":18446744073709551615,\"f\":-2e1,\"b\":true,\"d\":[-1,\"1970-01-01T00:59:59.9990000000+01:00\"],\"ip\":\"::1\",\"bin\":\"00Ff\",\"path\":\"/a\"}"
+    let doc = typed_json_document(schema, "row", source)?
+    assert doc.fields[0].value is .I64(i) && i == std.i64.MIN
+    assert doc.fields[1].value is .U64(u) && u == std.u64.MAX
+    assert doc.fields[2].value is .F64(f) && f == -20.0
+    assert doc.fields[3].value is .Bool(b) && b
+    for j in 4..6 { assert doc.fields[j].value is .Date(d) && d == -1 }
+    assert doc.fields[6].value is .Ip(ip) && ip == "::1"
+    assert doc.fields[7].value is .Bytes(bin) && std.enc.hex_str(bin) == "00ff"
+    assert doc.fields[8].value is .Facet(path) && path == "/a"
+    for pair in ["\"i\":1.0", "\"i\":1e2", "\"i\":9223372036854775808", "\"u\":-1",
+                 "\"u\":18446744073709551616", "\"f\":1e999", "\"b\":1", "\"b\":\"true\"",
+                 "\"i\":\"1\"", "\"d\":\"0\"", "\"d\":1.2", "\"d\":9223372036854775808",
+                 "\"d\":\"1970-01-01T00:00:00.0001Z\"", "\"d\":\"1970-01-01T00:00:00.0000000001Z\"",
+                 "\"ip\":\"999.0.0.1\"", "\"bin\":\"abc\"", "\"bin\":\"zz\"", "\"path\":\"a\""] {
+        assert (try typed_json_document(schema, "row", "{$pair}")) is .Err(.Invalid)
+    }
+}
+
+test "ordinary JSON rejects invalid shapes and checks singleton assignments before skipping null" {
+    let schema = Schema { fields: [
+        SchemaField { name: "x", kind: .Text }, SchemaField { name: "m", kind: .Json, multiple: true },
+    ] }
+    assert typed_json_document(schema, "row", "{\"x\":null,\"m\":[null],\"m\":[]}")?.fields.is_empty()
+    for source in ["[]", "1", "null", "{}{}", "{}x", "{\"q\":null}", "{\"x\":0}", "{\"x\":[]}",
+                   "{\"x\":[\"a\"]}", "{\"x\":null,\"\\u0078\":\"a\"}", "{\"x\":\"a\",\"x\":null}",
+                   "{\"x\":\"a\",\"x\":\"b\"}", "{\"x\":\"\\ud800\"}", "{\"\\udfff\":0}",
+                   "{\"m\":[[{}]]}", "{\"m\":\"{}\"}", "{\"m\":false}", "{\"m\":{\"x\":\"\\udfff\"}}",
+                   "{\"m\":{\"x\":1e999}}", "{\"m\":{},}"] {
+        assert (try typed_json_document(schema, "row", source)) is .Err(.Invalid)
+    }
+    assert (try typed_json_document(schema, "", "{}")) is .Err(.Invalid)
+    schema.fields[1].required = true
+    for source in ["{}", "{\"m\":null}", "{\"m\":[]}", "{\"m\":[null,null]}"] {
+        assert (try typed_json_document(schema, "row", source)) is .Err(.Invalid)
+    }
+}
+
+test "ordinary JSON never places the input envelope in stored results" {
+    let schema = Schema { fields: [
+        SchemaField { name: "hidden", kind: .Json, stored: .Some(false) },
+        SchemaField { name: "shown", kind: .Json, stored: .Some(true), indexed: false },
+    ] }
+    let doc = typed_json_document(schema, "row", "{\"hidden\":{\"k\":\"private\"},\"shown\":{\"k\":1}}")?
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [move doc] })?
+    defer close(move index)
+    assert count(index, Query { clauses: [typed_json_exact(schema, "hidden", ["k"], "private")?] })? == 1
+    let visible = get_typed(index, "row")?
+    assert visible.stored == "" && visible.fields.len() == 1 && visible.fields[0].name == "shown"
+    assert visible.fields[0].value is .Json(json) && json == "{\"k\":1}"
+    assert !std.json.encode(get(index, "row")?).contains("private")
+}
+
+test "ordinary JSON bounds source, nesting and occurrence work" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .U64, multiple: true }] }
+    let deep = std.text.repeat("[", 100000)
+    assert (try typed_json_document(schema, "row", "{\"x\":$deep")) is .Err(.Limit)
+    let huge = std.text.repeat(" ", BUILDER_DOCUMENT_LIMIT + 1)
+    assert (try typed_json_document(schema, "row", huge)) is .Err(.Limit)
+    let full = std.text.repeat("0,", 65535)
+    assert typed_json_document(schema, "row", "{\"x\":[${full}1]}")?.fields.len() == 65536
+    let many = std.text.repeat("null,", 65535)
+    assert typed_json_document(schema, "row", "{\"x\":[${many}1]}")?.fields.len() == 1
+    assert (try typed_json_document(schema, "row", "{\"x\":[${many}1,2]}")) is .Err(.Limit)
+}
+
+test "JSON batch rejects a bad later row, ID conflicts and incompatible schema atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-import")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [SchemaField { name: "n", kind: .U64, required: true }] }
+        let row = JsonDocument { id: "a", source: "{\"n\":1}" }
+        assert commit_json(root, JsonBatch { schema: schema.clone(), documents: [row.clone()] })? == 1
+        let reader = open_index(root)?
+        defer close(move reader)
+        let input = JsonBatch { schema: schema.clone(), documents: [
+            JsonDocument { id: "b", source: "{\"n\":2}" },
+            JsonDocument { id: "c", source: "{}" },
+        ], deletes: ["a"] }
+        assert (try commit_json(root, input)) is .Err(.Invalid)
+        input.documents[1] = row.clone()
+        assert (try commit_json(root, input)) is .Err(.Invalid)
+        input.documents[1].id = "b"
+        assert (try commit_json(root, input)) is .Err(.Invalid)
+        input.documents[1].id = "c"
+        input.schema.fields[0].required = false
+        assert (try commit_json(root, input)) is .Err(.Invalid)
+        assert !reload_if_changed(root, mut reader)?
+        input.schema = schema.clone()
+        assert commit_json(root, input)? == 2
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 2 && (try get_typed(reader, "a")) is .Err(.Missing)
+    }
+}
+
+test "checkpointed JSON imports retain the previous generation on invalid or oversized input" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-import")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [SchemaField { name: "n", kind: .U64, required: true }] }
+        let row = JsonDocument { id: "a", source: "{\"n\":1}" }
+        let batch = JsonBatch { schema, documents: [row] }
+        let huge = std.text.repeat("x", MAX_LIST / 2 + 1)
+        assert (try commit_json_with_payload(root, batch, huge)) is .Err(.Limit)
+        assert !std.sys.Fs.exists(root)?
+        assert commit_json_with_payload(root, batch, "before")? == 1
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        batch.documents[0].id = "b"
+        batch.deletes = ["a"]
+        let escaped = std.text.repeat("\"", MAX_LIST / 2)
+        assert (try commit_json_with_payload(root, batch, escaped)) is .Err(.Limit)
+        batch.documents.push(JsonDocument { id: "c", source: "{}" })
+        assert (try commit_json_with_payload(root, batch, "bad")) is .Err(.Invalid)
+        assert !reload_if_changed(root, mut pinned)? && payload(pinned) == "before"
+        let _ = batch.documents.pop()?
+        assert commit_json_with_payload(root, batch, "after")? == 2
+        let updated = open_index(root)?
+        defer close(move updated)
+        assert get_typed(pinned, "a")?.id == "a" && payload(pinned) == "before"
+        assert (try get_typed(updated, "a")) is .Err(.Missing)
+        assert get_typed(updated, "b")?.id == "b" && payload(updated) == "after"
+        assert commit_json_with_payload(root, batch, "")? == 3
+        assert reload_if_changed(root, mut updated)? && payload(updated).is_empty()
+    }
+}
+
+priv fn check_import_snapshot(index: Index, schema: Schema) fails { Error } {
+    assert payload(index) == "offset-7"
+    assert count(index, Query { clauses: [typed_json_exact(schema, "hidden", ["k"], "private")?] })? == 2
+    for id in ["a", "b"] {
+        let visible = get_typed(index, id)?
+        assert visible.stored == "" && visible.fields.len() == 1 && visible.fields[0].name == "shown"
+        assert visible.fields[0].value is .Keyword(value) && value == "public"
+        assert !std.json.encode(get(index, id)?).contains("private")
+    }
+}
+
+test "JSON writer preserves buffered changes on failure and selective storage survives reopen and merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-import-writer")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [
+            SchemaField { name: "hidden", kind: .Json, stored: .Some(false) },
+            SchemaField { name: "shown", kind: .Keyword, stored: .Some(true), required: true },
+        ] }
+        let source = "{\"hidden\":{\"k\":\"private\"},\"shown\":\"public\"}"
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        upsert_json(mut writer, "a", source)?
+        let before = writer_stats(writer)
+        assert (try upsert_json(mut writer, "a", "{\"shown\":")) is .Err(.Invalid)
+        assert (try upsert_json(mut writer, "a", "{}")) is .Err(.Invalid)
+        assert writer_stats(writer).charged_bytes == before.charged_bytes
+        assert commit_checkpoint(mut writer, "offset-7")? is .Some(1)
+        let input = JsonBatch { schema: schema.clone(), documents: [JsonDocument { id: "b", source }] }
+        assert commit_json(root, input)? == 2
+        let reader = open_index(root)?
+        defer close(move reader)
+        check_import_snapshot(reader, schema)?
+        assert compact(root)? == 3
+        let merged = open_index(root)?
+        defer close(move merged)
+        check_import_snapshot(merged, schema)?
+    }
+}

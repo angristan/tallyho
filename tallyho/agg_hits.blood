@@ -1,0 +1,345 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct TreeRank {
+    // One bit per filter, reused under every matching parent of this row.
+    matches: u64 = 0
+    sort: Option<i64> = .None
+    tie: Option<i64> = .None
+    score: f64 = 0.0
+}
+
+priv fn validate_hit_level(level: Level) fails { Error } {
+    if level.json.is_some() || level.sigma.is_some() { fail .Invalid }
+    if level.size > AGG_BUCKET_LIMIT { fail .Limit }
+    if !level.field.is_empty() && !valid_name(level.field) { fail .Invalid }
+    if !level.order.is_empty() && (level.field.is_empty() || (level.order != "asc" && level.order != "desc")) {
+        fail .Invalid
+    }
+    if level.count_values || !level.prefix.is_empty() || !level.numeric_type.is_empty() || !level.calendar.is_empty() ||
+       !level.percentiles.is_empty() || !level.ranges.is_empty() || level.interval != 1 || fractional_options(level) ||
+       level.min_doc_count.is_some() || level.missing.is_some() || level.offset.is_some() ||
+       level.hard_bounds.is_some() || level.extended_bounds.is_some() ||
+       level.hard_bounds_u64.is_some() || level.extended_bounds_u64.is_some() { fail .Invalid }
+}
+
+// Selectors must have the same ordering on every shard, including empty
+// ones. A typed date key and a raw signed integer can encode different units.
+priv fn hit_selector(schema: Option<Schema>, name: str, access: FieldAccess) -> str fails { Error } {
+    if name.is_empty() { return "" }
+    if name.len() > 1024 { fail .Limit }
+    if !valid_name(name) { fail .Invalid }
+    let .Some(s) = schema else { return "raw" }
+    require_access(s, name, access)?
+    for f in s.fields {
+        if f.name == name { return std.json.encode(f.kind) }
+    }
+    fail .Invalid
+}
+
+priv fn hit_projections(index: Index, node: TreeNode, mut kinds: Vec<str>) -> Vec<FastPlan> fails { Error } {
+    let level = node.request.levels[0]
+    if level.kind == "top_hits" { kinds.push(hit_selector(index.schema, level.field, .FastNumber)?) }
+    for key in node.hit_sort {
+        if key.field.is_empty() { continue }
+        let access: FieldAccess = if key.kind == "number" { .FastNumber } else { .FastTag }
+        kinds.push(hit_selector(index.schema, key.field, access)?)
+    }
+    let projections: Vec<FastPlan> = []
+    for name in node.docvalue_fields {
+        let selector: FastField = if node.docvalue_occurrences {
+            .TypedOccurrences(name.clone())
+        } else { .Typed(name.clone()) }
+        let field = fast_plan(index, selector)?
+        kinds.push(std.json.encode(field.kind))
+        projections.push(move field)
+    }
+    move projections
+}
+
+priv fn tree_search(index: Index, query: Query, mut plan: TreePlan, count: u64,
+                    mut budget: VariantBudget) -> SearchPlan fails { Error } {
+    let kinds: Vec<str> = []
+    for i in 0..plan.nodes.len() {
+        let projections = hit_projections(index, plan.nodes[i], mut kinds)?
+        plan.nodes[i].projections = move projections
+    }
+    if !plan.ranked {
+        if !kinds.is_empty() { plan.ranking = std.json.encode(kinds) }
+        return plan_bounded(query, count, index.analyzer, index.schema, mut budget)?
+    }
+    if builder_json_size(query) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    let q = query.clone()
+    q.offset = 0
+    q.limit = 1
+    let search = plan_bounded(q, index.count, index.analyzer, index.schema, mut budget)?
+    kinds.push(hit_selector(index.schema, q.sort, .FastNumber)?)
+    kinds.push(hit_selector(index.schema, q.tie_break, .FastNumber)?)
+    kinds.push(hit_selector(index.schema, q.decay.field, .FastNumber)?)
+    if q.weight_by_field.is_some() { kinds.push(std.json.encode(search.weight_kind)) }
+    // An ID allow-list may be shard-local. Preserve the scoring request
+    // and selector types so changes cannot silently change the merge order.
+    q.allowed_ids = .None
+    plan.ranking = std.json.encode(q)
+    plan.ranking.push(std.json.encode(kinds))
+    move search
+}
+
+@derive(std.Json)
+pub struct HitField {
+    pub name: str
+    pub values: Vec<TypedValue>
+}
+
+priv struct TreeHit {
+    keys: Vec<TreeHitKey> = []
+    ranked: Ranked
+    fields: Vec<HitField> = []
+    bytes: u64 = 0
+}
+
+impl Ord for TreeHit {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        compare_tree_hit(a.keys, a.ranked.sort, a.ranked.hit.score, a.ranked.tie, a.ranked.hit.id, b)
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv struct TreeHeap {
+    spec: u64
+    items: std.BinaryHeap<TreeHit>
+    bytes: u64 = 0
+    work: u64 = 0
+}
+
+priv fn validate_hit_fields(spec: AggSpec) fails { Error } {
+    if spec.docvalue_fields.is_empty() {
+        if spec.docvalue_occurrences.is_some() { fail .Invalid }
+        return
+    }
+    if spec.level.kind != "top_hits" { fail .Invalid }
+    if spec.docvalue_fields.len() > 64 { fail .Limit }
+    let names = Set.new<str>()
+    for name in spec.docvalue_fields {
+        if name.len() > 1024 { fail .Limit }
+        inspect_field(name)?
+        if !names.insert_str_view(name) { fail .Invalid }
+    }
+}
+
+// Reserve before decoding. Charge the sortable key bytes and space for
+// each value, even when the value is numeric or an empty string.
+priv fn reserve_projection(mut state: Collector, count: u64, bytes: u64) fails { Error } {
+    if count > state.output / 64 { fail .Limit }
+    let fixed = count * 64
+    if bytes > state.output - fixed { fail .Limit }
+    charge_aggregation(mut state, count, fixed + bytes)?
+    state.output -= fixed + bytes
+}
+
+priv fn project_field(mut state: Collector, seg: Segment, row: u64, field: FastPlan) -> HitField fails { Error } {
+    reserve_projection(mut state, 1, field.name.len())?
+    let values: Vec<TypedValue> = []
+    if field.repeated_tags {
+        // Reserve each occurrence before decoding it in the same metadata scan.
+        for tag in seg.meta.rows[row].tags {
+            charge_group(mut state, tag.name.len())?
+            if tag.name != field.name { continue }
+            reserve_projection(mut state, 1, tag.value.len())?
+            values.push(fast_tag(field.kind, tag.value)?)
+        }
+        return HitField { name: field.name.clone(), values: move values }
+    }
+    if field.numeric {
+        if seg.columns.numbers.get_view(field.name) is .Some(col) {
+            reserve_projection(mut state, numeric_span(col, row).len, 0)?
+        }
+    } else if seg.columns.tags.get_view(field.name) is .Some(col) {
+        for code in tag_ordinals(col, row) {
+            reserve_projection(mut state, 1, col.dictionary.keys_view()[code.to_u64()].len())?
+        }
+    }
+    read_fast(seg.columns, row, field, mut values)?
+    HitField { name: field.name.clone(), values: move values }
+}
+
+// Defer all field reads until the shard's last candidate has been ranked.
+// Each occurrence owns its values, including repeated parent memberships.
+priv fn project_tree_hits(mut state: Collector, plan: TreePlan, index: Index) fails { Error } {
+    project_winners(mut state, plan) { mut budget, mut item, fields =>
+        project_document(mut budget, index, mut item, fields)?
+    }?
+}
+
+priv fn project_document(mut state: Collector, index: Index, mut item: TreeHit, fields: Vec<FastPlan>)
+    -> u64 fails { Error } {
+    let at = fast_location(index, item.ranked.hit.id)?
+    let steps: u64 = 0
+    for field in fields {
+        let projected = project_field(mut state, index.segments[at.segment], at.row, field)?
+        steps += 1 + projected.values.len()
+        item.fields.push(move projected)
+    }
+    steps
+}
+
+priv fn project_winners(mut state: Collector, plan: TreePlan,
+                        read: (mut Collector, mut TreeHit, Vec<FastPlan>) -> u64 fails E) fails { Error, E } {
+    for i in 0..state.heaps.len() {
+        let .Some(node) = plan.nodes.get_view(state.heaps[i].spec) else { fail .Corrupt }
+        if node.projections.is_empty() { continue }
+        let heap = std.mem.replace(mut state.heaps[i].items, std.BinaryHeap.new())
+        let items = std.BinaryHeap.into_vec(move heap)
+        let bytes: u64 = 0
+        let work: u64 = 0
+        for item in mut items {
+            charge_group(mut state, item.ranked.hit.id.len())?
+            let before = state.output
+            let steps = read(mut state, mut item, node.projections)?
+            item.bytes += before - state.output
+            bytes += item.bytes
+            work += steps
+        }
+        state.heaps[i].bytes = bytes
+        state.heaps[i].work = work
+        state.heaps[i].items = std.BinaryHeap.from_vec(move items)
+    }
+}
+
+priv fn offer_tree_hit(mut state: Collector, slot: u64, spec: u64, k: u64, id: str, rank: TreeRank,
+                       move keys: Vec<TreeHitKey>, move fields: Vec<HitField>, bytes: u64) fails { Error } {
+    charge_group(mut state, id.len())?
+    if !rank.score.is_finite() { fail .Invalid }
+    if state.groups[slot].heap == 0 {
+        state.heaps.push(TreeHeap { spec, items: std.BinaryHeap.new() })
+        state.groups[slot].heap = state.heaps.len()
+    }
+    let i = state.groups[slot].heap - 1
+    let full = state.heaps[i].items.len() == k
+    if full {
+        let .Some(worst) = state.heaps[i].items.peek_view() else { fail .Corrupt }
+        if !(compare_tree_hit(keys, rank.sort, rank.score, rank.tie, id, worst) is .Less) { return }
+        state.output += worst.ranked.hit.id.len() + worst.bytes
+        state.heaps[i].bytes -= worst.bytes
+    } else {
+        if state.remaining_hits == 0 { fail .Limit }
+        state.remaining_hits -= 1
+    }
+    if bytes > state.output || id.len() > state.output - bytes { fail .Limit }
+    state.output -= bytes + id.len()
+    let ranked = Ranked { sort: rank.sort, tie: rank.tie, hit: Hit { id: id.clone(), score: rank.score } }
+    state.heaps[i].bytes += bytes
+    let item = TreeHit { keys: move keys, ranked: move ranked, fields: move fields, bytes }
+    if full {
+        let _ = state.heaps[i].items.replace_top(move item)
+    } else {
+        state.heaps[i].items.push(move item)
+    }
+}
+
+// Charge rank selectors before reading their values. The page
+// and every parent share this row's rank, even when a leaf overrides sort.
+priv fn charge_tree_rank(columns: Columns, row: u64, query: Query, mut work: u64, mut bytes: u64)
+    fails { Error } {
+    charge_rank_field(columns, row, query.sort, mut work, mut bytes)?
+    charge_rank_field(columns, row, query.tie_break, mut work, mut bytes)?
+    if query.weight_by_field is .Some(name) {
+        json_charge(mut bytes, name.len())?
+        json_charge(mut work, 1)?
+    }
+    if query.decay.amplitude != 0.0 {
+        charge_rank_field(columns, row, query.decay.field, mut work, mut bytes)?
+    }
+}
+
+priv fn charge_rank_field(columns: Columns, row: u64, name: str, mut work: u64, mut bytes: u64)
+    fails { Error } {
+    if name.is_empty() { return }
+    json_charge(mut bytes, name.len())?
+    if columns.numbers.get_view(name) is .Some(col) {
+        json_charge(mut work, numeric_span(col, row).len)?
+    }
+}
+
+@derive(Copy)
+priv struct HitSelector {
+    visit: u64 = 0
+    value: Option<i64> = .None
+}
+
+// An explicit selector may have thousands of values. Scan it once per
+// matching row and spec, even when the row belongs to many parent buckets.
+priv fn tree_sort(mut state: Collector, spec: u64, level: Level, columns: Columns, row: u64)
+    -> Option<i64> fails { Error } {
+    while state.selectors.len() <= spec { state.selectors.push(HitSelector {}) }
+    if state.selectors[spec].visit == state.visit { return state.selectors[spec].value }
+    let value: Option<i64> = .None
+    charge_aggregation(mut state, 0, level.field.len())?
+    if columns.numbers.get_view(level.field) is .Some(col) {
+        let span = numeric_span(col, row)
+        charge_aggregation(mut state, span.len, 0)?
+        let ascending = level.order == "asc"
+        value = span_sort_number(col, span, ascending)
+        if ascending && value is .Some(n) { value = .Some(-1 - n) }
+    }
+    state.selectors[spec] = HitSelector { visit: state.visit, value }
+    value
+}
+
+priv fn collect_tree_hit(mut state: Collector, spec: u64, parent: u64, node: TreeNode, level: Level,
+                         columns: Columns, json_rows: Vec<Vec<TypedJsonProjection>>, row: u64,
+                         id: str, rank: TreeRank) fails { Error } {
+    charge_group(mut state, 4)?
+    let slot = bucket_group(mut state, parent, node.name, "hits", 0)?
+    state.groups[slot].count += 1
+    if level.size == 0 { return }
+    let candidate = rank
+    if !level.field.is_empty() {
+        candidate.sort = tree_sort(mut state, spec, level, columns, row)?
+    }
+    let (keys, bytes) = tree_hit_keys(mut state, node.hit_sort, columns, row)?
+    if !node.hit_json.is_empty() {
+        fill_json_hit_keys(mut state, node, json_rows[row], mut keys, mut bytes)?
+    }
+    offer_tree_hit(mut state, slot, spec, level.size + node.hit_offset, id, candidate, move keys, [], bytes)?
+}
+
+priv fn merge_tree_hits(mut state: Collector, slot: u64, source: Collector, child: u64, k: u64) fails { Error } {
+    let at = source.groups[child].heap
+    if at == 0 || at > source.heaps.len() { fail .Corrupt }
+    // Shards remain reusable. Copy at most one bounded heap at a time.
+    let spec = source.heaps[at - 1].spec
+    charge_aggregation(mut state, source.heaps[at - 1].work, source.heaps[at - 1].bytes)?
+    let items = std.BinaryHeap.into_vec(source.heaps[at - 1].items.clone())
+    for item in move items {
+        let rank = TreeRank { score: item.ranked.hit.score, sort: item.ranked.sort, tie: item.ranked.tie }
+        offer_tree_hit(mut state, slot, spec, k, item.ranked.hit.id, rank, move item.keys, move item.fields, item.bytes)?
+    }
+}
+
+priv fn emit_tree_hits(mut state: Collector, root: u64, path: Vec<str>, name: str, offset: u64, project: bool,
+                       mut output: Vec<Bucket>) fails { Error } {
+    let .Some(slot) = state.groups[root].children.lookup("hits") else { fail .Corrupt }
+    let at = state.groups[slot].heap
+    let hits: Vec<Hit> = []
+    let fields: Vec<Vec<HitField>> = []
+    if at != 0 {
+        let heap = std.mem.replace(mut state.heaps[at - 1].items, std.BinaryHeap.new())
+        let sorted = std.BinaryHeap.into_sorted_vec(move heap)
+        let skip = offset
+        for item in move sorted {
+            if skip > 0 {
+                skip -= 1
+                continue
+            }
+            hits.push(move item.ranked.hit)
+            if project { fields.push(move item.fields) }
+        }
+    }
+    let next = path.clone()
+    next.push(name.clone())
+    next.push("hits")
+    let bucket = Bucket { path: move next, count: state.groups[slot].count, hits: .Some(move hits) }
+    if project { bucket.hit_fields = .Some(move fields) }
+    output.push(move bucket)
+}

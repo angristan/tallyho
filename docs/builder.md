@@ -1,24 +1,52 @@
 # Building a segment
 
-`build_segment` visits documents in row order. Each text field has one word
-map for the batch. Each word owns a vector of hits: the high 32 bits hold the
-row and the low 32 bits hold the position. The 256 MiB segment limit bounds
-the row count because every row has a stored record. The 16 MiB document
-limit bounds token positions. These integers exist only during the build.
+`build_configured_segment` validates IDs and field multiplicity before
+building postings. The [typed projection](../tallyho/schema.blood) puts
+indexed text in `text`, whole fast strings and literal keys in `tags`, and
+sortable keys in `numbers`. Indexed and fast text share the string in
+the row's tags. For the 16 MiB document limit, [`projected_size`](../tallyho/builder.blood)
+measures the JSON encoding with those duplicate text entries and their
+commas removed. It includes escaping, empty arrays and the stored payload.
+Each repeated occurrence still counts. [JSON path projections](typed-json-design.md#limits)
+have additional checks before the builder writes the directory.
 
-`builder_collect` receives the analyzer for one field. With the default
-tokenizer, it numbers the words from `analyze` starting at zero. With an
-explicit tokenizer, it preserves positions from `analyze_tokens`, including
-gaps and overlapping grams. Field length counts emitted tokens. The extent
-is the last emitted position plus one, or zero for an empty field.
+The builder visits documents in row order. Each indexed text field has one
+word map per segment. Each word owns a vector of 64-bit hits. The high 32
+bits hold the row. With `position`, the low 32 bits hold a position. With
+`freq` or `basic`, they hold a count: [collection](../tallyho/reduced.blood)
+increments the last hit when the same word occurs again in the same row.
+The 256 MiB segment limit bounds the row count because every row has a
+stored record. The document and analysis limits bound positions and
+counts. These packed integers exist only during the build.
+
+The builder compiles the default and [field analyzers](field-analysis.md)
+once per batch. It preserves gaps and overlapping grams. For [repeated
+text](repeated-text.md), each field has a cursor and a shared analysis
+budget. Each value starts one position beyond the previous end. A value
+that emits nothing advances the cursor by one. Field length sums emitted
+tokens. Extent is the last emitted position plus its position length, or
+zero if none survive. A row with repeats also records field ordinals in
+input order.
 
 The dictionary sorts field names, then words within each field. All hits for
-one row and word are adjacent because validation permits each text field only
-once per document. The builder groups one word at a time, checks the posting
-budget, and passes the rows to `encode_list`. It reuses up to 4,096 position
-buffers with at most 64 positions each. A term with many repeats can still
-need both its packed hits and its expanded positions during encoding.
+one row and word are adjacent because the builder finishes every value in
+a row before starting the next. Both encoders write directly from the packed
+hits and reuse a byte buffer across terms. The expanded posting budget charges
+eight units per matching row and one per original occurrence in every mode,
+including `basic`. One unit is eight bytes; a list has 33,554,432 units.
+
+- The [position encoder](../tallyho/position_encoder.blood) checks strict
+  hit order and counts distinct rows. For each block it keeps 129 offsets
+  delimiting up to 128 rows, packs row gaps, writes counts and last positions,
+  then writes the remaining position deltas.
+- The [reduced encoder](../tallyho/reduced.blood) gets the document frequency
+  from the vector length. It writes row gaps for both modes and one count
+  per matching row for `freq`. `basic` gives each matching row an implicit
+  frequency of one. Field lengths still include every token.
 
 The row-based `builder_field` and `builder_dictionary` helpers remain available.
-The tests in `tallyho/build_performance_tests.blood` compare their dictionary
+[Builder tests](../tallyho/build_performance_tests.blood) compare their dictionary
 entries and posting bytes with the segment writer across the 128-row boundary.
+The [position](../tallyho/position_encoder_tests.blood) and
+[reduced](../tallyho/reduced_tests.blood) tests also compare bytes directly
+with the reference codecs. See the [commit and memory measurements](text-benchmark.md#direct-encoding-results).

@@ -1,0 +1,150 @@
+namespace tallyho
+
+test "pending deletes match each visible ID once and preserve later replacements" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer { language: "en" })?
+        for id in ["base", "hidden", "gone", "both"] { upsert(mut writer, search_doc(id, "cars"))? }
+        assert commit_checkpoint(mut writer, "old")? is .Some(1)
+        apply_operations(mut writer, [
+            .Upsert(search_doc("hidden", "bikes")), .DeleteId("gone"),
+            .Upsert(search_doc("both", "cars")), .Upsert(search_doc("new", "cars")),
+        ])?
+        let q = parse("car")?
+        q.offset = 1
+        q.limit = 1
+        assert (try delete_query(mut writer, q)) is .Err(.Invalid)
+        assert delete_query_pending(mut writer, q)? is .Some(3)
+        assert delete_query_pending(mut writer, q)? is .Some(0)
+        let pending = writer_stats(writer)
+        assert pending.pending_documents == 1 && pending.pending_deletes == 4
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert count(reader, q)? == 4 && payload(reader) == "old"
+        upsert(mut writer, search_doc("both", "cars"))?
+        assert commit_writer(mut writer)? is .Some(2)
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).documents == 2 && count(reader, q)? == 1
+        assert get(reader, "both")?.id == "both" && get(reader, "hidden")?.text[0].value == "bikes"
+        verify(reader)?
+    }
+}
+
+test "pending deletes validate typed queries before first publish and after reset" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = catalog_schema()
+        schema.fields[0].fast = .Some(true)
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        let bad = parse("unknown:balloon")?
+        assert (try delete_query_pending(mut writer, bad)) is .Err(.Invalid)
+        upsert_typed(mut writer, catalog_input("first"))?
+        let q = parse("name:balloon")?
+        assert delete_query_pending(mut writer, q)? is .Some(1)
+        assert writer_stats(writer).charged_bytes == builder_json_size("first")
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        rollback(mut writer)
+        assert !writer_stats(writer).dirty
+        upsert_typed(mut writer, catalog_input("base"))?
+        assert commit_writer(mut writer)? is .Some(1)
+        delete_all(mut writer)
+        upsert_typed(mut writer, catalog_input("after"))?
+        assert (try delete_query_pending(mut writer, bad)) is .Err(.Invalid)
+        assert delete_query_pending(mut writer, q)? is .Some(1)
+        assert writer_stats(writer).reset && writer_stats(writer).pending_deletes == 1
+        rollback(mut writer)
+        assert delete_query_pending(mut writer, q)? is .Some(1)
+        assert commit_writer(mut writer)? is .Some(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 0
+    }
+}
+
+test "pending deletes preserve the whole buffer on stale and changed manifests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "local" })?
+        assert commit_with_payload(root, Batch {}, "first")? == 1
+        assert delete_query_pending(mut writer, Query {})? is .None
+        assert writer_stats(writer).pending_documents == 1
+        assert rollback_and_reload(mut writer)? == 1
+        upsert(mut writer, Document { id: "local" })?
+        let changed = writer.base.clone()
+        changed.payload = "unexpected"
+        save_manifest(root, changed)?
+        assert (try delete_query_pending(mut writer, Query {})) is .Err(.Corrupt)
+        assert writer_stats(writer).pending_documents == 1 && writer_payload(writer) == "first"
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "after" })?
+        assert (try delete_query_pending(mut writer, Query {})) is .Err(.Corrupt)
+        save_manifest(root, writer.base)?
+        assert commit(root, Batch {})? == 2
+        assert delete_query_pending(mut writer, Query {})? is .None
+        assert writer_stats(writer).reset && writer_stats(writer).pending_documents == 1
+    }
+}
+
+test "pending deletes credit upserts before committed hits and roll back cap errors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch { documents: [Document { id: "base" }] })? == 1
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "local" })?
+        // Stand in for a large unrelated tombstone at the byte cap.
+        let charge = WRITER_BYTES - writer.used
+        writer.changes.insert("large", Change { size: charge })
+        writer.used = WRITER_BYTES
+        let only_base = Query { allowed_ids: .Some(["base"]) }
+        assert (try delete_query_pending(mut writer, only_base)) is .Err(.Limit)
+        assert writer.used == WRITER_BYTES && writer.changes.len() == 2
+        assert delete_query_pending(mut writer, Query {})? is .Some(2)
+        assert writer.used == charge + builder_json_size("local") + builder_json_size("base")
+        rollback(mut writer)
+        upsert(mut writer, Document { id: "local" })?
+        for i in 1..WRITER_IDS { delete_id(mut writer, "$i")? }
+        let before = writer.used
+        assert (try delete_query_pending(mut writer, Query {})) is .Err(.Limit)
+        assert writer.used == before && writer_stats(writer).pending_documents == 1
+        assert delete_query_pending(mut writer, Query { allowed_ids: .Some(["local"]) })? is .Some(1)
+        assert writer_stats(writer).pending_deletes == WRITER_IDS
+    }
+}
+
+test "ordered groups count each query at its position and undo late failures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, search_doc("keep", "blue"))?
+        let before = writer.used
+        assert (try apply_ordered(mut writer, [
+            .DeleteQuery(Query {}), .Changes([.DeleteAll]), .Changes([.DeleteId("")]),
+        ])) is .Err(.Invalid)
+        assert writer.used == before && !writer.reset && writer_stats(writer).pending_documents == 1
+        let q = parse("red")?
+        assert apply_ordered(mut writer, [
+            .Changes([.Upsert(search_doc("a", "red"))]), .DeleteQuery(q.clone()),
+            .DeleteQuery(q.clone()), .Changes([.Upsert(search_doc("a", "red"))]),
+            .DeleteQuery(q.clone()), .Changes([.Upsert(search_doc("a", "blue"))]),
+        ])? is .Some(2)
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        assert commit_writer(mut writer)? is .Some(1)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).documents == 2 && count(reader, parse("blue")?)? == 2
+        assert commit(root, Batch {})? == 2
+        assert apply_ordered(mut writer, [.Changes([.DeleteAll]), .DeleteQuery(Query {})])? is .None
+        assert !writer_stats(writer).dirty
+    }
+}

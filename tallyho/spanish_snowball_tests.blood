@@ -1,0 +1,53 @@
+namespace tallyho
+
+test "Spanish Snowball attached pronouns require a qualifying verb ending in RV" {
+    assert spanish_snowball("hablándoselo") == "habl"
+    assert spanish_snowball("comiéndoselas") == "com"
+    assert spanish_snowball("dándoselas") == "dandosel"
+    assert spanish_snowball("incluyendolo") == "inclu"
+    assert spanish_snowball("leyendolo") == "leyendol"
+    assert spanish_snowball("construyéndolos") == "construyendol"
+}
+
+test "Spanish Snowball uses fixed regions and classic accented suffixes" {
+    assert spanish_snowball("educación") == "educ"
+    assert spanish_snowball("educacion") == "educacion"
+    assert spanish_snowball("educaciones") == "educ"
+    assert spanish_snowball("rápidamente") == "rapid"
+    assert spanish_snowball("efectividades") == "efect"
+    assert spanish_snowball("nacionalizaciones") == "nacionaliz"
+    assert spanish_snowball("revoluciones") == "revolu"
+    assert spanish_snowball("generencias") == "generent"
+    assert spanish_snowball("generlogías") == "generlog"
+    assert spanish_snowball("generativamente") == "gener"
+}
+
+test "Spanish Snowball distinguishes verb and residual gu boundaries" {
+    assert spanish_snowball("cantaríamos") == "cant"
+    assert spanish_snowball("comiéramos") == "com"
+    assert spanish_snowball("incluyeron") == "inclu"
+    assert spanish_snowball("lleguemos") == "lleg"
+    assert spanish_snowball("pagué") == "pag"
+    assert spanish_snowball("agues") == "ag"
+    assert spanish_snowball("ague") == "agu"
+}
+
+test "Spanish Snowball removes lowercase acute accents and preserves other scalars" {
+    for word in ["", "a", "ñ", "ü", "á", "猫", "𐐀", "PapÁ"] {
+        assert spanish_snowball(word) == word
+    }
+    assert spanish_snowball("áéíóúü") == "aeiouü"
+    assert spanish_snowball("niños") == "niñ"
+    assert spanish_snowball("pingüinos") == "pingüin"
+    assert spanish_snowball("argüir") == "argü"
+}
+
+test "Spanish Snowball respects analyzer casing and source spans" {
+    let folded = analyze_tokens("HABLÁNDOSELO CASAS", Analyzer { language: "es_snowball" })?
+    assert folded.len() == 2 && folded[0].text == "habl" && folded[1].text == "cas"
+    assert folded[0].start == 0 && folded[0].end == "HABLÁNDOSELO".len()
+    assert folded[1].position == 1 && folded[1].start == "HABLÁNDOSELO ".len()
+    let exact = Analyzer { tokenizer: .Some(Tokenizer { language: "es_snowball", lowercase: false }) }
+    let tokens = analyze_tokens("CASAS Casas", exact)?
+    assert tokens.len() == 2 && tokens[0].text == "CASAS" && tokens[1].text == "Cas"
+}

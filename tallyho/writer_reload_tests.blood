@@ -1,0 +1,148 @@
+namespace tallyho
+
+test "missing roots and regressed manifests preserve writer changes and checkpoint without reinitializing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let saved = std.r#test.TempDir.join(temp, "saved")?
+        let writer = open_writer(root, Analyzer {})?
+        assert refresh_writer(mut writer)? == 0
+        assert commit_checkpoint(mut writer, "old")? is .Some(1)
+        let first = std.sys.Fs.read("$root/CURRENT")?
+        assert commit_checkpoint(mut writer, "current")? is .Some(2)
+        let second = std.sys.Fs.read("$root/CURRENT")?
+        let clean = open_writer(root, Analyzer {})?
+        apply_operations(mut writer, [.DeleteAll, .Upsert(Document { id: "pending" }), .DeleteId("other")])?
+        let before = writer_stats(writer)
+        std.sys.Fs.rename(root, saved)?
+        assert (try rollback_and_reload(mut writer)) is .Err(.Missing)
+        assert (try refresh_writer(mut clean)) is .Err(.Missing)
+        assert !std.sys.Fs.exists(root)?
+        std.sys.Fs.rename(saved, root)?
+        std.sys.Fs.remove("$root/CURRENT")?
+        assert (try rollback_and_reload(mut writer)) is .Err(.Missing)
+        assert (try refresh_writer(mut clean)) is .Err(.Missing)
+        std.sys.Fs.write("$root/CURRENT", first)?
+        assert (try rollback_and_reload(mut writer)) is .Err(.Corrupt)
+        assert (try refresh_writer(mut clean)) is .Err(.Corrupt)
+        let changed = writer.base.clone()
+        changed.payload = "unexpected"
+        save_manifest(root, changed)?
+        assert (try rollback_and_reload(mut writer)) is .Err(.Corrupt)
+        changed.payload = "current"
+        changed.segments = [2]
+        save_manifest(root, changed)?
+        assert (try refresh_writer(mut clean)) is .Err(.Corrupt)
+        assert writer_payload(clean) == "current" && writer_stats(clean).base_generation == 2
+        let after = writer_stats(writer)
+        assert after.reset && after.pending_documents == 1 && after.pending_deletes == 1
+        assert after.charged_bytes == before.charged_bytes && after.base_generation == 2
+        assert writer_payload(writer) == "current"
+        std.sys.Fs.write("$root/CURRENT", second)?
+        assert commit_if_dirty(mut writer)? is .Published(3)
+        assert refresh_writer(mut clean)? == 3
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert get(reader, "pending")?.id == "pending" && payload(reader) == "current"
+    }
+}
+
+test "typed operation groups after reload charge repeated indexed fast text once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [SchemaField { name: "body", kind: .Text, fast: .Some(true), multiple: true }] }
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        let doc = TypedDocument { id: "x", fields: [text_value("body", "red \"fox\""), text_value("body", "red \"fox\"")] }
+        upsert_typed(mut writer, doc)?
+        let original = writer_stats(writer).charged_bytes
+        let expected = project_typed(schema, projection_plan(schema)?, doc)?
+        assert expected.tags.len() == 2 && expected.text.len() == 2
+        expected.text.clear()
+        assert original == builder_json_size(expected)
+        assert commit_typed_with_payload(root, TypedBatch { schema: schema.clone() }, "next")? == 1
+        delete_all(mut writer)
+        assert rollback_and_reload(mut writer)? == 1
+        apply_operations(mut writer, [.UpsertTyped(doc.clone()), .DeleteId("x"), .UpsertTyped(doc.clone())])?
+        assert writer_stats(writer).charged_bytes == original
+        assert commit_if_dirty(mut writer)? is .Published(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert fast_values(reader, "x", .Typed("body"))?.len() == 2
+        assert count(reader, parse("red")?)? == 1 && payload(reader) == "next"
+        verify(reader)?
+    }
+}
+
+test "rollback and reload adopts a competing checkpoint and keeps the typed projection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = catalog_schema()
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        assert commit_checkpoint(mut writer, "old")? is .Some(1)
+        delete_all(mut writer)
+        delete_id(mut writer, "winner")?
+        upsert_typed(mut writer, catalog_input("discard"))?
+        let batch = TypedBatch { schema: schema.clone(), documents: [catalog_input("winner")] }
+        assert commit_typed_with_payload(root, batch, "new")? == 2
+        assert commit_if_dirty(mut writer)? is .Stale
+        assert rollback_and_reload(mut writer)? == 2
+        let clean = writer_stats(writer)
+        assert !clean.dirty && !clean.reset && clean.charged_bytes == 0
+        assert clean.base_generation == 2 && writer_payload(writer) == "new"
+        upsert_typed(mut writer, catalog_input("keep"))?
+        assert commit_if_dirty(mut writer)? is .Published(3)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "new" && stats(reader).documents == 2
+        assert get_typed(reader, "winner")?.id == "winner"
+        assert get_typed(reader, "keep")?.id == "keep"
+    }
+}
+
+test "rollback and reload rejects an incompatible first publication without losing typed work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_typed_writer(root, Analyzer {}, catalog_schema())?
+        upsert_typed(mut writer, catalog_input("pending"))?
+        assert commit_with_payload(root, Batch {}, "other")? == 1
+        assert (try rollback_and_reload(mut writer)) is .Err(.Invalid)
+        assert writer_stats(writer).base_generation == 0 && writer_payload(writer).is_empty()
+        upsert_typed(mut writer, catalog_input("next"))?
+        assert writer_stats(writer).pending_documents == 2
+    }
+}
+
+test "corrupt manifest leaves reset, changes and checkpoint available for retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "old" })?
+        assert commit_checkpoint(mut writer, "saved")? is .Some(1)
+        delete_all(mut writer)
+        upsert(mut writer, Document { id: "pending", stored: "value" })?
+        delete_id(mut writer, "gone")?
+        let before = writer_stats(writer)
+        let original = std.sys.Fs.read("$root/CURRENT")?
+        std.sys.Fs.write("$root/CURRENT", [0])?
+        assert (try rollback_and_reload(mut writer)) is .Err(.Corrupt)
+        let after = writer_stats(writer)
+        assert after.reset && after.pending_documents == 1 && after.pending_deletes == 1
+        assert after.charged_bytes == before.charged_bytes && after.base_generation == 1
+        assert writer_payload(writer) == "saved"
+        std.sys.Fs.write("$root/CURRENT", original)?
+        assert commit_if_dirty(mut writer)? is .Published(2)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "saved" && stats(reader).documents == 1
+        assert get(reader, "pending")?.stored == "value"
+    }
+}

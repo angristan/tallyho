@@ -1,0 +1,35 @@
+namespace measure
+
+test "store schedules wrap sequential IDs and replay random draws with replacement" {
+    assert schedule(2, 3, 0) == ["d00000000", "d00000001", "d00000000"]
+    assert schedule(7, 6, 173) == ["d00000002", "d00000000", "d00000005", "d00000006", "d00000006", "d00000003"]
+    assert (try positive("0", 100)) is .Err(.Invalid)
+    assert (try positive("2147483647", 2147483646)) is .Err(.Invalid)
+}
+
+test "store benchmarks validate the same short and long bodies across commits and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = tallyho.Batch {}
+        for i in 0..3 {
+            let text = if i == 1 { std.text.repeat("word ", 1024) } else { "abc" }
+            batch.documents.push(tallyho.Document {
+                id: fixture_id(i), text: [tallyho.Field { name: "body", value: move text }]
+            })
+        }
+        let write = store_write(root, 2, move batch)?
+        assert write.segments == 2 && write.digest.body_bytes == 5126
+        let seq = store_reads(root, "sequential", 3, 2, 0)?
+        let random = store_reads(root, "random", 7, 2, 173)?
+        check_digest(write.digest, seq.digest)?
+        let verified = store_reads(root, "verify", 0, 2, 0)?
+        check_digest(write.digest, verified.digest)?
+        let compact = store_compact(root)?
+        assert compact.segments == 1
+        check_digest(write.digest, compact.digest)?
+        check_digest(random.digest, store_reads(root, "random", 7, 1, 173)?.digest)?
+        assert (try check_digest(write.digest, random.digest)) is .Err(.Corrupt)
+    }
+}

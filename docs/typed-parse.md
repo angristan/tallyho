@@ -26,6 +26,7 @@ alongside optional terms.
 | `Text` | `title:kite*`, `title:"red kite"~2` | Configured text parser, including phrases, regexes, sets and fuzzy terms |
 | `Keyword` | `labels:"Staff Pick"`, `labels:Été` | Literal, case-sensitive tag |
 | `Facet` | `path:/books/art` | Full path with nonempty components |
+| `FacetEscaped` | `path:/books%2Fart` | One [literal component](facet-collector.md#literal-components) named `books/art` |
 | `I64`, `U64` | `count:-2`, `price:18446744073709551615` | Decimal integer in the declared type's range |
 | `F64` | `weight:-1.25e2` | Finite floating-point value, up to 320 bytes |
 | `Bool` | `active:true`, `active:false` | Lowercase only |
@@ -33,8 +34,8 @@ alongside optional terms.
 | `Ip` | `host:192.0.2.1`, `host:2001:db8::1` | IPv4 or IPv6 address |
 | `Bytes` | `digest:00FF`, `digest:"00ff"` | Hexadecimal, two digits per byte, no `0x` prefix |
 
-Use `field:*` for existence and `*` for all documents. For any indexed
-field, `[a TO b]` includes both ends, `{a TO b}` excludes both, and the
+Use `field:*` for indexed existence and `*` for all documents. For indexed
+scalar fields, `[a TO b]` includes both ends, `{a TO b}` excludes both, and the
 delimiters can mix. Use an unquoted `*` for an open end. Examples:
 
 ```text
@@ -44,7 +45,7 @@ host:[::1 TO 2001:db8::1]
 labels:["*" TO "Staff Pick"]
 ```
 
-For non-text fields, `typed_clause` and `typed_range` encode exact values
+For non-text scalar fields, `typed_clause` and `typed_range` encode exact values
 and bounds. Reversed bounds fail. IPv4 precedes IPv6 and byte strings
 sort lexicographically. Fuzzy and prefix suffixes
 apply only to text. A slash in a keyword is literal.
@@ -131,7 +132,10 @@ Bare text terms reserve `<`, `>`, `=` and a leading `!` to catch misplaced
 operators such as `price>=500`. Quote text containing those characters.
 Other unqualified terms use the configured text parser. `default_fields` and
 `fuzzy_fields` accept indexed text fields only. Field boosts accept any
-indexed field. Boolean operators, `+`, `-`, grouping, `^` boosts and
+indexed field. Set `extended_operators: true` to allow boosts on fast-only
+fields and enable [calls](parse-operators.md) such as
+`price:FAST_RANGE([500 TO 1000})` and `meta:FAST_EXISTS(["p"], true)`.
+Ordinary comparisons and ranges still require indexing. Boolean operators, `+`, `-`, grouping, `^` boosts and
 implicit conjunction follow `parse_with_options`. Unknown or stored-only
 fields, invalid schemas, malformed literals and invalid syntax fail the
 whole query in `parse_typed`.

@@ -15,12 +15,17 @@ pub fn index_analyzer(index: Index) -> Analyzer { index.analyzer.clone() }
 priv fn same_schema(a: Option<Schema>, b: Option<Schema>) -> bool {
     let .Some(x) = a else { return b.is_none() }
     let .Some(y) = b else { return false }
+    same_fields(x, y)
+}
+
+priv fn same_fields(x: Schema, y: Schema) -> bool {
     if x.retain_source != y.retain_source || x.fields.len() != y.fields.len() { return false }
     for i in 0..x.fields.len() {
         let left = x.fields[i]
         let right = y.fields[i]
         if left.name != right.name || left.indexed != right.indexed || left.stored != right.stored || left.fast != right.fast ||
            left.required != right.required || left.multiple != right.multiple ||
+           left.index_option != right.index_option || left.fieldnorms != right.fieldnorms ||
            std.json.encode(left.kind) != std.json.encode(right.kind) { return false }
         if left.analyzer is .Some(config) {
             let .Some(other) = right.analyzer else { return false }
@@ -31,9 +36,9 @@ priv fn same_schema(a: Option<Schema>, b: Option<Schema>) -> bool {
 }
 
 priv fn typed_projection(input: TypedBatch) -> Batch fails { Error } {
-    let names = schema_lookup(input.schema)?
+    let plan = projection_plan(input.schema)?
     let docs: Vec<Document> = Vec.with_capacity(input.documents.len())
-    for item in input.documents { docs.push(project_typed(input.schema, names, item)?) }
+    for item in input.documents { docs.push(project_typed(input.schema, plan, item)?) }
     Batch { analyzer: input.analyzer.clone(), documents: move docs, deletes: input.deletes.clone() }
 }
 
@@ -62,14 +67,21 @@ priv fn append_typed(root: str, input: TypedBatch, checkpoint: Option<str>, budg
 
 pub fn open_typed_writer(root: str, analyzer: Analyzer, schema: Schema)
     -> Writer needs { std.sys.Fs } fails { Error } {
-    validate_schema(schema)?
+    open_typed_writer_with_limits(root, analyzer, schema, WriterLimits {})?
+}
+
+pub fn open_typed_writer_with_limits(root: str, analyzer: Analyzer, schema: Schema, limits: WriterLimits)
+    -> Writer needs { std.sys.Fs } fails { Error } {
+    let plan = projection_plan(schema)?
     if builder_json_size(schema) > MAX_LIST { fail .Limit }
-    configured_writer(root, analyzer, .Some(schema.clone()))?
+    let writer = configured_writer(root, analyzer, .Some(schema.clone()), limits)?
+    writer.projection = move plan
+    move writer
 }
 
 pub fn upsert_typed(mut writer: Writer, input: TypedDocument) fails { Error } {
     let .Some(schema) = writer.base.schema else { fail .Invalid }
-    let doc = project_typed(schema, schema_lookup(schema)?, input)?
+    let doc = project_typed(schema, writer.projection, input)?
     buffer_document(mut writer, doc)?
 }
 
@@ -99,7 +111,7 @@ priv fn check_typed_tag(kind: FieldKind, text: str) fails { Error } {
     if text.len() > 65536 { fail .Corrupt }
     match kind {
         .Keyword => {},
-        .Facet if facet_path(text) => {},
+        .Facet | .FacetEscaped => check_facet_value(kind, text) catch { _ => fail .Corrupt },
         .Bytes => check_hex(text)?,
         .Ip if (text.len() == 9 && text.starts_with("4")) ||
                (text.len() == 33 && text.starts_with("6")) => check_hex(text[1..text.len()])?,
@@ -111,7 +123,7 @@ priv fn typed_key_tag(kind: FieldKind, text: str) -> TypedValue fails { Error } 
     check_typed_tag(kind, text)?
     match kind {
         .Keyword => .Keyword(text.clone()),
-        .Facet => .Facet(text.clone()),
+        .Facet | .FacetEscaped => .Facet(text.clone()),
         .Bytes => .Bytes(std.enc.hex_decode_vec(text) catch { _ => fail .Corrupt }),
         .Ip => {
             if text.starts_with("4") {
@@ -139,7 +151,8 @@ priv fn row_field(schema: Schema, names: Map<str, u64>, name: str, mut seen: Set
 priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
     let names = schema_lookup(schema) catch { _ => fail .Corrupt }
     let repeated = repeated_fields(index.schema)
-    let json = has_json_fields(schema)
+    let version = json_schema_format(schema)
+    let json = version != 0
     let required: Vec<u64> = []
     for i in 0..schema.fields.len() {
         if projected(schema.fields[i]) && schema.fields[i].required && !(schema.fields[i].kind is .Json) {
@@ -148,9 +161,10 @@ priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
     }
     let seen = Set.new<u64>()
     for seg in index.segments {
-        if (seg.version == JSON_FORMAT) != json || (json && seg.meta.json_rows.len() != seg.meta.rows.len()) {
+        if json && (seg.version != version || seg.meta.json_rows.len() != seg.meta.rows.len()) {
             fail .Corrupt
         }
+        if !json && seg.version >= JSON_FORMAT { fail .Corrupt }
         if seg.meta.multi_text != (repeated.text.len() != 0) { fail .Corrupt }
         if seg.meta.multi_text && seg.meta.value_order.len() != seg.meta.rows.len() { fail .Corrupt }
         for t in seg.meta.terms {
@@ -202,10 +216,9 @@ priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
     }
 }
 
-priv fn retained_source(schema: Schema, doc: Document) -> TypedDocument fails { Error } {
+priv fn retained_source(schema: Schema, plan: ProjectionPlan, doc: Document) -> TypedDocument fails { Error } {
     let input = std.json.decode<TypedDocument>(doc.stored) catch { _ => fail .Corrupt }
-    let names = schema_lookup(schema) catch { _ => fail .Corrupt }
-    let projection = project_typed(schema, names, input) catch { _ => fail .Corrupt }
+    let projection = project_typed(schema, plan, input) catch { _ => fail .Corrupt }
     if projection.id != doc.id || projection.stored != doc.stored || projection.text.len() != doc.text.len() ||
        projection.numbers.len() != doc.numbers.len() || projection.tags.len() != doc.tags.len() { fail .Corrupt }
     for i in 0..doc.text.len() {
@@ -220,24 +233,27 @@ priv fn retained_source(schema: Schema, doc: Document) -> TypedDocument fails { 
     move input
 }
 
-priv fn check_retained_source(schema: Option<Schema>, doc: Document) fails { Error } {
+priv fn check_retained_source(schema: Option<Schema>, plan: ProjectionPlan, doc: Document) fails { Error } {
     if schema is .Some(s) {
-        if s.retain_source { let _ = retained_source(s, doc)? }
-        else if has_capabilities(s) { let _ = stored_fields(s, schema_lookup(s)?, doc)? }
+        if s.retain_source { let _ = retained_source(s, plan, doc)? }
+        else if plan.selective { let _ = stored_fields(s, plan.names, doc)? }
     }
 }
 
 /// Reconstruct typed fields from the indexed keys or preserve the original retained source.
 pub fn get_typed(index: Index, id: str) -> TypedDocument fails { Error } {
     let .Some(schema) = index.schema else { fail .Invalid }
-    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
     let doc = stored_document(index.segments[at.segment], at.row)?
     check_json_record(index, at, doc)?
     restore_typed(schema, doc)?
 }
 
 priv fn restore_typed(schema: Schema, doc: Document) -> TypedDocument fails { Error } {
-    if schema.retain_source { return retained_source(schema, doc)? }
+    if schema.retain_source {
+        let plan = projection_plan(schema) catch { _ => fail .Corrupt }
+        return retained_source(schema, plan, doc)?
+    }
     let names = schema_lookup(schema) catch { _ => fail .Corrupt }
     let result = TypedDocument { id: doc.id.clone(), stored: doc.stored.clone() }
     for f in doc.text {

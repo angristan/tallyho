@@ -1,7 +1,7 @@
 namespace tallyho
 
 @derive(Copy, std.Json)
-pub enum FieldKind { Text, Keyword, Facet, I64, U64, F64, Bool, Date, Ip, Bytes, Json }
+pub enum FieldKind { Text, Keyword, Facet, I64, U64, F64, Bool, Date, Ip, Bytes, Json, FacetEscaped }
 
 @derive(std.Json)
 pub struct SchemaField {
@@ -13,6 +13,8 @@ pub struct SchemaField {
     @std.Json(omit_empty: true) pub stored: Option<bool> = .None
     @std.Json(omit_empty: true) pub fast: Option<bool> = .None
     @std.Json(omit_empty: true) pub analyzer: Option<Analyzer> = .None
+    @std.Json(omit_empty: true) pub index_option: Option<str> = .None
+    @std.Json(omit_empty: true) pub fieldnorms: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -49,16 +51,20 @@ pub struct TypedDocument {
 priv fn schema_lookup(schema: Schema) -> Map<str, u64> fails { Error } {
     if schema.fields.len() > 1024 { fail .Limit }
     let names: Map<str, u64> = Map.new()
+    let analysis_work: u64 = 16_777_216
     for i in 0..schema.fields.len() {
         let .Some(f) = schema.fields.get_view(i) else { fail .Invalid }
         if f.name.len() > 1024 { fail .Limit }
         if !valid_name(f.name) || names.contains(f.name) { fail .Invalid }
         if !projected(f) && !stored_enabled(schema, f) { fail .Invalid }
         if schema.retain_source && !stored_enabled(schema, f) { fail .Invalid }
-        if f.kind is .Json && fast_enabled(f) { fail .Invalid }
+        if has_text_options(f) {
+            if !f.indexed || !(f.kind is .Text) { fail .Invalid }
+            if f.index_option is .Some(option) { check_index_option(option)? }
+        }
         if f.analyzer is .Some(config) {
             if !f.indexed || !(f.kind is .Text || f.kind is .Json) { fail .Invalid }
-            validate_analyzer(config)?
+            let _ = bounded_analysis_plan(config, mut analysis_work)?
         }
         names.insert(f.name.clone(), i)
     }
@@ -67,6 +73,30 @@ priv fn schema_lookup(schema: Schema) -> Map<str, u64> fails { Error } {
 
 pub fn validate_schema(schema: Schema) fails { Error } {
     let _ = schema_lookup(schema)?
+}
+
+priv struct ProjectionPlan {
+    names: Map<str, u64> = Map.new()
+    shared: Set<str> = Set.new()
+    required: Vec<u64> = []
+    selective: bool = false
+    json: bool = false
+}
+
+priv fn projection_plan(schema: Schema) -> ProjectionPlan fails { Error } {
+    let plan = ProjectionPlan { names: schema_lookup(schema)?, selective: has_capabilities(schema) }
+    for i in 0..schema.fields.len() {
+        let f = schema.fields[i]
+        if f.required { plan.required.push(i) }
+        if f.kind is .Json { plan.json = true }
+        if f.kind is .Text && f.indexed && fast_enabled(f) { let _ = plan.shared.insert_str_view(f.name) }
+    }
+    move plan
+}
+
+priv fn snapshot_projection(schema: Option<Schema>) -> ProjectionPlan fails { Error } {
+    let .Some(s) = schema else { return ProjectionPlan {} }
+    projection_plan(s) catch { _ => fail .Corrupt }
 }
 
 // Repetition is explicit, and never authorizes mixing different field kinds.
@@ -118,8 +148,8 @@ priv fn schema_key(f: SchemaField, v: TypedValue) -> SchemaKey fails { Error } {
     let key: SchemaKey = match v {
         .Text(s) if f.kind is .Text => .Words(s.clone()),
         .Keyword(s) if f.kind is .Keyword => .Tag(s.clone()),
-        .Facet(s) if f.kind is .Facet => {
-            if !facet_path(s) { fail .Invalid }
+        .Facet(s) if facet_component_kind(f.kind) => {
+            check_facet_value(f.kind, s)?
             .Tag(s.clone())
         },
         .Ip(s) if f.kind is .Ip => .Tag(schema_ip(s)?),
@@ -144,12 +174,12 @@ priv fn schema_key(f: SchemaField, v: TypedValue) -> SchemaKey fails { Error } {
 }
 
 pub fn typed_document(schema: Schema, input: TypedDocument) -> Document fails { Error } {
-    let names = schema_lookup(schema)?
-    if has_capabilities(schema) { fail .Invalid }
-    project_typed(schema, names, input)?
+    let plan = projection_plan(schema)?
+    if plan.selective { fail .Invalid }
+    project_typed(schema, plan, input)?
 }
 
-priv fn project_typed(schema: Schema, names: Map<str, u64>, input: TypedDocument) -> Document fails { Error } {
+priv fn project_typed(schema: Schema, plan: ProjectionPlan, input: TypedDocument) -> Document fails { Error } {
     if input.id.is_empty() { fail .Invalid }
     if input.fields.len() > 65536 || builder_json_size(input) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
     let seen: Set<u64> = Set.new()
@@ -157,14 +187,21 @@ priv fn project_typed(schema: Schema, names: Map<str, u64>, input: TypedDocument
     let extra: Vec<TypedField> = []
     let json_budget = JsonBudget {}
     for item in input.fields {
-        let i = names.get(item.name) catch { _ => fail .Invalid }
+        let i = plan.names.get(item.name) catch { _ => fail .Invalid }
         let .Some(f) = schema.fields.get_view(i) else { fail .Invalid }
         if !seen.insert(i) && !f.multiple { fail .Invalid }
         if f.kind is .Json {
             let .Json(value) = item.value else { fail .Invalid }
             validate_json_source_with_budget(value, mut json_budget)?
-            // The private object also makes indexed-only data replayable.
+            // The private object keeps unstored JSON replayable.
             if !schema.retain_source { extra.push(item.clone()) }
+            continue
+        }
+        if f.kind is .Text {
+            let .Text(value) = item.value else { fail .Invalid }
+            if !projected(f) && !schema.retain_source { extra.push(item.clone()) }
+            if f.indexed { doc.text.push(Field { name: f.name.clone(), value: value.clone() }) }
+            if fast_enabled(f) { doc.tags.push(Field { name: f.name.clone(), value: value.clone() }) }
             continue
         }
         let key = schema_key(f, item.value)?
@@ -173,21 +210,16 @@ priv fn project_typed(schema: Schema, names: Map<str, u64>, input: TypedDocument
             continue
         }
         match key {
-            .Words(s) => {
-                if f.indexed { doc.text.push(Field { name: f.name.clone(), value: s.clone() }) }
-                if fast_enabled(f) { doc.tags.push(Field { name: f.name.clone(), value: s.clone() }) }
-            },
+            .Words(_) => fail .Invalid,
             .Tag(s) => doc.tags.push(Field { name: f.name.clone(), value: s.clone() }),
             .Numeric(n) => doc.numbers.push(Number { name: f.name.clone(), value: n }),
         }
     }
-    for i in 0..schema.fields.len() {
-        if schema.fields[i].required && !seen.contains(i) { fail .Invalid }
-    }
+    for i in plan.required { if !seen.contains(i) { fail .Invalid } }
     doc.stored = if schema.retain_source { std.json.encode(input) }
-        else if has_capabilities(schema) { std.json.encode(StoredFields { fields: move extra, stored: input.stored.clone() }) }
+        else if plan.selective { std.json.encode(StoredFields { fields: move extra, stored: input.stored.clone() }) }
         else { input.stored.clone() }
-    if builder_json_size(doc) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    if projected_size(doc, plan.shared) > BUILDER_DOCUMENT_LIMIT { fail .Limit }
     doc
 }
 
@@ -224,7 +256,7 @@ pub fn typed_range(schema: Schema, name: str, lower: Option<TypedValue>, upper: 
 priv fn schema_range(f: SchemaField, lower: Option<TypedValue>, upper: Option<TypedValue>,
                      include_lower: bool, include_upper: bool) -> Clause fails { Error } {
     if f.kind is .Json { fail .Invalid }
-    let tag = f.kind is .Keyword || f.kind is .Facet || f.kind is .Bytes || f.kind is .Ip
+    let tag = f.kind is .Keyword || facet_component_kind(f.kind) || f.kind is .Bytes || f.kind is .Ip
     let kind = if tag { "tag_range" } else if f.kind is .Text { "text_range" } else { "number_range" }
     let c = Clause { kind, field: f.name.clone(), include_lower, include_upper }
     if lower is .Some(v) {

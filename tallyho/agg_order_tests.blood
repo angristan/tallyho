@@ -1,0 +1,106 @@
+namespace tallyho
+
+priv fn metric_tree(kind: str) -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "topics", order_by: "score", level: Level { kind: "terms", field: "topic" } },
+        AggSpec { name: "score", parent: .Some(0), level: Level { kind: kind.clone(), field: "n" } },
+    ] }
+}
+
+test "metric order applies the global minimum and sum before size" {
+    let a = in_memory(Batch { documents: [
+        analytics_doc("a", 6, ["both"]), analytics_doc("b", 9, ["left"]),
+        analytics_doc("c", 1, ["left"]), analytics_doc("d", 100, ["rare"]),
+    ] })?
+    defer close(move a)
+    let b = in_memory(Batch { documents: [
+        analytics_doc("e", 6, ["both"]), analytics_doc("f", 9, ["right"]), analytics_doc("g", 1, ["right"]),
+    ] })?
+    defer close(move b)
+    let tree = metric_tree("sum")
+    tree.specs[0].level.min_doc_count = .Some(2)
+    tree.specs[0].level.size = 1
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(a, Query {}, tree)?, aggregate_tree_shard(b, Query {}, tree)?,
+    ]
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 2 && rows[0].path == ["topics", "both"] && rows[1].sum == 12.0
+    tree.specs[0].order_direction = "asc"
+    assert reduce_aggregation_trees(shards, tree)?[0].path == ["topics", "left"]
+}
+
+test "facet average places absent values last in both directions" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -8, ["/low/x"]), analytics_doc("b", 2, ["/low/y"]),
+        analytics_doc("c", -4, ["/other/x"]),
+        Document { id: "d", tags: [Field { name: "topic", value: "/absent/x" }] },
+    ] })?
+    defer close(move index)
+    let tree = metric_tree("avg")
+    tree.specs[0].level.kind = "facet"
+    tree.specs[0].order_direction = "desc"
+    let rows = aggregate_tree(index, Query {}, tree)?
+    assert rows.len() == 5 && rows[0].path == ["topics", "/low"] && rows[1].avg == -3.0
+    assert rows[4].path == ["topics", "/absent"]
+    tree.specs[0].order_direction = "asc"
+    let reversed = aggregate_tree(index, Query {}, tree)?
+    assert reversed[0].path == ["topics", "/other"] && reversed[4].path == ["topics", "/absent"]
+}
+
+test "numeric ties and full width integer extrema preserve sortable keys" {
+    let schema = Schema { fields: [
+        SchemaField { name: "k", kind: .I64 }, SchemaField { name: "n", kind: .I64 },
+        SchemaField { name: "u", kind: .U64 },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "k", value: .I64(10) }, TypedField { name: "n", value: .I64(std.i64.MIN) },
+            TypedField { name: "u", value: .U64(std.u64.MAX) },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "k", value: .I64(2) }, TypedField { name: "n", value: .I64(std.i64.MIN + 1) },
+            TypedField { name: "u", value: .U64(std.u64.MAX - 1) },
+        ] },
+    ] })?
+    defer close(move index)
+    let tree = metric_tree("min")
+    tree.specs[0].level.field = "k"
+    tree.specs[0].order_direction = "asc"
+    assert aggregate_tree(index, Query {}, tree)?[0].path == ["topics", "10"]
+    tree.specs[0].order_direction = "desc"
+    tree.specs[1].level = Level { kind: "max", field: "u" }
+    assert aggregate_tree(index, Query {}, tree)?[0].path == ["topics", "10"]
+    tree.specs[1].level.kind = "count"
+    assert aggregate_tree(index, Query {}, tree)?[0].path == ["topics", "2"]
+}
+
+test "count and distinct counts order by the named child" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["x"]), analytics_doc("b", 1, ["x"]), analytics_doc("c", 1, ["x"]),
+        analytics_doc("d", 2, ["y", "z"]), analytics_doc("e", 3, ["y"]),
+    ] })?
+    defer close(move index)
+    let tree = metric_tree("count")
+    assert aggregate_tree(index, Query {}, tree)?[0].path == ["topics", "x"]
+    tree.specs[1].level.kind = "numeric_cardinality"
+    assert aggregate_tree(index, Query {}, tree)?[0].path == ["topics", "y"]
+    tree.specs[1].level = Level { kind: "cardinality", field: "topic" }
+    assert aggregate_tree(index, Query {}, tree)?[0].path == ["topics", "y"]
+}
+
+test "tree order validation requires one direct scalar metric and an unambiguous direction" {
+    let tree = metric_tree("stats")
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[1].level.kind = "sum"
+    tree.specs[1].parent = .None
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[1].parent = .Some(0)
+    tree.specs[0].level.order = "key_asc"
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].level.order = ""
+    tree.specs[0].order_direction = "up"
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].order_direction = "asc"
+    tree.specs[0].order_by = ""
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}

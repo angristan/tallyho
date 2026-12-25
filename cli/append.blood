@@ -1,0 +1,33 @@
+namespace th
+
+@derive(std.Json)
+priv struct AppendRequest {
+    documents: Vec<tallyho.AppendDocument>
+    analyzer: tallyho.Analyzer = tallyho.Analyzer {}
+    schema: Option<tallyho.Schema> = .None
+    expected_generation: Option<u64> = .None
+    payload: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AppendReceipt { generation: u64, ids: Vec<str> }
+
+priv struct StaleAppend {}
+
+// Keep generated IDs private until the same writer has published the batch.
+priv fn append(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
+    let batch = request<AppendRequest>()?
+    if batch.documents.is_empty() { fail tallyho.Error.Invalid }
+    let writer = if batch.schema is .Some(schema) {
+        tallyho.open_typed_writer(root, batch.analyzer, schema)?
+    } else { tallyho.open_writer(root, batch.analyzer)? }
+    if batch.expected_generation is .Some(expected) && tallyho.writer_stats(writer).base_generation != expected {
+        fail StaleAppend {}
+    }
+    let .Some(ids) = tallyho.append_documents(mut writer, batch.documents)? else { fail StaleAppend {} }
+    let result = if batch.payload is .Some(payload) {
+        tallyho.commit_checkpoint(mut writer, payload)?
+    } else { tallyho.commit_writer(mut writer)? }
+    let .Some(generation) = result else { fail StaleAppend {} }
+    line(std.json.encode(AppendReceipt { generation, ids: move ids }))?
+}

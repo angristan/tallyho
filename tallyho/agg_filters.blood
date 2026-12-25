@@ -1,0 +1,209 @@
+namespace tallyho
+
+// Keep the declaration on the shard, and release the compiled matchers
+// once collection ends. Ordinals in this table are stable across segments.
+priv struct TreeSelection {
+    keys: Vec<str> = []
+    first: u64 = 0
+    count: u64 = 0
+    identity: str = ""
+}
+
+priv struct TreeFilter {
+    query: Query
+    plan: SearchPlan
+}
+
+priv fn selection_kind(kind: str) -> bool {
+    kind == "filter" || kind == "filters" || kind == "missing"
+}
+
+// There is no schema or default analyzer to bind when reducing zero shards.
+// Check every independent constraint and discard each operand immediately.
+priv fn check_unbound_filter(query: Query) fails { Error } {
+    let budget = VariantBudget { mode: .Unbound }
+    check_unbound_filter_budget(query, mut budget)?
+}
+
+priv fn check_unbound_filter_budget(query: Query, mut budget: VariantBudget) fails { Error } {
+    check_query_shape(query)?
+    for c in query.clauses {
+        let occur = clause_occurrence(c)?
+        if c.kind == "json" {
+            check_json_options(c)?
+            json_charge(mut budget.input, builder_json_size(c))?
+            let plan = plan_json_mode(c, Analyzer {}, .Unbound, mut budget.filter_work)?
+            json_charge(mut budget.output, json_plan_bytes(plan))?
+            // Unbound phrase planning skips the scored field and positional arrays.
+            if c.json is .Some(predicate) && predicate is .ScoredPhrase { .. } {
+                json_charge(mut budget.output, c.field.len() + 1 + plan.path.len())?
+            }
+            json_charge(mut budget.output, c.positions.len() * 16)?
+        } else if c.kind == "text_range" {
+            // Unbound endpoints are source text, not the normalized output.
+            json_charge(mut budget.input, operand_input(c)?)?
+            if c.lower is .Some(lo) { json_charge(mut budget.input, lo.len())? }
+            if c.upper is .Some(hi) { json_charge(mut budget.input, hi.len())? }
+            let _ = plan_operand(c, occur, 0.0, Analyzer {}, .Unbound, mut budget.filter_work)?
+            json_charge(mut budget.output, c.field.len())?
+        } else {
+            let part = plan_single(c, occur, 0.0, Analyzer {}, mut budget)?
+            // Unbound sets skip analysis, but raw spellings are already final.
+            if c.kind == "raw_term_set" {
+                part.words = c.terms.clone()
+                part.words.sort()
+                part.words.dedup()
+                json_charge(mut budget.output, planned_words(part))?
+            } else if c.kind == "phrase" || c.kind == "phrase_prefix" {
+                json_charge(mut budget.output, c.positions.len() * 8)?
+            }
+        }
+    }
+}
+
+priv fn validate_selection_level(level: Level) fails { Error } {
+    if level.json.is_some() { fail .Invalid }
+    if level.kind == "missing" {
+        if !valid_name(level.field) { fail .Invalid }
+    } else if !level.field.is_empty() { fail .Invalid }
+    if level.size != 0 || !level.order.is_empty() { fail .Invalid }
+    let plain = level.clone()
+    plain.min_doc_count = .None
+    validate_hit_level(plain)?
+}
+
+priv fn tree_selection(spec: AggSpec, mut total: u64, mut bytes: u64) -> TreeSelection fails { Error } {
+    let kind = spec.level.kind
+    if (kind == "filter") != spec.filter.is_some() { fail .Invalid }
+    if kind != "filters" && (!spec.filters.is_empty() || spec.other.is_some()) { fail .Invalid }
+    if !selection_kind(kind) { return TreeSelection {} }
+    let count = if kind == "filters" { spec.filters.len() } else { 1u64 }
+    if count == 0 { fail .Invalid }
+    if count > 64 - total { fail .Limit }
+    let selection = TreeSelection { first: total, count }
+    total += count
+    if kind == "missing" {
+        selection.keys.push(spec.level.field.clone())
+        return move selection
+    }
+    // Count escaped bytes before retaining a query signature for reduction.
+    if spec.filter is .Some(q) {
+        json_charge(mut bytes, builder_json_size(q))?
+        selection.identity = std.json.encode(q)
+        selection.keys.push("match")
+    } else {
+        let entries: Vec<FilterBucket> = []
+        for f in spec.filters { filter_root(mut entries, f.name)? }
+        if spec.other is .Some(name) { filter_root(mut entries, name)? }
+        for item in move entries {
+            json_charge(mut bytes, item.name.len())?
+            selection.keys.push(move item.name)
+        }
+        json_charge(mut bytes, builder_json_size(spec.filters))?
+        selection.identity = std.json.encode(spec.filters)
+    }
+    move selection
+}
+
+priv fn same_selection(mut state: Collector, a: TreeSelection, b: TreeSelection) -> bool fails { Error } {
+    if a.keys.len() != b.keys.len() || a.count != b.count { return false }
+    if a.keys.is_empty() { return true }
+    charge_group(mut state, a.identity.len())?
+    if a.identity != b.identity { return false }
+    for i in 0..a.keys.len() {
+        charge_group(mut state, a.keys[i].len())?
+        if a.keys[i] != b.keys[i] { return false }
+    }
+    true
+}
+
+priv fn missing_filter(schema: Option<Schema>, field: str) -> Query fails { Error } {
+    let clause = Clause { kind: "exists", field: field.clone(), occur: "not" }
+    if schema is .Some(s) {
+        let .Some(i) = schema_lookup(s)?.lookup(field) else { fail .Invalid }
+        let f = s.fields[i]
+        if !f.indexed {
+            if !fast_enabled(f) { fail .Invalid }
+            clause.kind = "fast_exists"
+        } else if f.kind is .Json {
+            clause.kind = "json"
+            clause.json = .Some(.Exists([]))
+        }
+    }
+    Query { clauses: [move clause] }
+}
+
+priv fn add_tree_filter(index: Index, query: Query, mut filters: Vec<TreeFilter>, mut budget: VariantBudget)
+    fails { Error } {
+    let plan = plan_bounded(query, 0, index.analyzer, index.schema, mut budget)?
+    filters.push(TreeFilter { query: query.clone(), plan: move plan })
+}
+
+priv fn tree_filters(index: Index, tree: AggregationTree, plan: TreePlan, mut budget: VariantBudget)
+    -> Vec<TreeFilter> fails { Error } {
+    let filters: Vec<TreeFilter> = []
+    if plan.filter_count == 0 { return [] }
+    for spec in tree.specs {
+        if spec.level.kind == "missing" {
+            add_tree_filter(index, missing_filter(index.schema, spec.level.field)?, mut filters, mut budget)?
+        } else if spec.filter is .Some(q) {
+            add_tree_filter(index, q, mut filters, mut budget)?
+        } else {
+            for f in spec.filters { add_tree_filter(index, f.query, mut filters, mut budget)? }
+        }
+    }
+    if filters.len() != plan.filter_count { fail .Invalid }
+    move filters
+}
+
+// Compute a filter once per segment, even when a row belongs to many
+// parent buckets. Keep one u64 per row and release each filter's scratch.
+priv fn tree_filter_rows(seg: Segment, filters: Vec<TreeFilter>, mut work: u64, mut json_work: u64)
+    -> Vec<u64> fails { Error } {
+    if filters.is_empty() { return [] }
+    let size = seg.meta.rows.len()
+    charge_filter_rows(mut work, size, filters.len())?
+    let masks = Vec.filled<u64>(size, 0)
+    let fields = Map.new<str, FieldStats>()
+    for i in 0..filters.len() {
+        let bit: u64 = 1 << i
+        let rows = match_rows(seg, filters[i].query, filters[i].plan, fields, mut json_work)?
+        for row in 0..size {
+            if !rows[row].blocked { masks[row] |= bit }
+        }
+    }
+    move masks
+}
+
+priv fn collect_selection(mut state: Collector, parent: u64, node: TreeNode, mask: u64) fails { Error } {
+    let selection = node.selection
+    let bits = mask >> selection.first
+    if selection.count < 64 { bits &= (1u64 << selection.count) - 1 }
+    charge_group(mut state, node.name.len())?
+    let other = bits == 0 && selection.keys.len() > selection.count
+    while bits != 0 || other {
+        let i = if other { selection.count } else { bits.trailing_zeros() }
+        if other { other = false } else { bits &= bits - 1 }
+        let key = selection.keys[i]
+        charge_group(mut state, key.len())?
+        let slot = bucket_group(mut state, parent, node.name, key, i.to_i64())?
+        state.groups[slot].count += 1
+        if !node.children.is_empty() { state.pending.push(slot) }
+    }
+}
+
+// Fill declared keys only for parents surviving the final order and size.
+priv fn fill_selection(mut state: Collector, parent: u64, node: TreeNode) fails { Error } {
+    let existing: u64 = 0
+    if state.groups[parent].children.lookup(node.name) is .Some(root) {
+        existing = state.groups[root].children.len()
+    }
+    let missing = node.selection.keys.len() - existing
+    if missing == 0 { return }
+    if missing > state.limit - (state.groups.len() - 1) || missing > state.work { fail .Limit }
+    for i in 0..node.selection.keys.len() {
+        let key = node.selection.keys[i]
+        charge_group(mut state, key.len())?
+        let _ = bucket_group(mut state, parent, node.name, key, i.to_i64())?
+    }
+}

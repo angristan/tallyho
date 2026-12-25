@@ -34,18 +34,18 @@ pub fn term_vector(index: Index, request: VectorRequest) -> TermVector fails { E
 priv fn vector_for(index: Index, id: str, fields: Vec<str>) -> TermVector fails { Error } {
     if fields.len() > 64 { fail .Limit }
     for name in fields {
-        if name.len() > 256 { fail .Limit }
+        if name.len() > 1024 { fail .Limit }
         if !valid_name(name) { fail .Invalid }
         check_access(index.schema, name, .TextIndex)?
     }
-    let .Some(at) = index.locations.lookup(id) else { fail .Missing }
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
     let doc = stored_document(index.segments[at.segment], at.row)?
     let result = TermVector { generation: index.generation, id: doc.id.clone() }
     let remaining: u64 = 262144
     for field in doc.text {
         if !fields.is_empty() && !fields.contains(field.name) { continue }
         let size = field.value.len() + field.name.len()
-        if field.name.len() > 256 || size > remaining { fail .Limit }
+        if field.name.len() > 1024 || size > remaining { fail .Limit }
         remaining -= size
     }
     let meta = index.segments[at.segment].meta

@@ -29,12 +29,14 @@ priv struct TokenStream {
     source_bytes: u64 = 16_777_216
     output_bytes: u64 = 16_777_216
     synonym_bytes: u64 = 16_777_216
+    filter_work: u64 = 16_777_216
 }
 
 priv struct TokenPlan {
     tokenizer: Tokenizer
     pattern: Option<regex.Matcher>
     stops: Set<str>
+    steps: Vec<TokenStep> = []
 }
 
 priv fn token_plan(move config: Tokenizer) -> TokenPlan fails { Error } {
@@ -43,15 +45,17 @@ priv fn token_plan(move config: Tokenizer) -> TokenPlan fails { Error } {
     TokenPlan { tokenizer: move config, pattern: move pattern, stops: move stops }
 }
 
+priv fn gram_kind(kind: str) -> bool {
+    kind == "ngram" || kind == "edge_ngram"
+}
+
 priv fn tokenizer_pattern(tokenizer: Tokenizer) -> Option<regex.Matcher> fails { Error } {
     let kind = tokenizer.kind
     if kind != "simple" && kind != "raw" && kind != "raw_nonempty" &&
-       kind != "whitespace" && kind != "ngram" && kind != "regex" {
+       kind != "whitespace" && !gram_kind(kind) && kind != "regex" {
         fail .Invalid
     }
-    if tokenizer.language != "simple" && tokenizer.language != "en" && tokenizer.language != "fr" {
-        fail .Invalid
-    }
+    if !supported_language(tokenizer.language) { fail .Invalid }
     if tokenizer.min_gram == 0 || tokenizer.max_gram < tokenizer.min_gram { fail .Invalid }
     if tokenizer.max_gram > 256 || tokenizer.stopwords.len() > 1024 || tokenizer.pattern.len() > 256 {
         fail .Limit
@@ -225,19 +229,44 @@ priv fn normalize_token(text: str, start: u64, end: u64, tokenizer: Tokenizer) -
     word
 }
 
+priv fn charge_candidate(mut stream: TokenStream, bytes: u64) fails { Error } {
+    if stream.candidates == 0 || bytes > stream.source_bytes { fail .Limit }
+    stream.candidates -= 1
+    stream.source_bytes -= bytes
+}
+
 priv fn emit_token(mut stream: TokenStream, text: str, plan: TokenPlan, start: u64, end: u64, position: u64) fails { Error } {
     let tokenizer = plan.tokenizer
     // Charge before filtering so discarded and overlapping spans count too.
-    if stream.candidates == 0 || end - start > stream.source_bytes { fail .Limit }
-    stream.candidates -= 1
-    stream.source_bytes -= end - start
+    charge_candidate(mut stream, end - start)?
     if tokenizer.max_token_bytes != 0 && end - start > tokenizer.max_token_bytes { return }
     let word = normalize_token(text, start, end, tokenizer)
     if (word.is_empty() && start != end) || plan.stops.contains(word) { return }
     if tokenizer.language != "simple" { word = stem_word(word, tokenizer.language) }
+    if !plan.steps.is_empty() && !run_steps(plan.steps, mut word, mut stream.filter_work)? { return }
     if word.len() > stream.output_bytes { fail .Limit }
     stream.output_bytes -= word.len()
     stream.output.push(Token { text: move word, start: start, end: end, position: position })
+}
+
+priv fn emit_word(mut stream: TokenStream, text: str, plan: TokenPlan, start: u64, end: u64, position: u64) fails { Error } {
+    let config = plan.tokenizer
+    if config.kind != "edge_ngram" {
+        emit_token(mut stream, text, plan, start, end, position)?
+        return
+    }
+    let at = start
+    let size: u64 = 0
+    while at < end && size < config.max_gram {
+        at += std.text.scalar_len(text.byte(at))
+        size += 1
+        if size >= config.min_gram {
+            emit_token(mut stream, text, plan, start, at, position)?
+        }
+    }
+    // Even a short word consumes a position. Bound gaps by the same
+    // candidate limit that the on-disk extent check enforces.
+    if size < config.min_gram { charge_candidate(mut stream, end - start)? }
 }
 
 priv fn gram_tokens(mut stream: TokenStream, text: str, plan: TokenPlan) fails { Error } {
@@ -310,14 +339,14 @@ priv fn token_stream(text: str, plan: TokenPlan, mut stream: TokenStream) -> Vec
             let keep = if whitespace { !std.text.is_whitespace(next.c) } else { std.text.is_alphanumeric(next.c) }
             if !keep {
                 if start < at {
-                    emit_token(mut stream, text, plan, start, at, position)?
+                    emit_word(mut stream, text, plan, start, at, position)?
                     position += 1
                 }
                 start = at + next.len
             }
             at += next.len
         }
-        if start < at { emit_token(mut stream, text, plan, start, at, position)? }
+        if start < at { emit_word(mut stream, text, plan, start, at, position)? }
     }
     std.mem.take(mut stream.output)
 }

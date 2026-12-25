@@ -1,0 +1,270 @@
+namespace tallyho
+
+priv fn combined_hits(size: u64) -> AggregationTree {
+    AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size } }] }
+}
+
+priv fn check_combined(shards: Vec<Index>, reference: Index, query: Query) fails { Error } {
+    let expected = search_exhaustive(reference, query)?
+    let result = search_combined(shards, query)?
+    assert result.total == expected.total && result.generations.len() == shards.len()
+    for i in 0..shards.len() { assert result.generations[i] == shards[i].generation }
+    assert std.json.encode(result.hits) == std.json.encode(expected.hits)
+    let tree = combined_hits(3)
+    let rows = aggregate_tree_combined(shards, query, tree)?
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(reference, query, tree)?)
+}
+
+test "combined ranking recovers the local loser before trimming and ignores page bounds in trees" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory(Batch {})?)
+    let a = Batch { documents: [search_doc("a", "red"), search_doc("b", "blue"), search_doc("c", "blue")] }
+    let b = Batch { documents: [search_doc("d", "red"), search_doc("e", "red"), search_doc("f", "red")] }
+    shards.push_linear(in_memory(a)?)
+    shards.push_linear(in_memory(b)?)
+    for doc in b.documents { a.documents.push(doc.clone()) }
+    let all = in_memory(a)?
+    defer close(move all)
+    let q = Query { clauses: [Clause { text: "red" }, Clause { text: "blue" }], limit: 1 }
+    let tree = combined_hits(1)
+    let local: Vec<ShardAggregationTree> = [aggregate_tree_shard(shards[1], q, tree)?, aggregate_tree_shard(shards[2], q, tree)?]
+    assert bucket_hits(reduce_aggregation_trees(local, tree)?[0])?[0].id == "a"
+    assert bucket_hits(aggregate_tree_combined(shards, q, tree)?[0])?[0].id == "b"
+    assert search_combined(shards, q)?.hits[0].id == "b"
+    check_combined(shards, all, q)?
+    q.offset = 4
+    check_combined(shards, all, q)?
+    q.offset = 0
+    q.allowed_ids = .Some(["a", "b"])
+    check_combined(shards, all, q)?
+    assert search_combined(shards, q)?.hits[0].id == "b"
+    q.offset = std.u64.MAX
+    q.limit = 0
+    check_combined(shards, all, q)?
+    q.allowed_ids = .Some([])
+    check_combined(shards, all, q)?
+}
+
+test "combined fields include zero DF and missing fields with live and physical populations" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    let a = Batch { documents: [search_doc("a", "fox"), search_doc("b", "fox fox")] }
+    let b = Batch { documents: [search_doc("c", "owl owl owl"), Document { id: "d" }] }
+    shards.push_linear(in_memory(b)?)
+    shards.push_linear(in_memory(a)?)
+    for doc in b.documents { a.documents.push(doc.clone()) }
+    let all = in_memory(a)?
+    defer close(move all)
+    for physical in [false, true] {
+        let q = Query { clauses: [Clause { text: "fox" }], tantivy_stats: physical, tantivy_norms: true }
+        check_combined(shards, all, q)?
+    }
+}
+
+test "combined analysis preserves per field variants, phrase prefixes and nested clauses" {
+    let input = variant_batch()
+    let all = in_memory_typed(input)?
+    defer close(move all)
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    for doc in input.documents {
+        shards.push_linear(in_memory_typed(TypedBatch { schema: input.schema.clone(), documents: [doc.clone()] })?)
+    }
+    for c in [Clause { text: "Alias" }, Clause { text: "the" },
+              Clause { kind: "phrase", text: "Alias the Fox" },
+              Clause { kind: "phrase_prefix", text: "Alias the Fo" }] {
+        let q = Query { clauses: [c.clone(), Clause { field: "title", text: "Ruby" }],
+            nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+                    Node { kind: "dismax", children: [0, 1], tie_breaker: 0.25 }] }
+        check_combined(shards, all, q)?
+    }
+}
+
+test "combined JSON weights share path DF and preserve clause multiplicity with fallback" {
+    let schema = json_collector_schema()
+    let docs: Vec<TypedDocument> = [json_collector_doc("a", "red red red", "x"),
+        json_collector_doc("b", "red red", "x"), json_collector_doc("c", "blue", "y"),
+        json_query_doc("d", r#"{"x":"red","y":"red red red"}"#)]
+    let all = in_memory_typed(TypedBatch { schema: schema.clone(), documents: docs.clone() })?
+    defer close(move all)
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    for doc in docs {
+        let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [doc.clone()] })?
+        if doc.id == "b" { index.segments[0].json_postings = .None }
+        shards.push_linear(move index)
+    }
+    let q = Query { clauses: [typed_json_scored_term(schema, "meta", ["x"], "red")?,
+        typed_json_scored_phrase(schema, "meta", ["x"], "red red")?,
+        typed_json_scored_term(schema, "meta", ["y"], "red")?, Clause { field: "body", text: "red" }] }
+    check_combined(shards, all, q)?
+    q.tantivy_stats = true
+    q.allowed_ids = .Some(["b", "d"])
+    check_combined(shards, all, q)?
+    let plan = plan_index(all, q, all.count)?
+    let work = JSON_QUERY_WORK
+    let _ = ranking_stats(shards[0], plan, mut work)?
+    let one = JSON_QUERY_WORK - work
+    let bytes = AGG_BYTES
+    assert (try combined_stats(shards, plan, mut one, mut bytes)) is .Err(.Limit)
+}
+
+test "combined snapshots reject incompatible or overlapping inputs before filtering" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    let q = Query { allowed_ids: .Some([]), limit: 0 }
+    let tree = combined_hits(0)
+    assert (try search_combined(shards, q)) is .Err(.Invalid)
+    assert (try aggregate_tree_combined(shards, q, tree)) is .Err(.Invalid)
+    shards.push_linear(in_memory(Batch { documents: [search_doc("dup", "red")] })?)
+    shards.push_linear(in_memory(Batch {})?)
+    assert search_combined(shards, q)?.total == 0
+    shards.push_linear(in_memory(Batch { documents: [search_doc("dup", "other")] })?)
+    assert (try search_combined(shards, q)) is .Err(.Invalid)
+    assert (try aggregate_tree_combined(shards, q, tree)) is .Err(.Invalid)
+    for typed in [false, true] {
+        let empty_shards = Vec.new_linear<Index>()
+        defer empty_shards.drain_with { move index => close(move index) }
+        empty_shards.push_linear(in_memory(Batch {})?)
+        if typed {
+            empty_shards.push_linear(in_memory_typed(TypedBatch { schema: capability_schema() })?)
+        } else {
+            empty_shards.push_linear(in_memory(Batch { analyzer: Analyzer { language: "en" } })?)
+        }
+        assert (try search_combined(empty_shards, q)) is .Err(.Invalid)
+        assert (try aggregate_tree_combined(empty_shards, q, tree)) is .Err(.Invalid)
+    }
+}
+
+test "combined projections read only the final winners from their owning snapshots" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    let docs: Vec<TypedDocument> = [TypedDocument { id: "absent" }, capability_doc("x", "first"),
+        TypedDocument { id: "z", fields: [TypedField { name: "rank", value: .I64(100) }] }]
+    for doc in docs {
+        shards.push_linear(in_memory_typed(TypedBatch { schema: capability_schema(), documents: [doc.clone()] })?)
+    }
+    let all = in_memory_typed(TypedBatch { schema: capability_schema(), documents: move docs })?
+    defer close(move all)
+    let tree = projection_tree()
+    let q = Query { limit: 0 }
+    let rows = aggregate_tree_combined(shards, q, tree)?
+    assert bucket_hits(rows[0])?[0].id == "z"
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(all, q, tree)?)
+}
+
+test "combined tree shares bucket and filter work and preserves tie decay and explicit sort" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    let batch = Batch { documents: [hit_team_doc("a", 3, 10, 4), hit_team_doc("b", 3, 10, 7),
+                                   hit_team_doc("c", 1, 0, 9)] }
+    for doc in batch.documents { shards.push_linear(in_memory(Batch { documents: [doc.clone()] })?) }
+    let all = in_memory(batch)?
+    defer close(move all)
+    let q = Query { clauses: [Clause { kind: "all" }], tie_break: "tie", sort: "key",
+        decay: Decay { field: "tick", now: 10, half_life: 10.0, amplitude: 2.0 } }
+    check_combined(shards, all, q)?
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "team", level: Level { kind: "terms", field: "team" } },
+        AggSpec { name: "allowed", parent: .Some(0), level: Level { kind: "filter" },
+                  filter: .Some(Query { allowed_ids: .Some(["b", "c"]) }) },
+        AggSpec { name: "best", parent: .Some(1), level: Level { kind: "top_hits", field: "key", order: "asc", size: 2 } },
+    ] }
+    let rows = aggregate_tree_combined(shards, q, tree)?
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(all, q, tree)?)
+    assert bucket_hits(rows[2])?[0].id == "c"
+    let limited = AggregationTree { max_buckets: 1, specs: [
+        AggSpec { name: "keys", level: Level { kind: "terms", field: "team" } },
+    ] }
+    let other = Vec.new_linear<Index>()
+    defer other.drain_with { move index => close(move index) }
+    for key in ["one", "two"] {
+        other.push_linear(in_memory(Batch { documents: [collected_doc(key, key, 1, 1)] })?)
+    }
+    assert (try aggregate_tree_combined(other, Query {}, limited)) is .Err(.Limit)
+    let work: u64 = 0
+    let bytes = AGG_BYTES
+    assert (try combined_count(other, mut work, mut bytes)) is .Err(.Limit)
+}
+
+test "combined slop uses physical segment order for text and JSON despite equal global DF" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    let schema = json_collector_schema()
+    for extra in ["a", "b"] {
+        let doc = json_collector_doc(extra, "a a b b", "team")
+        doc.fields[1].value = .Text("a a b b")
+        let other = json_collector_doc("extra-$extra", extra, "team")
+        other.fields[1].value = .Text(extra.clone())
+        let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [move doc, move other] })?
+        if extra == "a" { index.segments[0].json_postings = .None }
+        shards.push_linear(move index)
+    }
+    for clause in [Clause { field: "body", kind: "phrase", text: "a b" },
+                   typed_json_scored_phrase(schema, "meta", ["x"], "a b")?] {
+        let q = Query { clauses: [clause.clone()] }
+        q.clauses[0].slop = 1
+        q.clauses[0].tantivy_slop = true
+        let page = search_combined(shards, q)?
+        assert page.total == 2 && page.hits[0].id == "a" && page.hits[0].score > page.hits[1].score
+        let rows = aggregate_tree_combined(shards, q, combined_hits(2))?
+        assert std.json.encode(bucket_hits(rows[0])?) == std.json.encode(page.hits)
+    }
+}
+
+priv fn combined_versions(extra: bool) -> Index fails { Error } {
+    let old = build_segment(Batch { documents: [search_doc("stay", "cat"), search_doc("gone", "cat cat dog")] }, 1)?
+    old.live[1] = false
+    let index = empty()
+    index.segments.push_linear(move old)
+    let dead = build_segment(Batch { documents: [search_doc("dead", "cat cat cat")] }, 2) catch {
+        e => { close(move index); fail e }
+    }
+    dead.live[0] = false
+    index.segments.push_linear(move dead)
+    if extra {
+        let fresh = build_segment(Batch { documents: [search_doc("gone", "dog")] }, 3) catch {
+            e => { close(move index); fail e }
+        }
+        index.segments.push_linear(move fresh)
+    }
+    index.generation = 3
+    finish_index(move index)?
+}
+
+test "combined physical statistics retain superseded versions only in partially live segments" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(combined_versions(false)?)
+    shards.push_linear(in_memory(Batch { documents: [search_doc("gone", "dog")] })?)
+    let all = combined_versions(true)?
+    defer close(move all)
+    let q = Query { clauses: [Clause { text: "cat" }] }
+    check_combined(shards, all, q)?
+    let live = search_combined(shards, q)?
+    q.tantivy_stats = true
+    check_combined(shards, all, q)?
+    assert live.hits[0].score != search_combined(shards, q)?.hits[0].score
+}
+
+test "combined request limits apply to all snapshots and leave the vector reusable" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    for _ in 0..256 { shards.push_linear(empty()) }
+    assert search_combined(shards, Query {})?.generations.len() == 256
+    assert aggregate_tree_combined(shards, Query {}, combined_hits(1))?.is_empty()
+    shards.push_linear(empty())
+    assert (try search_combined(shards, Query {})) is .Err(.Limit)
+    assert (try aggregate_tree_combined(shards, Query {}, combined_hits(1))) is .Err(.Limit)
+
+    let pair = Vec.new_linear<Index>()
+    defer pair.drain_with { move index => close(move index) }
+    for id in ["a", "b"] { pair.push_linear(in_memory(Batch { documents: [search_doc(id, "fox")] })?) }
+    let q = Query { clauses: [Clause { text: "fox" }] }
+    let plan = plan_index(pair[0], q, 2)?
+    let bytes: u64 = 128 + "title".len() + "fox".len()
+    let work = JSON_QUERY_WORK
+    assert (try combined_stats(pair, plan, mut work, mut bytes)) is .Err(.Limit)
+    assert search_combined(pair, q)?.total == 2
+}
