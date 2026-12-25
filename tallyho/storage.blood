@@ -286,7 +286,7 @@ priv fn unmap(move backing: std.ReadMap) {
 }
 
 priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields,
-                      mut has_columns: bool) -> Metadata fails { Error } {
+                      mut has_columns: bool, mut flat: FlatDirectory, mut lengths: Vec<u32>) -> Metadata fails { Error } {
     let raw = backing.view_of()
     if raw.len() > MAX_FILE { fail .Corrupt }
     let start = check_frame(raw, SEG_MAGIC)?
@@ -295,14 +295,16 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
     let version = segment_format(wire)?
     if version < TEXT_FORMAT && (version == POSITION_FORMAT) != analyzer.tokenizer.is_some() { fail .Corrupt }
     if version < FORMAT && repeated.numbers.len() != 0 { fail .Corrupt }
-    let meta = if version >= FORMAT {
+    let meta = if (wire & FLAT_FORMAT) != 0 {
+        read_flat(raw[12..start], end - start, mut flat, mut lengths)?
+    } else if version >= FORMAT {
         read_directory(raw[12..start], end - start, wire, repeated, true, mut has_columns)?
     } else {
         has_columns = true
         std.json.decode_bytes<Metadata>(raw[12..start]) catch { e => fail .Corrupt }
     }
     if meta.generation != id || !same_analysis(meta.analyzer, analyzer) { fail .Corrupt }
-    if version < FORMAT && (!meta.record_blocks.is_empty() ||
+    if version < FORMAT && (meta.flat || !meta.record_blocks.is_empty() ||
        filtered_analysis(meta.analyzer) || extended_analysis(meta.analyzer)) { fail .Corrupt }
     if version >= FORMAT && directory_format(meta) != wire { fail .Corrupt }
     if version < POSITION_FORMAT && !meta.extents.is_empty() { fail .Corrupt }
@@ -315,7 +317,7 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
     if std.bytes.load_u32_le(raw, 4) == 1 {
         if meta.fst_length != 0 || !same_analysis(meta.analyzer, Analyzer {}) { fail .Corrupt }
     } else {
-        if meta.terms.is_empty() != (meta.fst_length == 0) { fail .Corrupt }
+        if (meta.terms.is_empty() && flat.words == 0) != (meta.fst_length == 0) { fail .Corrupt }
         let bytes = raw[end - meta.fst_length..end]
         if std.hash.crc32(bytes) != meta.fst_crc { fail .Corrupt }
         // Queries check visited paths. verify() also rebuilds the canonical FST.
@@ -326,13 +328,15 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
 priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields) -> Segment fails { Error } {
     errdefer unmap(move backing)
     let has_columns = false
-    let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns)?
+    let flat = FlatDirectory {}
+    let lengths: Vec<u32> = []
+    let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns, mut flat, mut lengths)?
     let columns = if has_columns { build_columns(meta.rows) } else { empty_columns() }
     let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
     let version = segment_format(std.bytes.load_u32_le(backing.view_of(), 4))?
     let size = backing.len() - start - 4
     Segment { start, size, version, map: move backing, columns: move columns,
-              meta: move meta, data: [], live: [] }
+              meta: move meta, data: [], live: [], flat: move flat, lengths: move lengths }
 }
 
 priv linear struct Mapped { list: Manifest, maps: Vec<std.ReadMap> }
@@ -375,7 +379,8 @@ priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
         n -= 1
         let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
         let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated)?
-        if seg.meta.path_ids && (pinned.list.guards & JSON_PATH_FORMAT) == 0 {
+        if (seg.meta.path_ids && (pinned.list.guards & JSON_PATH_FORMAT) == 0) ||
+           (seg.meta.flat && (pinned.list.guards & FLAT_FORMAT) == 0) {
             close_segment(move seg)
             fail .Corrupt
         }

@@ -34,7 +34,7 @@ priv fn keep_hit(mut heap: std.BinaryHeap<Ranked>, item: Ranked, k: u64,
 
 // Keep only the winning IDs. An ID is copied after both admission and
 // the shared output budget have been checked.
-priv fn keep_ranked(mut heap: std.BinaryHeap<Ranked>, k: u64, id: str, score: f64,
+priv fn keep_ranked(mut heap: std.BinaryHeap<Ranked>, k: u64, id: view str, score: f64,
                     sort: Option<i64>, tie: Option<i64>, mut budget: HitBudget) fails { Error } {
     if !score.is_finite() { fail .Invalid }
     if heap.len() == k {
@@ -47,7 +47,7 @@ priv fn keep_ranked(mut heap: std.BinaryHeap<Ranked>, k: u64, id: str, score: f6
     }
     if id.len() > budget.output { fail .Limit }
     budget.output -= id.len()
-    let item = Ranked { sort, tie, hit: Hit { id: id.clone(), score } }
+    let item = Ranked { sort, tie, hit: Hit { id: id.to_owned(), score } }
     if heap.len() == k {
         let _ = heap.replace_top(move item)
     } else {
@@ -100,7 +100,7 @@ priv fn grouped_hits(index: Index, query: Query, field: str, prefix: str, facet:
                 groups[slot].last = serial
                 groups[slot].count += 1
                 if per_group == 0 { continue }
-                charge_hit(mut budget, seg.meta.rows[i].id.len())?
+                charge_hit(mut budget, row_id(seg, i).len())?
                 if candidate.is_none() {
                     let score = checked_score(seg, i, request, plan, rows[i].score)?
                     candidate = .Some(ranked_row(seg, i, request, score))

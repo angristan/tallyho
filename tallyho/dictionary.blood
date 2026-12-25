@@ -1,0 +1,75 @@
+namespace tallyho
+
+// A flat index has one field and two contiguous UTF-8 buffers. Postings
+// ranges and word ends stay in the checked, immutable directory mapping.
+@derive(Copy)
+priv struct TermInfo { offset: u64, length: u64, df: u64, crc: u32 }
+
+@inline
+priv fn term_count(seg: Segment) -> u64 {
+    if seg.flat.count == 0 { seg.meta.terms.len() } else { seg.flat.words }
+}
+
+@inline
+priv fn term_field(seg: Segment, i: u64) -> view str from { seg } {
+    if seg.flat.count == 0 { seg.meta.terms[i].field } else { seg.flat.field }
+}
+
+@inline
+priv fn term_info(seg: Segment, i: u64) -> TermInfo {
+    if seg.flat.count == 0 {
+        let t = seg.meta.terms[i]
+        return TermInfo { offset: t.offset, length: t.length, df: t.df, crc: t.crc }
+    }
+    let bytes = seg.map.view_of()
+    let at = seg.flat.dictionary + 16 * i
+    let start = if i == 0 { 0u64 } else { std.bytes.load_u32_le(bytes, at - 16).to_u64() }
+    let end = std.bytes.load_u32_le(bytes, at).to_u64()
+    TermInfo { offset: start, length: end - start, df: std.bytes.load_u32_le(bytes, at + 4).to_u64(),
+               crc: std.bytes.load_u32_le(bytes, at + 8) }
+}
+
+@inline
+priv fn term_word(seg: Segment, i: u64) -> view str from { seg } {
+    if seg.flat.count == 0 { return seg.meta.terms[i].word }
+    let bytes = seg.map.view_of()
+    let at = seg.flat.dictionary + 16 * i
+    let start = if i == 0 { 0u64 } else { std.bytes.load_u32_le(bytes, at - 4).to_u64() }
+    let end = std.bytes.load_u32_le(bytes, at + 12).to_u64()
+    seg.flat.vocabulary[start..end]
+}
+
+// A single binary search works for a field, term, prefix or exclusive
+// pagination bound. The dictionary is ordered by (field, term).
+priv fn term_bound(seg: Segment, field: view str, word: view str, exclusive: bool) -> u64 {
+    let a: u64 = 0
+    let b = term_count(seg)
+    while a < b {
+        let i = a + (b - a) / 2
+        let cmp = term_field(seg, i).cmp(field)
+        let before = if cmp is .Equal {
+            let order = term_word(seg, i).cmp(word)
+            order is .Less || (exclusive && order is .Equal)
+        } else { cmp is .Less }
+        if before { a = i + 1 } else { b = i }
+    }
+    a
+}
+
+priv fn field_end(seg: Segment, start: u64, field: view str) -> u64 {
+    let a = start
+    let b = term_count(seg)
+    while a < b {
+        let mid = a + (b - a) / 2
+        if term_field(seg, mid) == field { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+priv fn exact_terms(seg: Segment, field: str, word: str) -> Vec<u64> {
+    if seg.flat.count == 0 { return expand(seg.meta.terms, field, word, "term") }
+    if !field.is_empty() && field != seg.flat.field { return [] }
+    let pos = term_bound(seg, seg.flat.field, word, false)
+    if pos < seg.flat.words && term_word(seg, pos) == word { return [pos] }
+    []
+}

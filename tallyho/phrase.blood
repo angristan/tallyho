@@ -21,13 +21,16 @@ priv fn phrase_block(seg: Segment, mut c: PhraseCursor) fails { Error } {
         return
     }
     // term_bytes checked the range and checksum when opening this cursor.
-    let t = seg.meta.terms[c.term]
+    let t = term_info(seg, c.term)
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let f = block_frame(data, c.table, c.block)?
     frame_counts(data, f, mut c.values)?
+    let cached = !seg.lengths.is_empty() && term_field(seg, c.term) == term_field(seg, 0)
     for i in 0..f.n {
         let v = c.values[i]
-        check_last(seg, v.row, t.field, v.last, v.count)?
+        if cached {
+            if v.last >= seg.lengths[v.row].to_u64() { fail .Corrupt }
+        } else { check_last(seg, v.row, term_field(seg, c.term), v.last, v.count)? }
         if v.last >= BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
     }
     c.block += 1
@@ -40,23 +43,38 @@ priv fn phrase_block(seg: Segment, mut c: PhraseCursor) fails { Error } {
     c.row = c.values[0].row
 }
 
+@derive(Copy)
+priv enum PhraseOutput { Validate, Save, Mask }
+
+// For short rows, put positions directly into a bit set for intersection.
+// The caller only requests a mask when the validated last position fits.
+@inline
+priv fn phrase_bytes(seg: Segment, mut c: PhraseCursor, v: Frequency, output: PhraseOutput,
+                     mut positions: Vec<u32>) -> u64 fails { Error } {
+    let bits: u64 = if output is .Mask { 1u64 << v.last } else { 0 }
+    if v.count == 1 { return bits }
+    let stream = segment_bytes(seg)[c.pos..c.end]
+    if v.count - 1 > stream.len { fail .Corrupt }
+    let pos: u64 = 0
+    for j in 0..(v.count - 1) {
+        let delta = stream[j].to_u64()
+        if delta >= 128 || (j > 0 && delta == 0) { fail .Corrupt }
+        pos += delta
+        if pos >= v.last { fail .Corrupt }
+        if output is .Mask { bits |= 1u64 << pos }
+        if output is .Save { positions.push(pos.to_u32()) }
+    }
+    c.pos += v.count - 1
+    bits
+}
+
 // Consume and validate one row. Only shared rows need position storage.
 priv fn phrase_advance(seg: Segment, mut c: PhraseCursor, save: bool, mut positions: Vec<u32>) fails { Error } {
     let v = c.values[c.at]
     c.begin = positions.len()
     if save && v.count > BUILDER_DOCUMENT_LIMIT - c.begin { fail .Corrupt }
     if v.count > 1 && c.byte_deltas {
-        let stream = segment_bytes(seg)[c.pos..c.end]
-        if v.count - 1 > stream.len { fail .Corrupt }
-        let pos: u64 = 0
-        for j in 0..(v.count - 1) {
-            let delta = stream[j].to_u64()
-            if delta >= 128 || (j > 0 && delta == 0) { fail .Corrupt }
-            pos += delta
-            if pos >= v.last { fail .Corrupt }
-            if save { positions.push(pos.to_u32()) }
-        }
-        c.pos += v.count - 1
+        let _ = phrase_bytes(seg, mut c, v, if save { .Save } else { .Validate }, mut positions)?
     } else if v.count > 1 {
         let stream = segment_bytes(seg)[c.pos..c.end]
         let r = bind.reader_with_limit(stream, POSTING_BYTES) catch { bind.TooLarge { .. } => fail .Corrupt }
@@ -132,12 +150,12 @@ priv fn phrase_counts_at(seg: Segment, first: u64, words: Vec<str>, sequence: Ve
     let slots = Map.new<u64, u64>()
     let order: Vec<u64> = []
     let offsets: Vec<u64> = []
-    let rows = seg.meta.rows.len()
+    let rows = row_count(seg)
     let target: u64 = 0
     for i in 0..words.len() {
         let term = first
         if i > 0 {
-            let terms = lookup_terms(seg, seg.meta.terms[first].field, words[i], "term")?
+            let terms = lookup_terms(seg, term_field(seg, first), words[i], "term")?
             if terms.is_empty() {
                 // Validate earlier lists just as phrase_postings does.
                 target = rows
@@ -150,7 +168,7 @@ priv fn phrase_counts_at(seg: Segment, first: u64, words: Vec<str>, sequence: Ve
         } else {
             let data = term_bytes(seg, term)?
             let table = open_blocks(data, rows)?
-            if table.df != seg.meta.terms[term].df { fail .Corrupt }
+            if table.df != term_info(seg, term).df { fail .Corrupt }
             let c = PhraseCursor {
                 term, table, values: [Frequency { row: 0, count: 0, last: 0 }; 128]
             }
@@ -161,6 +179,11 @@ priv fn phrase_counts_at(seg: Segment, first: u64, words: Vec<str>, sequence: Ve
             cursors.push(move c)
         }
         offsets.push(0)
+    }
+    if slop == 0 && words.len() == 2 && cursors.len() == 2 {
+        let .Some(b) = cursors.try_pop() else { fail .Corrupt }
+        let .Some(a) = cursors.try_pop() else { fail .Corrupt }
+        return phrase_pair(seg, mut a, mut b, phrase_at(sequence, 1))?
     }
     let positions: Vec<u32> = []
     while target < rows {
@@ -200,4 +223,79 @@ priv fn phrase_counts_at(seg: Segment, first: u64, words: Vec<str>, sequence: Ve
         while c.row < rows { phrase_advance(seg, mut c, false, mut positions)? }
     }
     out
+}
+
+// Two distinct words can merge their sorted rows directly. Drain both
+// streams even after the last candidate so malformed tails still fail.
+priv fn phrase_pair(seg: Segment, mut a: PhraseCursor, mut b: PhraseCursor, distance: u64) -> Vec<Frequency> fails { Error } {
+    let rows = row_count(seg)
+    let positions: Vec<u32> = []
+    let out: Vec<Frequency> = []
+    while a.row < rows || b.row < rows {
+        if a.row < b.row {
+            phrase_advance(seg, mut a, false, mut positions)?
+            continue
+        }
+        if b.row < a.row {
+            phrase_advance(seg, mut b, false, mut positions)?
+            continue
+        }
+        let row = a.row
+        let left = a.values[a.at]
+        let right = b.values[b.at]
+        if left.count == 1 && right.count == 1 {
+            if left.last + distance == right.last { out.push(Frequency { row, count: 1, last: 0 }) }
+            phrase_next(seg, mut a)?
+            phrase_next(seg, mut b)?
+            continue
+        }
+        if a.byte_deltas && b.byte_deltas && (left.last | right.last | distance) < 64 {
+            let starts = phrase_bytes(seg, mut a, left, .Mask, mut positions)?
+            let ends = phrase_bytes(seg, mut b, right, .Mask, mut positions)?
+            let count = (starts & (ends >> distance)).popcount()
+            if count > 0 { out.push(Frequency { row, count, last: 0 }) }
+            phrase_next(seg, mut a)?
+            phrase_next(seg, mut b)?
+            continue
+        }
+        positions.clear()
+        phrase_advance(seg, mut a, true, mut positions)?
+        phrase_advance(seg, mut b, true, mut positions)?
+        let count: u64 = 0
+        let j = b.begin
+        for i in a.begin..a.limit {
+            let target = positions[i].to_u64() + distance
+            while j < b.limit && positions[j].to_u64() < target { j += 1 }
+            if j == b.limit { break }
+            if positions[j].to_u64() == target { count += 1 }
+        }
+        if count > 0 { out.push(Frequency { row, count, last: 0 }) }
+    }
+    out
+}
+
+// With one field and one phrase there is at most one score per row.
+// Rank the joined rows without allocating a RowMatch for every document.
+priv fn single_phrase(seg: Segment, clause: SearchClause, query: Query, plan: SearchPlan,
+                      fields: Map<str, FieldStats>, mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
+    let terms = clause_terms(seg, clause)?
+    if terms.is_empty() { return .Some(0) }
+    if terms.len() > 1 { return .None }
+    let field = term_field(seg, terms[0])
+    let weight = if clause.boost > 0.0 { clause_weight(fields, field, clause)? } else { Weight {} }
+    let plain = plain_rank(query)
+    let cached = !seg.lengths.is_empty() && field == term_field(seg, 0)
+    let count: u64 = 0
+    for hit in phrase_counts_at(seg, terms[0], clause.words, clause.positions, clause.slop)? {
+        let i = hit.row
+        if !allowed(seg, i, query, plan) { continue }
+        count += 1
+        if plan.k == 0 { continue }
+        let score = if clause.boost == 0.0 { 0.0 }
+            else if cached { bm25_length(weight, seg.lengths[i].to_u64(), hit.count)? * clause.boost }
+            else { bm25(weight, seg, i, field, hit.count)? * clause.boost }
+        if plain { dense_hit(mut heap, plan.k, seg, i, score)? }
+        else { offer_row(mut heap, plan, seg, i, query, score)? }
+    }
+    .Some(count)
 }

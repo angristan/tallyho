@@ -1,0 +1,310 @@
+namespace tallyho
+
+// A mapped, single-field directory. IDs share one ASCII buffer. Records stay
+// in the read-only mapping; the scoring loop uses Segment.lengths directly.
+priv struct FlatDirectory {
+    count: u64 = 0
+    field: str = ""
+    ids: str = ""
+    width: u64 = 0
+    digits: u64 = 0
+    base: u64 = 0
+    records: u64 = 0
+    dictionary: u64 = 0
+    vocabulary: str = ""
+    words: u64 = 0
+    start: u64 = 0
+    total: u64 = 0
+    common: Vec<u16> = []
+    empty_tags: Vec<Field> = []
+}
+
+@inline
+priv fn row_count(seg: Segment) -> u64 {
+    if seg.flat.count == 0 { seg.meta.rows.len() } else { seg.flat.count }
+}
+
+@inline
+priv fn stored_id(seg: Segment, row: u64) -> view str from { seg } {
+    if seg.flat.count == 0 { return seg.meta.rows[row].id }
+    let at = row * seg.flat.width
+    seg.flat.ids[at..at + seg.flat.width]
+}
+
+@inline
+priv fn row_id(seg: Segment, row: u64) -> str {
+    if seg.flat.digits == 0 || row == 0 { return stored_id(seg, row).to_owned() }
+    numbered_id(seg.flat, row)
+}
+
+// Compress a run only after proving that every ID consists of an identical
+// prefix and consecutive, zero-padded, fixed-width decimal suffixes. A
+// single omitted or reordered number leaves the literal column intact.
+priv fn decimal_suffix(id: str, start: u64) -> Option<u64> {
+    let number: u64 = 0
+    for i in start..id.len() {
+        let c = id.byte(i)
+        if c < '0' || c > '9' { return .None }
+        number = number * 10 + (c - '0').to_u64()
+    }
+    .Some(number)
+}
+
+priv fn number_run(rows: Vec<Row>) -> u64 {
+    let id = rows[0].id
+    let width = id.len()
+    if width > 23 { return 0 }
+    let at = width
+    while at > 0 && width - at < 18 && id.byte(at - 1) >= '0' && id.byte(at - 1) <= '9' { at -= 1 }
+    if at == width { return 0 }
+    let .Some(base) = decimal_suffix(id, at) else { return 0 }
+    for i in 1..rows.len() {
+        let key = rows[i].id
+        if !key.starts_with(id[0..at]) { return 0 }
+        let .Some(value) = decimal_suffix(key, at) else { return 0 }
+        if value != base + i { return 0 }
+    }
+    width - at
+}
+
+priv fn numbered_id(flat: FlatDirectory, row: u64) -> str {
+    let key: [u8; 23] = [0; 23]
+    let start = flat.width - flat.digits
+    for i in 0..start { key[i] = flat.ids.byte(i) }
+    let number = flat.base + row
+    let j = flat.width
+    while j > start {
+        j -= 1
+        key[j] = '0' + (number % 10).to_u8()
+        number /= 10
+    }
+    // Both the prefix and all generated digits are ASCII.
+    std.bytes.to_str_ascii(key[0..flat.width]) ?? ""
+}
+
+priv fn numbered_row(flat: FlatDirectory, key: str) -> Option<u64> {
+    let start = flat.width - flat.digits
+    if key.len() != flat.width || !key.starts_with(flat.ids[0..start]) { return .None }
+    let .Some(value) = decimal_suffix(key, start) else { return .None }
+    if value < flat.base || value - flat.base >= flat.count { return .None }
+    .Some(value - flat.base)
+}
+
+@inline
+priv fn row_tags(seg: Segment, row: u64) -> view Vec<Field> from { seg } {
+    if seg.flat.count == 0 { return seg.meta.rows[row].tags }
+    seg.flat.empty_tags
+}
+
+@inline
+priv fn field_length(seg: Segment, row: u64, field: str) -> Option<i64> {
+    if seg.flat.count != 0 {
+        if seg.flat.field != field { return .None }
+        return .Some(seg.lengths[row].to_i64())
+    }
+    number_value(seg.meta.rows[row].lengths, field)
+}
+
+// Select only plain, single-field segments. General layouts, including any
+// schema-bound source, remain on the existing directory and record paths.
+priv fn flat_candidate(batch: Batch, rows: Vec<Row>) -> bool {
+    if rows.len() < 4096 || !batch.deletes.is_empty() || !same_analysis(batch.analyzer, Analyzer {}) ||
+       rows[0].lengths.len() != 1 || rows[0].lengths[0].name.len() > 23 { return false }
+    let width = rows[0].id.len()
+    if width == 0 || width > 256 { return false }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.lengths.len() != 1 || row.lengths[0].name != rows[0].lengths[0].name ||
+           !row.numbers.is_empty() || !row.tags.is_empty() || row.id.len() != width ||
+           !std.text.is_ascii(row.id) || (i != 0 && !(rows[i - 1].id.cmp(row.id) is .Less)) { return false }
+    }
+    true
+}
+
+// Offsets below refer to the data region after the checksummed header.
+// Each exclusive record end carries one gzip flag in its low bit.
+priv fn encode_flat(meta: Metadata, capacity: u64, common: Vec<u16>) -> Vec<u8> fails { Error } {
+    let count = meta.rows.len()
+    let width = meta.rows[0].id.len()
+    let digits = number_run(meta.rows)
+    let id_size = if digits == 0 { count * width } else { width }
+    let size = DIRECTORY_BYTES + id_size + 12 * count + 2 * common.len() + 16 * meta.terms.len() + 1 + meta.rows[0].lengths[0].name.len()
+    if size > capacity { fail .Limit }
+    let out = Vec.with_capacity<u8>(size)
+    out.push_u64_le(meta.generation)
+    out.push_u32_le(meta.rows[0].offset.to_u32())
+    out.push_u32_le(meta.fst_length.to_u32())
+    out.push_u32_le(meta.fst_crc)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(meta.terms.len().to_u32())
+    out.push_u16_le((width | (digits << 9)).to_u16())
+    out.push_u16_le(common.len().to_u16())
+    bind.Pack.pack(meta.rows[0].lengths[0].name, mut out.items)
+    for code in common { out.push_u16_le(code) }
+    if digits == 0 { for row in meta.rows { out.push_str(row.id) } }
+    else { out.push_str(meta.rows[0].id) }
+    for row in meta.rows {
+        let flag = if row.compressed { 1u32 } else { 0u32 }
+        out.push_u32_le((row.offset + row.length).to_u32() * 2 + flag)
+        out.push_u32_le(row.crc)
+        out.push_u32_le(row.lengths[0].value.to_u32())
+    }
+    let end: u64 = 0
+    for t in meta.terms {
+        end += t.word.len()
+        if size + end > capacity { fail .Limit }
+        out.push_u32_le((t.offset + t.length).to_u32())
+        out.push_u32_le(t.df.to_u32())
+        out.push_u32_le(t.crc)
+        out.push_u32_le(end.to_u32())
+    }
+    if out.len() + end > capacity { fail .Limit }
+    for t in meta.terms { out.push_str(t.word) }
+    move out
+}
+
+priv fn read_flat(bytes: [u8], size: u64, mut flat: FlatDirectory, mut lengths: Vec<u32>)
+    -> Metadata fails { Error } {
+    if bytes.len < DIRECTORY_BYTES || bytes.len > MAX_FILE || size > MAX_FILE { fail .Corrupt }
+    let generation = std.bytes.load_u64_le(bytes, 0)
+    let stored = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let fst_length = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let fst_crc = std.bytes.load_u32_le(bytes, 16)
+    let docs = std.bytes.load_u32_le(bytes, 20).to_u64()
+    let words = std.bytes.load_u32_le(bytes, 24).to_u64()
+    let layout = std.bytes.load_u16_le(bytes, 28).to_u64()
+    let width = layout & 511
+    let digits = layout >> 9
+    let common = std.bytes.load_u16_le(bytes, 30).to_u64()
+    let r = bind.reader_with_budget(DIRECTORY_BYTES, bytes.len * 16, 0)
+    if stored + fst_length > size || docs == 0 || docs > size - stored - fst_length ||
+       words > stored || width == 0 || width > 256 || common != std.num.min(127u64, words) { fail .Corrupt }
+    let n = posting_uint(bytes, mut r, 23)?
+    if digits > 18 || digits > width || (digits != 0 && width > 23) { fail .Corrupt }
+    let id_size = if digits == 0 { docs * width } else { width }
+    if r.at + n + 2 * common + id_size + docs * 12 + 17 * words > bytes.len { fail .Corrupt }
+    let field = std.text.from_utf8_slice(bytes[r.at..r.at + n]) catch { _ => fail .Corrupt }
+    if !valid_name(field) { fail .Corrupt }
+    r.at += n
+    for _ in 0..common {
+        let code = std.bytes.load_u16_le(bytes, r.at)
+        if code.to_u64() >= words || code >= 32768 { fail .Corrupt }
+        flat.common.push(code)
+        r.at += 2
+    }
+    let ids = bytes[r.at..r.at + id_size]
+    flat.ids = std.bytes.to_str_ascii(ids) catch { _ => fail .Corrupt }
+    if digits == 0 {
+        check_flat_order(ids, width)?
+    } else {
+        let .Some(base) = decimal_suffix(flat.ids, width - digits) else { fail .Corrupt }
+        let limit: u64 = 1
+        for _ in 0..digits { limit *= 10 }
+        if base + docs > limit { fail .Corrupt }
+        flat.digits = digits
+        flat.base = base
+    }
+    flat.count = docs
+    flat.width = width
+    flat.field = field.clone()
+    flat.start = stored
+    r.at += ids.len
+    flat.records = 12 + r.at
+    let at = stored
+    let end = size - fst_length
+    lengths = Vec.with_capacity(docs)
+    let total: u64 = 0
+    for _ in 0..docs {
+        let stop = (std.bytes.load_u32_le(bytes, r.at) >> 1).to_u64()
+        let tokens = std.bytes.load_u32_le(bytes, r.at + 8)
+        if stop <= at || stop > end || stop - at > BUILDER_DOCUMENT_LIMIT ||
+           tokens.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+        lengths.push(tokens)
+        total += tokens.to_u64()
+        at = stop
+        r.at += 12
+    }
+    if at != end { fail .Corrupt }
+    flat.total = total
+    flat.dictionary = r.at + 12
+    flat.words = words
+    // The writer selects the most frequent words in the first 32K slots.
+    // Strict order and the rank of the last entry prove the mapping is
+    // canonical, including ties, without allocating a second dictionary.
+    let tail: u64 = 0
+    let frequency = std.u32.MAX
+    for i in 0..common {
+        let code = flat.common[i].to_u64()
+        let df = std.bytes.load_u32_le(bytes, r.at + 16 * code + 4)
+        if i != 0 && (df > frequency || (df == frequency && code <= tail)) { fail .Corrupt }
+        tail = code
+        frequency = df
+    }
+    let rank: u64 = 0
+    let text = bytes[r.at + 16 * words..bytes.len]
+    flat.vocabulary = std.bytes.to_str(text) catch { _ => fail .Corrupt }
+    let previous: u64 = 0
+    let key: u64 = 0
+    at = 0
+    for i in 0..words {
+        let stop = std.bytes.load_u32_le(bytes, r.at).to_u64()
+        let df = std.bytes.load_u32_le(bytes, r.at + 4).to_u64()
+        let next = std.bytes.load_u32_le(bytes, r.at + 12).to_u64()
+        if stop <= at || stop > stored || df == 0 || df > docs { fail .Corrupt }
+        if i < 32768 && (df > frequency.to_u64() || (df == frequency.to_u64() && i <= tail)) { rank += 1 }
+        if next <= key || next > text.len || next - key > BUILDER_DOCUMENT_LIMIT ||
+           !flat.vocabulary.is_char_boundary(next) { fail .Corrupt }
+        if i != 0 && !(std.bytes.cmp(text[previous..key], text[key..next]) is .Less) { fail .Corrupt }
+        previous = key
+        key = next
+        r.at += 16
+        at = stop
+    }
+    if at != stored || key != text.len || rank != common { fail .Corrupt }
+    Metadata { generation, fst_length, fst_crc, flat: true, rows: [], terms: [], deletes: [] }
+}
+
+// Big-endian loads compare lexicographically. For 8..16-byte IDs, the
+// possibly overlapping prefix and suffix cover every byte.
+priv fn check_flat_order(ids: [u8], width: u64) fails { Error } {
+    if width >= 8 && width <= 16 {
+        let prefix = std.bytes.load_u64_be(ids, 0)
+        let suffix = std.bytes.load_u64_be(ids, width - 8)
+        let at = width
+        while at < ids.len {
+            let a = std.bytes.load_u64_be(ids, at)
+            let b = std.bytes.load_u64_be(ids, at + width - 8)
+            if a < prefix || (a == prefix && b <= suffix) { fail .Corrupt }
+            prefix = a
+            suffix = b
+            at += width
+        }
+        return
+    }
+    let at = width
+    while at < ids.len {
+        if !(std.bytes.cmp(ids[at - width..at], ids[at..at + width]) is .Less) { fail .Corrupt }
+        at += width
+    }
+}
+
+priv fn flat_document(seg: Segment, row: u64) -> Document fails { Error } {
+    if row >= seg.flat.count { fail .Corrupt }
+    let header = seg.map.view_of()
+    let slot = seg.flat.records + row * 12
+    let flags = std.bytes.load_u32_le(header, slot)
+    let crc = std.bytes.load_u32_le(header, slot + 4)
+    let start = if row == 0 { seg.flat.start } else { (std.bytes.load_u32_le(header, slot - 12) >> 1).to_u64() }
+    let stop = (flags >> 1).to_u64()
+    let data = segment_bytes(seg)
+    if stop <= start || stop > data.len || stop - start > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    let bytes = data[start..stop]
+    let id = row_id(seg, row)
+    if record_crc(id, bytes) != crc { fail .Corrupt }
+    if (flags & 1) == 0 && bytes[0] == 3 { return decode_words(seg, row, bytes, move id)? }
+    let info = Row { id: move id, tags: [], numbers: [], offset: start, length: stop - start, compressed: (flags & 1) != 0,
+                     lengths: [Number { name: seg.flat.field.clone(), value: seg.lengths[row].to_i64() }] }
+    if !info.compressed { return decode_record(bytes, info)? }
+    let plain = std.compress.gzip.decompress(bytes, BUILDER_DOCUMENT_LIMIT) catch { _ => fail .Corrupt }
+    decode_record(plain, info)?
+}

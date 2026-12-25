@@ -17,7 +17,14 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
     let out = Chunks { path: path.clone(), last: index.generation, budget, schema: index.schema.clone(),
                        batch: Batch { analyzer: index.analyzer.clone() } }
     let deleted = Set.new<str>()
-    for s in 0..n {
+    // Snapshots keep newest segments first. For disjoint ordered ranges,
+    // carry ID order across chunk boundaries, including suffix rewrites.
+    // An overlapping or deleted range still takes the visibility path.
+    let order = index.id_order.view_of()
+    let ranges = if order.len == 0 { n } else { order.len }
+    for pos in 0..ranges {
+        let s = if order.len == 0 { pos } else { order[pos] }
+        if s >= n { continue }
         let cache = RecordCache {}
         for r in 0..index.segments[s].live.len() {
             if !index.segments[s].live[r] { continue }

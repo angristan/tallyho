@@ -9,11 +9,8 @@ priv fn regex_phrase_matcher(pattern: str) -> regex.Matcher fails { Error } {
 // Charge each slot before opening posting lists, including repeated patterns.
 priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 = 16_777_216,
                            word_bytes: u64 = POSTING_BYTES) -> Vec<Vec<u64>> fails { Error } {
-    let dictionary = seg.meta.terms.view_of()
-    let begin = dictionary.partition_point { t => std.text.cmp(t.field, clause.field) is .Less }
-    let rest = dictionary[begin..dictionary.len()]
-    let count = rest.partition_point { t => t.field == clause.field }
-    let group = rest[0..count]
+    let begin = term_bound(seg, clause.field, "", false)
+    let end = field_end(seg, begin, clause.field)
     let remaining = std.num.min(clause.max_expansions, 1024)
     let work = candidates
     let bytes = word_bytes
@@ -24,24 +21,23 @@ priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 =
         // The same whole-term matcher and conservative prefix rules apply
         // to each slot. Only charge candidates actually tested by the regex.
         let prefix = regex_prefix(pattern)
-        let first = if prefix.is_empty() { 0u64 } else {
-            group.partition_point { t => std.text.cmp(t.word, prefix) is .Less }
-        }
+        let first = if prefix.is_empty() { begin } else { term_bound(seg, clause.field, prefix, false) }
         let terms: Vec<u64> = []
-        for i in first..count {
-            let term = group[i]
-            if !prefix.is_empty() && !term.word.starts_with(prefix) { break }
-            if work == 0 || term.word.len() > bytes { fail .Limit }
+        for i in first..end {
+            let key = term_word(seg, i)
+            if !prefix.is_empty() && !key.starts_with(prefix) { break }
+            if work == 0 || key.len() > bytes { fail .Limit }
             work -= 1
-            bytes -= term.word.len()
-            if !matcher.matches(term.word) { continue }
+            bytes -= key.len()
+            if !regex.matches_bytes(matcher, key) { continue }
+            let term = term_info(seg, i)
             if remaining == 0 { fail .Limit }
             remaining -= 1
             // Each position except the last occupies at least one byte.
             let cost = term.df * (POSTING_COST + 1) + term.length
             if cost > units { fail .Limit }
             units -= cost
-            terms.push(begin + i)
+            terms.push(i)
         }
         if terms.is_empty() { return [] }
         slots.push(move terms)

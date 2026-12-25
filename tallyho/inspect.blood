@@ -57,7 +57,7 @@ priv struct InspectionBudget {
 }
 
 priv fn charge_list(seg: Segment, term: u64, mut budget: InspectionBudget) fails { Error } {
-    let t = seg.meta.terms[term]
+    let t = term_info(seg, term)
     if t.length > budget.bytes || budget.entries == 0 { fail .Limit }
     budget.bytes -= t.length
     budget.entries -= 1
@@ -69,7 +69,7 @@ priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
     let positions: Vec<u32> = []
     if !(term_mode(seg, term) is .Position) {
         return scan_frequencies(seg, term, .None) { item =>
-            !seg.live[item.row] || visit(seg.meta.rows[item.row].id, item.count, positions)
+            !seg.live[item.row] || visit(row_id(seg, item.row), item.count, positions)
         }?
     }
     if seg.version == 1 {
@@ -78,17 +78,17 @@ priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
                 if !seg.live[item.row] { continue }
                 positions.clear()
                 for pos in item.positions { positions.push(pos.to_u32()) }
-                if !visit(seg.meta.rows[item.row].id, positions.len(), positions) { return false }
+                if !visit(row_id(seg, item.row), positions.len(), positions) { return false }
             }
         } else {
             for item in frequencies(seg, term)? {
-                if seg.live[item.row] && !visit(seg.meta.rows[item.row].id, item.count, positions) { return false }
+                if seg.live[item.row] && !visit(row_id(seg, item.row), item.count, positions) { return false }
             }
         }
         return true
     }
-    let table = open_blocks(term_bytes(seg, term)?, seg.meta.rows.len())?
-    if table.df != seg.meta.terms[term].df { fail .Corrupt }
+    let table = open_blocks(term_bytes(seg, term)?, row_count(seg))?
+    if table.df != term_info(seg, term).df { fail .Corrupt }
     let c = PhraseCursor { term, table, values: [Frequency { row: 0, count: 0, last: 0 }; 128] }
     phrase_block(seg, mut c)?
     while c.row < c.table.rows {
@@ -96,7 +96,7 @@ priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
         let count = c.values[c.at].count
         positions.clear()
         phrase_advance(seg, mut c, save && seg.live[row], mut positions)?
-        if seg.live[row] && !visit(seg.meta.rows[row].id, count, positions) { return false }
+        if seg.live[row] && !visit(row_id(seg, row), count, positions) { return false }
     }
     true
 }
@@ -123,7 +123,7 @@ pub fn term_stats(index: Index, field: str, term: str) -> TermStatistics fails {
     let result = TermStatistics { term: term.clone() }
     let budget = InspectionBudget {}
     for seg in index.segments {
-        for i in expand(seg.meta.terms, field, term, "term") {
+        for i in exact_terms(seg, field, term) {
             inspect_counts(seg, i, mut budget, mut result)?
         }
     }
@@ -138,7 +138,7 @@ pub fn visit_postings(index: Index, field: str, term: str, visit: LivePosting ->
     let remaining = POSTING_BYTES
     let exceeded = false
     for seg in index.segments {
-        for i in expand(seg.meta.terms, field, term, "term") {
+        for i in exact_terms(seg, field, term) {
             let more = inspect_list(seg, i, mut budget, true) { id, count, positions =>
                 if id.len() > remaining {
                     exceeded = true
@@ -168,12 +168,13 @@ impl Ord for TermHead {
 
 priv fn queue_term(mut heap: std.BinaryHeap<TermHead>, index: Index, query: TermQuery,
                    segment: u64, ordinal: u64, mut budget: InspectionBudget) fails { Error } {
-    let dict = index.segments[segment].meta.terms.view_of()
-    if ordinal == dict.len() || dict[ordinal].field != query.field ||
-       !dict[ordinal].word.starts_with(query.prefix) { return }
-    if dict[ordinal].word.len() > budget.strings { fail .Limit }
-    budget.strings -= dict[ordinal].word.len()
-    heap.push(TermHead { word: dict[ordinal].word.clone(), segment, ordinal })
+    let seg = index.segments[segment]
+    if ordinal == term_count(seg) || term_field(seg, ordinal) != query.field { return }
+    let word = term_word(seg, ordinal)
+    if !word.starts_with(query.prefix) { return }
+    if word.len() > budget.strings { fail .Limit }
+    budget.strings -= word.len()
+    heap.push(TermHead { word: word.to_owned(), segment, ordinal })
 }
 
 /// Merge sorted dictionaries, consuming every copy before emitting a term.
@@ -253,12 +254,8 @@ priv fn enumerate_terms(index: Index, query: TermQuery, ranked: bool,
     let budget = InspectionBudget {}
     let heap: std.BinaryHeap<TermHead> = std.BinaryHeap.new()
     for s in 0..index.segments.len() {
-        let dict = index.segments[s].meta.terms.view_of()
-        let start = dict.partition_point { t =>
-            std.text.cmp(t.field, query.field) is .Less ||
-            (t.field == query.field && (std.text.cmp(t.word, query.prefix) is .Less ||
-                (query.after is .Some(after) && !(std.text.cmp(t.word, after) is .Greater))))
-        }
+        let start = if query.after is .Some(after) { term_bound(index.segments[s], query.field, after, true) }
+                    else { term_bound(index.segments[s], query.field, query.prefix, false) }
         queue_term(mut heap, index, query, s, start, mut budget)?
     }
     while ranked || out.len() < query.limit {

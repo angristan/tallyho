@@ -225,21 +225,26 @@ priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<S
 
     let data: Vec<u8> = []
     let terms = builder_packed_dictionary(move lists, modes, mut data)?
-    let blocks = store_records(batch, !layout.is_empty(), repeated.fast_text, mut rows, mut data, WRITE_RECORD_BLOCKS)?
+    let flat = chunk_target.is_some() && schema.is_none() && flat_candidate(batch, rows)
+    let common: Vec<u16> = []
+    let blocks: Vec<RecordBlock> = []
+    if flat { store_flat(batch, terms, mut common, mut rows, mut data)? }
+    else { blocks = store_records(batch, !layout.is_empty(), repeated.fast_text, mut rows, mut data, WRITE_RECORD_BLOCKS)? }
 
     let fst: Vec<u8> = if terms.is_empty() { [] } else { encode_fst(terms)? }
     builder_append(mut data, fst.view_of())?
     let columns = build_columns(rows)
     let live: Vec<bool> = Vec.filled(rows.len(), true)
     let meta = Metadata {
-        json_rows: move json_rows, record_blocks: move blocks,
+        flat, json_rows: move json_rows, record_blocks: move blocks,
         generation, analyzer: batch.analyzer.clone(), fst_length: fst.len(), fst_crc: std.hash.crc32(fst.view_of()),
         rows: move rows, terms: move terms, deletes: batch.deletes.clone(), extents: move extents,
         multi_text, value_order: move value_order, field_analyzers: move declarations, layout: move layout
     }
     let paths = json_path_plan(meta.json_rows)
     meta.path_ids = paths.len() != 0
-    let directory = encode_directory(meta, BUILDER_SEGMENT_LIMIT - data.len(), paths)?
+    let directory = if flat { encode_flat(meta, BUILDER_SEGMENT_LIMIT - data.len(), common)? }
+        else { encode_directory(meta, BUILDER_SEGMENT_LIMIT - data.len(), paths)? }
     Segment { version: storage_version(meta), directory: move directory, start: 0, size: data.len(), map: std.ReadMap.empty(),
               posting_modes: move modes, columns: move columns, meta: move meta, data: move data, live: move live }
 }
@@ -272,6 +277,7 @@ priv fn stored_document(seg: Segment, row: u64) -> Document fails { Error } {
 }
 
 priv fn cached_document(seg: Segment, row: u64, mut cache: RecordCache) -> Document fails { Error } {
+    if seg.flat.count != 0 { return flat_document(seg, row)? }
     let .Some(info) = seg.meta.rows.get_view(row) else { fail .Corrupt }
     if !seg.meta.record_blocks.is_empty() {
         if record_block(seg.meta.record_blocks, row, cache) is .Some(block) {

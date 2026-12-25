@@ -204,7 +204,7 @@ priv fn bucket_group(mut state: Collector, parent: u64, name: str, key: str, ord
 
 priv fn collect_tree(mut state: Collector, plan: TreePlan, siblings: Vec<u64>, parent: u64,
                      columns: Columns, json_rows: Vec<Vec<TypedJsonProjection>>, tags: Vec<Field>, row: u64,
-                     id: str, rank: TreeRank) fails { Error } {
+                     id: view str, rank: TreeRank) fails { Error } {
     // Only a root call starts a new row. Row ordinals repeat across segments.
     if parent == 0 { state.visit += 1 }
     for i in siblings {
@@ -260,7 +260,7 @@ priv fn collect_tree_index(mut state: Collector, plan: TreePlan, index: Index, q
                 rank = TreeRank { sort, tie, score: checked_score(seg, row, query, search, rows[row].score)? }
             }
             if !matches.is_empty() { rank.matches = matches[row] }
-            collect_tree(mut state, plan, plan.roots, 0, seg.columns, seg.meta.json_rows, seg.meta.rows[row].tags, row, seg.meta.rows[row].id, rank)?
+            collect_tree(mut state, plan, plan.roots, 0, seg.columns, seg.meta.json_rows, row_tags(seg, row), row, row_id(seg, row), rank)?
         }
     }
 }

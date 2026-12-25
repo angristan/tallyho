@@ -18,7 +18,9 @@ priv const CHAIN_FORMAT: u32 = 0x1000
 
 // An optional segment-local dictionary for the paths in JSON projections.
 priv const JSON_PATH_FORMAT: u32 = 0x2000
-priv const SEGMENT_GUARDS: u32 = RECORD_FORMAT | JSON_PATH_FORMAT
+// Fixed-width IDs and one text field in a guarded layout-3 segment.
+priv const FLAT_FORMAT: u32 = 0x1000000
+priv const SEGMENT_GUARDS: u32 = RECORD_FORMAT | JSON_PATH_FORMAT | FLAT_FORMAT
 
 // Required by the analyzer declaration itself, even in an empty index.
 priv const GREEDY_FORMAT: u32 = 0x4000
@@ -27,6 +29,7 @@ priv fn base_format(frame: u32) -> u32 fails { Error } {
     if (frame & GREEDY_FORMAT) != 0 && (frame & FILTER_FORMAT) == 0 { fail .Unsupported }
     let extensions = SEGMENT_GUARDS | FILTER_FORMAT | TEXT_OPTIONS_FORMAT | FACET_FORMAT | CHAIN_FORMAT | GREEDY_FORMAT
     let version = frame - (frame & extensions)
+    if (frame & FLAT_FORMAT) != 0 && version != FORMAT { fail .Unsupported }
     if (frame & JSON_PATH_FORMAT) != 0 && version < JSON_FORMAT { fail .Unsupported }
     if version == 0 || version > FAST_JSON_FORMAT { fail .Unsupported }
     if (frame & RECORD_FORMAT) != 0 && version < FORMAT { fail .Unsupported }
@@ -38,12 +41,14 @@ priv fn base_format(frame: u32) -> u32 fails { Error } {
 // Layouts 5 and 6 are manifest-only, even with an extension.
 priv fn segment_format(wire: u32) -> u32 fails { Error } {
     let version = base_format(wire)?
+    if (wire & FLAT_FORMAT) != 0 && wire != (FLAT_FORMAT | FORMAT) { fail .Unsupported }
     if version > POSITION_FORMAT && version < TEXT_FORMAT { fail .Unsupported }
     version
 }
 
 priv fn directory_format(meta: Metadata) -> u32 {
     let version = storage_version(meta)
+    if meta.flat { version |= FLAT_FORMAT }
     if !meta.record_blocks.is_empty() { version |= RECORD_FORMAT }
     if meta.path_ids { version |= JSON_PATH_FORMAT }
     if filtered_directory(meta) { version |= FILTER_FORMAT }

@@ -11,7 +11,7 @@ priv struct DenseRow {
 @inline
 priv fn dense_row(seg: Segment, row: u64, field: str, weight: Weight) -> DenseRow fails { Error } {
     let length = if !seg.lengths.is_empty() { seg.lengths[row].to_u64() } else {
-        let .Some(n) = number_value(seg.meta.rows[row].lengths, field) else { fail .Corrupt }
+        let .Some(n) = field_length(seg, row, field) else { fail .Corrupt }
         if n <= 0 { fail .Corrupt }
         n.to_u64()
     }
@@ -33,14 +33,13 @@ priv fn dense_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u
                   score: f64) fails { Error } {
     if heap.len() == k && heap.peek_view() is .Some(worst) {
         if score < worst.hit.score { return }
-        if score == worst.hit.score && !(seg.meta.rows[row].id.cmp(worst.hit.id) is .Less) { return }
     }
-    retain_hit(mut heap, k, seg.meta.rows[row].id, .None, .None, score)?
+    retain_row(mut heap, k, seg, row, .None, .None, score)?
 }
 
 priv fn dense_single(seg: Segment, c: ScoreCursor, k: u64, exact: bool, mut heap: std.BinaryHeap<Ranked>,
                      mut run: Execution) fails { Error } {
-    let t = seg.meta.terms[c.term]
+    let t = term_info(seg, c.term)
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let scored: u64 = 0
@@ -58,11 +57,11 @@ priv fn dense_single(seg: Segment, c: ScoreCursor, k: u64, exact: bool, mut heap
         for i in 0..frame.n {
             let item = items[i]
             if !seg.all_live && !seg.live[item.row] {
-                check_last(seg, item.row, t.field, item.last, item.count)?
+                check_last(seg, item.row, term_field(seg, c.term), item.last, item.count)?
                 scored -= 1
                 continue
             }
-            let state = dense_row(seg, item.row, t.field, c.weight)?
+            let state = dense_row(seg, item.row, term_field(seg, c.term), c.weight)?
             if item.last >= state.length { fail .Corrupt }
             let score = dense_score(c, item.count, state.norm)
             dense_hit(mut heap, k, seg, item.row, score)?
@@ -87,7 +86,7 @@ priv fn dense_next(data: [u8], mut c: ScoreCursor) fails { Error } {
 // Only jump if the whole sum loses; a tie may still win by ID.
 priv fn dense_skip(seg: Segment, mut cursors: Vec<ScoreCursor>, blocks: Vec<DenseBlock>, start: u64,
                    threshold: f64, mut run: Execution) -> u64 fails { Error } {
-    let end = seg.meta.rows.len()
+    let end = row_count(seg)
     let bound: f64 = 0.0
     for c in cursors {
         if c.block == c.table.blocks { continue }
@@ -97,14 +96,14 @@ priv fn dense_skip(seg: Segment, mut cursors: Vec<ScoreCursor>, blocks: Vec<Dens
     }
     for i in 0..cursors.len() {
         if cursors[i].block == cursors[i].table.blocks || cursors[i].frame.bound.last >= end { continue }
-        let t = seg.meta.terms[cursors[i].term]
+        let t = term_info(seg, cursors[i].term)
         if cursors[i].at == 0 {
             run.skipped_blocks += 1
         } else {
             // Validate the unconsumed suffix of an already decoded frame.
             for j in cursors[i].at..cursors[i].frame.n {
                 let item = blocks[i].items[j]
-                check_last(seg, item.row, t.field, item.last, item.count)?
+                check_last(seg, item.row, term_field(seg, cursors[i].term), item.last, item.count)?
             }
         }
         dense_next(segment_bytes(seg)[t.offset..t.offset + t.length], mut cursors[i])?
@@ -116,7 +115,7 @@ priv fn dense_skip(seg: Segment, mut cursors: Vec<ScoreCursor>, blocks: Vec<Dens
 // Keep the unconsumed suffix of a straddling frame in place.
 priv fn dense_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start: u64, end: u64,
                   mut rows: [DenseRow; 512], mut run: Execution) fails { Error } {
-    let t = seg.meta.terms[c.term]
+    let t = term_info(seg, c.term)
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     while c.block < c.table.blocks && c.frame.bound.first < end {
         if c.at == 0 {
@@ -126,7 +125,7 @@ priv fn dense_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start
         // A jump can land inside another list's frame.
         while c.at < c.frame.n && block.items[c.at].row < start {
             let item = block.items[c.at]
-            check_last(seg, item.row, t.field, item.last, item.count)?
+            check_last(seg, item.row, term_field(seg, c.term), item.last, item.count)?
             c.at += 1
         }
         for i in c.at..c.frame.n {
@@ -137,7 +136,7 @@ priv fn dense_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start
             }
             let slot = item.row - start
             if rows[slot].length == 0 {
-                rows[slot] = dense_row(seg, item.row, t.field, c.weight)?
+                rows[slot] = dense_row(seg, item.row, term_field(seg, c.term), c.weight)?
             }
             if item.last >= rows[slot].length { fail .Corrupt }
             rows[slot].score += dense_score(c, item.count, rows[slot].norm)
@@ -157,9 +156,9 @@ priv fn dense_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, plan: SearchP
         return true
     }
     if plan.clauses[0].field.is_empty() { return false }
-    let n = seg.meta.rows.len()
+    let n = row_count(seg)
     for c in cursors {
-        if c.boost == 0.0 || c.weight.average <= 0.0 || seg.meta.terms[c.term].field != plan.clauses[0].field ||
+        if c.boost == 0.0 || c.weight.average <= 0.0 || term_field(seg, c.term) != plan.clauses[0].field ||
            c.table.df * 4 < n { return false }
     }
     let blocks: Vec<DenseBlock> = Vec.with_capacity(cursors.len())

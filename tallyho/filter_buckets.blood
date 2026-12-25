@@ -94,7 +94,7 @@ priv fn run_filters(index: Index, base: Query, request: FilterBuckets, move plan
     for _i in 0..output.len() { state.groups.push(Group { children: Map.new() }) }
     let fields = Map.new<str, FieldStats>()
     for seg in index.segments {
-        let size = seg.meta.rows.len()
+        let size = row_count(seg)
         charge_filter_rows(mut state.work, size, n)?
         let rows = match_rows(seg, base, base_plan, fields, mut state.json_work)?
         let unmatched = Vec.filled<bool>(size, true)
@@ -103,13 +103,13 @@ priv fn run_filters(index: Index, base: Query, request: FilterBuckets, move plan
             for row in 0..size {
                 if rows[row].blocked || hits[row].blocked { continue }
                 unmatched[row] = false
-                collect_filter(mut state, i, mut remaining[i], nested, seg.columns, seg.meta.json_rows, seg.meta.rows[row].tags, row)?
+                collect_filter(mut state, i, mut remaining[i], nested, seg.columns, seg.meta.json_rows, row_tags(seg, row), row)?
             }
         }
         if request.other.is_some() {
             for row in 0..size {
                 if !rows[row].blocked && unmatched[row] {
-                    collect_filter(mut state, n, mut remaining[n], nested, seg.columns, seg.meta.json_rows, seg.meta.rows[row].tags, row)?
+                    collect_filter(mut state, n, mut remaining[n], nested, seg.columns, seg.meta.json_rows, row_tags(seg, row), row)?
                 }
             }
         }

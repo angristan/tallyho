@@ -78,9 +78,9 @@ priv fn add_exact_stats(index: Index, plan: SearchPlan, mut fields: Map<str, Fie
         stats[slot].tantivy_norms = plan.tantivy_norms
         for seg in index.segments {
             json_charge(mut work, 1)?
-            if !seg.has_live { continue }
-            json_charge(mut work, seg.meta.rows.len())?
-            for i in 0..seg.meta.rows.len() {
+            if !seg.has_live || seg.flat.count != 0 { continue }
+            json_charge(mut work, row_count(seg))?
+            for i in 0..row_count(seg) {
                 if !plan.tantivy_stats && !seg.live[i] { continue }
                 let (length, matched) = exact_values(seg.meta.rows[i], clause, mut work)?
                 if plan.tantivy_stats || length != 0 { stats[slot].documents += 1 }

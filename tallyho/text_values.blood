@@ -72,7 +72,11 @@ priv fn group_text(meta: Metadata, row: u64) -> Vec<Vec<u64>> fails { Error } {
 
 priv fn replay_field(meta: Metadata, row: u64, doc: Document, plan: AnalysisPlan,
                      groups: Vec<Vec<u64>>, i: u64, visit: Vec<Token> -> () fails E) fails { Error, E } {
-    let length = meta.rows[row].lengths[i]
+    replay_value(meta, row, doc, plan, groups, i, meta.rows[row].lengths[i], visit)?
+}
+
+priv fn replay_value(meta: Metadata, row: u64, doc: Document, plan: AnalysisPlan, groups: Vec<Vec<u64>>,
+                     i: u64, length: Number, visit: Vec<Token> -> () fails E) fails { Error, E } {
     let cursor = TextCursor { stream: analysis_stream(plan) }
     let n = if groups.is_empty() { 1u64 } else { groups[i].len() }
     for j in 0..n {

@@ -31,18 +31,12 @@ priv fn text_bound(bound: Option<str>, analyzer: Analyzer, mut work: u64) -> Opt
 
 // Bound both ends directly in the ordered (field, term) dictionary. An
 // open range still excludes records where the analyzer emitted no terms.
-priv fn text_interval(terms: Vec<Term>, c: SearchClause) -> (u64, u64) {
-    let dict = terms.view_of()
-    let start = dict.partition_point { t =>
-        std.text.cmp(t.field, c.field) is .Less ||
-        (t.field == c.field && c.lower is .Some(lo) &&
-            (std.text.cmp(t.word, lo) is .Less || (!c.include_lower && t.word == lo)))
-    }
-    let n = dict[start..dict.len()].partition_point { t =>
-        t.field == c.field && (c.upper.is_none() ||
-            (c.upper is .Some(hi) && (std.text.cmp(t.word, hi) is .Less || (c.include_upper && t.word == hi))))
-    }
-    (start, start + n)
+priv fn text_interval(seg: Segment, c: SearchClause) -> (u64, u64) {
+    let start = if c.lower is .Some(lo) { term_bound(seg, c.field, lo, !c.include_lower) }
+                else { term_bound(seg, c.field, "", false) }
+    let end = if c.upper is .Some(hi) { term_bound(seg, c.field, hi, c.include_upper) }
+              else { field_end(seg, start, c.field) }
+    (start, std.num.max(start, end))
 }
 
 priv fn validate_positions(positions: Vec<u64>, n: u64) fails { Error } {
@@ -208,7 +202,10 @@ priv fn plan_operand(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyze
 
 priv fn matches_predicate(seg: Segment, i: u64, c: SearchClause) -> bool {
     if c.kind == "all" { return true }
-    if c.kind == "id" { return seg.meta.rows[i].id == c.words[0] }
+    if c.kind == "id" {
+        if seg.flat.digits != 0 { return numbered_row(seg.flat, c.words[0]) == .Some(i) }
+        return stored_id(seg, i) == c.words[0]
+    }
     if c.kind == "number_set" {
         let .Some(col) = seg.columns.numbers.get_view(c.field) else { return false }
         let span = numeric_span(col, i)
@@ -219,7 +216,7 @@ priv fn matches_predicate(seg: Segment, i: u64, c: SearchClause) -> bool {
     }
     if c.kind == "fast_exists" { return fast_present(seg, i, c.field) }
     if c.kind == "exists" {
-        if column_number(seg.columns, i, c.field).is_some() || number_value(seg.meta.rows[i].lengths, c.field).is_some() {
+        if column_number(seg.columns, i, c.field).is_some() || field_length(seg, i, c.field).is_some() {
             return true
         }
         let .Some(col) = seg.columns.tags.get_view(c.field) else { return false }

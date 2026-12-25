@@ -23,8 +23,8 @@ priv fn scoring_terms(c: SearchClause) -> [str] {
 @inline
 priv fn scan_cached_rows(seg: Segment, term: u64, visit: u64 -> ()) fails { Error } {
     let data = term_bytes(seg, term)?
-    let table = open_blocks(data, seg.meta.rows.len())?
-    if table.df != seg.meta.terms[term].df { fail .Corrupt }
+    let table = open_blocks(data, row_count(seg))?
+    if table.df != term_info(seg, term).df { fail .Corrupt }
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     for b in 0..table.blocks {
         let frame = block_frame(data, table, b)?
@@ -38,7 +38,7 @@ priv fn scan_cached_rows(seg: Segment, term: u64, visit: u64 -> ()) fails { Erro
 }
 
 priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { Error } {
-    if all_live { return seg.meta.terms[term].df }
+    if all_live { return term_info(seg, term).df }
     let count: u64 = 0
     if !seg.lengths.is_empty() {
         scan_cached_rows(seg, term) { row =>
@@ -98,7 +98,7 @@ priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str
                         if !seen.insert(term) { continue }
                         let df = live_frequency(seg, term, seg.all_live || plan.tantivy_stats)?
                         if df == 0 { continue }
-                        let field = seg.meta.terms[term].field
+                        let field = term_field(seg, term)
                         if bytes != std.u64.MAX { json_charge(mut bytes, 128 + field.len() + word.len())? }
                         let slot = fields.ensure_str(field, FieldStats { frequency: Map.new() })
                         let values = fields.values_view_mut()
@@ -156,8 +156,8 @@ priv fn score_length(weight: Weight, length: u64) -> u64 {
     if weight.tantivy_norms { tantivy_norm(length) } else { length }
 }
 
-priv fn bm25(weight: Weight, row: Row, field: str, frequency: u64) -> f64 fails { Error } {
-    let .Some(length) = number_value(row.lengths, field) else { fail .Corrupt }
+priv fn bm25(weight: Weight, seg: Segment, row: u64, field: str, frequency: u64) -> f64 fails { Error } {
+    let .Some(length) = field_length(seg, row, field) else { fail .Corrupt }
     if length <= 0 { fail .Corrupt }
     bm25_length(weight, length.to_u64(), frequency)?
 }
@@ -202,13 +202,13 @@ impl Ord for Ranked {
     fn unordered(_v: Self) -> bool { false }
 }
 
-priv fn retain_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, id: str,
+priv fn retain_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, id: view str,
                    key: Option<i64>, tie: Option<i64>, score: f64) fails { Error } {
     if !score.is_finite() { fail .Invalid }
     if k == 0 { return }
     if heap.len() == k && heap.peek_view() is .Some(worst) &&
        !(compare_hit(key, score, tie, id, worst) is .Less) { return }
-    let item = Ranked { sort: key, tie, hit: Hit { id: id.clone(), score } }
+    let item = Ranked { sort: key, tie, hit: Hit { id: id.to_owned(), score } }
     if heap.len() < k {
         heap.push(move item)
     } else {
@@ -216,9 +216,15 @@ priv fn retain_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, id: str,
     }
 }
 
-priv fn offer(mut heap: std.BinaryHeap<Ranked>, k: u64, row: Row, sort: str, score: f64) fails { Error } {
-    let key: Option<i64> = if sort.is_empty() { .None } else { number_value(row.numbers, sort) }
-    retain_hit(mut heap, k, row.id, key, .None, score)?
+priv fn retain_row(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u64,
+                   key: Option<i64>, tie: Option<i64>, score: f64) fails { Error } {
+    if seg.flat.digits == 0 { return retain_hit(mut heap, k, stored_id(seg, row), key, tie, score)? }
+    retain_hit(mut heap, k, numbered_id(seg.flat, row), key, tie, score)?
+}
+
+priv fn offer(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u64, sort: str, score: f64) fails { Error } {
+    let key: Option<i64> = if sort.is_empty() || seg.flat.count != 0 { .None } else { number_value(seg.meta.rows[row].numbers, sort) }
+    retain_row(mut heap, k, seg, row, key, .None, score)?
 }
 
 priv fn plain_rank(query: Query) -> bool {
@@ -283,14 +289,14 @@ priv fn rank_keys(seg: Segment, row: u64, query: Query) -> (Option<i64>, Option<
 
 priv fn ranked_row(seg: Segment, row: u64, query: Query, score: f64) -> Ranked {
     let (key, tie) = rank_keys(seg, row, query)
-    Ranked { sort: key, tie, hit: Hit { id: seg.meta.rows[row].id.clone(), score } }
+    Ranked { sort: key, tie, hit: Hit { id: row_id(seg, row), score } }
 }
 
 priv fn offer_row(mut heap: std.BinaryHeap<Ranked>, plan: SearchPlan, seg: Segment, row: u64, query: Query,
                   base: f64) fails { Error } {
     let score = checked_score(seg, row, query, plan, base)?
     let (key, tie) = rank_keys(seg, row, query)
-    retain_hit(mut heap, plan.k, seg.meta.rows[row].id, key, tie, score)?
+    retain_row(mut heap, plan.k, seg, row, key, tie, score)?
 }
 
 priv fn page_hits(move heap: std.BinaryHeap<Ranked>, offset: u64) -> Vec<Hit> {

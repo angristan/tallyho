@@ -9,7 +9,7 @@ priv struct RequiredBlock {
 // A candidate only moves forward. Keep one decoded frame per list and
 // skip frames whose last row falls before the next candidate.
 priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBlock, row: u64) fails { Error } {
-    let t = seg.meta.terms[c.term]
+    let t = term_info(seg, c.term)
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     while c.block < c.table.blocks && c.frame.bound.last < row {
         dense_next(data, mut c)?
@@ -19,7 +19,7 @@ priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBloc
     frame_counts(data, c.frame, mut block.items)?
     for i in 0..c.frame.n {
         let item = block.items[i]
-        block.lengths[i] = checked_length(seg, item.row, t.field, item.last, item.count)?
+        block.lengths[i] = checked_length(seg, item.row, term_field(seg, c.term), item.last, item.count)?
     }
     block.loaded = true
 }
@@ -34,14 +34,14 @@ priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Que
     }
     let plain = plain_rank(query)
     let total: u64 = 0
-    let t = seg.meta.terms[cursors[lead].term]
+    let t = term_info(seg, cursors[lead].term)
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     for b in 0..cursors[lead].table.blocks {
         let frame = block_frame(data, cursors[lead].table, b)?
         frame_counts(data, frame, mut blocks[lead].items)?
         for j in 0..frame.n {
             let item = blocks[lead].items[j]
-            blocks[lead].lengths[j] = checked_length(seg, item.row, t.field, item.last, item.count)?
+            blocks[lead].lengths[j] = checked_length(seg, item.row, term_field(seg, cursors[lead].term), item.last, item.count)?
             let row = item.row
 
             cursors[lead].at = j
@@ -88,8 +88,8 @@ priv fn exact_intersection(index: Index, query: Query) -> Option<Page> fails { E
     if fieldless && index.schema.is_some() { return .None }
     for seg in index.segments {
         if seg.version == 1 { return .None }
-        let terms = seg.meta.terms
-        if fieldless && !terms.is_empty() && terms[0].field != terms[terms.len() - 1].field { return .None }
+        let n = term_count(seg)
+        if fieldless && n != 0 && term_field(seg, 0) != term_field(seg, n - 1) { return .None }
     }
     let plan = plan_index(index, query, index.count)?
     for c in plan.clauses {

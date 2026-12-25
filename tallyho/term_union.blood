@@ -1,7 +1,7 @@
 namespace tallyho
 
 priv fn mark_term_rows(seg: Segment, term: u64, mut marks: Vec<u64>) fails { Error } {
-    if marks.is_empty() { marks = Vec.filled<u64>((seg.meta.rows.len() + 63) / 64, 0) }
+    if marks.is_empty() { marks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0) }
     if !seg.lengths.is_empty() {
         scan_cached_rows(seg, term) { row =>
             let bit: u64 = 1 << (row % 64)
@@ -35,7 +35,7 @@ priv fn term_union(seg: Segment, clause: SearchClause, query: Query, plan: Searc
             }
         },
         "text_range" => {
-            let (start, end) = text_interval(seg.meta.terms, clause)
+            let (start, end) = text_interval(seg, clause)
             for term in start..end { mark_term_rows(seg, term, mut marks)? }
         },
         _ => { return .None },

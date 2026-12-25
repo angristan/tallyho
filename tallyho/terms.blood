@@ -48,15 +48,19 @@ priv fn vector_for(index: Index, id: str, fields: Vec<str>) -> TermVector fails 
         if field.name.len() > 1024 || size > remaining { fail .Limit }
         remaining -= size
     }
-    let meta = index.segments[at.segment].meta
+    let seg = index.segments[at.segment]
+    let meta = seg.meta
     let plans = compile_analysis(index.analyzer, meta.field_analyzers)?
     let groups = group_text(meta, at.row)?
-    for i in 0..meta.rows[at.row].lengths.len() {
-        let field = meta.rows[at.row].lengths[i]
+    let lengths: Vec<Number> = if seg.flat.count == 0 { meta.rows[at.row].lengths.clone() } else {
+        Vec.filled(1, Number { name: seg.flat.field.clone(), value: seg.lengths[at.row].to_i64() })
+    }
+    for i in 0..lengths.len() {
+        let field = lengths[i]
         if !fields.is_empty() && !fields.contains(field.name) { continue }
         let plan = plans.plans[plan_slot(plans, field.name)]
         let positions = Map.new<str, Vec<u64>>()
-        replay_field(meta, at.row, doc, plan, groups, i) { words =>
+        replay_value(meta, at.row, doc, plan, groups, i, field) { words =>
             result.tokens += words.len()
             for item in words {
                 let slot = positions.ensure_str(item.text, [])

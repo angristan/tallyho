@@ -13,7 +13,7 @@ priv fn disjoint_ids(small: Index, large: Index, mut work: u64, mut bytes: u64) 
     json_charge(mut work, small.count)?
     if small.direct_ids {
         for seg in small.segments {
-            for row in seg.meta.rows { check_disjoint_id(large, row.id, mut bytes)? }
+            for i in 0..row_count(seg) { check_disjoint_id(large, row_id(seg, i), mut bytes)? }
         }
     } else {
         for id in small.locations.keys_view() { check_disjoint_id(large, id, mut bytes)? }
@@ -67,7 +67,7 @@ pub fn search_combined(shards: Vec<Index>, query: Query) -> CombinedPage fails {
                 if rows[i].blocked { continue }
                 total += 1
                 if plan.k == 0 { continue }
-                let id = seg.meta.rows[i].id
+                let id = row_id(seg, i)
                 charge_hit(mut budget, id.len())?
                 charge_tree_rank(seg.columns, i, query, mut budget.work, mut budget.bytes)?
                 let (sort, tie) = rank_keys(seg, i, query)

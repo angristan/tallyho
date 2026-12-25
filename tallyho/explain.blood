@@ -42,7 +42,7 @@ pub struct Explanation {
 priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
                         fields: Map<str, FieldStats>, generation: u64, mut json_work: u64) -> Explanation fails { Error } {
     let out = Explanation {
-        generation, id: seg.meta.rows[row].id.clone(), passed_filters: allowed(seg, row, query, plan),
+        generation, id: row_id(seg, row), passed_filters: allowed(seg, row, query, plan),
         weight_factor: weight_factor(seg, row, query, plan)?,
         matched: false, decay_factor: decay_factor(seg, row, query)
     }
@@ -60,10 +60,10 @@ priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
             }
             scan_clause(seg, part, fields, .Some(row), mut json_work) { _, group, field, weight, count =>
                 // Isolate each clause from filters and earlier prohibitions.
-                record_match(mut state, seg.meta.rows[row], part, i + 1, group, field, weight, count)?
+                record_match(mut state, seg, row, part, i + 1, group, field, weight, count)?
                 if query.nodes.is_empty() {
                     // Add each field directly to preserve the scorer's rounding.
-                    record_match(mut flat, seg.meta.rows[row], part, i + 1, group, field, weight, count)?
+                    record_match(mut flat, seg, row, part, i + 1, group, field, weight, count)?
                 }
             }?
         }
@@ -203,11 +203,11 @@ priv fn similar_ids(index: Index, seed: str, query: Query) -> Vec<str> fails { E
             for term in lookup_terms(seg, c.field, c.words[0], "term")? {
                 let _ = scan_frequencies(seg, term, .None) { hit =>
                     if !seg.live[hit.row] || !seen.insert(hit.row) { return true }
-                    let id = seg.meta.rows[hit.row].id
+                    let id = row_id(seg, hit.row)
                     if id == seed { return true }
                     if ids.len() >= 65536 || id.len() > remaining { fail .Limit }
                     remaining -= id.len()
-                    ids.push(id.clone())
+                    ids.push(move id)
                     true
                 }?
             }

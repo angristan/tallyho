@@ -66,14 +66,14 @@ priv fn distance_matches(query: str, word: str, prefix: bool, distance: u64, tra
 priv fn distance_expand(seg: Segment, field: str, word: str, prefix: bool, distance: u64,
                         transpose: bool, maximum: u64) -> Vec<u64> fails { Error } {
     if distance > 2 { fail .Invalid }
-    if seg.meta.terms.is_empty() { return [] }
+    if term_count(seg) == 0 { return [] }
     let q = distance_scalars(word)
     if seg.version == 1 {
         return matching_terms(seg.meta.terms, field, maximum) { key =>
             distance_word(q, key, prefix, distance, transpose)
         }?
     }
-    fst_traverse(fst_bytes(seg), seg.meta.terms, field, true, prefix, maximum, DistanceState {},
+    fst_traverse(fst_bytes(seg), seg.meta.terms, seg.flat.field, seg.flat.words, field, true, prefix, maximum, DistanceState {},
         { state => distance_accepts(state, q.len(), distance) },
         { state, c => distance_step(state, q, c, distance, transpose) })?
 }

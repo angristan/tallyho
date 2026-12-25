@@ -18,10 +18,10 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
     let json_work = JSON_QUERY_WORK
     for seg in index.segments {
         if plan.clauses.is_empty() && query.nodes.is_empty() {
-            for i in 0..seg.meta.rows.len() {
+            for i in 0..row_count(seg) {
                 if !allowed(seg, i, query, plan) { continue }
                 total += 1
-                if !visit(seg.meta.rows[i].id) { return total }
+                if !visit(row_id(seg, i)) { return total }
             }
             continue
         }
@@ -29,7 +29,7 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
             let complete = scan_json_term(seg, plan.clauses[0].field, json, .None, false, mut json_work) { i, _tf =>
                 if !allowed(seg, i, query, plan) { return true }
                 total += 1
-                visit(seg.meta.rows[i].id)
+                visit(row_id(seg, i))
             }?
             if !complete { return total }
             continue
@@ -45,7 +45,7 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
                     let i = item.row
                     if !allowed(seg, i, query, plan) { return true }
                     total += 1
-                    visit(seg.meta.rows[i].id)
+                    visit(row_id(seg, i))
                 }?
                 if !complete { return total }
                 continue
@@ -55,7 +55,7 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
         for i in 0..rows.len() {
             if rows[i].blocked { continue }
             total += 1
-            if !visit(seg.meta.rows[i].id) { return total }
+            if !visit(row_id(seg, i)) { return total }
         }
     }
     total

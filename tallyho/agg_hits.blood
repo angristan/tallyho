@@ -142,7 +142,7 @@ priv fn project_field(mut state: Collector, seg: Segment, row: u64, field: FastP
     let values: Vec<TypedValue> = []
     if field.repeated_tags {
         // Reserve each occurrence before decoding it in the same metadata scan.
-        for tag in seg.meta.rows[row].tags {
+        for tag in row_tags(seg, row).view_of() {
             charge_group(mut state, tag.name.len())?
             if tag.name != field.name { continue }
             reserve_projection(mut state, 1, tag.value.len())?
@@ -206,7 +206,7 @@ priv fn project_winners(mut state: Collector, plan: TreePlan,
     }
 }
 
-priv fn offer_tree_hit(mut state: Collector, slot: u64, spec: u64, k: u64, id: str, rank: TreeRank,
+priv fn offer_tree_hit(mut state: Collector, slot: u64, spec: u64, k: u64, id: view str, rank: TreeRank,
                        move keys: Vec<TreeHitKey>, move fields: Vec<HitField>, bytes: u64) fails { Error } {
     charge_group(mut state, id.len())?
     if !rank.score.is_finite() { fail .Invalid }
@@ -227,7 +227,7 @@ priv fn offer_tree_hit(mut state: Collector, slot: u64, spec: u64, k: u64, id: s
     }
     if bytes > state.output || id.len() > state.output - bytes { fail .Limit }
     state.output -= bytes + id.len()
-    let ranked = Ranked { sort: rank.sort, tie: rank.tie, hit: Hit { id: id.clone(), score: rank.score } }
+    let ranked = Ranked { sort: rank.sort, tie: rank.tie, hit: Hit { id: id.to_owned(), score: rank.score } }
     state.heaps[i].bytes += bytes
     let item = TreeHit { keys: move keys, ranked: move ranked, fields: move fields, bytes }
     if full {
@@ -288,7 +288,7 @@ priv fn tree_sort(mut state: Collector, spec: u64, level: Level, columns: Column
 
 priv fn collect_tree_hit(mut state: Collector, spec: u64, parent: u64, node: TreeNode, level: Level,
                          columns: Columns, json_rows: Vec<Vec<TypedJsonProjection>>, row: u64,
-                         id: str, rank: TreeRank) fails { Error } {
+                         id: view str, rank: TreeRank) fails { Error } {
     charge_group(mut state, 4)?
     let slot = bucket_group(mut state, parent, node.name, "hits", 0)?
     state.groups[slot].count += 1

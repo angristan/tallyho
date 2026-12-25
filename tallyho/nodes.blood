@@ -139,8 +139,8 @@ priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms
     let list: Vec<LeafHit> = []
     if terms.is_empty() { return list }
     if terms.len() == 1 {
-        let t = seg.meta.terms[terms[0]]
-        let weight = if clause.lexical && clause.boost > 0.0 { clause_weight(fields, t.field, clause)? } else { Weight {} }
+        let t = term_info(seg, terms[0])
+        let weight = if clause.lexical && clause.boost > 0.0 { clause_weight(fields, term_field(seg, terms[0]), clause)? } else { Weight {} }
         // Highly selective filters can discard the entire physical list.
         list = Vec.with_capacity(std.num.min(4096, std.num.min(remaining, t.df)))
         let exceeded = false
@@ -164,8 +164,8 @@ priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms
     let marks = Vec.filled<u64>((rows.len() + 63) / 64, 0)
     let group = terms[0]
     for term in terms {
-        let field = seg.meta.terms[term].field
-        if field != seg.meta.terms[group].field { group = term }
+        let field = term_field(seg, term)
+        if field != term_field(seg, group) { group = term }
         let weight = if clause.lexical && clause.boost > 0.0 {
             clause_weight(fields, field, clause)?
         } else { Weight {} }

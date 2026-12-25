@@ -224,7 +224,7 @@ priv fn json_seek(list: JsonList, row: u64, mut work: u64) -> Option<u64> fails 
 priv fn scan_json_term(seg: Segment, name: str, plan: JsonPlan, only: Option<u64>, scored: bool,
                        mut work: u64, visit: (u64, u64) -> bool fails E) -> bool fails { Error, E } {
     if !seg.has_live { return true }
-    if seg.meta.json_rows.len() != seg.meta.rows.len() { fail .Corrupt }
+    if seg.meta.json_rows.len() != row_count(seg) { fail .Corrupt }
     // The asymmetric slop merge uses physical segment DF even for
     // unscored filters. Compute it once per distinct word, also on scans.
     let dfs: Vec<u64> = []
@@ -257,7 +257,7 @@ priv fn scan_json_term(seg: Segment, name: str, plan: JsonPlan, only: Option<u64
     }
     let order = json_slop_order(plan, dfs, mut work)?
     let start = only ?? 0
-    let end = if only.is_some() { start + 1 } else { seg.meta.rows.len() }
+    let end = if only.is_some() { start + 1 } else { row_count(seg) }
     for i in start..end {
         json_charge(mut work, 1)?
         if !seg.live[i] { continue }

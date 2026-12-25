@@ -1,0 +1,130 @@
+namespace tallyho
+
+// Reuse the validated, segment-local dictionary for exact surface forms.
+// The 127 most frequent words have a one-byte code. Each other known word
+// has a two-byte ordinal. Code 127 escapes one literal (including empty
+// strings between adjacent spaces); all other separators remain literal.
+priv fn word_codes(terms: Vec<Term>, mut common: Vec<u16>) -> Map<str, u16> {
+    let count = std.num.min(32768u64, terms.len())
+    let ids = Vec.with_capacity<u16>(count)
+    for i in 0..count { ids.push(i.to_u16()) }
+    ids.sort_unstable_by { a, b =>
+        terms[b.to_u64()].df.cmp(terms[a.to_u64()].df).then(a.cmp(b))
+    }
+    let codes = Map.with_capacity<str, u16>(count)
+    for i in 0..count {
+        let ordinal = ids[i]
+        let code = if i < 127 {
+            common.push(ordinal)
+            i.to_u16()
+        } else { ordinal | 0x8000 }
+        codes.insert_str_view(terms[ordinal.to_u64()].word, code)
+    }
+    move codes
+}
+
+priv fn encode_words(doc: Document, codes: Map<str, u16>, mut out: Vec<u8>) -> bool {
+    let text = doc.text[0].value
+    let size = text.len()
+    if size < 8 { return false }
+    out.clear()
+    out.push(3)
+    bind.Pack.pack(size, mut out.items)
+    let offset: u64 = 0
+    while offset < size {
+        let end = offset
+        while end < size && text.byte(end) != ' ' { end += 1 }
+        if codes.lookup_str(text[offset..end]) is .Some(code) {
+            if code < 127 { out.push(code.to_u8()) }
+            else { out.push_u16_be(code) }
+        } else {
+            out.push(127)
+            bind.Pack.pack(end - offset, mut out.items)
+            out.push_str_range(text, offset, end - offset)
+        }
+        if out.len() >= size { return false }
+        offset = end + 1
+    }
+    // Preserve a final separator via an explicit empty suffix.
+    if text.byte(size - 1) == ' ' {
+        out.push(127)
+        out.push(0)
+    }
+    bind.Pack.pack(doc.stored, mut out.items)
+    out.len() <= BUILDER_DOCUMENT_LIMIT
+}
+
+priv fn store_flat(batch: Batch, terms: Vec<Term>, mut common: Vec<u16>, mut rows: Vec<Row>,
+                   mut data: Vec<u8>) fails { Error } {
+    let codes = word_codes(terms, mut common)
+    let scratch: Vec<u8> = []
+    let plain: Vec<u8> = []
+    for i in 0..rows.len() {
+        let doc = batch.documents[i]
+        if encode_words(doc, codes, mut scratch) {
+            // The stored payload is literal, even for word-coded text. For
+            // large documents retain standalone gzip when it is smaller.
+            if doc.text[0].value.len() + doc.stored.len() + 10 >= RECORD_GZIP_MIN {
+                encode_record(doc, mut plain)
+                if plain.len() >= RECORD_GZIP_MIN {
+                    let gzip = std.compress.gzip.compress(plain.view_of())
+                    if gzip.len() < scratch.len() {
+                        rows[i].compressed = true
+                        rows[i].offset = data.len()
+                        rows[i].length = gzip.len()
+                        rows[i].crc = record_crc(rows[i].id, gzip)
+                        builder_append(mut data, gzip)?
+                        continue
+                    }
+                }
+            }
+            rows[i].offset = data.len()
+            rows[i].length = scratch.len()
+            rows[i].crc = record_crc(rows[i].id, scratch.view_of())
+            builder_append(mut data, scratch.view_of())?
+        } else {
+            encode_record(doc, mut scratch)
+            if scratch.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+            standalone_record(scratch.view_of(), mut rows[i], mut data)?
+        }
+    }
+}
+
+priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Document fails { Error } {
+    let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
+    let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+    if size < 8 || size < seg.lengths[row].to_u64() { fail .Corrupt }
+    let buffer = std.bytes.Bytes.with_capacity(size)
+    let first = true
+    while buffer.len() < size {
+        if r.at >= bytes.len { fail .Corrupt }
+        if !first { buffer.push_byte(32) }
+        first = false
+        let code = bytes[r.at]
+        r.at += 1
+        if code == 127 {
+            let n = posting_uint(bytes, mut r, size - buffer.len())?
+            if r.at + n > bytes.len { fail .Corrupt }
+            buffer.push_bytes(bytes[r.at..r.at + n])
+            r.at += n
+            continue
+        }
+        let ordinal = if code < 127 {
+            if code.to_u64() >= seg.flat.common.len() { fail .Corrupt }
+            seg.flat.common[code.to_u64()].to_u64()
+        } else {
+            if r.at >= bytes.len { fail .Corrupt }
+            r.at += 1
+            (code.to_u64() - 128) * 256 + bytes[r.at - 1].to_u64()
+        }
+        if ordinal >= term_count(seg) { fail .Corrupt }
+        let word = term_word(seg, ordinal)
+        if word.len() > size - buffer.len() { fail .Corrupt }
+        buffer.push_bytes(word)
+    }
+    let stored: str = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+    if r.at != bytes.len || stored.len() > BUILDER_DOCUMENT_LIMIT - size { fail .Corrupt }
+    let value = std.bytes.Bytes.into_str(move buffer) catch { _ => fail .Corrupt }
+    Document { id: move id, text: [Field { name: seg.flat.field.clone(), value: move value }],
+               stored: move stored }
+}

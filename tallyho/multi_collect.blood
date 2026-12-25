@@ -138,15 +138,15 @@ pub fn multi_collect(index: Index, request: MultiRequest) -> MultiResult fails {
                 if tree.ranked { charge_tree_rank(seg.columns, i, request.query, mut budget.work, mut budget.bytes)? }
                 let (sort, tie) = rank_keys(seg, i, request.query)
                 rank = TreeRank { sort, tie, score: checked_score(seg, i, request.query, plan, rows[i].score)? }
-                if page_k > 0 { retain_hit(mut heap, page_k, seg.meta.rows[i].id, sort, tie, rank.score)? }
+                if page_k > 0 { retain_row(mut heap, page_k, seg, i, sort, tie, rank.score)? }
             }
             for j in 0..aggregations.len() {
-                collect_sibling(mut states[j], aggregations[j], mut budget, seg.columns, seg.meta.json_rows, seg.meta.rows[i].tags, i)?
+                collect_sibling(mut states[j], aggregations[j], mut budget, seg.columns, seg.meta.json_rows, row_tags(seg, i), i)?
             }
             if !tree.nodes.is_empty() {
                 if !matches.is_empty() { rank.matches = matches[i] }
                 let before = lend_budget(mut states[tree_slot], budget)
-                collect_tree(mut states[tree_slot], tree, tree.roots, 0, seg.columns, seg.meta.json_rows, seg.meta.rows[i].tags, i, seg.meta.rows[i].id, rank)?
+                collect_tree(mut states[tree_slot], tree, tree.roots, 0, seg.columns, seg.meta.json_rows, row_tags(seg, i), i, row_id(seg, i), rank)?
                 return_budget(states[tree_slot], before, mut budget)
             }
         }

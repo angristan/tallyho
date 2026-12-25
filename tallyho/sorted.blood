@@ -80,6 +80,18 @@ priv fn sort_number(columns: Columns, row: u64, key: SortKey) -> Option<i64> {
     column_sort_number(columns, row, key.field, minimum)
 }
 
+priv fn compare_row_ids(index: Index, a: SortRow, b: SortRow) -> Ordering {
+    let left = index.segments[a.segment]
+    let right = index.segments[b.segment]
+    if a.segment == b.segment && left.ordered_ids { return a.row.cmp(b.row) }
+    if left.flat.digits == 0 && right.flat.digits == 0 {
+        return stored_id(left, a.row).cmp(stored_id(right, b.row))
+    }
+    if left.flat.digits == 0 { return stored_id(left, a.row).cmp(numbered_id(right.flat, b.row)) }
+    if right.flat.digits == 0 { return numbered_id(left.flat, a.row).cmp(stored_id(right, b.row)) }
+    numbered_id(left.flat, a.row).cmp(numbered_id(right.flat, b.row))
+}
+
 priv fn sort_order(index: Index, a: SortRow, b: SortRow, key: SortKey) -> Ordering {
     let left = index.segments[a.segment]
     let right = index.segments[b.segment]
@@ -99,8 +111,8 @@ priv fn sort_order(index: Index, a: SortRow, b: SortRow, key: SortKey) -> Orderi
         if a.score == b.score { return .Equal }
         return if (a.score < b.score) == key.ascending { .Less } else { .Greater }
     }
-    if key.ascending { left.meta.rows[a.row].id.cmp(right.meta.rows[b.row].id) }
-    else { right.meta.rows[b.row].id.cmp(left.meta.rows[a.row].id) }
+    if key.ascending { compare_row_ids(index, a, b) }
+    else { compare_row_ids(index, b, a) }
 }
 
 priv fn compare_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortValue>, a: SortRow, b: SortRow) -> Ordering {
@@ -113,7 +125,7 @@ priv fn compare_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortVal
         } else { sort_order(index, a, b, key) }
         if !(order is .Equal) { return order }
     }
-    index.segments[a.segment].meta.rows[a.row].id.cmp(index.segments[b.segment].meta.rows[b.row].id)
+    compare_row_ids(index, a, b)
 }
 
 // The worst retained row sits at the root. Keep addresses so comparisons
@@ -194,7 +206,7 @@ priv fn collect_sorted(index: Index, query: Query, keys: Vec<SortKey>, after: So
         heap.sort_unstable_by { a, b => compare_sorted(index, keys, values, a, b) }
         for i in query.offset..heap.len() {
             let item = heap[i]
-            hits.push(Hit { id: index.segments[item.segment].meta.rows[item.row].id.clone(), score: item.score })
+            hits.push(Hit { id: row_id(index.segments[item.segment], item.row), score: item.score })
         }
     }
     let next = SortBoundary {}

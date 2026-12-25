@@ -112,7 +112,7 @@ priv fn read_fast_row(seg: Segment, row: u64, plan: FastPlan, mut budget: FastTa
     }
     values.clear()
     // Tag ordinals retain only the first occurrence of each key in a row.
-    for tag in seg.meta.rows[row].tags {
+    for tag in row_tags(seg, row).view_of() {
         if fast_tag_matches(tag, plan.name, mut budget)? {
             values.push(fast_tag(plan.kind, tag.value)?)
         }
@@ -151,7 +151,7 @@ pub fn visit_fast(index: Index, query: Query, field: FastField,
             } else if rows[i].blocked { continue }
             read_fast_row(seg, i, plan, mut budget, mut values)?
             total += 1
-            if !visit(seg.meta.rows[i].id, values) { return total }
+            if !visit(row_id(seg, i), values) { return total }
         }
     }
     total
@@ -199,7 +199,7 @@ pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
                 let count = codes.len()
                 if plan.repeated_tags {
                     count = 0
-                    for tag in seg.meta.rows[i].tags {
+                    for tag in row_tags(seg, i).view_of() {
                         if fast_tag_matches(tag, plan.name, mut budget)? { count += 1 }
                     }
                 }

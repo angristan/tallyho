@@ -5,8 +5,8 @@ namespace tallyho
 priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
                       start: u64, terms: Vec<u64>, mut hits: Vec<Vec<LeafHit>>,
                       mut heap: std.BinaryHeap<Ranked>) -> u64 fails { Error } {
-    let rows: Vec<RowMatch> = Vec.with_capacity(seg.meta.rows.len())
-    for r in 0..seg.meta.rows.len() {
+    let rows: Vec<RowMatch> = Vec.with_capacity(row_count(seg))
+    for r in 0..row_count(seg) {
         rows.push(RowMatch { blocked: !allowed(seg, r, query, plan) })
     }
     let remaining: u64 = 16_777_216
@@ -43,7 +43,7 @@ priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
 priv fn rank_marked(seg: Segment, query: Query, plan: SearchPlan, hits: Vec<Vec<LeafHit>>,
                     mut offsets: Vec<u64>, mut values: Vec<Evaluation>,
                     mut heap: std.BinaryHeap<Ranked>) -> u64 fails { Error } {
-    let marks = Vec.filled<u64>((seg.meta.rows.len() + 63) / 64, 0)
+    let marks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
     for list in hits {
         for hit in list { marks[hit.row / 64] |= 1u64 << (hit.row % 64) }
     }
@@ -65,7 +65,7 @@ priv fn rank_marked(seg: Segment, query: Query, plan: SearchPlan, hits: Vec<Vec<
 // Never touch the heap before all leaf scans have succeeded.
 priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
                       mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
-    let n = seg.meta.rows.len()
+    let n = row_count(seg)
     if n < 256 || plan.clauses[0].kind != "term" || direct_minimum(query, plan, n).is_some() { return .None }
     for c in plan.clauses {
         if !c.variants.is_empty() || c.json.is_some() { return .None }
@@ -106,7 +106,7 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
         let terms = clause_terms(seg, c)?
         if terms.is_empty() { continue }
         for term in terms {
-            let df = seg.meta.terms[term].df
+            let df = term_info(seg, term).df
             if df > remaining {
                 return .Some(resume_nested(seg, query, plan, fields, i, terms, mut hits, mut heap)?)
             }
@@ -116,8 +116,8 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
         let groups: Vec<u64> = []
         let group = terms[0]
         for term in terms {
-            let field = seg.meta.terms[term].field
-            if field != seg.meta.terms[group].field { group = term }
+            let field = term_field(seg, term)
+            if field != term_field(seg, group) { group = term }
             let weight = if c.lexical && c.boost > 0.0 { clause_weight(fields, field, c)? } else { Weight {} }
             let _ = scan_frequencies(seg, term, .None) { item =>
                 let r = item.row

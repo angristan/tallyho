@@ -1,0 +1,262 @@
+namespace tallyho
+
+priv fn flat_fixture() -> Batch {
+    let batch = Batch {}
+    for i in 0..4096u64 {
+        let text = if i % 101 == 0 { "" }
+            else if i % 11 == 0 { "blue green blue green / PRÉCIS  🌏 \n  " }
+            else if i % 13 == 0 { "   blue  green " }
+            else { "blue green blue green token${i % 455}" }
+        let doc = competitive_doc("id${10000 + i}", text)
+        if i % 9 == 0 { doc.stored = "stored #$i" }
+        batch.documents.push(move doc)
+    }
+    move batch
+}
+
+test "flat directories preserve text, stored fields, ranking and visibility" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-flat")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids && index.count == 4096 && index.segments[0].flat.count == 4096
+        assert index.segments[0].meta.rows.is_empty()
+        verify(index)?
+        let all = headers(index)
+        for i in 0..index.count {
+            let doc = batch.documents[i]
+            assert all[i].id == doc.id
+            let found = get(index, doc.id)?
+            assert found.id == doc.id && found.text[0].value == doc.text[0].value && found.stored == doc.stored
+        }
+        let vector = term_vector(index, VectorRequest { id: "id10001" })?
+        assert vector.tokens == 5
+        let query = Query { clauses: [Clause { field: "body", text: "blue" }], limit: 30 }
+        let found = search(index, query)?
+        assert found.total == 4055
+        let _ = commit(root, Batch { documents: [competitive_doc("id10001", "plum")], deletes: ["id10002"] })?
+        let next = open_index(root)?
+        defer close(move next)
+        assert next.count == 4095
+        assert search(next, query)?.total == found.total - 2
+        assert get(next, "id10001")?.text[0].value == "plum"
+        assert (try get(next, "id10002")) is .Err(.Missing)
+        assert search(index, query)?.total == found.total
+        verify(next)?
+    }
+}
+
+test "flat ordering covers short and wide IDs, including prefix and suffix changes" {
+    for width in [1u64, 7, 8, 9, 15, 16, 17, 256] {
+        let ids = Vec.filled(width * 3, 97u8)
+        ids[width - 1] = 'Z'
+        ids[2 * width] = 'b'
+        check_flat_order(ids.view_of(), width)?
+        ids[width - 1] = 'a'
+        assert (try check_flat_order(ids.view_of(), width)) is .Err(.Corrupt)
+        ids[width - 1] = 'b'
+        assert (try check_flat_order(ids.view_of(), width)) is .Err(.Corrupt)
+        ids[width - 1] = 'Z'
+        ids[2 * width] = 'A'
+        assert (try check_flat_order(ids.view_of(), width)) is .Err(.Corrupt)
+    }
+}
+
+priv fn check_flat_bytes(bytes: [u8], size: u64) fails { Error } {
+    let directory = FlatDirectory {}
+    let lengths: Vec<u32> = []
+    let _ = read_flat(bytes, size, mut directory, mut lengths)?
+}
+
+test "flat metadata enforces ordered IDs, contiguous offsets, frequencies and common codes" {
+    let batch = flat_fixture()
+    batch.documents[4095].id = "id15000"
+    let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let bytes = seg.directory.view_of()
+    check_flat_bytes(bytes, seg.size)?
+    for stop in [0u64, 1, 31, 32, 33, 39, 84, 4096, bytes.len - 1] {
+        assert (try check_flat_bytes(bytes[0..stop], seg.size)) is .Err(.Corrupt)
+    }
+    for size in [0u64, seg.size + 1, seg.size - 1, std.u64.MAX] {
+        assert (try check_flat_bytes(bytes, size)) is .Err(.Corrupt)
+    }
+    let common = std.bytes.load_u16_le(bytes, 30).to_u64()
+    let ids = 37 + 2 * common
+    let records = ids + 4096 * 7
+    let terms = records + 4096 * 12
+    assert common == 127 && bytes[32] == 4 && bytes[ids] == 'i'
+    for at in [8u64, 12, 20, 24, 28, 30, 32, 33, 37, ids, records, records + 8, terms, terms + 4] {
+        let bad = seg.directory.clone()
+        for i in 0..4 { bad[at + i] = 255 }
+        assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    }
+    let bad = seg.directory.clone()
+    bad[37] = bytes[39]
+    bad[38] = bytes[40]
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad[39] = bytes[37]
+    bad[40] = bytes[38]
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad = seg.directory.clone()
+    bad[ids + 6] = bytes[ids + 13]
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad = seg.directory.clone()
+    bad.push(0)
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    assert (try segment_format(FORMAT | RECORD_FORMAT | FLAT_FORMAT)) is .Err(.Unsupported)
+    assert (try segment_format(TEXT_FORMAT | FLAT_FORMAT)) is .Err(.Unsupported)
+}
+
+test "flat ID ranges survive compaction while an older reader remains pinned" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-flat")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        let _ = commit(root, batch)?
+        for i in 0..batch.documents.len() { batch.documents[i].id = "id${20000 + i}" }
+        let _ = commit(root, batch)?
+        let initial = open_index(root)?
+        defer close(move initial)
+        assert initial.direct_ids && initial.id_order == [1, 0]
+        let q = Query { clauses: [Clause { field: "body", text: "blue green", kind: "phrase" }], limit: 15 }
+        let page = search(initial, q)?
+        let _ = compact(root)?
+        let next = open_index(root)?
+        defer close(move next)
+        assert next.count == 8192 && next.segments[0].flat.count == 8192
+        let now = search(next, q)?
+        assert page.total == now.total && std.json.encode(page.hits) == std.json.encode(now.hits)
+        assert get(initial, "id20001")?.id == "id20001"
+        verify(initial)?
+        verify(next)?
+        let first = get(next, "id10001")?
+        assert first.text[0].value == batch.documents[1].text[0].value
+        assert (try get(next, "id15000")) is .Err(.Missing)
+    }
+}
+
+test "numbered ID ranges reject invalid suffixes, carry overflow and gaps" {
+    let batch = flat_fixture()
+    let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let flat = FlatDirectory {}
+    let lengths: Vec<u32> = []
+    let _ = read_flat(seg.directory.view_of(), seg.size, mut flat, mut lengths)?
+    assert flat.digits == 5 && flat.base == 10000 && flat.ids == "id10000"
+    for i in [0u64, 1, 50, 1500, 4095] {
+        assert numbered_id(flat, i) == batch.documents[i].id
+        assert numbered_row(flat, batch.documents[i].id) == .Some(i)
+    }
+    for key in ["id09999", "id14096", "id1000", "id010000", "ix10000", "id100a0", "id-1000", "id١000", ""] {
+        assert numbered_row(flat, key).is_none()
+    }
+    let ids = 37 + 2 * flat.common.len()
+    let bad = seg.directory.clone()
+    bad[ids + 3] = 'b'
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    for i in 2..7 { bad[ids + i] = '9' }
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad = seg.directory.clone()
+    bad[29] = 38
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    let near = FlatDirectory { width: 23, ids: "test.999999999999999997", digits: 18,
+                               base: 999999999999999997, count: 3 }
+    assert numbered_id(near, 2) == "test.999999999999999999"
+    assert numbered_row(near, "test.999999999999999999") == .Some(2)
+    let padded = FlatDirectory { width: 8, ids: "a-000098", digits: 6, base: 98, count: 5 }
+    assert numbered_id(padded, 2) == "a-000100" && numbered_row(padded, "a-000101") == .Some(3)
+}
+
+test "flat word boundaries reject invalid UTF-8, split characters and out-of-order terms" {
+    let batch = flat_fixture()
+    batch.documents[5] = competitive_doc("id10005", "a aa éèè 中")
+    let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let flat = FlatDirectory {}
+    let lengths: Vec<u32> = []
+    let _ = read_flat(seg.directory.view_of(), seg.size, mut flat, mut lengths)?
+    let at = flat.dictionary - 12
+    let text = at + flat.words * 16
+    let bad = seg.directory.clone()
+    assert bad[text] == 'a' && bad[text + 1] == 'a'
+    bad[text] = 'z'
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad[text] = 255
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad = seg.directory.clone()
+    for i in 0..4 { bad[at + 12 + i] = 0 }
+    assert (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+    bad = seg.directory.clone()
+    let split = false
+    for i in 1..flat.words {
+        let start = std.bytes.load_u32_le(bad.view_of(), at + i * 16 - 4).to_u64()
+        if bad[text + start] < 128 { continue }
+        std.bytes.store_u32_le(mut bad.items, at + i * 16 - 4, (start + 1).to_u32())
+        split = true
+        break
+    }
+    assert split && (try check_flat_bytes(bad.view_of(), seg.size)) is .Err(.Corrupt)
+}
+
+test "flat and ordinary dictionaries give identical terms, scores and field semantics" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-flat-words")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        batch.documents[4095].id = "id15000"
+        batch.documents[9].text[0].value = "bluegreen green token456 orange éclair"
+        for _ in 0..256 { batch.documents[1].stored.push("snapshot") }
+        let _ = commit(root, batch)?
+        let disk = open_index(root)?
+        defer close(move disk)
+        let ram = in_memory(batch)?
+        defer close(move ram)
+        assert disk.segments[0].flat.count == 4096 && disk.segments[0].flat.digits == 0
+        assert disk.segments[0].meta.terms.is_empty() && term_count(disk.segments[0]) > 400
+        assert term_count(disk.segments[0]) == term_count(ram.segments[0])
+        assert (try get(disk, "id14095")) is .Err(.Missing)
+        assert get(disk, "id15000")?.id == "id15000"
+        let records = disk.segments[0].flat.records
+        let data = disk.segments[0].map.view_of()
+        assert (std.bytes.load_u32_le(data, records + 12) & 1) == 1
+        assert get(disk, "id10001")?.stored == batch.documents[1].stored
+        verify(disk)?
+        for request in [TermQuery { field: "body", limit: 500 }, TermQuery { field: "body", prefix: "tok",
+                         after: .Some("token120"), limit: 8 }, TermQuery { field: "bad" }] {
+            assert std.json.encode(terms(disk, request)?) == std.json.encode(terms(ram, request)?)
+        }
+        for word in ["blue", "éclair", "absent", "token456"] {
+            assert std.json.encode(term_stats(disk, "body", word)?) == std.json.encode(term_stats(ram, "body", word)?)
+        }
+        for c in [Clause { text: "blue" }, Clause { kind: "prefix", text: "token45", field: "body" },
+                  Clause { kind: "regex", text: "token45.*" }, Clause { kind: "fuzzy_prefix", text: "gren" },
+                  Clause { kind: "regex_phrase", field: "body", terms: ["blu.*", "green"] },
+                  Clause { kind: "phrase_prefix", field: "body", text: "blue gr" },
+                  Clause { kind: "phrase", field: "body", text: "blue green" },
+                  Clause { kind: "raw_text_range", field: "body", lower: .Some("token44"), upper: .Some("token45") },
+                  Clause { field: "bad", text: "blue" }, Clause { kind: "id", text: "id15000" }] {
+            let query = Query { clauses: [c.clone()], limit: 20 }
+            let a = search(disk, query)?
+            let b = search(ram, query)?
+            assert a.total == b.total && count(disk, query)? == b.total
+            assert std.json.encode(a.hits) == std.json.encode(b.hits)
+            assert std.json.encode(top_k(disk, query)?) == std.json.encode(b.hits)
+            if !a.hits.is_empty() {
+                let why = explain(disk, query, a.hits[0].id)?
+                assert why.matched && why.score == a.hits[0].score
+            }
+        }
+        let seg = disk.segments[0]
+        let invalid: Vec<Vec<u8>> = [[3, 8, 255], [3, 8, 255, 255, 0], [3, 8, 127, 10, 0], [3, 8, 127, 8, 0]]
+        for bad in invalid {
+            assert (try decode_words(seg, 1, bad.view_of(), "id10001")) is .Err(.Corrupt)
+        }
+    }
+}
