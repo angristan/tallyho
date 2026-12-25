@@ -8,10 +8,12 @@ priv struct RequiredBlock {
 
 // A candidate only moves forward. Keep one decoded frame per list and
 // skip frames whose last row falls before the next candidate.
-priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBlock, row: u64) fails { Error } {
+priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBlock, row: u64,
+                       stop: std.sync.WaitFlag) fails { Error } {
     let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     while c.block < c.table.blocks && c.frame.bound.last < row {
+        if stop.is_set() { return }
         dense_next(data, mut c)?
         block.loaded = false
     }
@@ -25,7 +27,7 @@ priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBloc
 }
 
 priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query, plan: SearchPlan,
-                         mut heap: std.BinaryHeap<Ranked>) -> u64 fails { Error } {
+                         mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
     let lead: u64 = 0
     let blocks: Vec<RequiredBlock> = Vec.with_capacity(cursors.len())
     for i in 0..cursors.len() {
@@ -37,6 +39,7 @@ priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Que
     let t = cursors[lead].info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     for b in 0..cursors[lead].table.blocks {
+        if stop.is_set() { return 0 }
         let frame = block_frame(data, cursors[lead].table, b)?
         frame_counts(data, frame, mut blocks[lead].items)?
         for j in 0..frame.n {
@@ -49,7 +52,8 @@ priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Que
                 if i == lead { continue }
                 if cursors[i].frame.bound.first > row { break false }
                 if !blocks[i].loaded || cursors[i].frame.bound.last < row {
-                    required_frame(seg, mut cursors[i], mut blocks[i], row)?
+                    required_frame(seg, mut cursors[i], mut blocks[i], row, stop)?
+                    if stop.is_set() { return 0 }
                     if cursors[i].block == cursors[i].table.blocks { return total }
                     if !blocks[i].loaded { break false }
                 }
@@ -75,8 +79,9 @@ priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Que
     total
 }
 
-priv fn exact_intersection(index: Index, query: Query) -> Option<Page> fails { Error } {
-    if query.clauses.len() < 2 || query.clauses.len() > 8 || !query.nodes.is_empty() ||
+priv fn exact_intersection(index: Index, query: Query,
+                           stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Page> fails { Error } {
+    if stop.is_set() || query.clauses.len() < 2 || query.clauses.len() > 8 || !query.nodes.is_empty() ||
        query.limit == 0 || query.offset >= index.count { return .None }
     let fieldless = false
     for c in query.clauses {
@@ -87,6 +92,7 @@ priv fn exact_intersection(index: Index, query: Query) -> Option<Page> fails { E
     // expand to several lists and mask a missing sibling.
     if fieldless && index.schema.is_some() { return .None }
     for seg in index.segments {
+        if stop.is_set() { return .None }
         if seg.version == 1 { return .None }
         let n = term_count(seg)
         if fieldless && n != 0 && term_field(seg, 0) != term_field(seg, n - 1) { return .None }
@@ -95,13 +101,18 @@ priv fn exact_intersection(index: Index, query: Query) -> Option<Page> fails { E
     for c in plan.clauses {
         if !c.lexical || c.kind != "term" || c.words.len() != 1 || !c.variants.is_empty() { return .None }
     }
-    let fields = collect_stats(index, plan)?
+    if stop.is_set() { return .None }
+    let fields = collect_stats(index, plan, stop)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let total: u64 = 0
     for seg in index.segments {
-        let cursors = score_cursors(seg, plan, fields)?
+        if stop.is_set() { return .None }
+        let cursors = score_cursors(seg, plan, fields, stop)?
         if cursors.len() != plan.clauses.len() { continue }
-        total += required_segment(seg, mut cursors, query, plan, mut heap)?
+        total += required_segment(seg, mut cursors, query, plan, mut heap, stop)?
     }
-    .Some(Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) })
+    if stop.is_set() { return .None }
+    let hits = page_hits(move heap, query.offset)
+    if stop.is_set() { return .None }
+    .Some(Page { generation: index.generation, total, hits: move hits })
 }

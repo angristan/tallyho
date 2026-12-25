@@ -65,12 +65,14 @@ priv fn ordered_score(c: ScoreCursor, factors: OrderedFactors, length: u64, coun
 }
 
 priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: bool,
-                       factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution) fails { Error } {
+                       factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
+                       stop: std.sync.WaitFlag) fails { Error } {
     let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let floor = ordered_floor(heap, k)
     for b in 0..c.table.blocks {
+        if stop.is_set() { return }
         let frame = if b == 0 { c.frame } else { block_frame(data, c.table, b)? }
         if !exact && block_ceiling(c, frame) < floor {
             run.skipped_blocks += 1
@@ -127,7 +129,8 @@ priv fn ordered_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, sta
 // Accumulate in clause order. The bitmap distinguishes a zero score from
 // an absent row and lets sparse lists skip untouched groups of 64 rows.
 priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k: u64, exact: bool,
-                      factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution) fails { Error } {
+                      factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
+                      stop: std.sync.WaitFlag) fails { Error } {
     let blocks: Vec<DenseBlock> = Vec.with_capacity(cursors.len())
     for _ in cursors { blocks.push(DenseBlock {}) }
     let n = row_count(seg)
@@ -135,6 +138,7 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
     let floor = ordered_floor(heap, k)
     let start: u64 = 0
     while start < n {
+        if stop.is_set() { return }
         if !exact && floor > 0.0 {
             let skip = dense_skip(seg, mut cursors, blocks, start, floor, mut run)?
             if skip > start {
@@ -168,7 +172,7 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
 }
 
 priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
-                       exact: bool, mut run: Execution) -> bool fails { Error } {
+                       exact: bool, mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
     if !index.direct_ids || plan.k == 0 || plan.clauses.len() > 8 { return false }
     let field = plan.clauses[0].field
     if field.is_empty() { return false }
@@ -177,6 +181,7 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
            !clause.lexical || clause.kind != "term" || clause.words.len() != 1 || clause.basic { return false }
     }
     for seg in index.segments {
+        if stop.is_set() { return false }
         if !cached_lengths(seg) || !seg.all_live || seg.version >= POSITION_FORMAT { return false }
     }
     // Each named leaf resolves to at most one list per segment. Retain the
@@ -185,6 +190,7 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
     let df: [u64; 8] = [0; 8]
     let largest: u64 = 0
     for seg in index.segments {
+        if stop.is_set() { return false }
         for j in 0..plan.clauses.len() {
             let hits = lookup_terms(seg, field, plan.clauses[j].words[0], "term")?
             if hits.is_empty() {
@@ -219,6 +225,7 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
     ordered_factors(weights[0], largest, mut factors)?
     let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
     for range in 0..index.segments.len() {
+        if stop.is_set() { return false }
         let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
         let seg = index.segments[s]
         if plan.clauses.len() == 1 && terms[s] != std.u64.MAX &&
@@ -229,17 +236,20 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
         for j in 0..plan.clauses.len() {
             let term = terms[s * plan.clauses.len() + j]
             if term != std.u64.MAX {
+                if stop.is_set() { return false }
                 cursors.push(score_cursor(seg, term, weights[j], plan.clauses[j].boost)?)
             }
         }
         if cursors.len() == 1 {
-            ordered_single(seg, cursors[0], range, plan.k, exact, factors, mut heap, mut run)?
+            ordered_single(seg, cursors[0], range, plan.k, exact, factors, mut heap, mut run, stop)?
         } else if !cursors.is_empty() {
-            ordered_union(seg, mut cursors, range, plan.k, exact, factors, mut heap, mut run)?
+            ordered_union(seg, mut cursors, range, plan.k, exact, factors, mut heap, mut run, stop)?
         }
     }
+    if stop.is_set() { return false }
     let sorted = std.BinaryHeap.into_sorted_vec(move heap)
     for i in offset..sorted.len() {
+        if i % 1024 == 0 && stop.is_set() { return false }
         let item = sorted[i]
         let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[item.range] }
         run.page.hits.push(Hit { id: row_id(index.segments[s], item.row), score: item.score })

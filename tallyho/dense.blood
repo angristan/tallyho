@@ -38,12 +38,13 @@ priv fn dense_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u
 }
 
 priv fn dense_single(seg: Segment, c: ScoreCursor, k: u64, exact: bool, mut heap: std.BinaryHeap<Ranked>,
-                     mut run: Execution) fails { Error } {
+                     mut run: Execution, stop: std.sync.WaitFlag) fails { Error } {
     let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let scored: u64 = 0
     for b in 0..c.table.blocks {
+        if stop.is_set() { return }
         let frame = if b == 0 { c.frame } else { block_frame(data, c.table, b)? }
         if !exact && heap.len() == k && heap.peek_view() is .Some(worst) &&
            block_ceiling(c, frame) < worst.hit.score {
@@ -146,13 +147,14 @@ priv fn dense_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start
 }
 
 priv fn dense_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, plan: SearchPlan, exact: bool,
-                      mut heap: std.BinaryHeap<Ranked>, mut run: Execution) -> bool fails { Error } {
+                      mut heap: std.BinaryHeap<Ranked>, mut run: Execution,
+                      stop: std.sync.WaitFlag) -> bool fails { Error } {
     // Later formats can store position extents separately from token counts.
     if seg.version > 3 || cursors.is_empty() || cursors.len() > 8 { return false }
     // One list visits only matching rows, regardless of density. A fieldless
     // query can also resolve to one list in this segment.
     if cursors.len() == 1 && cursors[0].boost > 0.0 {
-        dense_single(seg, cursors[0], plan.k, exact, mut heap, mut run)?
+        dense_single(seg, cursors[0], plan.k, exact, mut heap, mut run, stop)?
         return true
     }
     if plan.clauses[0].field.is_empty() { return false }
@@ -165,6 +167,7 @@ priv fn dense_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, plan: SearchP
     for _ in cursors { blocks.push(DenseBlock {}) }
     let start: u64 = 0
     while start < n {
+        if stop.is_set() { return true }
         if !exact && heap.len() == plan.k && heap.peek_view() is .Some(worst) {
             let next = dense_skip(seg, mut cursors, blocks, start, worst.hit.score, mut run)?
             if next > start {

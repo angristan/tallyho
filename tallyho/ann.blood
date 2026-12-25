@@ -5,6 +5,7 @@ pub linear struct Ann {
     priv index: Index
     priv cache: AnnCache
     priv changes: AnnChanges
+    priv reused: u64
     priv longest_id: u64
 }
 
@@ -26,6 +27,9 @@ pub fn ann_index(reader: Ann) -> view Index { reader.index }
 pub fn ann_options(reader: Ann) -> view HnswOptions { hnsw_options(reader.cache.graph) }
 pub fn ann_count(reader: Ann) -> u64 { hnsw_count(reader.cache.graph) }
 pub fn ann_changes(reader: Ann) -> AnnChanges { reader.changes }
+
+/// Unchanged vectors retained without decoding during the last refresh (zero for sync_ann).
+pub fn ann_reused(reader: Ann) -> u64 { reader.reused }
 
 pub fn close_ann(move reader: Ann) {
     let Ann { index, .. } = move reader
@@ -53,14 +57,30 @@ pub fn build_ann(move index: Index, options: HnswOptions) -> Ann fails { Error }
 // cannot establish the graph's association between IDs and coordinates.
 priv fn ann_check_vector(graph: Hnsw, id: str, item: DecodedEmbedding) fails { Error } {
     let .Some(slot) = graph.latest.lookup(id) else { fail .Corrupt }
+    if slot >= graph.nodes.len() { fail .Corrupt }
     let node = graph.nodes[slot]
-    if !node.live { fail .Corrupt }
-    for i in 0..item.value.values.len() {
+    if !node.live || node.id != id { fail .Corrupt }
+    let size = if graph.options.quantized { node.vector.codes.len() } else { node.vector.values.len() }
+    if size != item.value.values.len() { fail .Corrupt }
+    let norm = 0.0
+    for i in 0..size {
         let x = item.value.values[i] / item.scale
         if graph.options.quantized {
             if node.vector.codes[i] != hnsw_code(x) { fail .Corrupt }
-        } else if node.vector.values[i] != x { fail .Corrupt }
+            let q = node.vector.codes[i].to_f64() - 127.0
+            norm += q * q
+        } else {
+            if node.vector.values[i] != x { fail .Corrupt }
+            norm += x * x
+        }
     }
+    if node.vector.inverse != 1.0 / std.f64.sqrt(norm) { fail .Corrupt }
+}
+
+priv fn ann_digest(item: DecodedEmbedding, mut scratch: Vec<u8>) -> [u8; 32] {
+    scratch.clear()
+    for value in item.value.values { scratch.push_u64_le(value.to_bits()) }
+    std.hash.blake3(scratch.view_of())
 }
 
 /// Scan even at equal generation: generations are local to each directory.
@@ -81,7 +101,7 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
     for s in 0..index.segments.len() {
         let seg = index.segments[s]
         for row in 0..seg.meta.rows.len() {
-            if !seg.live[row] { continue }
+            if !row_live(seg, row) { continue }
             // Documents without a vector can still enter the lexical window.
             longest_id = std.num.max(longest_id, seg.meta.rows[row].id.len())
             let .Some(item) = row_embedding(seg, row, schema, projection, options.field, column)? else { continue }
@@ -91,9 +111,7 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
             let slot = slots.len()
             if slot >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
             if slots.ensure_str(id, slot) != slot { fail .Corrupt }
-            scratch.clear()
-            for value in item.value.values { scratch.push_u64_le(value.to_bits()) }
-            let digest = std.hash.blake3(scratch.view_of())
+            let digest = ann_digest(item, mut scratch)
             digests.push_bytes(digest)
             if previous.lookup(id) is .Some(old) {
                 if std.bytes.eq(digest, fingerprints.view_of()[old * 32..old * 32 + 32]) {
@@ -128,5 +146,5 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
     }
     if hnsw_count(graph) != slots.len() { fail .Corrupt }
     let updated = AnnCache { graph: move graph, slots: move slots, digests: move digests }
-    Ann { index: move index, cache: move updated, changes, longest_id }
+    Ann { index: move index, cache: move updated, changes, reused: 0, longest_id }
 }

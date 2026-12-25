@@ -296,10 +296,12 @@ priv fn record_match(mut state: RowMatch, seg: Segment, row: u64, clause: Search
 }
 
 priv fn apply_clause(seg: Segment, clause: SearchClause, ordinal: u64,
-                     fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>, mut json_work: u64) fails { Error } {
+                     fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>, mut json_work: u64,
+                     stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) fails { Error } {
     for k in 0..part_count(clause) {
+        if stop.is_set() { return }
         let part = clause_part(clause, k)
-        scan_clause(seg, part, fields, .None, mut json_work) { i, group, field, weight, count =>
+        scan_clause(seg, part, fields, .None, mut json_work, stop) { i, group, field, weight, count =>
             record_match(mut rows[i], seg, i, part, ordinal, group, field, weight, count)?
         }?
     }
@@ -308,7 +310,8 @@ priv fn apply_clause(seg: Segment, clause: SearchClause, ordinal: u64,
 // Search and explanations visit matches in the same field order. An
 // explanation asks for a single row and needs no segment-sized score array.
 priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldStats>, only: Option<u64>,
-                    mut json_work: u64, visit: (u64, u64, str, Weight, u64) -> () fails E) fails { Error, E } {
+                    mut json_work: u64, stop: std.sync.WaitFlag,
+                    visit: (u64, u64, str, Weight, u64) -> () fails E) fails { Error, E } {
     if clause.kind == "none" { return }
     if !clause.exact_slot.is_empty() {
         if !seg.has_live || seg.flat.count != 0 { return }
@@ -317,6 +320,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
         json_charge(mut json_work, end - start)?
         for i in start..end {
+            if i % 2048 == 0 && stop.is_set() { return }
             if !row_live(seg, i) { continue }
             let (length, matched) = exact_values(seg, i, clause, mut json_work)?
             if matched { visit(i, 0, clause.field, weight, length)? }
@@ -338,6 +342,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let start = only ?? 0
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
         for i in start..end {
+            if i % 2048 == 0 && stop.is_set() { return }
             json_charge(mut json_work, 1)?
             if row_live(seg, i) && matches_json_with_budget(seg.meta.json_rows[i], clause.field, json, mut json_work)? {
                 visit(i, 0, clause.field, Weight {}, 1)?
@@ -350,6 +355,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let start = only ?? 0
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
         for i in start..end {
+            if i % 2048 == 0 && stop.is_set() { return }
             if matches_predicate(seg, i, clause) { visit(i, 0, clause.field, Weight {}, 1)? }
         }
         return
@@ -370,6 +376,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let matched: Vec<bool> = Vec.with_capacity(keys.len())
         let count: u64 = 0
         for key in keys {
+            if matched.len() % 2048 == 0 && stop.is_set() { return }
             let yes = matches_tag(clause, key)
             if yes { count += 1 }
             matched.push(yes)
@@ -377,18 +384,23 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         if count == 0 { return }
         if col.rows.is_empty() {
             for row in 0..col.ordinals.len() {
+                if row % 2048 == 0 && stop.is_set() { return }
                 if matched[col.ordinals[row].to_u64()] { visit(row, 0, clause.field, Weight {}, 1)? }
             }
             return
         }
         if count == keys.len() {
-            for row in col.rows { visit(row, 0, clause.field, Weight {}, 1)? }
+            for slot in 0..col.rows.len() {
+                if slot % 2048 == 0 && stop.is_set() { return }
+                visit(col.rows[slot], 0, clause.field, Weight {}, 1)?
+            }
             return
         }
         // Every stored row has at least one value. Equal lengths prove
         // there is exactly one ordinal per row, including sparse columns.
         if col.rows.len() == col.ordinals.len() {
             for slot in 0..col.rows.len() {
+                if slot % 2048 == 0 && stop.is_set() { return }
                 if matched[col.ordinals[slot].to_u64()] {
                     visit(col.rows[slot], 0, clause.field, Weight {}, 1)?
                 }
@@ -396,6 +408,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
             return
         }
         for slot in 0..col.rows.len() {
+            if slot % 2048 == 0 && stop.is_set() { return }
             for ord in tag_slot(col, slot) {
                 if matched[ord.to_u64()] {
                     visit(col.rows[slot], 0, clause.field, Weight {}, 1)?
@@ -408,7 +421,8 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
     if clause.kind == "text_range" {
         let (start, end) = text_interval(seg, clause)?
         for term in start..end {
-            let _ = scan_frequencies(seg, term, only) { hit =>
+            if stop.is_set() { return }
+            let _ = scan_until(seg, term, only, stop) { hit =>
                 visit(hit.row, 0, clause.field, Weight {}, 1)?
                 true
             }?
@@ -417,8 +431,9 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
     }
     if clause.kind == "term_set" {
         for word in clause.words {
+            if stop.is_set() { return }
             for term in lookup_terms(seg, clause.field, word, "term")? {
-                let _ = scan_frequencies(seg, term, only) { hit =>
+                let _ = scan_until(seg, term, only, stop) { hit =>
                     visit(hit.row, 0, clause.field, Weight {}, 1)?
                     true
                 }?
@@ -443,13 +458,14 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
     // Dictionary order groups all spellings in the same field together.
     let group = terms[0]
     for term in terms {
+        if stop.is_set() { return }
         let field = term_field(seg, term).to_owned()
         if field != term_field(seg, group) { group = term }
         let weight = if clause.lexical && clause.boost > 0.0 {
             clause_weight(fields, field, clause)?
         } else { Weight {} }
         if clause.words.len() == 1 {
-            let _ = scan_frequencies(seg, term, only) { hit =>
+            let _ = scan_until(seg, term, only, stop) { hit =>
                 visit(hit.row, group, field, weight, hit.count)?
                 true
             }?
@@ -476,7 +492,8 @@ priv fn flat_match(state: RowMatch, plan: SearchPlan) -> bool {
 // One posting list already has unique row IDs. Scan those candidates
 // directly instead of constructing a match record for every row.
 priv fn single_list(seg: Segment, clause: SearchClause, query: Query, plan: SearchPlan,
-                    fields: Map<str, FieldStats>, mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
+                    fields: Map<str, FieldStats>, mut heap: std.BinaryHeap<Ranked>,
+                    stop: std.sync.WaitFlag) -> Option<u64> fails { Error } {
     let terms = lookup_terms(seg, clause.field, clause.words[0], "term")?
     if terms.is_empty() { return .Some(0) }
     if terms.len() > 1 { return .None }
@@ -486,7 +503,7 @@ priv fn single_list(seg: Segment, clause: SearchClause, query: Query, plan: Sear
     } else { Weight {} }
     let count: u64 = 0
     let plain = plain_rank(query)
-    let _ = scan_frequencies(seg, term, .None) { item =>
+    let _ = scan_until(seg, term, .None, stop) { item =>
         let i = item.row
         if !allowed(seg, i, query, plan) { return true }
         count += 1
@@ -512,17 +529,22 @@ priv fn allowed(seg: Segment, i: u64, query: Query, plan: SearchPlan) -> bool {
 }
 
 priv fn match_rows(seg: Segment, query: Query, plan: SearchPlan,
-                   fields: Map<str, FieldStats>, mut json_work: u64) -> Vec<RowMatch> fails { Error } {
+                   fields: Map<str, FieldStats>, mut json_work: u64,
+                   stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Vec<RowMatch> fails { Error } {
+    if stop.is_set() { return [] }
     let rows: Vec<RowMatch> = Vec.with_capacity(row_count(seg))
     for i in 0..row_count(seg) {
+        if i % 2048 == 0 && stop.is_set() { return [] }
         rows.push(RowMatch { blocked: !allowed(seg, i, query, plan) })
     }
     if !query.nodes.is_empty() {
-        evaluate_nested(seg, query, plan, fields, mut rows, mut json_work)?
+        evaluate_nested(seg, query, plan, fields, mut rows, mut json_work, stop)?
     } else {
         for i in 0..plan.clauses.len() {
-            apply_clause(seg, plan.clauses[i], i + 1, fields, mut rows, mut json_work)?
+            if stop.is_set() { return [] }
+            apply_clause(seg, plan.clauses[i], i + 1, fields, mut rows, mut json_work, stop)?
         }
+        if stop.is_set() { return [] }
         for state in mut rows {
             state.blocked = !flat_match(state, plan)
         }
@@ -550,15 +572,39 @@ pub fn search_exhaustive(index: Index, query: Query) -> Page fails { Error } {
 }
 
 priv fn general_search(index: Index, query: Query, sparse: bool) -> Page fails { Error } {
+    let stop = std.sync.WaitFlag.new()
+    let .Some(page) = scan_page(index, query, sparse, stop)? else { fail .Limit }
+    move page
+}
+
+/// Cooperative cancellation for an interactive search. Signal stop from
+/// another task to discard the page. A clause scan can finish before the
+/// next checkpoint. No callbacks or task scheduler are required.
+pub fn search_cancellable(index: Index, query: Query, stop: std.sync.WaitFlag) -> Option<Page> fails { Error } {
+    if stop.is_set() { return .None }
+    if exact_intersection(index, query, stop)? is .Some(page) { return .Some(move page) }
+    if stop.is_set() { return .None }
+    if competitive(index, query, true, stop)? is .Some(page) { return .Some(move page) }
+    scan_page(index, query, true, stop)?
+}
+
+priv fn scan_page(index: Index, query: Query, sparse: bool, stop: std.sync.WaitFlag) -> Option<Page> fails { Error } {
+    if stop.is_set() { return .None }
     let plan = plan_index(index, query, index.count)?
+    if sparse && recent_search(index, query, plan, stop)? is .Some(page) {
+        if stop.is_set() { return .None }
+        return .Some(move page)
+    }
+    if stop.is_set() { return .None }
     let json_work = JSON_QUERY_WORK
-    let fields = ranking_stats(index, plan, mut json_work)?
+    let fields = ranking_stats(index, plan, mut json_work, stop)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let total: u64 = 0
     let single = query.nodes.is_empty() && plan.clauses.len() == 1 && !(plan.clauses[0].occur is .Prohibited)
     for seg in index.segments {
+        if stop.is_set() { return .None }
         if sparse && plan.k > 0 && !query.nodes.is_empty() &&
-           sparse_nested(seg, query, plan, fields, mut heap)? is .Some(matches) {
+           sparse_nested(seg, query, plan, fields, mut heap, stop)? is .Some(matches) {
             total += matches
             continue
         }
@@ -575,30 +621,34 @@ priv fn general_search(index: Index, query: Query, sparse: bool) -> Page fails {
                 continue
             }
             if clause.lexical && clause.words.len() == 1 &&
-               single_list(seg, clause, query, plan, fields, mut heap)? is .Some(n) {
+               single_list(seg, clause, query, plan, fields, mut heap, stop)? is .Some(n) {
                 total += n
                 continue
             }
-            if !clause.lexical && term_union(seg, clause, query, plan, mut heap)? is .Some(n) {
+            if !clause.lexical && term_union(seg, clause, query, plan, mut heap, stop)? is .Some(n) {
                 total += n
                 continue
             }
         }
-        let rows = match_rows(seg, query, plan, fields, mut json_work)?
+        let rows = match_rows(seg, query, plan, fields, mut json_work, stop)?
+        if stop.is_set() { return .None }
         for i in 0..rows.len() {
+            if i % 2048 == 0 && stop.is_set() { return .None }
             if rows[i].blocked { continue }
             total += 1
             if plan.k > 0 { offer_row(mut heap, plan, seg, i, query, rows[i].score)? }
         }
     }
-    Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) }
+    if stop.is_set() { return .None }
+    let hits = page_hits(move heap, query.offset)
+    if stop.is_set() { return .None }
+    .Some(Page { generation: index.generation, total, hits: move hits })
 }
 
 /// Search the captured generation. A zero limit still evaluates membership.
 pub fn search(index: Index, query: Query) -> Page fails { Error } {
-    if exact_intersection(index, query)? is .Some(page) { return move page }
-    if competitive(index, query, true)? is .Some(page) { return move page }
-    general_search(index, query, true)?
+    let .Some(page) = search_cancellable(index, query, std.sync.WaitFlag.new())? else { fail .Limit }
+    move page
 }
 
 /// Skip noncompetitive windows when the caller does not need an exact total.

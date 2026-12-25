@@ -1,5 +1,34 @@
 namespace tallyho
 
+test "ranked cancellation discards incomplete pages and distinguishes ordinary early returns" {
+    let index = collector_index()?
+    defer close(move index)
+    let q = collector_query()
+    let stop = std.sync.WaitFlag.new()
+    let visited = visit_ranked_cancellable(index, q, stop) { id, _score => id != "d" }?
+    assert visited == .Some(2)
+    let page = search_custom_cancellable(index, q, stop) { _id, x => .Some(x) }?
+    let .Some(found) = page else { fail Error.Invalid }
+    assert std.json.encode(found) == std.json.encode(search(index, q)?)
+    let count = 0u64
+    let none = search_custom_cancellable(index, q, stop) { _id, x =>
+        count += 1
+        if count == 2 { stop.notify_all() }
+        .Some(x)
+    }?
+    assert count == 2 && none.is_none()
+    let before = visit_ranked_cancellable(index, q, stop) { _id, _x => count += 1; true }?
+    assert before.is_none() && count == 2
+    let another = std.sync.WaitFlag.new()
+    let during = visit_ranked_cancellable(index, q, another) { _id, _x =>
+        count += 1
+        another.notify_all()
+        true
+    }?
+    assert during.is_none() && count == 3
+    assert search(index, q)?.total == found.total
+}
+
 test "ranked visit aggregates updated fast fields and decayed scores in snapshot order" {
     let index = collector_index()?
     defer close(move index)

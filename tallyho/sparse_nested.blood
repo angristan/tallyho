@@ -4,9 +4,11 @@ namespace tallyho
 // sparse accumulator. The term IDs at the switch have already been expanded.
 priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
                       start: u64, terms: Vec<u64>, mut hits: Vec<Vec<LeafHit>>,
-                      mut heap: std.BinaryHeap<Ranked>) -> u64 fails { Error } {
+                      mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
+    if stop.is_set() { return 0 }
     let rows: Vec<RowMatch> = Vec.with_capacity(row_count(seg))
     for r in 0..row_count(seg) {
+        if r % 2048 == 0 && stop.is_set() { return 0 }
         rows.push(RowMatch { blocked: !allowed(seg, r, query, plan) })
     }
     let remaining: u64 = 16_777_216
@@ -16,11 +18,12 @@ priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
     }
     let work = JSON_QUERY_WORK
     for i in start..plan.clauses.len() {
+        if stop.is_set() { return 0 }
         let c = plan.clauses[i]
         hits[i] = if i == start {
-            nested_term_hits(seg, c, i + 1, terms, fields, mut rows, remaining)?
+            nested_term_hits(seg, c, i + 1, terms, fields, mut rows, remaining, stop)?
         } else {
-            nested_hits(seg, c, i + 1, fields, mut rows, remaining, mut work)?
+            nested_hits(seg, c, i + 1, fields, mut rows, remaining, mut work, stop)?
         }
         remaining -= hits[i].len()
     }
@@ -29,6 +32,7 @@ priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
     let total: u64 = 0
     // The eligibility check already ruled out an all-miss match.
     for r in 0..rows.len() {
+        if r % 2048 == 0 && stop.is_set() { return 0 }
         if rows[r].last_clause == 0 { continue }
         let result = evaluate_tree(query, plan.score_nodes, r, hits, mut offsets, mut values)
         if !result.matched { continue }
@@ -42,13 +46,15 @@ priv fn resume_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
 // result even for a common path; union candidate IDs in a bitmap if needed.
 priv fn rank_marked(seg: Segment, query: Query, plan: SearchPlan, hits: Vec<Vec<LeafHit>>,
                     mut offsets: Vec<u64>, mut values: Vec<Evaluation>,
-                    mut heap: std.BinaryHeap<Ranked>) -> u64 fails { Error } {
+                    mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
     let marks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
     for list in hits {
+        if stop.is_set() { return 0 }
         for hit in list { marks[hit.row / 64] |= 1u64 << (hit.row % 64) }
     }
     let total: u64 = 0
     for page in 0..marks.len() {
+        if page % 32 == 0 && stop.is_set() { return 0 }
         let bits = marks[page]
         while bits != 0 {
             let r = page * 64 + bits.trailing_zeros()
@@ -62,9 +68,18 @@ priv fn rank_marked(seg: Segment, query: Query, plan: SearchPlan, hits: Vec<Vec<
     total
 }
 
+// Field scores accumulate in dictionary order. Only complete lists need
+// to be reordered for the row-at-a-time tree evaluation.
+priv fn order_sparse_hits(mut hits: Vec<LeafHit>, stop: std.sync.WaitFlag) -> bool {
+    if stop.is_set() { return false }
+    hits.sort_by { a, b => a.row.cmp(b.row) }
+    true
+}
+
 // Never touch the heap before all leaf scans have succeeded.
 priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<str, FieldStats>,
-                      mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
+                      mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
+    -> Option<u64> fails { Error } {
     let n = row_count(seg)
     if n < 256 || plan.clauses[0].kind != "term" || direct_minimum(query, plan, n).is_some() { return .None }
     for c in plan.clauses {
@@ -80,22 +95,24 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
     if evaluate_tree(query, plan.score_nodes, 0, hits, mut offsets, mut values).matched { return .None }
 
     // Physical posting counts include duplicates and filtered rows.
-    let remaining = std.num.min(n / 16, 16_777_216)
+    let sort_budget = std.num.min(n / 16, 16_777_216)
+    let scanned: u64 = 0
     let candidates: Vec<u64> = []
     let pairs: u64 = 16_777_216
     let marked = false
     for i in 0..plan.clauses.len() {
+        if stop.is_set() { return .Some(0) }
         let c = plan.clauses[i]
         if c.kind == "none" { continue }
         if c.kind == "tag_contains" {
             let work = JSON_QUERY_WORK
             let exceeded = false
-            scan_clause(seg, c, fields, .None, mut work) { r, _group, _field, _weight, _count =>
+            scan_clause(seg, c, fields, .None, mut work, stop) { r, _group, _field, _weight, _count =>
                 if !allowed(seg, r, query, plan) { return }
                 if pairs == 0 { exceeded = true; return }
                 pairs -= 1
-                if remaining > 0 {
-                    remaining -= 1
+                scanned += 1
+                if scanned <= sort_budget {
                     candidates.push(r)
                 } else { marked = true }
                 hits[i].push(LeafHit { row: r, score: c.boost })
@@ -105,21 +122,26 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
         }
         let terms = clause_terms(seg, c)?
         if terms.is_empty() { continue }
+        // Single posting lists arrive sorted and need no hash table.
+        // Past the candidate sort budget, collect their union by bitmap.
+        let budget = if terms.len() == 1 { std.num.min(n / 2, 16_777_216) } else { sort_budget }
         for term in terms {
             let df = term_info(seg, term)?.df
-            if df > remaining {
-                return .Some(resume_nested(seg, query, plan, fields, i, terms, mut hits, mut heap)?)
+            if scanned > budget || df > budget - scanned {
+                return .Some(resume_nested(seg, query, plan, fields, i, terms, mut hits, mut heap, stop)?)
             }
-            remaining -= df
+            scanned += df
         }
+        if scanned > sort_budget { marked = true }
         let slots = Map.new<u64, u64>()
         let groups: Vec<u64> = []
         let group = terms[0]
         for term in terms {
+            if stop.is_set() { return .Some(0) }
             let field = term_field(seg, term)
             if field != term_field(seg, group) { group = term }
             let weight = if c.lexical && c.boost > 0.0 { clause_weight(fields, field, c)? } else { Weight {} }
-            let _ = scan_frequencies(seg, term, .None) { item =>
+            let _ = scan_until(seg, term, .None, stop) { item =>
                 let r = item.row
                 if !allowed(seg, r, query, plan) { return true }
                 let slot = hits[i].len()
@@ -137,23 +159,25 @@ priv fn sparse_nested(seg: Segment, query: Query, plan: SearchPlan, fields: Map<
                     bm25_length(weight, item.length, item.count)? * c.boost
                 } else if c.boost > 0.0 { c.boost } else { 0.0 }
                 if slot == hits[i].len() {
-                    candidates.push(r)
+                    if !marked { candidates.push(r) }
                     hits[i].push(LeafHit { row: r, score })
                 } else { hits[i][slot].score += score }
                 true
             }?
         }
         pairs -= hits[i].len()
-        // Sort only after adding field scores in dictionary order.
-        if terms.len() > 1 { hits[i].sort_by { a, b => a.row.cmp(b.row) } }
+        if terms.len() > 1 && !order_sparse_hits(mut hits[i], stop) { return .Some(0) }
     }
+    if stop.is_set() { return .Some(0) }
     if marked {
-        return .Some(rank_marked(seg, query, plan, hits, mut offsets, mut values, mut heap)?)
+        return .Some(rank_marked(seg, query, plan, hits, mut offsets, mut values, mut heap, stop)?)
     }
     candidates.sort()
     candidates.dedup()
     let total: u64 = 0
-    for r in candidates {
+    for i in 0..candidates.len() {
+        if i % 2048 == 0 && stop.is_set() { return .Some(0) }
+        let r = candidates[i]
         let result = evaluate_tree(query, plan.score_nodes, r, hits, mut offsets, mut values)
         if !result.matched { continue }
         total += 1

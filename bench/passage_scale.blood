@@ -52,6 +52,9 @@ priv struct ScaleReport {
     warm_noop_ns: Vec<u64> = []
     warm_update_ns: u64 = 0
     reader_refresh_ns: u64 = 0
+    ann_refresh_ns: u64 = 0
+    ann_reused: u64 = 0
+    ann_noop_ns: u64 = 0
     lexical_ns: Vec<u64> = []
     lexical_rare_ns: Vec<u64> = []
     paired_exact_ns: Vec<u64> = []
@@ -253,7 +256,7 @@ priv fn scale_reader(root: str, i: u64, mut report: ScaleReport) needs { std.sys
     if tallyho.stats(refreshed).generation != done.generation { fail .Corrupt }
 }
 
-priv fn scale_update(root: str, path: str, mut report: ScaleReport) needs { std.sys.Fs } fails { tallyho.Error } {
+priv fn scale_edit(root: str, mut report: ScaleReport) needs { std.sys.Fs } fails { tallyho.Error } {
     let i = report.sources / 2
     let start = std.perf.now_ns()
     report.update = scale_write(root, i, i + 1, true)?
@@ -267,6 +270,9 @@ priv fn scale_update(root: str, path: str, mut report: ScaleReport) needs { std.
        change.reused != EXCHANGES - 1 || change.unchanged != EXCHANGES - 1 ||
        noop.generation != change.generation || noop.encoded != 0 || noop.upserts != 0 ||
        noop.deletes != 0 || noop.reused != EXCHANGES || noop.unchanged != EXCHANGES { fail .Corrupt }
+}
+
+priv fn scale_sync(root: str, path: str, mut report: ScaleReport) needs { std.sys.Fs } fails { tallyho.Error } {
     let begin = std.perf.now_ns()
     let cache = tallyho.load_ann(path)?
     let loaded = std.perf.now_ns()
@@ -280,9 +286,32 @@ priv fn scale_update(root: str, path: str, mut report: ScaleReport) needs { std.
     report.graph_load_ns = loaded - begin
     report.reopen_ns = opened - loaded
     report.graph_sync_ns = synced - opened
+    if tallyho.stats(tallyho.ann_index(reader)).generation != report.update.generation { fail .Corrupt }
     let delta = tallyho.ann_changes(reader)
     if delta.upserts != 1 || delta.deletes != 0 || delta.unchanged != report.passages - 1 { fail .Corrupt }
     report.changes = delta
+}
+
+// Refresh the graph that served the queries before loading its saved copy.
+// Both paths see the same single edit, before scale_reader restores it.
+priv fn scale_refresh(root: str, move reader: tallyho.Ann, mut report: ScaleReport)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    scale_edit(root, mut report) catch {
+        e => { tallyho.close_ann(move reader); fail e }
+    }
+    let begin = std.perf.now_ns()
+    let updated = tallyho.refresh_ann(root, move reader)?
+    report.ann_refresh_ns = std.perf.now_ns() - begin
+    report.ann_reused = tallyho.ann_reused(updated)
+    let delta = tallyho.ann_changes(updated)
+    let next = std.perf.now_ns()
+    let same = tallyho.refresh_ann(root, move updated)?
+    defer tallyho.close_ann(move same)
+    report.ann_noop_ns = std.perf.now_ns() - next
+    if tallyho.stats(tallyho.ann_index(same)).generation != report.update.generation ||
+       delta.upserts != 1 || delta.deletes != 0 || delta.unchanged != report.passages - 1 ||
+       report.ann_reused != delta.unchanged || tallyho.ann_reused(same) != report.passages ||
+       tallyho.ann_count(same) != report.passages { fail .Corrupt }
 }
 
 priv fn scale_study(sources: u64, queries: u64)
@@ -310,7 +339,7 @@ priv fn scale_study(sources: u64, queries: u64)
     let ready = std.perf.now_ns()
     report.graph_build_ns = ready - opened
     {
-        defer tallyho.close_ann(move reader)
+        errdefer tallyho.close_ann(move reader)
         tallyho.save_ann(path, reader)?
         report.graph_save_ns = std.perf.now_ns() - ready
         let stats = tallyho.stats(tallyho.ann_index(reader))
@@ -319,8 +348,9 @@ priv fn scale_study(sources: u64, queries: u64)
         report.sidecar_bytes = file_size(path)?
         scale_queries(reader, mut report)?
     }
-    scale_update(root, path, mut report)?
-    scale_reader(root, sources / 2, mut report)?
+    scale_refresh(root, move reader, mut report)?
+    scale_sync(root, path, mut report)?
+    scale_reader(root, report.sources / 2, mut report)?
     move report
 }
 

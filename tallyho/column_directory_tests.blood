@@ -1,5 +1,38 @@
 namespace tallyho
 
+priv fn dictionary_entry(header: Vec<u8>, word: str, stored: u64, docs: u64) -> TermAddress fails { Error } {
+    let table = ColumnDirectory {}
+    table.norms.insert("a", NormColumn { values: [] })
+    let bytes: Vec<u8> = [1, 'a', 1]
+    bytes.push_bytes(header.view_of())
+    bytes.push_u32_le(42)
+    bytes.push_str(word)
+    let r = bind.reader_with_budget(0, bytes.len(), 0)
+    read_table_dictionary(bytes.view_of(), mut r, docs, 1, stored, mut table)?
+    assert table.vocabulary == word && table.terms.len() == 1
+    table.terms[0]
+}
+
+test "packed term triples preserve varint limits and reject noncanonical fields" {
+    for size in [1u64, 127, 128, 300] {
+        let word = std.text.repeat("a", size)
+        for length in [1u64, 127, 128, 16384] {
+            for df in [1u64, 127, 128, 512] {
+                let bytes: Vec<u8> = []
+                for n in [size, length, df] { bind.Pack.pack(n, mut bytes.items) }
+                let entry = dictionary_entry(bytes, word, length, df)?
+                assert entry.word_end.to_u64() == size && entry.df.to_u64() == df
+                assert entry.end.to_u64() == length && entry.crc == 42
+                assert (try dictionary_entry(bytes, word, length - 1, df)) is .Err(.Corrupt)
+                assert (try dictionary_entry(bytes, word, length, df - 1)) is .Err(.Corrupt)
+            }
+        }
+    }
+    let bad: Vec<Vec<u8>> = [[0, 1, 1], [1, 0, 1], [1, 1, 0], [1, 1], [129, 0, 1, 1],
+        [1, 129, 0, 1], [1, 1, 129, 0], [1, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]]
+    for bytes in bad { assert (try dictionary_entry(bytes, "a", 1, 1)) is .Err(.Corrupt) }
+}
+
 priv fn varied_columns(n: u64) -> Batch {
     let batch = Batch {}
     for i in 0..n {

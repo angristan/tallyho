@@ -1,0 +1,28 @@
+namespace measure
+
+test "recent benchmark verifies newest, scattered and tied pages with and without a tag" {
+    provide { std.sys.SystemStdio } {
+        assert recent([]) == 2
+        assert recent(["256"]) == 2
+        assert recent(["255", "1"]) == 2
+        assert recent(["256", "0"]) == 2
+        assert recent(["100001", "1"]) == 2
+        assert recent(["256", "10001"]) == 2
+    }
+    let report = recent_run(513, 2)?
+    assert report.queries.len() == 6
+    for i in 0..6 {
+        let item = report.queries[i]
+        assert item.filtered == (i % 2 == 1)
+        assert item.search.total == .Some(if item.filtered { 384u64 } else { 513u64 })
+        assert item.search.first_cold == (i == 0) && !item.exhaustive.first_cold
+        assert item.search.hits.len() == 50
+        assert same_ranking(item.search.hits, item.exhaustive.hits)
+    }
+    assert report.queries[0].search.hits[0].id == "doc512"
+    assert report.queries[1].search.hits[0].id == "doc511"
+    assert report.queries[2].search.hits[0].id == "doc29"
+    assert report.queries[3].search.hits[0].id == "doc29"
+    assert report.queries[4].search.hits[0].id == "doc0"
+    assert report.queries[5].search.hits[0].id == "doc1"
+}

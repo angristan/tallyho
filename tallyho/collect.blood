@@ -41,7 +41,7 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
             // Multiple fields can contain the same row. Let the matcher
             // deduplicate those hits and restore row order.
             if terms.len() == 1 {
-                let complete = scan_frequencies(seg, terms[0], .None) { item =>
+                let complete = scan_until(seg, terms[0], .None, std.sync.WaitFlag.new()) { item =>
                     let i = item.row
                     if !allowed(seg, i, query, plan) { return true }
                     total += 1
@@ -64,10 +64,39 @@ priv fn visit_planned(index: Index, query: Query, plan: SearchPlan, visit: str -
 /// Count all live matches independently of offset and limit.
 pub fn count(index: Index, query: Query) -> u64 fails { Error } {
     let plan = plan_index(index, query, 0)?
-    if plan.clauses.is_empty() && query.nodes.is_empty() && query.allowed_ids.is_none() &&
-        query.tags.is_empty() && query.ranges.is_empty() { return index.count }
+    if plan.clauses.is_empty() && query.nodes.is_empty() && query.allowed_ids.is_none() && query.ranges.is_empty() {
+        if query.tags.is_empty() { return index.count }
+        if query.tags.len() == 1 { return count_tag(index, query.tags[0]) }
+    }
     if bitmap_membership(query, plan) { return visit_members(index, query, plan, true) { _id => true }? }
     visit_planned(index, query, plan) { _id => true }?
+}
+
+// Each ordinal occurs at most once per row, even for repeated tags.
+// In particular, a one-value column needs no row scan on a live segment.
+priv fn count_tag(index: Index, tag: Field) -> u64 {
+    let total: u64 = 0
+    for seg in index.segments {
+        if !seg.has_live { continue }
+        let .Some(col) = seg.columns.tags.get_view(tag.name) else { continue }
+        let .Some(code) = col.dictionary.index_of_str_opt(tag.value) else { continue }
+        if seg.all_live {
+            if col.dictionary.len() == 1 { total += col.ordinals.len(); continue }
+            for ord in col.ordinals { if ord.to_u64() == code { total += 1 } }
+        } else if col.rows.is_empty() {
+            for row in 0..col.ordinals.len() {
+                if col.ordinals[row].to_u64() == code && row_live(seg, row) { total += 1 }
+            }
+        } else {
+            for slot in 0..col.rows.len() {
+                if !row_live(seg, col.rows[slot]) { continue }
+                for ord in tag_slot(col, slot) {
+                    if ord.to_u64() == code { total += 1; break }
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Own the snapshot and query so even independent indexes with identical

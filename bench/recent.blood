@@ -1,0 +1,70 @@
+namespace measure
+
+@derive(std.Json)
+priv struct RecentCase {
+    field: str
+    filtered: bool
+    search: Timing
+    exhaustive: Timing
+}
+
+@derive(std.Json)
+priv struct RecentReport {
+    documents: u64
+    repeats: u64
+    queries: Vec<RecentCase> = []
+}
+
+// Keep the same IDs and tag distribution as the numeric order changes.
+// The prime modulus exceeds the largest fixture, so spread has no ties.
+priv fn recent_fixture(size: u64) -> tallyho.Batch {
+    let batch = tallyho.Batch { documents: Vec.with_capacity(size) }
+    for i in 0..size {
+        batch.documents.push(tallyho.Document {
+            id: "doc$i",
+            tags: [tallyho.Field { name: "group", value: if i % 4 == 0 { "a" } else { "b" } }],
+            numbers: [
+                tallyho.Number { name: "stamp", value: i.to_i64() * 1_000_000_000 },
+                tallyho.Number { name: "spread", value: (i * 48271 % 100003).to_i64() * 1_000_000_000 },
+                tallyho.Number { name: "tied", value: 0 },
+            ],
+        })
+    }
+    move batch
+}
+
+priv fn recent_run(size: u64, repeats: u64) -> RecentReport fails { tallyho.Error } {
+    let index = tallyho.in_memory(recent_fixture(size))?
+    defer tallyho.close(move index)
+    let report = RecentReport { documents: size, repeats }
+    for field in ["stamp", "spread", "tied"] {
+        for filtered in [false, true] {
+            let q = tallyho.Query { tie_break: field.clone(), limit: 50 }
+            if filtered { q.tags.push(tallyho.Field { name: "group", value: "b" }) }
+            let search = measure_query(index, q, repeats, true, report.queries.is_empty())?
+            let exhaustive = measure_query(index, q, repeats, true, false, true)?
+            let total = if filtered { size - (size + 3) / 4 } else { size }
+            if search.total != .Some(total) || exhaustive.total != search.total ||
+               tallyho.count(index, q)? != total || !same_ranking(search.hits, exhaustive.hits) ||
+               !same_ranking(search.hits, tallyho.top_k(index, q)?) { fail .Corrupt }
+            report.queries.push(RecentCase { field: field.clone(), filtered, search: move search,
+                                             exhaustive: move exhaustive })
+        }
+    }
+    move report
+}
+
+priv fn recent(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 2 { return 2 }
+    let size = (try std.num.parse_u64(args[0])).ok() ?? 0
+    let repeats = (try std.num.parse_u64(args[1])).ok() ?? 0
+    if size < 256 || size > 100_000 || repeats < 1 || repeats > 10_000 { return 2 }
+    let report = recent_run(size, repeats) catch {
+        e => {
+            std.sys.Stdio.eprintln("recent: ${benchmark_error(e)}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

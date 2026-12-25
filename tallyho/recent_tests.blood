@@ -1,0 +1,183 @@
+namespace tallyho
+
+test "cancelled page searches never return partial hits or totals" {
+    let index = in_memory(packed_fixture(513))?
+    defer close(move index)
+    let stop = std.sync.WaitFlag.new()
+    let queries = [Query { tie_break: "stamp", limit: 6 }, parse("review OR session")?,
+                   Query { tags: [Field { name: "agent", value: "codex" }], offset: 447, limit: 7 }]
+    for q in queries {
+        let .Some(page) = search_cancellable(index, q, stop)? else { fail Error.Invalid }
+        assert std.json.encode(page) == std.json.encode(search(index, q)?)
+    }
+    stop.notify_all()
+    for q in queries { assert search_cancellable(index, q, stop)?.is_none() }
+    assert search(index, queries[0])?.total == 513
+}
+
+priv fn check_recent(index: Index, query: Query) fails { Error } {
+    let expected = search_exhaustive(index, query)?
+    assert count(index, query)? == expected.total
+    assert std.json.encode(search(index, query)?) == std.json.encode(expected)
+    assert std.json.encode(top_k(index, query)?) == std.json.encode(expected.hits)
+}
+
+test "recent pages count live tag matches across replacements and deleted page boundaries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-recent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..259 {
+            batch.documents.push(Document { id: "doc$i", numbers: [Number { name: "time", value: i.to_i64() * 1000 }],
+                tags: [Field { name: "group", value: if i % 3 == 0 { "a" } else { "b" } }] })
+        }
+        assert commit(root, batch)? == 1
+        let q = Query { tie_break: "time", limit: 3 }
+        let first = open_index(root)?
+        defer close(move first)
+        check_recent(first, q)?
+        let edits = Batch { deletes: ["doc0", "doc63", "doc64", "doc257"], documents: [
+            Document { id: "doc258", numbers: [Number { name: "time", value: -1 }] },
+            Document { id: "missing" },
+        ] }
+        assert commit(root, edits)? == 2
+        let index = open_index(root)?
+        defer close(move index)
+        assert !index.segments[0].all_live || !index.segments[1].all_live
+        let page = search(index, q)?
+        assert page.total == 256 && page.hits[0].id == "doc256"
+        for group in ["", "a", "b", "unknown"] {
+            if group != "" { q.tags = [Field { name: "group", value: group.clone() }] }
+            for offset in [0u64, 1u64, 64u64, 254u64, std.u64.MAX] {
+                q.offset = offset
+                for limit in [0u64, 3u64, std.u64.MAX] {
+                    q.limit = limit
+                    check_recent(index, q)?
+                }
+            }
+        }
+    }
+}
+
+test "recent ties use the largest repeated value then ID including missing pages and repeated tags" {
+    let schema = Schema { fields: [
+        SchemaField { name: "v", kind: .I64, multiple: true },
+        SchemaField { name: "group", kind: .Keyword, multiple: true },
+    ] }
+    let batch = TypedBatch { schema: move schema }
+    for i in 0..195 {
+        let doc = TypedDocument { id: "doc$i" }
+        if i == 1 || i == 193 {
+            for n in [std.i64.MIN, std.i64.MAX, -2] {
+                doc.fields.push(TypedField { name: "v", value: .I64(n) })
+            }
+        } else if i < 64 || i >= 128 {
+            doc.fields.push(TypedField { name: "v", value: .I64(-7) })
+        }
+        if i % 3 != 0 {
+            for group in ["b", "a", "a"] {
+                doc.fields.push(TypedField { name: "group", value: .Keyword(group.clone()) })
+            }
+        }
+        batch.documents.push(move doc)
+    }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let q = Query { tie_break: "v", limit: 1 }
+    assert search(index, q)?.hits[0].id == "doc1"
+    for key in ["v", "absent"] {
+        q.tie_break = key.clone()
+        for filtered in [false, true] {
+            q.tags = if filtered { [Field { name: "group", value: "a" }] } else { [] }
+            for offset in [0u64, 1u64, 3u64, 130u64] {
+                q.offset = offset
+                for limit in [1u64, 9u64, 200u64] {
+                    q.limit = limit
+                    check_recent(index, q)?
+                }
+            }
+        }
+    }
+}
+
+test "recent tag masks deduplicate repeated values and drop replaced sparse rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-recent-tags")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = TypedBatch { schema: Schema { fields: [
+            SchemaField { name: "v", kind: .I64 },
+            SchemaField { name: "group", kind: .Keyword, multiple: true },
+        ] } }
+        for i in 0..132 {
+            let doc = TypedDocument { id: "d$i", fields: [TypedField { name: "v", value: .I64(i.to_i64()) }] }
+            if i % 3 != 0 {
+                for tag in ["a", "b", "a"] {
+                    doc.fields.push(TypedField { name: "group", value: .Keyword(tag.clone()) })
+                }
+            }
+            batch.documents.push(move doc)
+        }
+        assert commit_typed(root, batch)? == 1
+        let index = open_index(root)?
+        defer close(move index)
+        batch.documents = [TypedDocument { id: "d131", fields: [TypedField { name: "group", value: .Keyword("b") }] }]
+        batch.deletes = ["d1", "d64", "d128"]
+        assert commit_typed(root, batch)? == 2
+        assert reload_if_changed(root, mut index)?
+        assert !index.segments[1].all_live
+        for key in ["a", "b"] {
+            let q = Query { tags: [Field { name: "group", value: key.clone() }], tie_break: "v", limit: 5 }
+            assert count(index, q)? == (if key == "a" { 84u64 } else { 85u64 })
+            for offset in [0u64, 64u64, 83u64, 85u64] {
+                q.offset = offset
+                check_recent(index, q)?
+            }
+        }
+    }
+}
+
+test "recent optimization preserves validation and leaves other rank and filter plans alone" {
+    let index = in_memory(Batch { documents: [Document { id: "x", numbers: [Number { name: "n", value: 1 }] }] })?
+    defer close(move index)
+    for q in [
+        Query { tie_break: "n", sort: "n", ascending: true },
+        Query { tie_break: "n", allowed_ids: .Some([]) },
+        Query { tie_break: "n", ranges: [Range { name: "n", low: 2, high: 5 }] },
+        Query { tie_break: "n", clauses: [Clause { kind: "all" }] },
+        Query { tie_break: "n", decay: Decay { field: "n", amplitude: 1.0 } },
+        Query { tie_break: "n", tags: [Field { name: "a", value: "x" }, Field { name: "b", value: "y" }] },
+    ] {
+        assert recent_search(index, q, plan_index(index, q, index.count)?)?.is_none()
+        check_recent(index, q)?
+    }
+    for q in [
+        Query { tie_break: "1", limit: 0 },
+        Query { tie_break: "n", ascending: true },
+        Query { tie_break: "n", decay: Decay { half_life: 0.0 } },
+        Query { tie_break: "n", tags: [Field { name: "1", value: "x" }] },
+    ] {
+        assert (try search(index, q)) is .Err(.Invalid)
+        assert (try top_k(index, q)) is .Err(.Invalid)
+    }
+}
+
+test "recent pages on projected dense tags keep exact totals and equal cutoff IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-recent-packed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        assert commit(root, batch)? == 1
+        let index = open_projected(root, ["agent"])?
+        defer close(move index)
+        assert index.segments[0].columns.tags.get_view("agent") is .Some(col) && col.rows.is_empty()
+        let q = Query { tie_break: "stamp", tags: [Field { name: "agent", value: "codex" }], offset: 7, limit: 5 }
+        check_recent(index, q)?
+        q.tie_break = "turns"
+        check_recent(index, q)?
+        let page = search(index, q)?
+        assert page.total == 513 && page.hits[0].id == batch.documents[7].id
+    }
+}

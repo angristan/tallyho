@@ -1,0 +1,81 @@
+namespace tallyho
+
+test "document visitors follow caller order and projections across record blocks and segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-visit-docs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let first = packed_fixture(513)
+        let _ = commit(root, first)?
+        let second = packed_fixture(513)
+        for doc in mut second.documents { doc.id = "new:${doc.id}" }
+        second.deletes.push(first.documents[5].id.clone())
+        let _ = commit(root, second)?
+        let slim = open_projected(root, ["agent"])?
+        defer close(move slim)
+        for seg in slim.segments { assert !seg.meta.record_blocks.is_empty() }
+        let ids: Vec<str> = []
+        for i in [0u64, 1, 128, 512, 0] {
+            ids.push(first.documents[i].id.clone())
+            ids.push(second.documents[i].id.clone())
+            ids.push(second.documents[i].id.clone())
+        }
+        let seen = 0u64
+        let count = visit_documents(slim, ids) { doc =>
+            assert doc.id == ids[seen] && doc.tags.len() == 1
+            assert std.json.encode(doc) == std.json.encode(get(slim, doc.id)?)
+            seen += 1
+            true
+        }?
+        assert count == ids.len() && count == seen
+        ids.push(first.documents[5].id.clone())
+        let before = visit_documents(slim, ids) { _doc => false }?
+        assert before == 1
+        let missing = try visit_documents(slim, ids) { _doc => true }
+        assert missing is .Err(.Missing)
+        let failed = try visit_documents(slim, ids) { _doc => fail Error.Invalid }
+        assert failed is .Err(.Invalid)
+    }
+}
+
+test "matching untyped documents compares full tags, text and numbers in input order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-match")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        let _ = commit(root, batch)?
+        let edit = packed_fixture(2)
+        edit.documents[0].tags[1].value = "/REPO/api"
+        let _ = commit(root, edit)?
+        let slim = open_projected(root, ["agent"])?
+        defer close(move slim)
+        let _ = compact(root)?
+        let docs = batch.documents
+        docs[127].text[1].value = "modified"
+        docs[128].numbers[0].value += 1
+        docs[129].stored = "extra"
+        docs[130].tags[0].name = "other"
+        docs[131].id = "missing"
+        docs.push(edit.documents[0].clone())
+        let result = matching_documents(slim, docs)?
+        assert result.len() == docs.len()
+        for i in 0..docs.len() {
+            assert result[i] == (i != 0 && (i < 127 || i > 131))
+        }
+        let changed = docs[1].clone()
+        changed.text[0].value = "different"
+        let repeated = matching_documents(slim, [docs[1].clone(), move changed, docs[1].clone()])?
+        assert repeated == [true, false, true]
+        slim.segments[1].meta.record_blocks[0].crc ^= 1
+        assert (try matching_documents(slim, [docs[2].clone()])) is .Err(.Corrupt)
+        let corrupt = try visit_documents(slim, [docs[2].id.clone()]) { _doc => true }
+        assert corrupt is .Err(.Corrupt)
+    }
+}
+
+test "matching untyped documents rejects typed indexes even for empty batches" {
+    let index = in_memory_typed(json_index_fixture(false))?
+    defer close(move index)
+    assert (try matching_documents(index, [])) is .Err(.Invalid)
+}

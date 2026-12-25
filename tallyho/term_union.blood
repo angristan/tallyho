@@ -1,15 +1,16 @@
 namespace tallyho
 
-priv fn mark_term_rows(seg: Segment, term: u64, mut marks: Vec<u64>) fails { Error } {
+priv fn mark_term_rows(seg: Segment, term: u64, mut marks: Vec<u64>,
+                       stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) fails { Error } {
     if marks.is_empty() { marks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0) }
     if cached_lengths(seg) {
-        scan_cached_rows(seg, term) { row =>
+        scan_cached_rows(seg, term, stop) { row =>
             let bit: u64 = 1 << (row % 64)
             marks[row / 64] |= bit
         }?
         return
     }
-    let _ = scan_frequencies(seg, term, .None) { hit =>
+    let _ = scan_until(seg, term, .None, stop) { hit =>
         let bit: u64 = 1 << (hit.row % 64)
         marks[hit.row / 64] |= bit
         true
@@ -19,24 +20,32 @@ priv fn mark_term_rows(seg: Segment, term: u64, mut marks: Vec<u64>) fails { Err
 // Each field contributes its boost once per matching row. With a single
 // named field we need only one bit per row, regardless of expansion size.
 priv fn term_union(seg: Segment, clause: SearchClause, query: Query, plan: SearchPlan,
-                   mut heap: std.BinaryHeap<Ranked>) -> Option<u64> fails { Error } {
+                   mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
+    -> Option<u64> fails { Error } {
     if clause.field.is_empty() || !clause.variants.is_empty() || clause.lexical ||
        clause.occur is .Prohibited || !query.nodes.is_empty() || plan.clauses.len() != 1 { return .None }
     let marks: Vec<u64> = []
     match clause.kind {
         "prefix" | "fuzzy" | "fuzzy_prefix" | "regex" => {
-            for term in clause_terms(seg, clause)? { mark_term_rows(seg, term, mut marks)? }
+            for term in clause_terms(seg, clause)? {
+                if stop.is_set() { return .Some(0) }
+                mark_term_rows(seg, term, mut marks, stop)?
+            }
         },
         "term_set" => {
             for word in clause.words {
+                if stop.is_set() { return .Some(0) }
                 for term in lookup_terms(seg, clause.field, word, "term")? {
-                    mark_term_rows(seg, term, mut marks)?
+                    mark_term_rows(seg, term, mut marks, stop)?
                 }
             }
         },
         "text_range" => {
             let (start, end) = text_interval(seg, clause)?
-            for term in start..end { mark_term_rows(seg, term, mut marks)? }
+            for term in start..end {
+                if stop.is_set() { return .Some(0) }
+                mark_term_rows(seg, term, mut marks, stop)?
+            }
         },
         _ => { return .None },
     }
@@ -49,6 +58,7 @@ priv fn term_union(seg: Segment, clause: SearchClause, query: Query, plan: Searc
     let ordered = plain && seg.ordered_ids
     let unfiltered = seg.all_live && query.allowed_ids.is_none() && query.ranges.is_empty() && query.tags.is_empty()
     for page in 0..marks.len() {
+        if page % 32 == 0 && stop.is_set() { return .Some(0) }
         let bits = marks[page]
         if unfiltered && (plan.k == 0 || (ordered && count >= plan.k)) {
             count += bits.popcount()

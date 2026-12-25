@@ -31,6 +31,13 @@ test "projected tag columns recover original headers across layout changes and p
         let hits = top_k(slim, q)?
         hits.push(hits[0].clone())
         assert std.json.encode(hit_headers(slim, hits)?) == std.json.encode(hit_headers(full, hits)?)
+        // Mix an eager high-cardinality column with deferred blocks and dictionaries.
+        let mixed = open_projected(root, ["path", "agent"])?
+        defer close(move mixed)
+        let dense: Vec<Hit> = []
+        for i in 0..129 { dense.push(Hit { id: batch.documents[128 - i].id.clone(), score: 0.0 }) }
+        dense.push(dense[1].clone())
+        assert std.json.encode(hit_headers(mixed, dense)?) == std.json.encode(hit_headers(full, dense)?)
         assert std.json.encode(search(full, q)?) == std.json.encode(search(slim, q)?)
         q.tags[0] = batch.documents[0].tags[3].clone()
         assert search(full, q)?.total == 1 && search(slim, q)?.total == 0
@@ -90,6 +97,51 @@ test "legacy records validate original tags before projecting them" {
                     assert original_header(index, "x")?.tags[1].value == "hidden"
                 }
             }
+        }
+    }
+}
+
+test "projected point reads validate unrequested values later in the same gzip block" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tag-spans")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        let _ = commit(root, batch)?
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let start = check_frame(raw.view_of(), SEG_MAGIC)?
+        let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+        let block = {
+            let snapshot = open_projected(root, ["agent"])?
+            defer close(move snapshot)
+            snapshot.segments[0].tag_source.stripes[5].blocks[3]
+        }
+        for oversized in [false, true] {
+            // 127 valid empty strings, followed by one complete but invalid value.
+            let plain: Vec<u8> = Vec.filled(127, 0)
+            if oversized {
+                bind.Pack.pack(std.text.repeat("x", 2041), mut plain.items)
+            } else {
+                plain.push(1)
+                plain.push(255)
+            }
+            let packed = std.compress.gzip.compress(plain.view_of())
+            let directory: Vec<u8> = []
+            directory.push_bytes(raw.view_of()[12..12 + block.offset - 8])
+            directory.push_u32_le(plain.len().to_u32())
+            directory.push_u32_le(packed.len().to_u32())
+            directory.push_bytes(packed.view_of())
+            directory.push_bytes(raw.view_of()[12 + block.offset + block.length..start])
+            let bad = seal_version(SEG_MAGIC, wire, directory, raw.view_of()[start..raw.len() - 4], MAX_FILE)?
+            std.sys.Fs.write(path, bad)?
+            let projected = open_projected(root, ["agent"])?
+            defer close(move projected)
+            assert original_header(projected, batch.documents[512].id)?.tags.len() == 6
+            let id = batch.documents[384].id
+            assert (try original_header(projected, id)) is .Err(.Corrupt)
+            assert (try hit_headers(projected, [Hit { id: id.clone(), score: 0.0 }])) is .Err(.Corrupt)
+            assert (try verify(projected)) is .Err(.Corrupt)
         }
     }
 }

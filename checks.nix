@@ -1,6 +1,6 @@
 let
   pkgs = import ./pkgs.nix;
-  app = import ./default.nix;
+  app = import ./default.nix { };
 in
 pkgs.runCommand "tallyho-integration" {
   nativeBuildInputs = [ pkgs.python3 ];

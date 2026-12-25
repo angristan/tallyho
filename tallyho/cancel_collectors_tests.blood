@@ -1,0 +1,155 @@
+namespace tallyho
+
+test "cancellable term collectors preserve exhaustive pages and discard stopped results" {
+    let docs: Vec<Document> = []
+    for i in 0..521u64 {
+        docs.push(competitive_doc("id$i", if i % 3 == 0 { "red" } else { "red blue" }))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let stop = std.sync.WaitFlag.new()
+    let q = required_pair()
+    q.offset = 2
+    q.limit = 5
+    let reference = search_exhaustive(index, q)?
+    let .Some(filtered) = search_cancellable(index, q, stop)? else { fail Error.Invalid }
+    assert std.json.encode(filtered) == std.json.encode(reference)
+    let .Some(both) = exact_intersection(index, q, stop)? else { fail Error.Invalid }
+    assert both.total == reference.total && both.hits.len() == q.limit
+    for i in 0..q.limit {
+        assert both.hits[i].id == reference.hits[i].id && both.hits[i].score == reference.hits[i].score
+    }
+    let either = q.clone()
+    for c in mut either.clauses { c.occur = "should" }
+    let union = search_exhaustive(index, either)?
+    let .Some(quick) = search_cancellable(index, either, stop)? else { fail Error.Invalid }
+    assert std.json.encode(quick) == std.json.encode(union)
+    for exact in [true, false] {
+        let .Some(page) = competitive(index, either, exact, stop)? else { fail Error.Invalid }
+        if exact { assert page.total == union.total }
+        assert page.hits.len() == q.limit
+        for i in 0..q.limit {
+            assert page.hits[i].id == union.hits[i].id && page.hits[i].score == union.hits[i].score
+        }
+    }
+    stop.notify_all()
+    assert search_cancellable(index, q, stop)?.is_none()
+    assert search_cancellable(index, either, stop)?.is_none()
+    assert exact_intersection(index, q, stop)?.is_none()
+    assert competitive(index, either, true, stop)?.is_none()
+    assert competitive(index, either, false, stop)?.is_none()
+}
+
+test "sparse posting cancellation checks blocks even when no row is a multiple of 2048" {
+    let docs: Vec<Document> = []
+    for i in 0..1024u64 {
+        docs.push(competitive_doc("id$i", if i % 2 == 0 { "red" } else { "blue" }))
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let seg = index.segments[0]
+    let terms = lookup_terms(seg, "body", "blue", "term")?
+    assert terms.len() == 1
+    let visited: u64 = 0
+    let stop = std.sync.WaitFlag.new()
+    let complete = scan_until(seg, terms[0], .None, stop) { item =>
+        assert item.row % 2 == 1
+        visited += 1
+        if visited == 3 { stop.notify_all() }
+        true
+    }?
+    assert !complete && visited >= 3 && visited <= 128
+}
+
+test "cancellation after cursor setup prevents block work across term collectors" {
+    let index = in_memory(Batch { documents: [competitive_doc("one", "red blue")] })?
+    defer close(move index)
+    let q = required_pair()
+    let plan = plan_index(index, q, index.count)?
+    let fields = collect_stats(index, plan)?
+    let seg = index.segments[0]
+    let stop = std.sync.WaitFlag.new()
+    let cursors = score_cursors(seg, plan, fields, stop)?
+    assert cursors.len() == 2
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let run = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
+    stop.notify_all()
+    assert required_segment(seg, mut cursors, q, plan, mut heap, stop)? == 0
+    assert heap.len() == 0
+    score_segment(seg, mut cursors, q, plan.k, true, mut heap, mut run, stop)?
+    dense_single(seg, cursors[0], plan.k, true, mut heap, mut run, stop)?
+    let ordered: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+    let factors = OrderedFactors {}
+    ordered_single(seg, cursors[0], 0, plan.k, true, factors, mut ordered, mut run, stop)?
+    ordered_union(seg, mut cursors, 0, plan.k, true, factors, mut ordered, mut run, stop)?
+    assert ordered.len() == 0
+    assert run.decoded_blocks == 0 && run.page.total == 0 && heap.len() == 0
+}
+
+test "cancelled live frequencies skip cached and ordinary postings and leave later scores intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cancel-stats")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let docs: Vec<Document> = []
+        for i in 0..1024u64 {
+            let doc = competitive_doc("d${1000 + i}", "red blue")
+            doc.text.push(Field { name: "aux", value: "" })
+            docs.push(move doc)
+        }
+        let _ = commit(root, Batch { documents: move docs })?
+        let _ = commit(root, Batch { deletes: ["d1128"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let s = index.segments.len() - 1
+        let q = required_pair()
+        let plan = plan_index(index, q, index.count)?
+        let terms = lookup_terms(index.segments[s], "body", "red", "term")?
+        assert terms.len() == 1 && cached_lengths(index.segments[s])
+        let stop = std.sync.WaitFlag.new()
+        let visited = 0u64
+        scan_cached_rows(index.segments[s], terms[0], stop) { _row =>
+            visited += 1
+            if visited == 3 { stop.notify_all() }
+        }?
+        assert visited >= 3 && visited <= 128
+        assert live_frequency(index.segments[s], terms[0], false, stop)? == 0
+        assert collect_stats(index, plan, stop)?.is_empty()
+        let reference = search_exhaustive(index, q)?
+        assert reference.total == 1023
+        index.segments[s].lengths = []
+        assert !cached_lengths(index.segments[s])
+        assert live_frequency(index.segments[s], terms[0], false, stop)? == 0
+        assert live_frequency(index.segments[s], terms[0], false)? == 1023
+        let .Some(page) = search_cancellable(index, q, std.sync.WaitFlag.new())? else { fail Error.Invalid }
+        assert std.json.encode(page) == std.json.encode(reference)
+    }
+}
+
+test "cancelled sparse expansions discard the partial list before sorting" {
+    let hits: Vec<LeafHit> = [LeafHit { row: 9, score: 1.0 }, LeafHit { row: 2, score: 3.0 }]
+    let stop = std.sync.WaitFlag.new()
+    stop.notify_all()
+    assert !order_sparse_hits(mut hits, stop)
+    assert hits[0].row == 9 && hits[1].row == 2
+    assert order_sparse_hits(mut hits, std.sync.WaitFlag.new())
+    assert hits[0].row == 2 && hits[0].score == 3.0
+}
+
+test "ranked cancellation after the only live match discards a filtered page" {
+    let docs: Vec<Document> = []
+    for i in 0..4097u64 { docs.push(competitive_doc("d$i", "red")) }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let q = Query { allowed_ids: .Some(["d0"]) }
+    let stop = std.sync.WaitFlag.new()
+    let visited = 0u64
+    let page = search_custom_cancellable(index, q, stop) { id, score =>
+        assert id == "d0"
+        visited += 1
+        stop.notify_all()
+        .Some(score)
+    }?
+    assert visited == 1 && page.is_none()
+    assert search(index, q)?.total == 1
+}

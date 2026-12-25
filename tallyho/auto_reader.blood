@@ -31,6 +31,10 @@ pub fn request_index(mut reader: AutoReader) -> view Index needs { std.sys.Fs } 
 
 priv fn check_reader(mut reader: AutoReader, now: u64) needs { std.sys.Fs } fails { Error } {
     if now >= reader.checked_ns && now - reader.checked_ns < reader.interval_ns { return }
-    let _ = reload_if_changed(reader.root, mut reader.current)?
+    let _ = reload_auto(mut reader)?
     reader.checked_ns = now
+}
+
+priv fn reload_auto(mut reader: AutoReader) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    reload_segments(reader.root, mut reader.current)?
 }

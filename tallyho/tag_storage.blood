@@ -189,42 +189,65 @@ priv fn select_tags(selected: Vec<str>, mut rows: Vec<Row>, mut source: TagSourc
     }
 }
 
-// Read and validate a stripe group once, regardless of how many rows the
-// caller visits. The cache belongs to one operation on one segment.
+@derive(Copy)
+priv struct TagSpan { start: u32, end: u32 }
+
+// One entry per stripe. Only deferred gzip blocks need storage here.
+// TAG_BLOCK_BYTES bounds both offsets well below the u32 limit.
+priv struct CachedTagBlock { data: Vec<u8> = [], spans: Vec<TagSpan> = [] }
+
 priv struct TagCache {
     group: u64 = std.u64.MAX
-    rows: Vec<Vec<Field>> = []
+    blocks: Vec<CachedTagBlock> = []
 }
 
 priv fn load_tag_group(seg: Segment, group: u64, mut cache: TagCache) fails { Error } {
     if cache.group == group { return }
     let count = std.num.min(TAG_ROWS, row_count(seg) - group * TAG_ROWS)
-    let rows: Vec<Vec<Field>> = Vec.with_capacity(count)
-    for _ in 0..count { rows.push(Vec.with_capacity(seg.tag_source.stripes.len())) }
+    let blocks: Vec<CachedTagBlock> = Vec.with_capacity(seg.tag_source.stripes.len())
     let bytes = seg.map.view_of()[12..seg.start - 4]
     for stripe in seg.tag_source.stripes {
-        if seg.columns.tags.get_view(stripe.name) is .Some(col) {
-            for i in 0..count {
-                let value = table_tag(col, group * TAG_ROWS + i)
-                rows[i].push(Field { name: stripe.name.clone(), value: value.to_owned() })
-            }
-        } else if !stripe.keys.is_empty() {
-            for i in 0..count {
-                let code = bytes[stripe.codes + group * TAG_ROWS + i].to_u64()
-                rows[i].push(Field { name: stripe.name.clone(), value: stripe.keys[code].clone() })
-            }
-        } else {
-            let data = tag_block_data(bytes, stripe.blocks[group])?
-            let r = bind.reader_with_budget(0, data.len(), 0)
-            for row in mut rows {
-                let value = json_row_text(data.view_of(), mut r, 2040)?
-                row.push(Field { name: stripe.name.clone(), value: move value })
-            }
-            if r.at != data.len() { fail .Corrupt }
+        if stripe.blocks.is_empty() || seg.columns.tags.get_view(stripe.name).is_some() {
+            blocks.push(CachedTagBlock {})
+            continue
         }
+        let data = tag_block_data(bytes, stripe.blocks[group])?
+        let r = bind.reader_with_budget(0, data.len(), 0)
+        let spans: Vec<TagSpan> = Vec.with_capacity(count)
+        // Validate every value, including rows after the last requested hit.
+        for _ in 0..count {
+            let size = json_row_count(data.view_of(), mut r, 2040, 1)?
+            let start = r.at
+            r.at += size
+            std.bytes.validate_utf8(data.view_of()[start..r.at]) catch { _ => fail .Corrupt }
+            spans.push(TagSpan { start: start.to_u32(), end: r.at.to_u32() })
+        }
+        if r.at != data.len() { fail .Corrupt }
+        blocks.push(CachedTagBlock { data: move data, spans: move spans })
     }
-    cache.rows = move rows
+    cache.blocks = move blocks
     cache.group = group
+}
+
+priv fn cached_tags(seg: Segment, row: u64, cache: TagCache) -> Vec<Field> fails { Error } {
+    let tags: Vec<Field> = Vec.with_capacity(cache.blocks.len())
+    let bytes = seg.map.view_of()[12..seg.start - 4]
+    for i in 0..cache.blocks.len() {
+        let stripe = seg.tag_source.stripes[i]
+        let block = cache.blocks[i]
+        let value = if !block.spans.is_empty() {
+            let span = block.spans[row % TAG_ROWS]
+            std.bytes.to_str(block.data.view_of()[span.start.to_u64()..span.end.to_u64()]) catch { _ => fail .Corrupt }
+        } else if !stripe.keys.is_empty() {
+            let code = bytes[stripe.codes + row].to_u64()
+            stripe.keys[code].clone()
+        } else {
+            let .Some(col) = seg.columns.tags.get_view(stripe.name) else { fail .Corrupt }
+            table_tag(col, row).to_owned()
+        }
+        tags.push(Field { name: stripe.name.clone(), value: move value })
+    }
+    move tags
 }
 
 priv fn verify_stripes(seg: Segment) fails { Error } {
@@ -263,7 +286,7 @@ priv fn full_row_header(index: Index, at: Address, mut cache: TagCache) -> Heade
         return Header { id: row.id.clone(), numbers: row.numbers.clone(), tags: seg.tag_source.original[at.row].clone() }
     }
     load_tag_group(seg, at.row / TAG_ROWS, mut cache)?
-    Header { id: row_id(seg, at.row), numbers: table_numbers(seg.columns, at.row), tags: cache.rows[at.row % TAG_ROWS].clone() }
+    Header { id: row_id(seg, at.row), numbers: table_numbers(seg.columns, at.row), tags: cached_tags(seg, at.row, cache)? }
 }
 
 @derive(Copy)

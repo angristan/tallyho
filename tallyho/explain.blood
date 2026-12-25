@@ -58,7 +58,7 @@ priv fn explain_segment(seg: Segment, row: u64, query: Query, plan: SearchPlan,
                 analyzed.push(FieldWords { field: part.field.clone(), words: part.words.clone(),
                                            positions: part.positions.clone() })
             }
-            scan_clause(seg, part, fields, .Some(row), mut json_work) { _, group, field, weight, count =>
+            scan_clause(seg, part, fields, .Some(row), mut json_work, std.sync.WaitFlag.new()) { _, group, field, weight, count =>
                 // Isolate each clause from filters and earlier prohibitions.
                 record_match(mut state, seg, row, part, i + 1, group, field, weight, count)?
                 if query.nodes.is_empty() {
@@ -203,7 +203,7 @@ priv fn similar_ids(index: Index, seed: str, query: Query) -> Vec<str> fails { E
         let seen: Set<u64> = Set.new()
         for c in plan.clauses {
             for term in lookup_terms(seg, c.field, c.words[0], "term")? {
-                let _ = scan_frequencies(seg, term, .None) { hit =>
+                let _ = scan_until(seg, term, .None, std.sync.WaitFlag.new()) { hit =>
                     if !row_live(seg, hit.row) || !seen.insert(hit.row) { return true }
                     let id = row_id(seg, hit.row)
                     if id == seed { return true }

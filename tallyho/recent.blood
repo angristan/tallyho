@@ -1,0 +1,92 @@
+namespace tallyho
+
+// One word per numeric page. An empty vector means every row is live
+// and selected. Resolve an exact tag once, including sparse/repeated tags.
+priv fn recent_masks(seg: Segment, tags: Vec<Field>, stop: std.sync.WaitFlag) -> Vec<u64> {
+    if seg.all_live && tags.is_empty() { return [] }
+    let masks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
+    if tags.is_empty() {
+        for i in 0..row_count(seg) {
+            if i % 2048 == 0 && stop.is_set() { return [] }
+            if row_live(seg, i) { masks[i / 64] |= 1u64 << (i % 64) }
+        }
+        return masks
+    }
+    let .Some(col) = seg.columns.tags.get_view(tags[0].name) else { return masks }
+    let .Some(code) = col.dictionary.index_of_str_opt(tags[0].value) else { return masks }
+    if col.rows.is_empty() {
+        if seg.all_live && col.dictionary.len() == 1 && col.ordinals.len() == row_count(seg) { return [] }
+        for i in 0..col.ordinals.len() {
+            if i % 2048 == 0 && stop.is_set() { return [] }
+            if col.ordinals[i].to_u64() == code && row_live(seg, i) { masks[i / 64] |= 1u64 << (i % 64) }
+        }
+    } else {
+        for slot in 0..col.rows.len() {
+            if slot % 2048 == 0 && stop.is_set() { return [] }
+            let i = col.rows[slot]
+            if !row_live(seg, i) { continue }
+            for ord in tag_slot(col, slot) {
+                if ord.to_u64() == code {
+                    masks[i / 64] |= 1u64 << (i % 64)
+                    break
+                }
+            }
+        }
+    }
+    move masks
+}
+
+// Walk backwards to fill the heap early on append-ordered data. A packed
+// delta cannot reach the cutoff if the gap needs more bits than its width.
+// Use unsigned distance across zero; equality still needs the ID tiebreak.
+priv fn recent_segment(seg: Segment, col: NumericColumn, masks: Vec<u64>, k: u64,
+                       mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
+    let n = row_count(seg)
+    let page = (n + 63) / 64
+    let total: u64 = 0
+    while page > 0 {
+        page -= 1
+        if page % 32 == 0 && stop.is_set() { return 0 }
+        let bits = if masks.is_empty() { std.u64.mask_below(std.num.min(64u64, n - page * 64)) } else { masks[page] }
+        total += bits.popcount()
+        if bits == 0 || k == 0 { continue }
+        if heap.len() == k && heap.peek_view() is .Some(worst) && worst.tie is .Some(cutoff) {
+            let .Some(slot) = column_slot(col.pages, page) else { continue }
+            let block = col.blocks[slot]
+            if block.base < cutoff && cutoff.to_u64().wrapping_sub(block.base.to_u64()) >
+               std.u64.mask_below(block.width.to_u64() * 8) { continue }
+            bits &= block.present
+        }
+        while bits != 0 {
+            let bit = 63 - bits.leading_zeros()
+            bits ^= 1u64 << bit
+            let row = page * 64 + bit
+            let tie = span_sort_number(col, numeric_span(col, row), false)
+            if heap.len() == k && heap.peek_view() is .Some(worst) && compare_keys(tie, worst.tie) is .Greater { continue }
+            retain_row(mut heap, k, seg, row, .None, tie, 0.0)?
+        }
+    }
+    total
+}
+
+priv fn recent_search(index: Index, query: Query, plan: SearchPlan,
+                      stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Page> fails { Error } {
+    if query.tie_break.is_empty() || !query.clauses.is_empty() || !query.nodes.is_empty() ||
+       !query.sort.is_empty() || query.allowed_ids.is_some() || !query.ranges.is_empty() ||
+       query.tags.len() > 1 || query.weight_by_field.is_some() || !query.decay.field.is_empty() { return .None }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let total: u64 = 0
+    for seg in index.segments {
+        if !seg.has_live { continue }
+        if stop.is_set() { return .None }
+        let masks = recent_masks(seg, query.tags, stop)
+        if stop.is_set() { return .None }
+        if seg.columns.numbers.get_view(query.tie_break) is .Some(col) {
+            total += recent_segment(seg, col, masks, plan.k, mut heap, stop)?
+        } else {
+            total += recent_segment(seg, NumericColumn {}, masks, plan.k, mut heap, stop)?
+        }
+    }
+    if stop.is_set() { return .None }
+    .Some(Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) })
+}

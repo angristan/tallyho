@@ -200,17 +200,7 @@ priv fn snapshot_current(index: Index, list: Manifest) -> bool fails { Error } {
 
 /// Pass the same root used to open this reader. Failure keeps the old maps.
 pub fn reload_if_changed(root: str, mut index: Index) -> bool needs { std.sys.Fs } fails { Error } {
-    let pinned = {
-        let lock = lease(root, .Shared)?
-        defer std.sys.Fs.close_quiet(move lock)
-        let list = manifest(root)?
-        if snapshot_current(index, list)? { return false }
-        pin_manifest(root, move list)?
-    }
-    let fresh = finish_index(snapshot_projected(move pinned, index.selected_tags)?)?
-    let old = std.mem.replace(mut index, move fresh)
-    close(move old)
-    true
+    reload_segments(root, mut index)? is .Some(_)
 }
 
 /// Rewrite the newest n segments once. None means the snapshot changed.

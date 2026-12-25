@@ -1,0 +1,242 @@
+namespace tallyho
+
+priv fn delta_page(actual: Index, fresh: Index, q: Query) fails { Error } {
+    let expected = search_exhaustive(fresh, q)?
+    assert count(actual, q)? == expected.total
+    assert std.json.encode(search(actual, q)?) == std.json.encode(expected)
+    assert std.json.encode(top_k(actual, q)?) == std.json.encode(expected.hits)
+}
+
+priv fn delta_compare(actual: Index, fresh: Index) fails { Error } {
+    assert std.json.encode(stats(actual)) == std.json.encode(stats(fresh))
+    assert actual.physical_rows == fresh.physical_rows && actual.payload == fresh.payload
+    assert actual.fields.len() == fresh.fields.len()
+    for key in fresh.fields.keys_view() {
+        let .Some(a) = actual.fields.get_view(key) else { fail .Missing }
+        let .Some(b) = fresh.fields.get_view(key) else { fail .Missing }
+        assert a.documents == b.documents && a.length == b.length
+        assert a.no_norms == b.no_norms && a.physical_length == b.physical_length
+    }
+    for s in 0..fresh.segments.len() {
+        let seg = fresh.segments[s]
+        assert seg.has_live == actual.segments[s].has_live
+        assert seg.all_live == actual.segments[s].all_live
+        for r in 0..row_count(seg) {
+            assert row_live(seg, r) == row_live(actual.segments[s], r)
+            let id = row_id(seg, r)
+            if !row_live(seg, r) {
+                assert locate_id(actual, id).is_some() == locate_id(fresh, id).is_some()
+                continue
+            }
+            let .Some(at) = locate_id(actual, id) else { fail .Missing }
+            assert at.segment == s && at.row == r
+            assert std.json.encode(header(actual, id)?) == std.json.encode(header(fresh, id)?)
+            assert std.json.encode(original_header(actual, id)?) == std.json.encode(original_header(fresh, id)?)
+            assert std.json.encode(get(actual, id)?) == std.json.encode(get(fresh, id)?)
+        }
+    }
+    verify(actual)?
+}
+
+// The nonzero stride visits distinct IDs modulo 331 (prime).
+// A fixed Park–Miller sequence keeps the edit history reproducible.
+priv fn random_delta_batch(seed: u64, n: u64) -> Batch {
+    let batch = Batch {}
+    let state = seed + 1
+    for i in 0..n {
+        state = (state * 48271) % 2147483647
+        let id = "k${1000 + (i * (seed % 330 + 1) + seed * 23) % 331}"
+        if seed != 0 && state % 4 == 0 { batch.deletes.push(id.clone()); continue }
+        let doc = Document { id: move id, stored: "$seed:$i" }
+        if state % 9 != 0 {
+            let text = if state % 7 == 0 { "blue blue green" } else if state % 5 == 0 { "bluer" } else { "green" }
+            doc.text.push(Field { name: "body", value: move text })
+        }
+        if state % 11 == 0 { doc.text.push(Field { name: "title", value: "yellow" }) }
+        if state % 3 != 0 { doc.tags.push(Field { name: "group", value: "v${state % 5}" }) }
+        if state % 6 != 0 {
+            let value = if state % 31 == 0 { std.i64.MIN } else if state % 37 == 0 { std.i64.MAX }
+                        else { (state % 11).to_i64() - 5 }
+            doc.numbers.push(Number { name: "stamp", value })
+        }
+        batch.documents.push(move doc)
+    }
+    move batch
+}
+
+test "retained index and fresh exhaustive search agree through mixed generations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-random")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, random_delta_batch(0, 331))?
+        let reader = open_index(root)?
+        defer close(move reader)
+        for step in 1..37u64 {
+            let skip = 1 + step % 4
+            for j in 0..skip {
+                let seed = step * 4 + j
+                let n = if seed % 7 == 0 { 0u64 } else { seed % 43 + 1 }
+                let _ = commit_with_payload(root, random_delta_batch(seed, n), "round$seed")?
+            }
+            if step % 9 == 0 {
+                let _ = compact(root)?
+                assert reload_segments(root, mut reader)? is .Some(0)
+            } else {
+                assert reload_segments(root, mut reader)? is .Some(k) && k == skip
+            }
+            assert !reload_if_changed(root, mut reader)?
+            let fresh = open_index(root)?
+            defer close(move fresh)
+            delta_compare(reader, fresh)?
+            for value in ["", "v0", "v1", "v2", "v3", "v4", "missing"] {
+                let tags: Vec<Field> = if value.is_empty() { [] } else { [Field { name: "group", value: value.clone() }] }
+                let q = Query { tags: move tags, tie_break: "stamp", offset: step % 11, limit: step % 13 }
+                delta_page(reader, fresh, q)?
+                q.tie_break = "absent"
+                delta_page(reader, fresh, q)?
+            }
+            for word in ["blue", "green", "yellow"] {
+                let q = Query { clauses: [Clause { text: word.clone() }], limit: 17 }
+                delta_page(reader, fresh, q)?
+                q.tantivy_stats = true
+                q.tantivy_norms = true
+                delta_page(reader, fresh, q)?
+            }
+            for kind in ["term", "prefix"] {
+                let q = Query { clauses: [Clause { text: "blue" }, Clause { kind: kind.clone(), text: "blue" },
+                    Clause { kind: "tag_contains", field: "group", text: "v1" }],
+                    nodes: [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 }, Node { kind: "leaf", clause: 2 },
+                    Node { kind: "dismax", children: [0, 1, 2], tie_breaker: 0.25 }],
+                    tie_break: "stamp", tantivy_stats: step % 2 == 0, offset: step % 11, limit: 19 }
+                delta_page(reader, fresh, q)?
+            }
+        }
+    }
+}
+
+test "missing and corrupt retained or skipped files reject reload atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-fail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch {})?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let _ = commit(root, random_delta_batch(0, 130))?
+        assert reload_segments(root, mut reader)? is .Some(0)
+        let old = open_index(root)?
+        defer close(move old)
+        let _ = commit(root, Batch {})?
+        let _ = commit(root, Batch { deletes: ["k1000", "k1111"] })?
+        let _ = commit(root, random_delta_batch(4, 17))?
+        for id in [5u64, 4u64, 3u64, 2u64, 1u64] {
+            let path = "$root/seg-$id.th"
+            std.sys.Fs.rename(path, "$root/saved")?
+            assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            delta_compare(reader, old)?
+            std.sys.Fs.write(path, Vec.filled(43, 0u8))?
+            assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            delta_compare(reader, old)?
+            std.sys.Fs.rename("$root/saved", path)?
+        }
+        assert reload_segments(root, mut reader)? is .Some(0)
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        delta_compare(reader, fresh)?
+        let _ = commit(root, Batch {})?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        let _ = commit(root, Batch {})?
+        let _ = commit(root, Batch {})?
+        assert reload_segments(root, mut reader)? is .Some(2)
+        let last = open_index(root)?
+        defer close(move last)
+        delta_compare(reader, last)?
+    }
+}
+
+priv fn random_ann_delta(schema: Schema, seed: u64) -> TypedBatch fails { Error } {
+    let batch = TypedBatch { schema: schema.clone() }
+    let state = seed + 3
+    let size = if seed == 0 || seed % 29 == 0 { 53u64 } else { seed % 17 }
+    for i in 0..size {
+        state = (state * 48271) % 2147483647
+        let key = (i * (seed % 52 + 1) + seed * 31) % 53
+        let id = "ref${100 + key}"
+        if seed != 0 && (seed % 29 == 0 || state % 4 == 0) { batch.deletes.push(id.clone()); continue }
+        let doc = vector_doc(id, "blue $seed", 0.0, 0.0)?
+        if state % 7 != 0 {
+            let item = sample_embedding(1.0, if state % 2 == 0 { key.to_f64() } else { (state % 61).to_f64() - 31.0 })
+            if state % 11 == 0 { item.model = "other" }
+            doc.fields.push(embedding_field(item)?)
+        }
+        batch.documents.push(move doc)
+    }
+    move batch
+}
+
+priv fn random_ann_rounds(root: str, schema: Schema, move prev: Ann, step: u64) needs { std.sys.Fs } fails { Error } {
+    let old = prev.cache.clone()
+    let batches: Vec<TypedBatch> = []
+    for i in 0..(step % 3 + 1) {
+        let batch = random_ann_delta(schema, step * 3 + i) catch { e => { close_ann(move prev); fail e } }
+        batches.push(move batch)
+    }
+    let next = ann_commit_refresh(root, move prev, batches)?
+    let now = if step % 8 == 0 {
+        let _ = compact(root) catch { e => { close_ann(move next); fail e } }
+        refresh_ann(root, move next)?
+    } else { move next }
+    compare_ann_delta(root, now, move old, step) catch { e => { close_ann(move now); fail e } }
+    if step == 32 { close_ann(move now); return }
+    random_ann_rounds(root, schema, move now, step + 1)?
+}
+
+test "incremental ANN slot swaps and graph results agree with detached full sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-random-ann")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for column in [true, false] {
+            let root = std.r#test.TempDir.join(temp, if column { "fast" } else { "stored" })?
+            let schema = vector_schema(column, !column)
+            let _ = commit_typed(root, random_ann_delta(schema, 0)?)?
+            let options = ann_example()
+            options.quantized = column
+            let first = build_ann(open_index(root)?, options)?
+            random_ann_rounds(root, schema, move first, 1)?
+        }
+    }
+}
+
+priv fn compare_ann_delta(root: str, now: Ann, move old: AnnCache, step: u64) needs { std.sys.Fs } fails { Error } {
+    let fresh = sync_ann(open_index(root)?, move old)?
+    defer close_ann(move fresh)
+    let encoded = encode_ann(now.cache)?
+    let checked = sync_ann(open_index(root)?, decode_ann(encoded.view_of())?)?
+    defer close_ann(move checked)
+    check_ann_state(now, fresh, checked, step)?
+}
+
+priv fn check_ann_state(now: Ann, fresh: Ann, checked: Ann, step: u64) fails { Error } {
+    // Compaction causes a second refresh, so only compare the last change counts on ordinary appends.
+    if step % 8 != 0 { assert std.json.encode(ann_changes(now)) == std.json.encode(ann_changes(fresh)) }
+    assert ann_count(now) == ann_count(fresh)
+    if step == 1 { assert ann_reused(now) > 0 }
+    let frame = encode_hnsw(now.cache.graph)?
+    let expected = encode_hnsw(fresh.cache.graph)?
+    assert std.bytes.eq(frame.view_of(), expected.view_of())
+    for i in 0..now.cache.slots.len() {
+        let id = now.cache.slots.keys_view()[i]
+        assert now.cache.slots.values_view()[i] == i
+        let .Some(slot) = fresh.cache.slots.lookup(id) else { fail .Missing }
+        assert std.bytes.eq(now.cache.digests.view_of()[32 * i..32 * i + 32], fresh.cache.digests.view_of()[32 * slot..32 * slot + 32])
+    }
+    assert ann_changes(checked).unchanged == ann_count(now) && ann_changes(checked).upserts == 0 && ann_changes(checked).deletes == 0
+    let q = KnnQuery { embedding: sample_embedding(1.0, -0.5), k: 7 }
+    for rerank in [true, false] {
+        let options = AnnSearch { rerank }
+        assert std.json.encode(ann_knn(now, q, options)?) == std.json.encode(ann_knn(fresh, q, options)?)
+    }
+}

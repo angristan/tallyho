@@ -102,7 +102,18 @@ priv fn typed_key_number(kind: FieldKind, key: i64) -> TypedValue fails { Error 
 
 priv fn check_hex(text: str) fails { Error } {
     if text.len() % 2 != 0 { fail .Corrupt }
-    for i in 0..text.len() {
+    // Fast byte fields (including embeddings) are checked on every open.
+    // The stored representation permits only lowercase hex.
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at + 16 <= bytes.len {
+        let block = std.simd.u8x16.load(bytes, at)
+        let digit = std.simd.u8x16.in_range(block, '0', '9')
+        let lower = std.simd.u8x16.in_range(block, 'a', 'f')
+        if !(digit | lower).all() { fail .Corrupt }
+        at += 16
+    }
+    for i in at..text.len() {
         let c = text.byte(i)
         if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { fail .Corrupt }
     }
@@ -163,10 +174,12 @@ priv fn typed_key_tag(kind: FieldKind, text: str) -> TypedValue fails { Error } 
 
 // Validate groups without opening any stored record. Stored-only fields
 // can be checked only after loading their retained source.
-priv fn row_field(schema: Schema, names: Map<str, u64>, name: str, mut seen: Set<u64>) -> u64 fails { Error } {
+priv fn row_field(schema: Schema, names: Map<str, u64>, name: str, mut seen: Vec<u64>, stamp: u64,
+                  unique: bool) -> u64 fails { Error } {
     let i = names.get(name) catch { _ => fail .Corrupt }
     let f = schema.fields[i]
-    if !projected(f) || (!seen.insert(i) && !f.multiple) { fail .Corrupt }
+    if !projected(f) || (seen[i] == stamp && (unique || !f.multiple)) { fail .Corrupt }
+    seen[i] = stamp
     i
 }
 
@@ -181,7 +194,10 @@ priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
             required.push(i)
         }
     }
-    let seen = Set.new<u64>()
+    // Schema slots are dense. A fresh stamp for each row keeps duplicate
+    // and required-field checks independent across segment boundaries.
+    let seen = Vec.filled(schema.fields.len(), 0u64)
+    let stamp: u64 = 0
     for seg in index.segments {
         if seg.flat.count != 0 || seg.meta.packed { fail .Corrupt }
         if json && (seg.version != version || seg.meta.json_rows.len() != seg.meta.rows.len()) {
@@ -209,14 +225,13 @@ priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
                 if next != row.lengths.len() || count <= next { fail .Corrupt }
             }
             if count > 65536 || row.tags.len() + row.numbers.len() > 65536 { fail .Corrupt }
-            seen.clear()
+            stamp += 1
             for field in row.lengths {
-                let i = row_field(schema, names, field.name, mut seen)?
+                let i = row_field(schema, names, field.name, mut seen, stamp, true)?
                 if !(schema.fields[i].kind is .Text) || !schema.fields[i].indexed { fail .Corrupt }
             }
-            if seen.len() != row.lengths.len() { fail .Corrupt }
             for field in row.numbers {
-                let i = row_field(schema, names, field.name, mut seen)?
+                let i = row_field(schema, names, field.name, mut seen, stamp, false)?
                 let _ = typed_key_number(schema.fields[i].kind, field.value)?
             }
             let shared = if repeated.fast_text.len() == 0 { 0u64 } else {
@@ -227,14 +242,14 @@ priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
             if count + row.tags.len() - shared + row.numbers.len() + roots > 65536 { fail .Corrupt }
             for field in row.tags {
                 if repeated.fast_text.contains(field.name) { continue }
-                let i = row_field(schema, names, field.name, mut seen)?
+                let i = row_field(schema, names, field.name, mut seen, stamp, false)?
                 if schema.fields[i].kind is .Text {
                     if !fast_enabled(schema.fields[i]) || field.value.len() > BUILDER_DOCUMENT_LIMIT {
                         fail .Corrupt
                     }
                 } else { check_typed_tag(schema.fields[i].kind, field.value)? }
             }
-            for i in required { if !seen.contains(i) { fail .Corrupt } }
+            for i in required { if seen[i] != stamp { fail .Corrupt } }
         }
     }
 }

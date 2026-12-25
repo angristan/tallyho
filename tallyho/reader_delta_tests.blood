@@ -1,0 +1,171 @@
+namespace tallyho
+
+test "missing file identities or change stamps never prove segment reuse" {
+    let st = std.sys.Stat { kind: .File, len: 256, modified: std.time.Timestamp { ns: 9 }, inode: 0 }
+    assert !same_segment_file(st, st)
+    assert !same_lock(st, st)
+    st.inode = 1
+    assert same_lock(st, st)
+    assert !same_segment_file(st, st)
+    st.changed = std.time.Timestamp { ns: 12 }
+    assert same_segment_file(st, st)
+    let other = st
+    other.inode = 0
+    assert !same_segment_file(other, other)
+    other.inode = 1
+    other.dev = 1
+    assert !same_segment_file(other, st)
+    assert !same_lock(st, other)
+    other.dev = 0
+    other.kind = .Symlink
+    assert !same_lock(st, other)
+}
+
+test "pin rejects a directory replaced between prefix verification and mapping" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-root-swap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        for root in [a.clone(), b.clone()] {
+            let _ = commit(root, Batch { documents: [Document { id: "x", stored: root.clone() }] })?
+            let _ = commit(root, Batch { documents: [Document { id: "y", stored: root.clone() }] })?
+        }
+        let reader = open_index(a)?
+        defer close(move reader)
+        let lock = lease(a, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let list = manifest(a)?
+        assert matching_files(a, reader, list)?
+        std.sys.Fs.rename(a, "$a-old")?
+        std.sys.Fs.rename(b, a)?
+        match (try pin_suffix(a, lock, move list, [reader.stamps[0]])) {
+            .Err(e) => { assert e is .Io },
+            .Ok(maps) => { close_maps(move maps); assert false },
+        }
+        assert get(reader, "x")?.stored == a && get(reader, "y")?.stored == a
+    }
+}
+
+test "retained segments distinguish roots even with identical manifests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-roots")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        let _ = commit(a, Batch { documents: [Document { id: "x", stored: "a" }] })?
+        let _ = commit(b, Batch { documents: [Document { id: "x", stored: "b" }] })?
+        let reader = open_index(a)?
+        defer close(move reader)
+        assert reload_segments(b, mut reader)? is .Some(0)
+        assert get(reader, "x")?.stored == "b"
+        assert !reload_if_changed(b, mut reader)?
+        let _ = commit(a, Batch { documents: [Document { id: "y" }] })?
+        assert reload_segments(a, mut reader)? is .Some(0)
+        assert get(reader, "x")?.stored == "a"
+        assert get(reader, "y")?.id == "y"
+    }
+}
+
+test "incremental reload masks each prior row once across skipped generations and gaps" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-delta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [competitive_doc("a", "old"), competitive_doc("z", "old")] })?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let prior = open_index(root)?
+        defer close(move prior)
+        let _ = commit(root, Batch { documents: [competitive_doc("m", "gap")] })?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        assert get(reader, "m")?.text[0].value == "gap"
+        let _ = commit(root, Batch { deletes: ["a", "m", "missing"] })?
+        let _ = commit(root, Batch { documents: [competitive_doc("a", "updated"), competitive_doc("m", "updated")] })?
+        let _ = commit(root, Batch { deletes: ["z", "missing"] })?
+        assert reload_segments(root, mut reader)? is .Some(3)
+        assert get(prior, "a")?.text[0].value == "old"
+        assert get(reader, "m")?.text[0].value == "updated"
+        assert reader.count == 2 && reader.physical_rows == 2 && locate_id(reader, "z").is_none()
+        let reference = open_index(root)?
+        defer close(move reference)
+        assert std.json.encode(stats(reader)) == std.json.encode(stats(reference))
+        let q = parse("updated")?
+        assert std.json.encode(search(reader, q)?) == std.json.encode(search(reference, q)?)
+        verify(reader)?
+        let _ = compact(root)?
+        assert reload_segments(root, mut reader)? is .Some(0)
+        assert reader.count == 2
+    }
+}
+
+test "projected reload discards staged suffix when an earlier new segment is corrupt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-delta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        assert (try committed_generation(root)) is .Err(.Missing)
+        let _ = commit(root, batch)?
+        assert committed_generation(root)? == 1
+        let reader = open_projected(root, ["agent"])?
+        defer close(move reader)
+        let _ = commit(root, Batch { deletes: [batch.documents[128].id.clone()] })?
+        let edit = packed_fixture(1)
+        edit.documents[0].tags[5].value = "new caption"
+        let _ = commit_with_payload(root, edit, "next")?
+        std.sys.Fs.rename("$root/seg-2.th", "$root/saved")?
+        std.sys.Fs.write("$root/seg-2.th", std.sys.Fs.read("$root/seg-3.th")?)?
+        assert committed_generation(root)? == 3
+        assert (try reload_segments(root, mut reader)) is .Err(.Corrupt)
+        assert reader.generation == 1 && reader.count == 513 && payload(reader).is_empty()
+        assert header(reader, batch.documents[128].id)?.tags.len() == 1
+        std.sys.Fs.rename("$root/saved", "$root/seg-2.th")?
+        assert reload_segments(root, mut reader)? is .Some(2)
+        assert reader.count == 512 && payload(reader) == "next"
+        assert header(reader, edit.documents[0].id)?.tags.len() == 1
+        assert original_header(reader, edit.documents[0].id)?.tags[5].value == "new caption"
+        verify(reader)?
+    }
+}
+
+test "root-bound reload checks file identity before accepting an unchanged manifest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-bound")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        let _ = commit(a, Batch { documents: [Document { id: "x", stored: "a" }] })?
+        let _ = commit(b, Batch { documents: [Document { id: "x", stored: "b" }] })?
+        let reader = open_auto_reader(a, 0)?
+        defer close_auto_reader(move reader)
+        assert reload_auto(mut reader)? is .None
+        std.sys.Fs.rename("$a/seg-1.th", "$a/old")?
+        std.sys.Fs.write("$a/seg-1.th", Vec.filled(3, 0u8))?
+        assert (try reload_auto(mut reader)) is .Err(.Corrupt)
+        assert get(current_index(reader), "x")?.stored == "a"
+        std.sys.Fs.rename("$b/seg-1.th", "$a/seg-1.th")?
+        assert reload_auto(mut reader)? is .Some(0)
+        assert get(current_index(reader), "x")?.stored == "b"
+        assert reload_auto(mut reader)? is .None
+    }
+}
+
+test "incremental flat updates match full visibility and ranking" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-flat-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, flat_fixture())?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let _ = commit(root, Batch { deletes: ["id10001", "id10100"],
+            documents: [competitive_doc("id10002", "updated")] })?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        let _ = commit(root, Batch { deletes: ["id10002"], documents: [competitive_doc("id10001", "blue")] })?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        let reference = full_map(root)?
+        defer close(move reference)
+        compare_base(reader, reference)?
+    }
+}

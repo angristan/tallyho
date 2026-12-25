@@ -1,14 +1,18 @@
 namespace tallyho
 
-priv fn scan_scored_rows(index: Index, scoring: Query, plan: SearchPlan, visit: (Address, f64) -> bool fails E)
+priv fn scan_scored_rows(index: Index, scoring: Query, plan: SearchPlan, stop: std.sync.WaitFlag,
+                         visit: (Address, f64) -> bool fails E)
     -> u64 fails { Error, E } {
     let json_work = JSON_QUERY_WORK
-    let fields = ranking_stats(index, plan, mut json_work)?
+    let fields = ranking_stats(index, plan, mut json_work, stop)?
     let total: u64 = 0
     for s in 0..index.segments.len() {
+        if stop.is_set() { return total }
         let seg = index.segments[s]
-        let rows = match_rows(seg, scoring, plan, fields, mut json_work)?
+        let rows = match_rows(seg, scoring, plan, fields, mut json_work, stop)?
+        if stop.is_set() { return total }
         for i in 0..rows.len() {
+            if (!rows[i].blocked || i % 2048 == 0) && stop.is_set() { return total }
             if rows[i].blocked { continue }
             let score = checked_score(seg, i, scoring, plan, rows[i].score)?
             total += 1
@@ -18,14 +22,15 @@ priv fn scan_scored_rows(index: Index, scoring: Query, plan: SearchPlan, visit: 
     total
 }
 
-priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -> u64 fails { Error, E } {
+priv fn scan_ranked(index: Index, query: Query, stop: std.sync.WaitFlag, visit: Ranked -> bool fails E)
+    -> u64 fails { Error, E } {
     // Even an empty page needs scores: the callback can reject matches by score.
     // Keep pagination out of the scoring plan and apply it only to accepted hits.
     let scoring = query.clone()
     scoring.offset = 0
     scoring.limit = 1
     let plan = plan_index(index, scoring, index.count)?
-    scan_scored_rows(index, scoring, plan) { at, score =>
+    scan_scored_rows(index, scoring, plan, stop) { at, score =>
         visit(ranked_row(index.segments[at.segment], at.row, query, score))?
     }?
 }
@@ -34,25 +39,46 @@ priv fn scan_ranked(index: Index, query: Query, visit: Ranked -> bool fails E) -
 /// Ignore pagination. Returning false stops the scan and counts that visit.
 pub fn visit_ranked(index: Index, query: Query,
                     visit: (str, f64) -> bool fails E) -> u64 fails { Error, E } {
-    scan_ranked(index, query) { item => visit(item.hit.id, item.hit.score)? }?
+    scan_ranked(index, query, std.sync.WaitFlag.new()) { item => visit(item.hit.id, item.hit.score)? }?
+}
+
+/// Like visit_ranked. None means cancellation; discard earlier callbacks'
+/// output. Stopping by returning false still yields the number visited.
+pub fn visit_ranked_cancellable(index: Index, query: Query, stop: std.sync.WaitFlag,
+                                visit: (str, f64) -> bool fails E) -> Option<u64> fails { Error, E } {
+    if stop.is_set() { return .None }
+    let n = scan_ranked(index, query, stop) { item => visit(item.hit.id, item.hit.score)? }?
+    if stop.is_set() { .None } else { .Some(n) }
 }
 
 /// Return None to reject a match or Some(finite score) to rank it.
 /// The total counts accepted matches before pagination.
 pub fn search_custom(index: Index, query: Query,
                      score: (str, f64) -> Option<f64> fails E) -> Page fails { Error, E } {
+    let stop = std.sync.WaitFlag.new()
+    let .Some(page) = search_custom_cancellable(index, query, stop, score)? else { fail Error.Limit }
+    move page
+}
+
+/// Like search_custom, with no page or partial totals on cancellation.
+pub fn search_custom_cancellable(index: Index, query: Query, stop: std.sync.WaitFlag,
+                                 score: (str, f64) -> Option<f64> fails E) -> Option<Page> fails { Error, E } {
+    if stop.is_set() { return .None }
     let k: u64 = 0
     if query.limit > 0 && query.offset < index.count {
         k = std.num.min(index.count, std.u64.saturating_add(query.offset, query.limit))
     }
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let total: u64 = 0
-    let _ = scan_ranked(index, query) { item =>
+    let _ = scan_ranked(index, query, stop) { item =>
         if score(item.hit.id, item.hit.score)? is .Some(value) {
             retain_hit(mut heap, k, item.hit.id, item.sort, item.tie, value)?
             total += 1
         }
         true
     }?
-    Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) }
+    if stop.is_set() { return .None }
+    let hits = page_hits(move heap, query.offset)
+    if stop.is_set() { return .None }
+    .Some(Page { generation: index.generation, total, hits: move hits })
 }

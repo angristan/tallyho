@@ -1,0 +1,101 @@
+namespace tallyho
+
+/// Refresh the immutable pair against the same root. Failure consumes the
+/// pair. An unchanged snapshot retains the graph; a verified append
+/// decodes only new live rows. Other snapshots require full synchronization.
+pub fn refresh_ann(root: str, move reader: Ann) -> Ann needs { std.sys.Fs } fails { Error } {
+    let delta = reload_segments(root, mut reader.index) catch {
+        e => { close_ann(move reader); fail e }
+    }
+    let .Some(added) = delta else {
+        reader.reused = ann_count(reader)
+        reader.changes = AnnChanges { unchanged: reader.reused }
+        return move reader
+    }
+    if added == 0 {
+        let Ann { index, cache, .. } = move reader
+        return sync_ann(move index, move cache)?
+    }
+    errdefer close_ann(move reader)
+    ann_append(reader.index, added, mut reader.cache, mut reader.longest_id, mut reader.changes, mut reader.reused)?
+    move reader
+}
+
+// Map.remove moves the last entry into the vacated position. Mirror that
+// swap in the digest array and repair the moved entry's slot. Graph node
+// numbers are independent and may change during HNSW compaction.
+priv fn ann_remove(mut cache: AnnCache, id: str) -> bool fails { Error } {
+    let .Some(slot) = cache.slots.remove(id) else { return false }
+    if !hnsw_retire(mut cache.graph, id) { fail .Corrupt }
+    let last = cache.slots.len()
+    if slot > last { fail .Corrupt }
+    if slot != last {
+        let values = cache.slots.values_view_mut()
+        if values[slot] != last { fail .Corrupt }
+        values[slot] = slot
+        for i in 0..32 { cache.digests[slot * 32 + i] = cache.digests[last * 32 + i] }
+    }
+    cache.digests.truncate(last * 32)
+    true
+}
+
+priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut longest_id: u64,
+                   mut changes: AnnChanges, mut reused: u64) fails { Error } {
+    let options = hnsw_options(cache.graph).to_owned()
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let column = embedding_column(schema, options.field)?
+    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let pending: Vec<Address> = []
+    let scratch: Vec<u8> = []
+    let checked: u64 = 0
+    changes = AnnChanges {}
+    for s in 0..added {
+        let seg = index.segments[s]
+        // A later segment can reinsert a deleted ID. Process only the
+        // final visible version, even across several missed generations.
+        for id in seg.meta.deletes {
+            if locate_id(index, id).is_none() && ann_remove(mut cache, id)? { changes.deletes += 1 }
+        }
+        for row in 0..seg.meta.rows.len() {
+            if !row_live(seg, row) { continue }
+            let id = seg.meta.rows[row].id
+            // A conservative upper bound still protects lexical-only hits.
+            longest_id = std.num.max(longest_id, id.len())
+            if row_embedding(seg, row, schema, projection, options.field, column)? is .Some(item) &&
+               item.value.model == options.model {
+                if item.value.values.len() != options.dimensions { fail .Invalid }
+                if id.len() > HNSW_ID { fail .Limit }
+                if cache.slots.lookup(id) is .Some(slot) {
+                    let digest = ann_digest(item, mut scratch)
+                    if std.bytes.eq(digest, cache.digests.view_of()[slot * 32..slot * 32 + 32]) {
+                        ann_check_vector(cache.graph, id, item)?
+                        checked += 1
+                        continue
+                    }
+                    if !ann_remove(mut cache, id)? { fail .Corrupt }
+                }
+                if pending.len() >= HNSW_SLOTS { fail .Limit }
+                pending.push(Address { segment: s, row })
+            } else if ann_remove(mut cache, id)? { changes.deletes += 1 }
+        }
+    }
+    changes.unchanged = cache.slots.len()
+    if checked > changes.unchanged { fail .Corrupt }
+    reused = changes.unchanged - checked
+    changes.upserts = pending.len()
+    if changes.unchanged + pending.len() > HNSW_SLOTS { fail .Limit }
+    // Retire the entire batch before inserting, including at capacity.
+    if cache.graph.count * 4 <= cache.graph.nodes.len() * 3 || cache.graph.nodes.len() + pending.len() > HNSW_SLOTS {
+        compact_hnsw(mut cache.graph)
+    }
+    for at in pending {
+        let seg = index.segments[at.segment]
+        let id = seg.meta.rows[at.row].id
+        let .Some(item) = row_embedding(seg, at.row, schema, projection, options.field, column)? else { fail .Corrupt }
+        let slot = cache.slots.len()
+        if cache.slots.ensure_str(id, slot) != slot { fail .Corrupt }
+        cache.digests.push_bytes(ann_digest(item, mut scratch))
+        hnsw_upsert(mut cache.graph, id, item.value)?
+    }
+    if cache.graph.count != cache.slots.len() || cache.digests.len() != cache.slots.len() * 32 { fail .Corrupt }
+}

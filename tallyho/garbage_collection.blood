@@ -18,8 +18,8 @@ priv fn garbage_id(name: str) -> Option<u64> {
     .Some(id)
 }
 
-priv fn verify_locked(root: str, move list: Manifest) needs { std.sys.Fs } fails { Error } {
-    let maps = pin_manifest(root, move list)?
+priv fn verify_locked(root: str, lock: std.os.Fd, move list: Manifest) needs { std.sys.Fs } fails { Error } {
+    let maps = pin_manifest(root, lock, move list)?
     let index = finish_index(snapshot(move maps)?)?
     defer close(move index)
     verify(index)?
@@ -58,7 +58,7 @@ pub fn garbage_collect_files(root: str) -> GarbageCollection needs { std.sys.Fs 
         }
         let _ = live.insert(id)
     }
-    verify_locked(root, list.clone())?
+    verify_locked(root, lock, list.clone())?
 
     let entries = std.sys.Fs.list(root) catch { _ => fail .Io }
     if entries.len() > 262144 { fail .Limit }
@@ -83,7 +83,7 @@ pub fn garbage_collect_files(root: str) -> GarbageCollection needs { std.sys.Fs 
         // An unpublished candidate can use extensions absent from CURRENT.
         let single = Manifest { segments: [id], guards: SEGMENT_GUARDS,
                                 analyzer: list.analyzer.clone(), schema: list.schema.clone() }
-        verify_locked(root, move single) catch {
+        verify_locked(root, lock, move single) catch {
             e => {
                 if e is .Io { fail .Io }
                 report.skipped.push(id)

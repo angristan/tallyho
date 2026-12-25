@@ -1,7 +1,9 @@
 namespace tallyho
 
-priv fn ranking_stats(index: Index, plan: SearchPlan, mut work: u64) -> Map<str, FieldStats> fails { Error } {
-    let fields = collect_stats(index, plan)?
+priv fn ranking_stats(index: Index, plan: SearchPlan, mut work: u64,
+                      stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Map<str, FieldStats> fails { Error } {
+    let fields = collect_stats(index, plan, stop)?
+    if stop.is_set() { return Map.new() }
     if plan.needs_exact_stats { add_exact_stats(index, plan, mut fields, mut work)? }
     if plan.needs_json_stats {
         collect_json_stats(index, plan, mut fields, mut work)?

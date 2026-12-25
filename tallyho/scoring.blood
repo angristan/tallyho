@@ -21,12 +21,14 @@ priv fn scoring_terms(c: SearchClause) -> [str] {
 // on error. Cached v2/v3 lengths also bound positions. The frame decoder
 // already proved count <= last + 1 and that every row is in this segment.
 @inline
-priv fn scan_cached_rows(seg: Segment, term: u64, visit: u64 -> ()) fails { Error } {
+priv fn scan_cached_rows(seg: Segment, term: u64, stop: std.sync.WaitFlag, visit: u64 -> ()) fails { Error } {
+    if stop.is_set() { return }
     let data = term_bytes(seg, term)?
     let table = open_blocks(data, row_count(seg))?
     if table.df != term_info(seg, term)?.df { fail .Corrupt }
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     for b in 0..table.blocks {
+        if stop.is_set() { return }
         let frame = block_frame(data, table, b)?
         frame_counts(data, frame, mut items)?
         for i in 0..frame.n {
@@ -37,16 +39,17 @@ priv fn scan_cached_rows(seg: Segment, term: u64, visit: u64 -> ()) fails { Erro
     }
 }
 
-priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { Error } {
+priv fn live_frequency(seg: Segment, term: u64, all_live: bool,
+                       stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> u64 fails { Error } {
     if all_live { return term_info(seg, term)?.df }
     let count: u64 = 0
     if cached_lengths(seg) {
-        scan_cached_rows(seg, term) { row =>
+        scan_cached_rows(seg, term, stop) { row =>
             if row_live(seg, row) { count += 1 }
         }?
         return count
     }
-    let _ = scan_frequencies(seg, term, .None) { item =>
+    let _ = scan_until(seg, term, .None, stop) { item =>
         if row_live(seg, item.row) { count += 1 }
         true
     }?
@@ -54,11 +57,13 @@ priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { E
 }
 
 // A phrase needs each word's df even in segments that lack the rest of the phrase.
-priv fn collect_stats(index: Index, plan: SearchPlan) -> Map<str, FieldStats> fails { Error } {
+priv fn collect_stats(index: Index, plan: SearchPlan, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
+    -> Map<str, FieldStats> fails { Error } {
     if !plan.needs_bm25 { return Map.new() }
     let fields = Map.new<str, FieldStats>()
     let bytes = std.u64.MAX
-    add_text_frequencies(index, plan, mut fields, mut bytes)?
+    add_text_frequencies(index, plan, mut fields, mut bytes, stop)?
+    if stop.is_set() { return Map.new() }
     for i in 0..fields.len() {
         let .Some(info) = index.fields.get_view(fields.keys_view()[i]) else { fail .Corrupt }
         let stats = fields.values_view_mut()
@@ -77,7 +82,8 @@ priv fn add_population(mut stats: FieldStats, info: FieldTotals, rows: u64, plan
     stats.no_norms = stats.no_norms || info.no_norms
 }
 
-priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str, FieldStats>, mut bytes: u64) fails { Error } {
+priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str, FieldStats>, mut bytes: u64,
+                             stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) fails { Error } {
     // Tantivy looks up the literal pattern strings for IDF. Even when
     // none occurs verbatim, expanded matches need the field population.
     for clause in plan.clauses {
@@ -87,6 +93,7 @@ priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str
         let _ = fields.ensure_str(clause.field, FieldStats { frequency: Map.new() })
     }
     for seg in index.segments {
+        if stop.is_set() { return }
         if !seg.has_live { continue }
         let seen: Set<u64> = Set.new()
         for leaf in plan.clauses {
@@ -94,9 +101,11 @@ priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str
                 let clause = clause_part(leaf, k)
                 if !clause.lexical || clause.boost == 0.0 || clause.json.is_some() { continue }
                 for word in scoring_terms(clause) {
+                    if stop.is_set() { return }
                     for term in lookup_terms(seg, clause.field, word, "term")? {
                         if !seen.insert(term) { continue }
-                        let df = live_frequency(seg, term, seg.all_live || plan.tantivy_stats)?
+                        if stop.is_set() { return }
+                        let df = live_frequency(seg, term, seg.all_live || plan.tantivy_stats, stop)?
                         if df == 0 { continue }
                         let field = term_field(seg, term)
                         if bytes != std.u64.MAX { json_charge(mut bytes, 128 + field.len() + word.len())? }

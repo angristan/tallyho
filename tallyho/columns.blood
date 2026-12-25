@@ -90,6 +90,20 @@ priv fn append_tag(mut col: TagColumn, row: u64, value: str) {
     if col.dictionary.values_view()[ordinal] == row { return }
     let last = col.dictionary.values_view_mut()
     last[ordinal] = row
+    // A dense prefix has one ordinal per row. Materialize its identity
+    // mapping only on the first gap or second distinct value in a row.
+    if col.rows.is_empty() {
+        if row == col.ordinals.len() {
+            col.ordinals.push(ordinal.to_u32())
+            return
+        }
+        col.rows.reserve(col.ordinals.len() + 1)
+        col.starts.reserve(col.ordinals.len() + 1)
+        for i in 0..col.ordinals.len() {
+            col.rows.push(i)
+            col.starts.push(i)
+        }
+    }
     if col.rows.is_empty() || col.rows[col.rows.len() - 1] != row {
         col.rows.push(row)
         col.starts.push(col.ordinals.len())

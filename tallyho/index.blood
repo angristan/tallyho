@@ -201,8 +201,9 @@ priv struct CheckedFrequency { row: u64, count: u64, length: u64 }
 // Present the legacy list as one frame so the compiler can specialize
 // each callback at a single call site.
 @inline
-priv fn scan_frequencies(seg: Segment, term: u64, only: Option<u64>,
-                         visit: CheckedFrequency -> bool fails E) -> bool fails { Error, E } {
+priv fn scan_until(seg: Segment, term: u64, only: Option<u64>, stop: std.sync.WaitFlag,
+                   visit: CheckedFrequency -> bool fails E) -> bool fails { Error, E } {
+    if stop.is_set() { return false }
     let legacy = if seg.version == 1 { frequencies(seg, term)? } else { [] }
     let lengths: [u64; 128] = [0; 128]
     let data = term_bytes(seg, term)?
@@ -213,6 +214,7 @@ priv fn scan_frequencies(seg: Segment, term: u64, only: Option<u64>,
     if table.df != term_info(seg, term)?.df { fail .Corrupt }
     let start = if only is .Some(row) && seg.version != 1 { seek_block(data, table, row)? } else { 0u64 }
     for b in start..table.blocks {
+        if stop.is_set() { return false }
         let n = legacy.len()
         if seg.version != 1 {
             let frame = block_frame(data, table, b)?
@@ -224,6 +226,7 @@ priv fn scan_frequencies(seg: Segment, term: u64, only: Option<u64>,
             }
         }
         for i in 0..n {
+            if seg.version == 1 && i % 2048 == 0 && stop.is_set() { return false }
             let item = if seg.version == 1 { legacy[i] } else { items[i] }
             if only is .Some(row) && item.row != row { continue }
             let length = if seg.version == 1 {
@@ -272,10 +275,33 @@ pub fn stats(index: Index) -> Stats {
 /// and all stored values, including fields held only in the private record.
 pub fn get(index: Index, id: str) -> Document fails { Error } {
     let .Some(at) = locate_id(index, id) else { fail .Missing }
-    let doc = stored_document(index.segments[at.segment], at.row)?
+    let cache = RecordCache {}
+    read_document(index, at, mut cache)?
+}
+
+priv fn read_document(index: Index, at: Address, mut cache: RecordCache) -> Document fails { Error } {
+    let doc = cached_document(index.segments[at.segment], at.row, mut cache)?
     check_json_record(index, at, doc)?
     if index.schema is .Some(s) && has_capabilities(s) { return visible_document(s, restore_typed(s, doc)?)? }
     move doc
+}
+
+/// Read like get, in caller order, including repeated IDs. Borrow each
+/// document for one callback, retaining only the most recent record block.
+/// A missing ID fails at that position. Returning false counts that visit.
+pub fn visit_documents(index: Index, ids: Vec<str>, visit: Document -> bool fails E) -> u64 fails { Error, E } {
+    let cache = RecordCache {}
+    let segment = std.u64.MAX
+    for i in 0..ids.len() {
+        let .Some(at) = locate_id(index, ids[i]) else { fail .Missing }
+        if at.segment != segment {
+            cache = RecordCache {}
+            segment = at.segment
+        }
+        let doc = read_document(index, at, mut cache)?
+        if !visit(doc)? { return i + 1 }
+    }
+    ids.len()
 }
 
 // Capability-bound columns may include unstored tags and text fast fields.
@@ -364,7 +390,7 @@ pub fn verify(index: Index) fails { Error } {
         }
         for i in 0..term_count(seg) {
             if term_mode(seg, i) is .Position { let _ = postings(seg, i)? }
-            else { let _ = scan_frequencies(seg, i, .None) { _item => true }? }
+            else { let _ = scan_until(seg, i, .None, std.sync.WaitFlag.new()) { _item => true }? }
         }
         let cache = RecordCache {}
         for i in 0..row_count(seg) {
@@ -448,11 +474,15 @@ priv fn direct_directory(seg: Segment) -> bool {
 // Keep snapshot addresses stable. Strict separation of adjacent ranges
 // proves that no row shadows another, regardless of publication order.
 priv fn directory_order(segments: Vec<Segment>) -> Vec<u64> {
-    let order: Vec<u64> = []
-    for s in 0..segments.len() {
-        if row_count(segments[s]) == 0 || !direct_directory(segments[s]) { return [] }
-        order.push(s)
+    for seg in segments {
+        if row_count(seg) == 0 || !direct_directory(seg) { return [] }
     }
+    disjoint_order(segments)
+}
+
+priv fn disjoint_order(segments: Vec<Segment>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for s in 0..segments.len() { order.push(s) }
     order.sort_by { a, b => stored_id(segments[a], 0).cmp(stored_id(segments[b], 0)) }
     for i in 1..order.len() {
         let prev = segments[order[i - 1]]
@@ -717,45 +747,10 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
 }
 
 priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool fails { Error } {
-    if !seg.table.records.is_empty() {
-        for i in 0..seg.table.norms.len() {
-            let slot = fields.ensure_str(seg.table.norms.keys_view()[i], FieldTotals {})
-            let col = seg.table.norms.values_view()[i]
-            let totals = fields.values_view_mut()
-            totals[slot].physical_length += col.total
-            if seg.all_live {
-                totals[slot].documents += col.values.len()
-                totals[slot].length += col.total
-            } else {
-                for j in 0..col.values.len() {
-                    if seg.live[j] {
-                        totals[slot].documents += 1
-                        totals[slot].length += col.values[j].to_u64()
-                    }
-                }
-            }
-        }
-        return seg.all_live
+    if compact_directory(seg) {
+        let unused: Vec<u32> = []
+        return sum_lengths(seg, seg.live, seg.all_live, mut fields, mut unused)?
     }
-    if seg.flat.count != 0 {
-        let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
-        let totals = fields.values_view_mut()
-        totals[slot].physical_length += seg.flat.total
-        if seg.all_live {
-            totals[slot].documents += seg.flat.count
-            totals[slot].length += seg.flat.total
-            return true
-        }
-        for i in 0..seg.flat.count {
-            if seg.live[i] {
-                totals[slot].documents += 1
-                totals[slot].length += cached_length(seg, i)
-            }
-        }
-        return false
-    }
-    let all_live = true
-    let slot: u64 = 0
     // The sorted term directory identifies the only field any posting
     // can name. For large mapped segments retain its lengths contiguously
     // so that scoring doesn't chase a pointer to every row's directory.
@@ -764,8 +759,56 @@ priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool
                 row_count(seg) >= 1024 && n != 0 && term_field(seg, 0) == term_field(seg, n - 1)
     let lengths: Vec<u32> = []
     if cache { lengths = Vec.filled(row_count(seg), 0u32) }
+    let all_live = sum_lengths(seg, seg.live, false, mut fields, mut lengths)?
+    seg.lengths = move lengths
+    all_live
+}
+
+// A staged visibility mask can be scored without changing the retained reader.
+priv fn sum_lengths(seg: Segment, mask: Vec<bool>, implicit: bool, mut fields: Map<str, FieldTotals>,
+                    mut lengths: Vec<u32>) -> bool fails { Error } {
+    if !seg.table.records.is_empty() {
+        for i in 0..seg.table.norms.len() {
+            let slot = fields.ensure_str(seg.table.norms.keys_view()[i], FieldTotals {})
+            let col = seg.table.norms.values_view()[i]
+            let totals = fields.values_view_mut()
+            totals[slot].physical_length += col.total
+            if implicit {
+                totals[slot].documents += col.values.len()
+                totals[slot].length += col.total
+            } else {
+                for j in 0..col.values.len() {
+                    if mask[j] {
+                        totals[slot].documents += 1
+                        totals[slot].length += col.values[j].to_u64()
+                    }
+                }
+            }
+        }
+        return implicit
+    }
+    if seg.flat.count != 0 {
+        let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
+        let totals = fields.values_view_mut()
+        totals[slot].physical_length += seg.flat.total
+        if implicit {
+            totals[slot].documents += seg.flat.count
+            totals[slot].length += seg.flat.total
+            return true
+        }
+        for i in 0..seg.flat.count {
+            if mask[i] {
+                totals[slot].documents += 1
+                totals[slot].length += cached_length(seg, i)
+            }
+        }
+        return false
+    }
+    let all_live = true
+    let slot: u64 = 0
+    let cache = !lengths.is_empty()
     for i in 0..row_count(seg) {
-        let live = seg.live[i]
+        let live = mask[i]
         if !live { all_live = false }
         for length in seg.meta.rows[i].lengths {
             if length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
@@ -780,6 +823,5 @@ priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool
             values[slot].length += length.value.to_u64()
         }
     }
-    seg.lengths = move lengths
     all_live
 }

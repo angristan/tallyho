@@ -32,6 +32,11 @@ priv fn check_json_snapshot(index: Index, input: TypedBatch) fails { Error } {
     }
     let result = get_typed(index, "a")?
     let raw = get(index, "a")?
+    let visits = visit_documents(index, ["a", "a"]) { doc =>
+        assert std.json.encode(doc) == std.json.encode(raw)
+        true
+    }?
+    assert visits == 2
     assert result.stored == "app" && raw.stored == "app"
     if schema.retain_source {
         assert std.json.encode(result) == std.json.encode(input.documents[0])
@@ -166,6 +171,8 @@ test "registered JSON queries can read intact projections despite damaged privat
     index.segments[0].data[offset] ^= 1
     assert count(index, parse_typed(input.schema, "meta:[\"x\"]@null", ParseOptions {})?)? == 1
     assert (try get(index, "a")) is .Err(.Corrupt)
+    let visits = try visit_documents(index, ["a"]) { _doc => true }
+    assert visits is .Err(.Corrupt)
     assert (try get_typed(index, "a")) is .Err(.Corrupt)
     assert (try verify(index)) is .Err(.Corrupt)
 }

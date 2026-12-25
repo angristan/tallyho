@@ -235,9 +235,23 @@ priv fn read_table_dictionary(bytes: [u8], mut r: bind.Reader, docs: u64, words:
     let letters: u64 = 0
     let at: u64 = 0
     for _ in 0..words {
-        let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
-        let length = posting_uint(bytes, mut r, stored - at)?
-        let df = posting_uint(bytes, mut r, docs)?
+        // Most entries have three one-byte varints. Check their continuation
+        // bits together. Use the canonical decoder for every longer encoding.
+        let size: u64 = 0
+        let length: u64 = 0
+        let df: u64 = 0
+        let pos = r.at
+        if bytes.len - pos >= 3 && ((bytes[pos] | bytes[pos + 1] | bytes[pos + 2]) & 128) == 0 {
+            size = bytes[pos].to_u64()
+            length = bytes[pos + 1].to_u64()
+            df = bytes[pos + 2].to_u64()
+            r.at += 3
+            if length > stored - at || df > docs { fail .Corrupt }
+        } else {
+            size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+            length = posting_uint(bytes, mut r, stored - at)?
+            df = posting_uint(bytes, mut r, docs)?
+        }
         if size == 0 || length == 0 || df == 0 { fail .Corrupt }
         at += length
         letters += size

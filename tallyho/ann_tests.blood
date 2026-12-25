@@ -213,3 +213,139 @@ test "HNSW rounds signed values before adding the unsigned offset" {
     assert hnsw_code(high) == 128 && hnsw_code(-high) == 126
     assert hnsw_code(-1.0) == 0 && hnsw_code(1.0) == 254
 }
+
+priv fn ann_commit_refresh(root: str, move reader: Ann, batches: Vec<TypedBatch>)
+    -> Ann needs { std.sys.Fs } fails { Error } {
+    for batch in batches {
+        let _ = commit_typed(root, batch) catch { e => { close_ann(move reader); fail e } }
+    }
+    refresh_ann(root, move reader)?
+}
+
+test "ANN retained pair skips old vectors on append and validates full reopens" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-reuse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        let path = std.r#test.TempDir.join(temp, "saved")?
+        let schema = vector_schema(true, false)
+        let batch = TypedBatch { schema: schema.clone() }
+        for i in 0..64 {
+            let doc = vector_doc("doc$i", "cat", 0.0, 0.0)?
+            add_embedding_as(schema, mut doc, sample_embedding(1.0, i.to_f64()), .I8)?
+            batch.documents.push(move doc)
+        }
+        assert commit_typed(a, batch)? == 1
+        batch.documents[17] = vector_doc("doc17", "new", -1.0, 0.0)?
+        assert commit_typed(b, batch)? == 1
+        let first = build_ann(open_index(a)?, ann_example())?
+        let second = refresh_ann(b, move first)?
+        defer close_ann(move second)
+        assert ann_reused(second) == 0 && ann_changes(second).upserts == 1
+        let q = KnnQuery { embedding: sample_embedding(-1.0, 0.0), k: 1 }
+        assert ann_knn(second, q, AnnSearch { rerank: false })?.hits[0].id == "doc17"
+        save_ann(path, second)?
+        let edit = TypedBatch { schema: schema.clone(), documents: [vector_doc("doc17", "newer", 0.0, -1.0)?] }
+        let cold = sync_ann(open_index(b)?, load_ann(path)?)?
+        assert ann_reused(cold) == 0 && ann_changes(cold).unchanged == 64
+        let no_change = refresh_ann(b, move cold)?
+        assert ann_reused(no_change) == 64 && ann_changes(no_change).upserts == 0
+        let edited = ann_commit_refresh(b, move no_change, [move edit])?
+        assert ann_reused(edited) == 63 && ann_changes(edited).upserts == 1
+        let _ = compact(b) catch { e => { close_ann(move edited); fail e } }
+        let compacted = refresh_ann(b, move edited)?
+        defer close_ann(move compacted)
+        assert ann_reused(compacted) == 0 && ann_changes(compacted).unchanged == 64
+        q.embedding = sample_embedding(0.0, -1.0)
+        assert ann_knn(compacted, q, AnnSearch { rerank: false })?.hits[0].id == "doc17"
+    }
+}
+
+test "ANN refresh follows only final visible rows and keeps digest slots aligned" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-delta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = vector_schema(false, true)
+        let batch = TypedBatch { schema: schema.clone() }
+        for i in 0..10 { batch.documents.push(vector_doc("id$i", "cat", 1.0, i.to_f64())?) }
+        let _ = commit_typed(root, batch)?
+        let other = sample_embedding(1.0, 0.0)
+        other.model = "other"
+        let masked = vector_doc("id1", "invalid but hidden", 0.0, 0.0)?
+        masked.fields.push(TypedField { name: "dense", value: .Bytes([1]) })
+        let one = TypedBatch { schema: schema.clone(), documents: [
+            move masked, vector_doc("id2", "removed", 0.0, 0.0)?,
+            TypedDocument { id: "id3", fields: [embedding_field(other)?] },
+            vector_doc("id4", "updated", 0.0, -1.0)?, vector_doc("id5", "same", 1.0, 5.0)?
+        ], deletes: ["id6", "id7"] }
+        let two = TypedBatch { schema: schema.clone(), documents: [
+            vector_doc("id1", "same", 1.0, 1.0)?, vector_doc("id6", "restored", 1.0, 6.0)?,
+            vector_doc("another", "inserted", -1.0, 0.0)?, vector_doc("long lexical id", "cat", 0.0, 0.0)?
+        ], deletes: ["id7", "absent"] }
+        let first = build_ann(open_index(root)?, ann_example())?
+        let now = ann_commit_refresh(root, move first, [move one, move two])?
+        defer close_ann(move now)
+        let changes = ann_changes(now)
+        assert changes.deletes == 3 && changes.upserts == 2 && changes.unchanged == 6
+        assert ann_reused(now) == 3 && ann_count(now) == 8 && now.longest_id == 15
+        let bytes = encode_ann(now.cache)?
+        let checked = sync_ann(open_index(root)?, decode_ann(bytes.view_of())?)?
+        defer close_ann(move checked)
+        assert ann_changes(checked).unchanged == 8 && ann_changes(checked).upserts == 0
+        let q = KnnQuery { embedding: sample_embedding(-1.0, 0.0) }
+        assert std.json.encode(ann_knn(now, q, AnnSearch {})?.hits) == std.json.encode(knn(ann_index(now), q)?.hits)
+    }
+}
+
+test "ANN refresh consumes a failed pair when a live replacement is malformed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-fail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let schema = vector_schema(true, false)
+        let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            vector_doc("a", "cat", 1.0, 0.0)?, vector_doc("b", "dog", 0.0, 1.0)?
+        ] })?
+        let bad = TypedBatch { schema: schema.clone(), deletes: ["a"], documents: [
+            TypedDocument { id: "b", fields: [TypedField { name: "dense", value: .Bytes([1]) }] }
+        ] }
+        let first = build_ann(open_index(root)?, ann_example())?
+        let unexpected = ann_commit_refresh(root, move first, [move bad]) catch {
+            Error.Corrupt => return,
+            e => fail e,
+        }
+        close_ann(move unexpected)
+        assert false
+    }
+}
+
+priv fn ann_sync_count(batch: TypedBatch, move cache: AnnCache) -> u64 fails { Error } {
+    let reader = sync_ann(in_memory_typed(batch)?, move cache)?
+    defer close_ann(move reader)
+    ann_reused(reader)
+}
+
+test "ANN detached sync rejects corrupt frames and modified detached graph vectors" {
+    let source = TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "cat", 1.0, 0.0)?, vector_doc("b", "dog", 0.0, 1.0)?
+    ] }
+    for quantized in [true, false] {
+        let options = ann_example()
+        options.quantized = quantized
+        let cache = detach_ann(build_ann(in_memory_typed(source)?, options)?)
+        assert ann_sync_count(source, cache.clone())? == 0
+        let bad = source.clone()
+        bad.documents[1].fields[3].value = .Bytes([84, 72, 86, 1])
+        assert (try ann_sync_count(bad, cache.clone())) is .Err(.Corrupt)
+        let stored = source.clone()
+        stored.schema = vector_schema(false, false)
+        assert ann_sync_count(stored, cache.clone())? == 0
+        let damaged = cache.clone()
+        damaged.graph.nodes[0].vector.inverse = 0.0
+        assert (try ann_sync_count(source, move damaged)) is .Err(.Corrupt)
+        cache.graph.nodes[0].vector = hnsw_vector(options, sample_embedding(0.0, 1.0), quantized)?
+        assert (try ann_sync_count(source, move cache)) is .Err(.Corrupt)
+    }
+}

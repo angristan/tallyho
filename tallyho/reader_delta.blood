@@ -1,0 +1,180 @@
+namespace tallyho
+
+// The mappings keep the inodes pinned. A generation is local to a root:
+// require matching device, file number, type, length, mode, modification
+// and change times on every retained file. Missing identity means reopen.
+priv fn matching_files(root: str, index: Index, list: Manifest) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = index.segments.len()
+    if index.stamps.len() != n || list.segments.len() < n { return false }
+    for i in 0..n {
+        let id = list.segments[i]
+        if index.segments[n - 1 - i].meta.generation != id { return false }
+        let st = std.sys.Fs.lstat("$root/seg-$id.th") catch {
+            e => {
+                if e.kind is .NotFound { fail .Corrupt }
+                fail .Io
+            }
+        }
+        if !same_segment_file(st, index.stamps[i]) { return false }
+    }
+    true
+}
+
+priv fn same_segment_file(current: std.sys.Stat, pinned: std.sys.Stat) -> bool {
+    current.file_id().is_some() && current.changed.ns != 0 && current == pinned
+}
+
+// None: unchanged. Some(0): reopened. Some(n): the first n segments are
+// new, and all prior segment addresses shifted by n (rows stay in place).
+priv fn reload_segments(root: str, mut index: Index) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let prefix: u64 = 0
+    let pinned = {
+        let lock = lease(root, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let list = manifest(root)?
+        let current = snapshot_current(index, list)?
+        if matching_files(root, index, list)? {
+            if current { check_lease(root, lock)?; return .None }
+            if reusable_directory(index, list) { prefix = index.stamps.len() }
+        }
+        let stamps = if prefix == 0 { [] } else { index.stamps.clone() }
+        pin_suffix(root, lock, move list, move stamps)?
+    }
+    let fresh = finish_index(snapshot_suffix(move pinned, index.selected_tags, prefix)?)?
+    if prefix == 0 {
+        let old = std.mem.replace(mut index, move fresh)
+        close(move old)
+        return .Some(0)
+    }
+    let added = fresh.segments.len()
+    extend_reader(mut index, move fresh)?
+    .Some(added)
+}
+
+// JSON postings have a snapshot-wide budget. Rebuild them, and retain
+// the full decoder for legacy directories and weakened manifest guards.
+priv fn reusable_directory(index: Index, list: Manifest) -> bool {
+    if (list.guards & index.guards) != index.guards { return false }
+    if index.direct_ids && index.count == 0 { return false }
+    for seg in index.segments {
+        if seg.version < FORMAT || seg.version >= JSON_FORMAT { return false }
+    }
+    true
+}
+
+priv fn mask_prior(index: Index, id: str, mut masks: Vec<Vec<bool>>, mut hidden: Vec<Address>) {
+    let .Some(at) = locate_id(index, id) else { return }
+    let seg = index.segments[at.segment]
+    if masks[at.segment].is_empty() {
+        masks[at.segment] = if seg.live.is_empty() { Vec.filled(row_count(seg), true) } else { seg.live.clone() }
+    }
+    if !masks[at.segment][at.row] { return }
+    masks[at.segment][at.row] = false
+    hidden.push(at)
+}
+
+priv fn subtract_length(mut fields: Map<str, FieldTotals>, name: str, length: u64) fails { Error } {
+    let slot = fields.ensure_str(name, FieldTotals {})
+    let totals = fields.values_view_mut()
+    if totals[slot].documents == 0 || totals[slot].length < length { fail .Corrupt }
+    totals[slot].documents -= 1
+    totals[slot].length -= length
+}
+
+priv fn subtract_row(seg: Segment, row: u64, mut fields: Map<str, FieldTotals>) fails { Error } {
+    if seg.flat.count != 0 {
+        subtract_length(mut fields, seg.flat.field, cached_length(seg, row))?
+    } else if !seg.table.records.is_empty() {
+        for i in 0..seg.table.norms.len() {
+            let col = seg.table.norms.values_view()[i]
+            subtract_length(mut fields, seg.table.norms.keys_view()[i], col.values[row].to_u64())?
+        }
+    } else {
+        for length in seg.meta.rows[row].lengths {
+            subtract_length(mut fields, length.name, length.value.to_u64())?
+        }
+    }
+}
+
+priv fn extend_reader(mut index: Index, move fresh: Index) fails { Error } {
+    errdefer close(move fresh)
+    let added = fresh.segments.len()
+    let masks: Vec<Vec<bool>> = []
+    for _s in index.segments { masks.push([]) }
+    let hidden: Vec<Address> = []
+    for seg in fresh.segments {
+        for id in seg.meta.deletes { mask_prior(index, id, mut masks, mut hidden) }
+        for r in 0..row_count(seg) {
+            if row_live(seg, r) { mask_prior(index, row_id(seg, r), mut masks, mut hidden) }
+        }
+    }
+    fresh.bytes += index.bytes
+    fresh.count += index.count - hidden.len()
+    let retired = for mask in masks {
+        if !mask.is_empty() && !mask.contains(true) { break true }
+    } else { false }
+    if !retired {
+        fresh.physical_rows += index.physical_rows
+        for i in 0..index.fields.len() {
+            let old = index.fields.values_view()[i]
+            let slot = fresh.fields.ensure_str(index.fields.keys_view()[i], FieldTotals {})
+            let totals = fresh.fields.values_view_mut()
+            totals[slot].documents += old.documents
+            totals[slot].length += old.length
+            totals[slot].physical_length += old.physical_length
+        }
+        for at in hidden { subtract_row(index.segments[at.segment], at.row, mut fresh.fields)? }
+    } else {
+        // A completely hidden segment also loses its physical statistics.
+        let unused: Vec<u32> = []
+        for s in 0..index.segments.len() {
+            let seg = index.segments[s]
+            if !seg.has_live { continue }
+            if masks[s].is_empty() {
+                let _ = sum_lengths(seg, seg.live, seg.all_live, mut fresh.fields, mut unused)?
+            } else {
+                if !masks[s].contains(true) { continue }
+                let _ = sum_lengths(seg, masks[s], false, mut fresh.fields, mut unused)?
+            }
+            fresh.physical_rows += row_count(seg)
+        }
+    }
+
+    // Commit point. Only ownership transfers and infallible updates remain.
+    let old = std.mem.replace(mut index, move fresh)
+    let Index { segments, locations, direct_ids, id_order, base_order, .. } = move old
+    let s: u64 = 0
+    for seg in move segments {
+        if !masks[s].is_empty() {
+            seg.live = std.mem.replace(mut masks[s], [])
+            seg.all_live = false
+            seg.has_live = seg.live.contains(true)
+        }
+        index.segments.push_linear(move seg)
+        s += 1
+    }
+    index.id_order = []
+    if direct_ids && index.direct_ids && hidden.is_empty() && row_count(index.segments[0]) != 0 {
+        index.id_order = disjoint_order(index.segments)
+        if !index.id_order.is_empty() { return }
+    }
+    index.direct_ids = false
+    if direct_ids {
+        base_order = move id_order
+        if base_order.is_empty() { base_order.push(0) }
+    }
+    for slot in mut base_order { slot += added }
+    index.base_order = move base_order
+    let addresses = locations.values_view_mut()
+    for at in mut addresses { at.segment += added }
+    for i in 0..added {
+        for id in index.segments[i].meta.deletes { let _ = locations.remove(id) }
+    }
+    for i in 0..added {
+        let seg = index.segments[i]
+        for r in 0..row_count(seg) {
+            if row_live(seg, r) { locations.insert(row_id(seg, r), Address { segment: i, row: r }) }
+        }
+    }
+    index.locations = move locations
+}

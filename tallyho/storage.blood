@@ -97,7 +97,7 @@ priv fn lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs
     }
     errdefer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
-    if !(st.kind is .File) { fail .Io }
+    if !(st.kind is .File) || st.file_id().is_none() { fail .Io }
     std.sys.Fs.lock(fd, mode) catch { e => fail .Io }
     move fd
 }
@@ -276,7 +276,7 @@ priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails 
     if meta.fst_length != size - at { fail .Corrupt }
 }
 
-priv fn map_file(root: str, id: u64) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+priv fn map_file(root: str, id: u64, mut stamps: Vec<std.sys.Stat>) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open("$root/seg-$id.th", std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => {
             if e.kind is .NotFound { fail .Corrupt }
@@ -286,6 +286,7 @@ priv fn map_file(root: str, id: u64) -> std.ReadMap needs { std.sys.Fs } fails {
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
     if !(st.kind is .File) || st.len < 16 || st.len > MAX_FILE { fail .Corrupt }
+    stamps.push(st)
     std.sys.Fs.mmap_ro_fd(fd) catch { e => fail .Io }
 }
 
@@ -365,7 +366,7 @@ priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, r
               meta: move meta, data: [], live: [], flat: move flat, lengths: move lengths }
 }
 
-priv linear struct Mapped { list: Manifest, maps: Vec<std.ReadMap> }
+priv linear struct Mapped { list: Manifest, maps: Vec<std.ReadMap>, stamps: Vec<std.sys.Stat> }
 
 priv fn close_maps(move pinned: Mapped) {
     let Mapped { maps, .. } = move pinned
@@ -377,17 +378,36 @@ priv fn close_maps(move pinned: Mapped) {
 priv fn pin(root: str) -> Mapped needs { std.sys.Fs } fails { Error } {
     let lock = lease(root, .Shared)?
     defer std.sys.Fs.close_quiet(move lock)
-    pin_manifest(root, manifest(root)?)?
+    pin_manifest(root, lock, manifest(root)?)?
 }
 
-// Caller holds the directory lease throughout mapping.
-priv fn pin_manifest(root: str, move list: Manifest) -> Mapped needs { std.sys.Fs } fails { Error } {
-    let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>() }
+// A directory rename can leave a perfectly valid lock on the old directory.
+// Check the pathname after the last open, before handing out any of the maps.
+// All participants must still keep the root and LOCK stable during use.
+priv fn check_lease(root: str, lock: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let held = std.sys.Fs.stat_fd(lock) catch { _ => fail .Io }
+    let current = std.sys.Fs.lstat("$root/LOCK") catch { _ => fail .Io }
+    if !same_lock(held, current) { fail .Io }
+}
+
+priv fn same_lock(held: std.sys.Stat, current: std.sys.Stat) -> bool {
+    held.kind is .File && current.kind is .File && held.file_id().is_some() && current.file_id() == held.file_id()
+}
+
+priv fn pin_manifest(root: str, lock: std.os.Fd, move list: Manifest) -> Mapped needs { std.sys.Fs } fails { Error } {
+    pin_suffix(root, lock, move list, [])?
+}
+
+// Stamps follow manifest order. The prefix already has pinned maps.
+priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps: Vec<std.sys.Stat>)
+    -> Mapped needs { std.sys.Fs } fails { Error } {
+    let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>(), stamps: move stamps }
     errdefer close_maps(move pinned)
-    for id in pinned.list.segments {
-        let backing = map_file(root, id)?
+    for i in pinned.stamps.len()..pinned.list.segments.len() {
+        let backing = map_file(root, pinned.list.segments[i], mut pinned.stamps)?
         pinned.maps.push_linear(move backing)
     }
+    check_lease(root, lock)?
     move pinned
 }
 
@@ -396,10 +416,16 @@ priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
 }
 
 priv fn snapshot_projected(move pinned: Mapped, selected: Option<Vec<str>>) -> Index fails { Error } {
+    snapshot_suffix(move pinned, selected, 0)?
+}
+
+// Earlier maps are already owned by a validated snapshot.
+priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix: u64) -> Index fails { Error } {
     defer close_maps(move pinned)
     if selected.is_some() && pinned.list.schema.is_some() { fail .Invalid }
     let index = empty()
     errdefer close(move index)
+    index.stamps = std.mem.take(mut pinned.stamps)
     index.selected_tags = selected.clone()
     index.generation = last_id(pinned.list)
     index.guards = pinned.list.guards
@@ -408,7 +434,7 @@ priv fn snapshot_projected(move pinned: Mapped, selected: Option<Vec<str>>) -> I
     index.payload = pinned.list.payload.clone()
     let repeated = repeated_fields(index.schema)
     let n = pinned.list.segments.len()
-    while n > 0 {
+    while n > prefix {
         n -= 1
         let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
         let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated, selected)?
@@ -425,6 +451,14 @@ priv fn snapshot_projected(move pinned: Mapped, selected: Option<Vec<str>>) -> I
         index.segments.push_linear(move seg)
     }
     move index
+}
+
+/// Read the generation in the atomically published CURRENT file, without
+/// mapping any segments. This is a notification hint for a single root:
+/// open or reload a reader to validate the snapshot and access its data.
+pub fn committed_generation(root: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail .Invalid }
+    last_id(manifest(root)?)
 }
 
 pub fn open_index(root: str) -> Index needs { std.sys.Fs } fails { Error } {

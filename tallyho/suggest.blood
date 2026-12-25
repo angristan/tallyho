@@ -128,7 +128,7 @@ priv fn suggest_plan(index: Index, request: SuggestQuery) -> SuggestPlan fails {
                 if !seg.all_live || request.allowed_ids.is_some() {
                     json_charge(mut plan.remaining, info.df)?
                     json_charge(mut plan.bytes, info.length)?
-                    let _ = scan_frequencies(seg, ordinal, .None) { item =>
+                    let _ = scan_until(seg, ordinal, .None, std.sync.WaitFlag.new()) { item =>
                         if suggest_visible(seg, item.row, request.allowed_ids.is_some(), plan.ids) { df += 1 }
                         true
                     }?
@@ -235,7 +235,7 @@ priv fn suggest_segment(seg: Segment, s: u64, stride: u64, request: SuggestQuery
         if terms.is_empty() { return }
         for term in terms {
             let w = plan.words[term.slot]
-            let _ = scan_frequencies(seg, term.ordinal, .None) { item =>
+            let _ = scan_until(seg, term.ordinal, .None, std.sync.WaitFlag.new()) { item =>
                 if !suggest_visible(seg, item.row, request.allowed_ids.is_some(), plan.ids) { return true }
                 let slot = if i == 0 { rows.ensure(item.row, states.len()) }
                     else if rows.get_cloned(item.row) is .Some(at) { at } else { return true }

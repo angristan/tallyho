@@ -34,12 +34,15 @@ priv fn score_cursor(seg: Segment, term: u64, weight: Weight, boost: f64) -> Sco
     ScoreCursor { term, weight, boost, table, frame, info }
 }
 
-priv fn score_cursors(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStats>) -> Vec<ScoreCursor> fails { Error } {
+priv fn score_cursors(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStats>,
+                      stop: std.sync.WaitFlag) -> Vec<ScoreCursor> fails { Error } {
     let cursors: Vec<ScoreCursor> = []
     for leaf in plan.clauses {
         for k in 0..part_count(leaf) {
+            if stop.is_set() { return [] }
             let clause = clause_part(leaf, k)
             for term in lookup_terms(seg, clause.field, clause.words[0], "term")? {
+                if stop.is_set() { return [] }
                 let weight = if clause.boost > 0.0 {
                     clause_weight(fields, term_field(seg, term), clause)?
                 } else { Weight {} }
@@ -74,10 +77,12 @@ priv fn block_ceiling(cursor: ScoreCursor, frame: BlockFrame) -> f64 {
 }
 
 // Return the earliest possible match, jumping over gaps in decoded blocks.
-priv fn advance_scores(seg: Segment, mut cursors: Vec<ScoreCursor>, start: u64, mut execution: Execution) -> u64 fails { Error } {
+priv fn advance_scores(seg: Segment, mut cursors: Vec<ScoreCursor>, start: u64,
+                       mut execution: Execution, stop: std.sync.WaitFlag) -> u64 fails { Error } {
     let first = row_count(seg)
     for c in mut cursors {
         while c.block < c.table.blocks && c.frame.bound.last < start {
+            if stop.is_set() { return row_count(seg) }
             if c.items.is_empty() { execution.skipped_blocks += 1 }
             c.block += 1
             c.items.clear()
@@ -97,11 +102,13 @@ priv fn advance_scores(seg: Segment, mut cursors: Vec<ScoreCursor>, start: u64, 
 }
 
 priv fn score_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query, k: u64,
-                      exact: bool, mut heap: std.BinaryHeap<Ranked>, mut execution: Execution) fails { Error } {
+                      exact: bool, mut heap: std.BinaryHeap<Ranked>, mut execution: Execution,
+                      stop: std.sync.WaitFlag) fails { Error } {
     let rows = row_count(seg)
     let start: u64 = 0
     loop {
-        start = advance_scores(seg, mut cursors, start, mut execution)?
+        if stop.is_set() { return }
+        start = advance_scores(seg, mut cursors, start, mut execution, stop)?
         if start == rows { break }
         let end = std.num.min(rows, start + 128)
         for c in cursors {
@@ -200,8 +207,9 @@ priv fn score_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query,
     }
 }
 
-priv fn competitive_execution(index: Index, query: Query, exact: bool) -> Option<Execution> fails { Error } {
-    if !same_analysis(index.analyzer, Analyzer {}) ||
+priv fn competitive_execution(index: Index, query: Query, exact: bool,
+                              stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Execution> fails { Error } {
+    if stop.is_set() || !same_analysis(index.analyzer, Analyzer {}) ||
        query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
        !query.tie_break.is_empty() || query.allowed_ids.is_some() || !query.tags.is_empty() ||
        query.weight_by_field.is_some() || !query.ranges.is_empty() || !query.decay.field.is_empty() || query.decay.now != 0 ||
@@ -210,24 +218,32 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool) -> Option
         if clause.kind != "term" || clause.occur != "should" || clause.slop != 0 { return .None }
     }
     for seg in index.segments {
+        if stop.is_set() { return .None }
         if seg.version == 1 { return .None }
     }
     let plan = plan_index(index, query, index.count)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let execution = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
-    if ordered_search(index, plan, query.offset, exact, mut execution)? { return .Some(move execution) }
-    let fields = collect_stats(index, plan)?
+    let ordered = ordered_search(index, plan, query.offset, exact, mut execution, stop)?
+    if stop.is_set() { return .None }
+    if ordered { return .Some(move execution) }
+    let fields = collect_stats(index, plan, stop)?
     for seg in index.segments {
-        let cursors = score_cursors(seg, plan, fields)?
-        if dense_segment(seg, mut cursors, plan, exact, mut heap, mut execution)? { continue }
-        score_segment(seg, mut cursors, query, plan.k, exact, mut heap, mut execution)?
+        if stop.is_set() { return .None }
+        let cursors = score_cursors(seg, plan, fields, stop)?
+        if stop.is_set() { return .None }
+        if dense_segment(seg, mut cursors, plan, exact, mut heap, mut execution, stop)? { continue }
+        score_segment(seg, mut cursors, query, plan.k, exact, mut heap, mut execution, stop)?
     }
+    if stop.is_set() { return .None }
     execution.page.hits = page_hits(move heap, query.offset)
+    if stop.is_set() { return .None }
     .Some(move execution)
 }
 
-priv fn competitive(index: Index, query: Query, exact: bool) -> Option<Page> fails { Error } {
-    let .Some(execution) = competitive_execution(index, query, exact)? else { return .None }
+priv fn competitive(index: Index, query: Query, exact: bool,
+                    stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Page> fails { Error } {
+    let .Some(execution) = competitive_execution(index, query, exact, stop)? else { return .None }
     let Execution { page, .. } = move execution
     .Some(move page)
 }

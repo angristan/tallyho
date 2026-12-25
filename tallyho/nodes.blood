@@ -136,7 +136,7 @@ priv fn direct_minimum(query: Query, plan: SearchPlan, rows: u64) -> Option<u64>
 // to the dense row accumulator partway through a tree.
 priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms: Vec<u64>,
                          fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>,
-                         remaining: u64) -> Vec<LeafHit> fails { Error } {
+                         remaining: u64, stop: std.sync.WaitFlag) -> Vec<LeafHit> fails { Error } {
     let list: Vec<LeafHit> = []
     if terms.is_empty() { return list }
     if terms.len() == 1 {
@@ -145,7 +145,7 @@ priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms
         // Highly selective filters can discard the entire physical list.
         list = Vec.with_capacity(std.num.min(4096, std.num.min(remaining, t.df)))
         let exceeded = false
-        let _ = scan_frequencies(seg, terms[0], .None) { item =>
+        let _ = scan_until(seg, terms[0], .None, stop) { item =>
             let r = item.row
             if rows[r].blocked { return true }
             let score = if !clause.lexical { clause.boost } else if clause.boost > 0.0 {
@@ -165,12 +165,13 @@ priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms
     let marks = Vec.filled<u64>((rows.len() + 63) / 64, 0)
     let group = terms[0]
     for term in terms {
+        if stop.is_set() { return [] }
         let field = term_field(seg, term)
         if field != term_field(seg, group) { group = term }
         let weight = if clause.lexical && clause.boost > 0.0 {
             clause_weight(fields, field, clause)?
         } else { Weight {} }
-        let _ = scan_frequencies(seg, term, .None) { item =>
+        let _ = scan_until(seg, term, .None, stop) { item =>
             let r = item.row
             if rows[r].blocked { return true }
             if rows[r].last_clause != ordinal {
@@ -188,6 +189,7 @@ priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms
     }
     // Validate every posting before enforcing the pair cap.
     for page in 0..marks.len() {
+        if page % 32 == 0 && stop.is_set() { return [] }
         let bits = marks[page]
         while bits != 0 {
             let r = page * 64 + bits.trailing_zeros()
@@ -204,19 +206,20 @@ priv fn nested_term_hits(seg: Segment, clause: SearchClause, ordinal: u64, terms
 // Keep the row marker for reuse of the all-miss result below.
 priv fn nested_hits(seg: Segment, clause: SearchClause, ordinal: u64,
                     fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>,
-                    remaining: u64, mut json_work: u64) -> Vec<LeafHit> fails { Error } {
+                    remaining: u64, mut json_work: u64, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
+    -> Vec<LeafHit> fails { Error } {
     let list: Vec<LeafHit> = []
     if clause.kind == "none" { return list }
     if clause.words.len() == 1 && (clause.kind == "term" || clause.kind == "prefix" ||
        fuzzy_kind(clause.kind) || clause.kind == "regex") {
         let terms = clause_terms(seg, clause)?
-        return nested_term_hits(seg, clause, ordinal, terms, fields, mut rows, remaining)?
+        return nested_term_hits(seg, clause, ordinal, terms, fields, mut rows, remaining, stop)?
     }
     // Tag columns visit each matching row once in row order, even when
     // several values in that row contain the requested substring.
     if clause.kind == "tag_contains" {
         let exceeded = false
-        scan_clause(seg, clause, fields, .None, mut json_work) { r, _group, _field, _weight, _count =>
+        scan_clause(seg, clause, fields, .None, mut json_work, stop) { r, _group, _field, _weight, _count =>
             if rows[r].blocked { return }
             rows[r].last_clause = ordinal
             if list.len() == remaining { exceeded = true }
@@ -225,8 +228,9 @@ priv fn nested_hits(seg: Segment, clause: SearchClause, ordinal: u64,
         if exceeded { fail .Limit }
         return move list
     }
-    apply_clause(seg, clause, ordinal, fields, mut rows, mut json_work)?
+    apply_clause(seg, clause, ordinal, fields, mut rows, mut json_work, stop)?
     for r in 0..rows.len() {
+        if r % 2048 == 0 && stop.is_set() { return [] }
         if rows[r].optional == 0 { continue }
         if list.len() == remaining { fail .Limit }
         list.push(LeafHit { row: r, score: rows[r].score })
@@ -237,11 +241,14 @@ priv fn nested_hits(seg: Segment, clause: SearchClause, ordinal: u64,
 }
 
 priv fn evaluate_nested(seg: Segment, query: Query, plan: SearchPlan,
-                        fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>, mut json_work: u64) fails { Error } {
+                        fields: Map<str, FieldStats>, mut rows: Vec<RowMatch>, mut json_work: u64,
+                        stop: std.sync.WaitFlag) fails { Error } {
     if direct_minimum(query, plan, rows.len()) is .Some(minimum) {
         for i in 0..plan.clauses.len() {
-            apply_clause(seg, plan.clauses[i], i + 1, fields, mut rows, mut json_work)?
+            if stop.is_set() { return }
+            apply_clause(seg, plan.clauses[i], i + 1, fields, mut rows, mut json_work, stop)?
         }
+        if stop.is_set() { return }
         let boost = query.nodes[query.nodes.len() - 1].boost
         for row in mut rows {
             if row.blocked || row.optional < minimum {
@@ -256,10 +263,12 @@ priv fn evaluate_nested(seg: Segment, query: Query, plan: SearchPlan,
     let hits: Vec<Vec<LeafHit>> = Vec.with_capacity(plan.clauses.len())
     let remaining: u64 = 16_777_216
     for i in 0..plan.clauses.len() {
-        let list = nested_hits(seg, plan.clauses[i], i + 1, fields, mut rows, remaining, mut json_work)?
+        if stop.is_set() { return }
+        let list = nested_hits(seg, plan.clauses[i], i + 1, fields, mut rows, remaining, mut json_work, stop)?
         remaining -= list.len()
         hits.push(move list)
     }
+    if stop.is_set() { return }
     let adjusted = segment_boolean_scores(seg, query, plan, mut json_work)?
     let scored = if adjusted.is_empty() { plan.score_nodes } else { adjusted }
     let offsets = Vec.filled<u64>(hits.len(), 0)
@@ -267,6 +276,7 @@ priv fn evaluate_nested(seg: Segment, query: Query, plan: SearchPlan,
     // NOT and zero-minimum OR can match even when every leaf misses.
     let empty: Option<Evaluation> = .None
     for r in 0..rows.len() {
+        if r % 2048 == 0 && stop.is_set() { return }
         if rows[r].blocked { continue }
         if rows[r].last_clause == 0 {
             if empty is .Some(cached) {

@@ -68,7 +68,7 @@ priv fn inspect_list(seg: Segment, term: u64, mut budget: InspectionBudget,
     charge_list(seg, term, mut budget)?
     let positions: Vec<u32> = []
     if !(term_mode(seg, term) is .Position) {
-        return scan_frequencies(seg, term, .None) { item =>
+        return scan_until(seg, term, .None, std.sync.WaitFlag.new()) { item =>
             !row_live(seg, item.row) || visit(row_id(seg, item.row), item.count, positions)
         }?
     }
@@ -227,7 +227,7 @@ priv fn term_membership(index: Index, filter: Query, limit: u64) -> Vec<Vec<bool
 priv fn dictionary_counts(seg: Segment, term: u64, masks: Vec<Vec<bool>>, segment: u64, physical: bool,
                           mut budget: InspectionBudget, mut result: TermStatistics) fails { Error } {
     charge_list(seg, term, mut budget)?
-    let _ = scan_frequencies(seg, term, .None) { item =>
+    let _ = scan_until(seg, term, .None, std.sync.WaitFlag.new()) { item =>
         if physical || (row_live(seg, item.row) && (masks.is_empty() || masks[segment][item.row])) {
             result.documents += 1
             result.occurrences += item.count
