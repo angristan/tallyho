@@ -5,6 +5,7 @@ The [workspace](../workspace.blood) also needs Blood's `regex` and `verify`
 packages for the repository build. See the [quick start](../README.md)
 for the Nix setup and a transient example. [Shared types](../tallyho/types.blood)
 define the JSON shapes used by the [CLI](cli.md).
+Check [compatibility and upgrades](compatibility.md) when changing versions.
 
 ## Pin a reader
 
@@ -29,8 +30,10 @@ returns a linear `Index`. Arrange `defer tallyho.close(move index)` immediately.
 The reader owns its maps or buffers. Another writer can commit or compact
 without changing the reader's view. Between requests, call
 `reload_if_changed(root, mut index)?` with the original root. It returns
-`false` for the same generation, replaces the reader on success and keeps
-the old reader on error. Keep a reader pinned across pages and previews.
+`false` for an unchanged manifest, replaces the reader on success and keeps
+the old reader on error. See the [reload checks](writer.md#readers-and-merges)
+for rollback and compatibility errors. Keep a reader pinned across pages
+and previews.
 
 For [cursor pagination](collectors.md), `pages(move index, query)` takes
 ownership. In this case, defer cleanup on the cursor instead:

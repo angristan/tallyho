@@ -68,8 +68,9 @@ For positive [Tantivy slop](slop.md), the [reference index](../tests/conformance
 uses compatible ordinary text cases. The [local JSON tests](../tallyho/json_positions_tests.blood)
 compare single-string frequencies with Tallyho's ordinary text matcher,
 with and without cached JSON postings. The [JSON compatibility driver](json-compatibility.md#positive-phrase-slop)
-also compares JSON hits with a repeated Tantivy text field. Direct JSON
-slop parity remains unverified.
+also compares JSON hits with a repeated Tantivy text field. The independent
+[native Rust probe](../tests/native-tantivy/src/bin/json-slop.rs) exercises
+JSON phrase scores and frequencies directly, with slop from 0 to 5.
 By default Tallyho keeps each JSON string separate, even at maximum
 slop and across duplicate keys or repeated roots.
 

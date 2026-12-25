@@ -23,6 +23,12 @@ advisory locks, atomic rename, directory sync and Unix unlink semantics.
 The crash tests require permission to trace a child that requests tracing
 at launch. A blocked trace or missed crash point fails the run.
 
+A 500-round Linux x86-64 run completed 12,000 batches from three
+writers, 8,000 concurrent reads and 501 compactions. At generation
+12,502, `verify` and the independent replay agreed on all 1,060 live
+shipments. This is a correctness workload; its process launch times do
+not measure embedded query throughput.
+
 ## Concurrent publication
 
 The default is 10 rounds on the same index. Each round starts six native

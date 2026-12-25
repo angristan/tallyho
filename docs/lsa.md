@@ -51,6 +51,32 @@ embeddings. `bicycle` returns `a` through the vector branch. `skateboard`
 is outside the fitted vocabulary and returns `c` through the lexical
 branch. Disabling lexical ranking for that query returns an empty page.
 
+## Check the retrieval paths
+
+The [native fixture](../tests/semantic_tests.blood) trains on 40 synthetic
+sentences about eight topics. Every sentence shares the word `guide`.
+Two labels and three query words per topic appear separately in similar
+contexts. The eight indexed documents each contain two labels and a
+new identifier. The query words never appear in the index.
+
+| First result matches the intended document | Lexical only | Cosine only | Hybrid |
+| --- | ---: | ---: | ---: |
+| Known query word absent from every document | 0/24 | 24/24 | 24/24 |
+| Identifier absent from training | 8/8 | 0/8 | 8/8 |
+
+Eight mixed queries also ranked the expected document first in both
+branches. The fixture checks serialization before querying. These are
+controlled examples of learned context and lexical fallback. They do
+not predict relevance on an unrelated corpus. Evaluate with your own
+held-out queries before replacing a lexical ranking.
+
+In a disposable copy of the [benchmark workspace](benchmark.md#prepare-the-workspace):
+
+```sh
+cp tests/semantic_tests.blood tallyho/
+blood test tallyho/semantic_tests.blood --engine native --release
+```
+
 ## Index and query
 
 - `train-model MODEL` takes `documents` and optional `options`. It atomically

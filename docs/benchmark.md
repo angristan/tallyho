@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See the [0.1.0 candidate results and trial data](benchmarks/0.1.0.md).
+See [native results through two million documents](benchmarks/ordered.md)
+and the [0.1.0 candidate measurements](benchmarks/0.1.0.md).
 The [driver](../tests/tantivy.py) needs Linux, release builds of `th` and
 `bench-th`, Python 3.14 and either the [native Rust comparator](../tests/native-tantivy/README.md)
 or the official Tantivy Python binding. Use a
@@ -121,10 +122,11 @@ length encoding and scoring can also change rank.
   so the generator's corpus and expected IDs do not inflate its peak.
   RSS includes runtime overhead and has a floor set by the launcher at
   spawn. Timing starts in that launcher. Writer wall time includes startup,
-  JSON decoding, document construction, a single commit and shutdown.
+  JSON decoding, document construction, commits and shutdown.
   Tantivy uses one writer thread, a 128,000,000-byte heap budget, positions
-  on `body`, a raw stored ID and waits for merges. Tallyho uses `th commit`.
-- `open_ns` covers `open_index` or `Index.open` plus `searcher()`.
+  on `body`, a raw stored ID and waits for merges. Tallyho uses `th commit`
+  for one batch or `bench-th --stream` for multiple commits.
+- `open_ns` covers `open_index` or opening Tantivy and obtaining a searcher.
   Each reader opens immediately after its writer exits. The OS page cache
   may be warm. The driver never flushes it.
 - `runs[].queries` gives nearest-rank p50, p95 and p99 in nanoseconds.
@@ -140,11 +142,11 @@ length encoding and scoring can also change rank.
   the first call: every ID (Tantivy document address) and score in rank
   order, plus the total for exact searches. The driver also decodes
   requests and constructs Tantivy query objects outside the timer.
-- This compares Tallyho's Blood API with `Searcher.search` through Python.
-  The latter includes binding overhead and returns document addresses;
-  fetching stored IDs and accessing Python hit lists happen outside the
-  timer. Tallyho returns stable IDs directly and plans inside the call.
-  These timings cannot establish native Rust performance.
+- `--native` measures Rust `Searcher::search` directly. `--binding`
+  measures `Searcher.search` through Python and includes binding overhead.
+  Both Tantivy paths return document addresses; fetching stored IDs and
+  accessing Python hit lists happen outside the timer. Tallyho returns
+  stable IDs directly and plans inside the call.
 
 ## Standalone Tallyho reader
 

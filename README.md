@@ -8,10 +8,13 @@ CLI exposes the engine through JSON and needs no running service.
 Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
+See the [native Tantivy comparison](docs/benchmarks/ordered.md) for
+index sizes, latency, memory and ranking checks on up to two million documents.
 
-See the [0.1.0 candidate notes](docs/release-0.1.0.md) for compatibility,
-known limitations and validation, and the [benchmark report](docs/benchmarks/0.1.0.md)
-for indexing, opening and search times.
+**Upgrading from the [0.1.0 candidate](docs/release-0.1.0.md)?** Read
+[compatibility and upgrades](docs/compatibility.md) before writing.
+An ordinary commit or compaction can now choose a smaller
+[ordered directory](docs/flat.md) that older builds reject.
 
 ## Try it
 
@@ -100,9 +103,10 @@ priv fn example() -> tallyho.Page fails { tallyho.Error } {
 For persistence, use `commit(root, batch)?` and `open_index(root)?`.
 Replacing an ID replaces the whole document. Close every reader, including
 in-memory readers, as above. Reuse it for `search` and `get`, then call
-`reload_if_changed(root, mut index)?` between requests. Each CLI command
-opens its own snapshot. See the [API guide](docs/contracts.md) for a
-persistent example, failure handling and limits.
+`reload_if_changed(root, mut index)?` between requests. For automatic
+refresh or a mutable in-memory index, see [live readers](docs/live-readers.md).
+Each CLI command opens its own snapshot. See the [API guide](docs/contracts.md)
+for a persistent example, failure handling and limits.
 
 ## Choose a feature
 
@@ -113,13 +117,20 @@ persistent example, failure handling and limits.
   [recording options and field norms](docs/text-options.md),
   [text posting benchmark](docs/text-benchmark.md), [fast fields](docs/fast-fields.md)
   and [registered JSON paths](docs/typed-json-design.md).
+  Opt into [dot expansion and date inference](docs/json-compatibility.md)
+  or [IPv4-mapped IPv6 keys](docs/ip-compatibility.md) when defining a schema.
   [Compare flat and JSON storage](docs/json-study.md) on the same data.
 - **Queries:** [Boolean groups, ranges, boosts, regex and phrases](docs/query.md),
   [fuzzy matching](docs/distance.md), [typed parsing with the index](docs/index-parse.md),
   [fast ranges and presence tests](docs/parse-operators.md), [expansion limits](docs/expansion.md)
   and [scoring](docs/scoring.md). Rank by [exact typed term rarity](docs/exact-score.md)
   or [a numeric signal](docs/weight.md). Find [similar documents](docs/relevance.md#finding-similar-documents)
-  from an indexed ID or external text.
+  from an indexed ID or external text. Enable
+  [Tantivy Boolean parsing and wildcard scores](docs/boolean-compatibility.md)
+  independently of scoring and phrase options.
+- **Semantic search:** [train a local text encoder](docs/lsa.md) on your
+  corpus or supply your own [dense embeddings](docs/hybrid.md). Search
+  by cosine similarity or combine vector and lexical ranks.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
   and [facets](docs/facet-collector.md).
@@ -133,6 +144,7 @@ persistent example, failure handling and limits.
   [value counts](docs/value-count.md), [exact metric limits](docs/analytics.md#limit-exact-metrics),
   [missing values](docs/metric-missing.md)
   and [extended statistics](docs/extended-stats.md).
+  [Filter terms and include empty buckets or metrics](docs/aggregation-compatibility.md).
   [Collect hits and aggregations together](docs/multi-collect.md).
 - **Storage:** [buffered writes and retries](docs/writer.md),
   [appending documents with generated IDs](docs/writer.md#append-independent-documents),
@@ -150,7 +162,8 @@ hidden from retrieval may remain on disk. There is no encryption or secure
 erasure. After `Uncertain`, reopen and check the generation and application
 checkpoint before retrying. A crash can leave unreferenced files.
 Use [`th gc INDEX`](docs/garbage-collection.md) to verify and remove
-orphaned segments. Keep backups outside the index directory.
+orphaned segments. Keep backups outside the index directory. See the
+[concurrency and crash tests](docs/stress.md) for the failure cases covered.
 
 A projected document must fit in 16 MiB before compression. Framed segments
 are limited to 256 MiB each and `CURRENT` to 1 MiB. Disk commits and
@@ -167,7 +180,7 @@ nix-build checks.nix --no-out-link
 [checks.nix](checks.nix) uses the built `th` for the Python oracle,
 expression, recovery and CLI tests. Comparisons with external engines are
 separate. See [conformance](docs/conformance.md) for their scope and
-[persistent search benchmarks](docs/benchmark.md) for the comparison
-with the Tantivy Python binding. The native
+[persistent search benchmarks](docs/benchmark.md) for the native Rust
+and Python binding comparisons. The native
 [session search benchmark](docs/nested-execution.md#reproduce-the-session-search-benchmark)
 checks nested exact, fuzzy and directory queries against exhaustive search.

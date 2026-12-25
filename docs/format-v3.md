@@ -19,7 +19,7 @@ Use the highest applicable base version in each column:
 | Repeated numeric, IP or byte field | 6 | 3 or 4 |
 | [Repeated text](repeated-text.md) | 7 | 7 if indexed, otherwise 3 or 4 |
 | Field analyzer, default `raw` that emits empty strings, compounds, shingles, ordered filters or phrase aliases | 8 | 8 |
-| Explicit `stored`, `fast` or [text options](text-options.md), or a `FacetEscaped` field | 9 | 9 |
+| Explicit `stored`, `fast` or [text options](text-options.md), or a `FacetEscaped` or `IpMapped` field | 9 | 9 |
 | Any [registered JSON field](typed-json-design.md) | 10 | 10 |
 | Any `Json` field with `fast: true` | 11 | 11 |
 
@@ -35,6 +35,9 @@ with the applicable extension bits:
 | `CHAIN_FORMAT` (`0x1000`) | 8–11 | 8–11 | [Ordered token filters or phrase aliases](ordered-filters.md) on any analyzer |
 | `JSON_PATH_FORMAT` (`0x2000`) | 10–11 | 10–11 | Downgrade guard in `CURRENT`; [path dictionary](#json-path-dictionary) in a segment |
 | `GREEDY_FORMAT` (`0x4000`) | 8–11 | 8–11 | [Greedy compound splitting](filter-tokens.md#choosing-a-compound-rule); requires `0x100` |
+| `IP_MAPPED_FORMAT` (`0x10000`) | 9–11 | 9–11 | A field uses [mapped IP keys](ip-compatibility.md) |
+| `JSON_OPTIONS_FORMAT` (`0x20000`) | 10–11 | 10–11 | Explicit [dot or date options](json-compatibility.md), including false |
+| `FLAT_FORMAT` (`0x01000000`) | 3 | 3 | Downgrade guard in `CURRENT`; [ordered single-field directory](flat.md) in a segment |
 
 For example, `0x308` combines `FILTER_FORMAT` and `RECORD_FORMAT` on base 8.
 Bases 5 and 6
@@ -42,12 +45,12 @@ are manifest-only. Unknown bits, unknown bases and disallowed combinations
 return `Unsupported`. On a supported version, inconsistent analyzer
 declarations or malformed metadata return `Corrupt`.
 
-The manifest guards for record blocks and JSON path dictionaries protect
+The manifest guards for record blocks, JSON path dictionaries and ordered directories protect
 against older writers that read only `CURRENT` before appending. Each bit
 is independent and lives in the frame version. [Publication](../tallyho/transaction.blood)
 adds the bits for every new segment and retains the old bits if any old
 segment survives. A partial merge can therefore leave a guard set after
-the last use of that encoding. A full rewrite derives both guards from
+the last use of that encoding. A full rewrite derives all three guards from
 the output, which may use the same encodings again. See
 [downgrading](record-blocks.md#downgrading) before using an older writer.
 
@@ -78,6 +81,11 @@ oldest first, the application payload and analyzer, plus the schema for
 typed indexes. The last ID is the generation, or zero for an empty list.
 
 ## Metadata
+
+For a segment with `FLAT_FORMAT`, use the [ordered directory layout](flat.md#reading-and-writing)
+instead of the general layout below. A flat segment has no other extension
+bits. The same index may contain segments using either layout. See
+[compatibility and upgrades](compatibility.md) before changing versions.
 
 Fixed fields are little-endian. Strings are UTF-8 prefixed by their byte
 length. Use canonical unsigned base-128 varints for variable integers and
@@ -142,6 +150,9 @@ full size before taking the publication lock. The variable area follows:
    schema and each segment's field layout. It adds no payload. Encoded
    tag keys use `%25` and `%2F` for literal percent and slash. The guard
    also applies to delete-only segments.
+   `0x10000` records the presence of `IpMapped` in the layout. With
+   `0x20000`, JSON fields use bits 13–14 for `expand_dots` and bits
+   15–16 for `infer_dates` (0 omitted, 1 false, 2 true).
 6. From format 4, each row has one unsigned position extent per text field.
    The extent is zero for no tokens or the greatest token start plus its
    field's shingle width (one without shingles). Configured analysis allows
@@ -161,6 +172,9 @@ name, positive root count and sorted path groups. `{}` adds one root
 without adding a group. A group records the encoded path, a null flag,
 four scalar key sequences (signed, unsigned, floating-point and Boolean)
 and decoded strings with source ordinals, position extents and tokens.
+Bit 0 of the flag byte marks null. Bit 1 marks a nonempty vector of
+signed millisecond keys following the strings, allowed only with date
+inference enabled.
 Fast-only strings have zero extent and no tokens. Indexed and fast access
 share one projection when both are enabled. Stored-only JSON has no entry.
 

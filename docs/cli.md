@@ -11,6 +11,11 @@ Use hyphens or underscores in command names. For example, `field_stats`
 and `field-stats` are equivalent. Each index read opens a fresh snapshot,
 so results from separate commands may reflect different commits.
 
+For semantic search, use [external vectors](hybrid.md) with
+`commit-vectors`, `knn` and `hybrid`, or [train a local encoder](lsa.md)
+with `train-model`, `model-info`, `encode-text`, `commit-text` and
+`search-text`. A model path is separate from the index directory.
+
 ## Preview tokens and queries
 
 These commands run without an index:

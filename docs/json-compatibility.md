@@ -104,27 +104,26 @@ and `~2`. `Query.phrase_query` rejects both the dynamic path as a field
 and string terms on the JSON root. The driver therefore also indexes each
 string in a repeated ordinary Tantivy text field. It compares nine
 positive-slop hit sets and frequencies from that field to Tallyho JSON
-`ScoredPhrase`
-with `tantivy_slop` and `tantivy_json_positions` enabled. These controls
+`ScoredPhrase` with `tantivy_slop` and `tantivy_json_positions` enabled. These controls
 cover gaps, transposition, repeated words and arrays. The driver recovers
 Tallyho frequencies from BM25 using the hand-counted average field length
 and checks them against Tantivy explanations. At zero slop it compares
-three JSON phrase queries and their scores directly. Direct positive-slop
-JSON scores and frequencies remain unverified.
+three JSON phrase queries and their scores directly.
 
-For a direct Rust probe against the matching Tantivy crate:
+The [native Rust probe](../tests/native-tantivy/src/bin/json-slop.rs)
+bypasses the parser's slop handling. It constructs `PhraseQuery` from
+path-specific terms and explicit offsets, and reads term frequencies from
+Tantivy's explanations. Build the [optional probes](../tests/native-tantivy/README.md)
+and run:
 
-1. Index the driver's `ROWS` in one segment with a stored raw `id` and
-   indexed JSON `meta` with positions and dot expansion. Use the same
-   `event.text` values and no intervening analysis filters.
-2. Parse `meta.event.text:red` and `meta.event.text:fox` separately.
-   Use `Query::query_terms` to clone each sole JSON string term, preserving
-   its path and type bytes. Assemble `(offset, term)` pairs in phrase
-   order, cloning `red` again for repeated words.
-3. Call `PhraseQuery::new_with_offset_and_slop` for `red fox`, `red red`
-   and `red fox red` at slops 0 through 3. Collect every hit with `TopDocs`
-   and compare stored IDs and scores to Tallyho with `tantivy_stats: true`
-   and the two clause flags above. Check `red fox` at slop 1 includes
-   `epoch` and `next`, and at slop 2 also includes `offset`. Compare
-   explanation frequencies for repeated words. Keep the zero-slop run
-   as a control for the JSON path and analyzer.
+```sh
+json-slop | python3 -ISB tests/native_json_slop.py ./th
+```
+
+On 15 synthetic documents, all 45 combinations of path, phrase, positions
+and slop (0, 1, 2, 3 or 5) matched for both `Text` and `ScoredPhrase`.
+The [driver](../tests/native_json_slop.py) checked 243 scores and frequencies,
+including 226 at positive slop. It also checked that a missing token, a
+reversal and an array boundary require different amounts of slop. The
+comparison enables `tantivy_stats`, `tantivy_slop` and
+`tantivy_json_positions`. By default Tallyho keeps strings separate.
