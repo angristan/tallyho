@@ -29,7 +29,10 @@ priv fn segment_bytes(seg: Segment) -> [u8] {
 
 priv fn term_bytes(seg: Segment, ordinal: u64) -> [u8] fails { Error } {
     if ordinal >= term_count(seg) { fail .Corrupt }
-    let t = term_info(seg, ordinal)
+    list_bytes(seg, term_info(seg, ordinal)?)?
+}
+
+priv fn list_bytes(seg: Segment, t: TermInfo) -> [u8] fails { Error } {
     let data = segment_bytes(seg)
     if t.offset > data.len() || t.length > data.len() - t.offset { fail .Corrupt }
     let bytes = data[t.offset..t.offset + t.length]
@@ -46,7 +49,7 @@ priv fn lookup_terms(seg: Segment, field: str, word: str, kind: str) -> Vec<u64>
     if term_count(seg) == 0 { return [] }
     if kind == "regex" { return regex_terms(seg, field, word, std.u64.MAX)? }
     if seg.version == 1 { return expand(seg.meta.terms, field, word, kind) }
-    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, std.u64.MAX, seg.flat.field, seg.flat.words)?
+    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, std.u64.MAX, seg.flat.field, seg.flat.words, seg.table.bands)?
 }
 
 priv fn bounded_lookup(seg: Segment, field: str, word: str, kind: str, maximum: u64)
@@ -55,7 +58,7 @@ priv fn bounded_lookup(seg: Segment, field: str, word: str, kind: str, maximum: 
     if term_count(seg) == 0 { return [] }
     if kind == "regex" { return regex_terms(seg, field, word, maximum)? }
     if seg.version == 1 { return bounded_legacy(seg.meta.terms, field, word, kind, maximum)? }
-    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, maximum, seg.flat.field, seg.flat.words)?
+    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, maximum, seg.flat.field, seg.flat.words, seg.table.bands)?
 }
 
 // Matcher.matches consumes a whole term. Keep only leading letters and
@@ -83,15 +86,15 @@ priv fn regex_terms(seg: Segment, field: str, word: str, maximum: u64) -> Vec<u6
     // Each field has its own budget. A literal prefix bounds candidates
     // before matching; only confirmed matches consume the budget.
     let hits: Vec<u64> = []
-    let start = term_bound(seg, field, "", false)
+    let start = term_bound(seg, field, "", false)?
     while start < term_count(seg) {
         let name = term_field(seg, start)
         if !field.is_empty() && name != field { break }
         let end = field_end(seg, start, name)
-        let first = if prefix.is_empty() { start } else { term_bound(seg, name, prefix, false) }
+        let first = if prefix.is_empty() { start } else { term_bound(seg, name, prefix, false)? }
         let remaining = maximum
         for i in first..end {
-            let key = term_word(seg, i)
+            let key = term_word(seg, i)?
             if !key.starts_with(prefix) { break }
             if !regex.matches_bytes(matcher, key) { continue }
             if remaining == 0 { fail .Limit }
@@ -137,7 +140,7 @@ priv fn postings(seg: Segment, term: u64) -> Vec<Posting> fails { Error } {
     let data = term_bytes(seg, term)?
     let items = if seg.version == 1 { decode_postings(data, row_count(seg))? }
         else { decode_blocks(data, row_count(seg))? }
-    if items.len() != term_info(seg, term).df { fail .Corrupt }
+    if items.len() != term_info(seg, term)?.df { fail .Corrupt }
     for item in items {
         if item.positions.is_empty() { fail .Corrupt }
         check_last(seg, item.row, term_field(seg, term), item.positions[item.positions.len() - 1], item.positions.len())?
@@ -151,8 +154,8 @@ priv fn check_last(seg: Segment, row: u64, field: str, pos: u64, count: u64) fai
 
 priv fn checked_length(seg: Segment, row: u64, field: str, pos: u64, count: u64) -> u64 fails { Error } {
     if row >= row_count(seg) { fail .Corrupt }
-    if !seg.lengths.is_empty() && term_count(seg) != 0 && field == term_field(seg, 0) {
-        let n = seg.lengths[row].to_u64()
+    if cached_lengths(seg) && term_count(seg) != 0 && field == term_field(seg, 0) {
+        let n = cached_length(seg, row)
         if pos >= n { fail .Corrupt }
         return n
     }
@@ -185,7 +188,7 @@ priv fn frequencies(seg: Segment, term: u64) -> Vec<Frequency> fails { Error } {
     } else {
         counts = block_counts_mode(data, row_count(seg), term_mode(seg, term))?
     }
-    if counts.len() != term_info(seg, term).df { fail .Corrupt }
+    if counts.len() != term_info(seg, term)?.df { fail .Corrupt }
     for item in counts { check_last(seg, item.row, term_field(seg, term), item.last, item.count)? }
     counts
 }
@@ -207,7 +210,7 @@ priv fn scan_frequencies(seg: Segment, term: u64, only: Option<u64>,
     let table = if seg.version == 1 {
         BlockTable { df: legacy.len(), rows: row_count(seg), blocks: 1, groups: 0, headers: 0, payload: 0 }
     } else { open_blocks_mode(data, row_count(seg), term_mode(seg, term))? }
-    if table.df != term_info(seg, term).df { fail .Corrupt }
+    if table.df != term_info(seg, term)?.df { fail .Corrupt }
     let start = if only is .Some(row) && seg.version != 1 { seek_block(data, table, row)? } else { 0u64 }
     for b in start..table.blocks {
         let n = legacy.len()
@@ -275,33 +278,70 @@ pub fn get(index: Index, id: str) -> Document fails { Error } {
     move doc
 }
 
+// Capability-bound columns may include unstored tags and text fast fields.
+// Point reads, visitors and bulk reads must expose the same projection.
+priv fn hidden_columns(schema: Option<Schema>) -> Set<str> {
+    let hidden = Set.new<str>()
+    if schema is .Some(s) && has_capabilities(s) {
+        for f in s.fields {
+            if !stored_enabled(s, f) || f.kind is .Text { let _ = hidden.insert_str_view(f.name) }
+        }
+    }
+    move hidden
+}
+
+priv fn row_header(seg: Segment, i: u64, hidden: Set<str>) -> Header {
+    if seg.flat.count != 0 { return Header { id: row_id(seg, i), tags: [], numbers: [] } }
+    if !seg.table.records.is_empty() {
+        return Header { id: row_id(seg, i), tags: table_tags(seg.columns, i), numbers: table_numbers(seg.columns, i) }
+    }
+    let row = seg.meta.rows[i]
+    if hidden.len() == 0 {
+        return Header { id: row.id.clone(), tags: row.tags.clone(), numbers: row.numbers.clone() }
+    }
+    let info = Header { id: row.id.clone(), tags: [], numbers: [] }
+    for tag in row.tags { if !hidden.contains(tag.name) { info.tags.push(tag.clone()) } }
+    for n in row.numbers { if !hidden.contains(n.name) { info.numbers.push(n.clone()) } }
+    move info
+}
+
+/// Read one live header by stable ID from the pinned snapshot. No stored
+/// text is decoded. Missing and superseded IDs follow the same rules as get.
+pub fn header(index: Index, id: str) -> Header fails { Error } {
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
+    row_header(index.segments[at.segment], at.row, hidden_columns(index.schema))
+}
+
+/// Borrow the visible directory fields of each live document in snapshot
+/// order. Returning false ends the scan and counts that visit.
+pub fn visit_headers(index: Index, visit: (str, Vec<Field>, Vec<Number>) -> bool fails E) -> u64 fails E {
+    let hidden = hidden_columns(index.schema)
+    let count: u64 = 0
+    for seg in index.segments {
+        for i in 0..row_count(seg) {
+            if !row_live(seg, i) { continue }
+            count += 1
+            if seg.flat.count == 0 && seg.table.records.is_empty() && hidden.len() == 0 {
+                let row = seg.meta.rows[i]
+                if !visit(row.id, row.tags, row.numbers)? { return count }
+            } else {
+                let h = row_header(seg, i, hidden)
+                if !visit(h.id, h.tags, h.numbers)? { return count }
+            }
+        }
+    }
+    count
+}
+
 /// Read metadata without touching stored text or decompressing previews.
 /// Only visible tags and numbers in the directory are included. Use get
 /// for stored-only fields and text, even when text has a fast column.
 pub fn headers(index: Index) -> Vec<Header> {
     let out: Vec<Header> = Vec.with_capacity(index.count)
-    let hidden = Set.new<str>()
-    if index.schema is .Some(s) && has_capabilities(s) {
-        for f in s.fields {
-            if !stored_enabled(s, f) || f.kind is .Text { let _ = hidden.insert_str_view(f.name) }
-        }
-    }
+    let hidden = hidden_columns(index.schema)
     for seg in index.segments {
-        for i in 0..seg.live.len() {
-            if !seg.live[i] { continue }
-            if seg.flat.count != 0 {
-                out.push(Header { id: row_id(seg, i), tags: [], numbers: [] })
-                continue
-            }
-            let row = seg.meta.rows[i]
-            if hidden.len() == 0 {
-                out.push(Header { id: row.id.clone(), tags: row.tags.clone(), numbers: row.numbers.clone() })
-            } else {
-                let info = Header { id: row.id.clone(), tags: [], numbers: [] }
-                for tag in row.tags { if !hidden.contains(tag.name) { info.tags.push(tag.clone()) } }
-                for n in row.numbers { if !hidden.contains(n.name) { info.numbers.push(n.clone()) } }
-                out.push(move info)
-            }
+        for i in 0..row_count(seg) {
+            if row_live(seg, i) { out.push(row_header(seg, i, hidden)) }
         }
     }
     out
@@ -312,8 +352,13 @@ pub fn verify(index: Index) fails { Error } {
     let projection = snapshot_projection(index.schema)?
     let plans = compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
     for seg in index.segments {
+        if seg.meta.paged { verify_pages(seg)? }
+        if seg.meta.split { verify_stripes(seg)? }
         if seg.flat.words != 0 {
             validate_flat_fst(seg)?
+            verify_impacts(seg)?
+        } else if !seg.table.terms.is_empty() {
+            validate_fst(fst_bytes(seg), table_terms(seg.table))?
         } else if seg.version >= 2 && !seg.meta.terms.is_empty() {
             validate_fst(fst_bytes(seg), seg.meta.terms)?
         }
@@ -393,6 +438,7 @@ priv fn same_analysis(a: Analyzer, b: Analyzer) -> bool {
 priv fn direct_directory(seg: Segment) -> bool {
     if seg.start == 0 || !seg.live.is_empty() || !seg.meta.deletes.is_empty() { return false }
     if seg.flat.count != 0 { return true }
+    if !seg.table.records.is_empty() { return seg.table.ordered }
     for i in 1..row_count(seg) {
         if !(seg.meta.rows[i - 1].id.cmp(seg.meta.rows[i].id) is .Less) { return false }
     }
@@ -437,7 +483,7 @@ priv fn locate_id(index: Index, id: str) -> Option<Address> {
     if index.base_order.is_empty() { return index.locations.lookup(id) }
     if index.locations.lookup(id) is .Some(at) { return .Some(at) }
     let .Some(at) = ordered_address(index.segments, index.base_order, id) else { return .None }
-    if !index.segments[at.segment].live[at.row] { return .None }
+    if !row_live(index.segments[at.segment], at.row) { return .None }
     .Some(at)
 }
 
@@ -483,16 +529,16 @@ priv fn ordered_address(segments: Vec<Segment>, order: Vec<u64>, id: str) -> Opt
     .None
 }
 
-// Keep the oldest run of strictly increasing, non-overlapping flat
+// Keep the oldest run of strictly increasing, non-overlapping compact
 // ranges. All newer segments (including out-of-order ranges) still go
 // through the usual duplicate and tombstone checks, newest first.
-priv fn flat_base(segments: Vec<Segment>) -> Vec<u64> {
+priv fn ordered_base(segments: Vec<Segment>) -> Vec<u64> {
     let order: Vec<u64> = []
     let s = segments.len()
     while s > 0 {
         s -= 1
         let seg = segments[s]
-        if seg.flat.count == 0 || !direct_directory(seg) { break }
+        if !compact_directory(seg) || !direct_directory(seg) { break }
         if !order.is_empty() {
             let prev = segments[s + 1]
             if !(row_id(prev, row_count(prev) - 1).cmp(stored_id(seg, 0)) is .Less) { break }
@@ -506,6 +552,10 @@ priv fn flat_base(segments: Vec<Segment>) -> Vec<u64> {
 // base row. Mask it once for point reads, postings and live statistics.
 priv fn hide_base_id(mut segments: Vec<Segment>, order: Vec<u64>, id: str) -> u64 {
     let .Some(at) = ordered_address(segments, order, id) else { return 0 }
+    if segments[at.segment].live.is_empty() {
+        let n = row_count(segments[at.segment])
+        segments[at.segment].live = Vec.filled(n, true)
+    }
     if !segments[at.segment].live[at.row] { return 0 }
     segments[at.segment].live[at.row] = false
     segments[at.segment].all_live = false
@@ -518,7 +568,6 @@ priv fn resolve_base(mut segments: Vec<Segment>, order: Vec<u64>, locations: Map
     for s in order {
         let n = row_count(segments[s])
         segments[s].ordered_ids = true
-        segments[s].live = Vec.filled(n, true)
         count += n
     }
     for id in locations.keys_view() { count -= hide_base_id(mut segments, order, id) }
@@ -592,7 +641,7 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
         index.id_order = directory_order(index.segments)
         index.direct_ids = !index.id_order.is_empty()
     }
-    if !index.direct_ids { index.base_order = flat_base(index.segments) }
+    if !index.direct_ids { index.base_order = ordered_base(index.segments) }
     let first = index.segments.len() - index.base_order.len()
     let mapped = if index.direct_ids { 0u64 } else { rows }
     for s in index.base_order { mapped -= row_count(index.segments[s]) }
@@ -631,18 +680,21 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
         bytes += index.segments[s].size
         if index.direct_ids {
             index.segments[s].ordered_ids = true
-            index.segments[s].live = Vec.filled(row_count(index.segments[s]), true)
+            if !compact_directory(index.segments[s]) {
+                index.segments[s].live = Vec.filled(row_count(index.segments[s]), true)
+            }
             index.segments[s].id_hints = row_hints(index.segments[s].meta.rows)
         } else if s < first {
             resolve_live(mut index.segments[s], s, mut locations, mut deleted)?
-            if index.segments[s].flat.count != 0 {
+            if compact_directory(index.segments[s]) {
                 index.segments[s].all_live = !index.segments[s].live.contains(false)
             }
         } else if s == first {
             base_count = resolve_base(mut index.segments, index.base_order, locations, deleted)
         }
         // Tantivy drops a segment once its last document disappears.
-        if !(index.direct_ids && row_count(index.segments[s]) != 0) && !index.segments[s].live.contains(true) {
+        let implicit = compact_directory(index.segments[s]) && index.segments[s].all_live
+        if !implicit && !(index.direct_ids && row_count(index.segments[s]) != 0) && !index.segments[s].live.contains(true) {
             index.segments[s].has_live = false
             index.segments[s].all_live = false
             continue
@@ -665,6 +717,26 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
 }
 
 priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool fails { Error } {
+    if !seg.table.records.is_empty() {
+        for i in 0..seg.table.norms.len() {
+            let slot = fields.ensure_str(seg.table.norms.keys_view()[i], FieldTotals {})
+            let col = seg.table.norms.values_view()[i]
+            let totals = fields.values_view_mut()
+            totals[slot].physical_length += col.total
+            if seg.all_live {
+                totals[slot].documents += col.values.len()
+                totals[slot].length += col.total
+            } else {
+                for j in 0..col.values.len() {
+                    if seg.live[j] {
+                        totals[slot].documents += 1
+                        totals[slot].length += col.values[j].to_u64()
+                    }
+                }
+            }
+        }
+        return seg.all_live
+    }
     if seg.flat.count != 0 {
         let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
         let totals = fields.values_view_mut()
@@ -677,7 +749,7 @@ priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool
         for i in 0..seg.flat.count {
             if seg.live[i] {
                 totals[slot].documents += 1
-                totals[slot].length += seg.lengths[i].to_u64()
+                totals[slot].length += cached_length(seg, i)
             }
         }
         return false

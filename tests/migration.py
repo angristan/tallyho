@@ -177,7 +177,7 @@ def guard_checks(previous, th, tmp):
     assert run(th, root, "query", "fox") == expected
     run(th, root, "compact")
     for name in ("CURRENT", "seg-2.th"):
-        check_format(files(root)[name], b"THCM" if name == "CURRENT" else b"THSG", 0x01000003)
+        check_format(files(root)[name], b"THCM" if name == "CURRENT" else b"THSG", 0x09000003)
     rejected(root)
     run(th, root, "commit", data={"deletes": ["d0000"]})
     rejected(root)
@@ -227,6 +227,47 @@ def guard_checks(previous, th, tmp):
     print("Pre-extension reader: compatible JSON/IP, guarded reads and writes, full rewrite and downgrade passed")
 
 
+def scale_guards(previous, th, tmp):
+    """Upgrade the last flat-layout writer's indexes, preserving IDs and payload."""
+    for kind, count, bits in (("ordered", 8192, 0x0B000000), ("packed", 100, 0x04000000),
+                              ("columns", 513, 0x14000000)):
+        root = tmp / f"upgrade-{kind}"
+        docs = [dict(id=f"x{i:05}", text=[dict(name="body", value="blue fox")]) for i in range(count)]
+        if kind != "ordered":
+            for i, doc in enumerate(docs):
+                doc.update(stored=f"source {i}", numbers=[dict(name="stamp", value=i - 4)],
+                           tags=[dict(name="folder", value=f"/repo/{i % 5}"), dict(name="path", value=f"file-{i}")])
+                doc["text"].append(dict(name="title", value="café"))
+        run(previous, root, "commit-with-payload", data={"payload": "cursor", "batch": {"documents": docs}})
+        state = files(root)
+        check_format(state["CURRENT"], b"THCM", 0x01000003 if kind == "ordered" else 3)
+        assert run(th, root, "verify") == run(previous, root, "verify")
+        query = {"clauses": [{"field": "body", "text": "fox"}], "limit": 20}
+        before = run(previous, root, "search", data=query)
+        assert run(th, root, "search", data=query) == before and files(root) == state
+        run(th, root, "compact")
+        state = files(root)
+        for name in ("CURRENT", "seg-2.th"):
+            version, = struct.unpack_from("<I", state[name], 4)
+            assert version & ~0x200 == bits | 3, (kind, name, hex(version))
+        after = run(th, root, "search", data=query)
+        assert after["hits"] == before["hits"] and after["total"] == count
+        assert run(th, root, "verify")["documents"] == count
+        assert run(th, root, "payload") == "cursor"
+        for doc in (docs[0], docs[-1]):
+            actual = run(th, root, "get", doc["id"])
+            assert all(actual[key] == value for key, value in doc.items())
+        for op in ("verify", "commit", "compact"):
+            run(previous, root, op, data={"deletes": ["x00000"]}, reject="unsupported index version")
+            assert files(root) == state
+        # A small ordinary delta must carry the old segment guards forward.
+        run(th, root, "commit", data={"deletes": ["x00000"]})
+        state = files(root)
+        run(previous, root, "commit", data={"documents": docs[:1]}, reject="unsupported index version")
+        assert files(root) == state and run(th, root, "verify")["documents"] == count - 1
+    print("Flat-layout reader: paged, impact, packed and column guards passed")
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("checks require Python assertions")
@@ -235,6 +276,7 @@ if __name__ == "__main__":
     parser.add_argument("v2", nargs="?")
     parser.add_argument("current")
     parser.add_argument("--previous", help="0.1.0 CLI without the flat, mapped IP or JSON option guards")
+    parser.add_argument("--ordered", help="CLI with flat directories before the scale extensions")
     args = parser.parse_args()
     v1, th = [Path(arg).resolve(strict=True) for arg in (args.v1, args.current)]
     with tempfile.TemporaryDirectory(prefix="tallyho-migration-") as directory:
@@ -243,4 +285,6 @@ if __name__ == "__main__":
             exercise(v1, th, Path(directory) / "mixed", Path(args.v2).resolve(strict=True))
         if args.previous:
             guard_checks(Path(args.previous).resolve(strict=True), th, Path(directory))
+        if args.ordered:
+            scale_guards(Path(args.ordered).resolve(strict=True), th, Path(directory))
     print("Migration: legacy reads, mixed segments, analyzer rejection and v3 compaction passed")

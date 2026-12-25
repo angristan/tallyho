@@ -52,8 +52,9 @@ priv fn vector_for(index: Index, id: str, fields: Vec<str>) -> TermVector fails 
     let meta = seg.meta
     let plans = compile_analysis(index.analyzer, meta.field_analyzers)?
     let groups = group_text(meta, at.row)?
-    let lengths: Vec<Number> = if seg.flat.count == 0 { meta.rows[at.row].lengths.clone() } else {
-        Vec.filled(1, Number { name: seg.flat.field.clone(), value: seg.lengths[at.row].to_i64() })
+    let lengths: Vec<Number> = if !seg.table.records.is_empty() { table_lengths(seg.table, at.row) }
+        else if seg.flat.count == 0 { meta.rows[at.row].lengths.clone() } else {
+        Vec.filled(1, Number { name: seg.flat.field.clone(), value: cached_length(seg, at.row).to_i64() })
     }
     for i in 0..lengths.len() {
         let field = lengths[i]

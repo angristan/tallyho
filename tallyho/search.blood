@@ -317,8 +317,8 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
         json_charge(mut json_work, end - start)?
         for i in start..end {
-            if !seg.live[i] { continue }
-            let (length, matched) = exact_values(seg.meta.rows[i], clause, mut json_work)?
+            if !row_live(seg, i) { continue }
+            let (length, matched) = exact_values(seg, i, clause, mut json_work)?
             if matched { visit(i, 0, clause.field, weight, length)? }
         }
         return
@@ -339,7 +339,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
         for i in start..end {
             json_charge(mut json_work, 1)?
-            if seg.live[i] && matches_json_with_budget(seg.meta.json_rows[i], clause.field, json, mut json_work)? {
+            if row_live(seg, i) && matches_json_with_budget(seg.meta.json_rows[i], clause.field, json, mut json_work)? {
                 visit(i, 0, clause.field, Weight {}, 1)?
             }
         }
@@ -375,6 +375,12 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
             matched.push(yes)
         }
         if count == 0 { return }
+        if col.rows.is_empty() {
+            for row in 0..col.ordinals.len() {
+                if matched[col.ordinals[row].to_u64()] { visit(row, 0, clause.field, Weight {}, 1)? }
+            }
+            return
+        }
         if count == keys.len() {
             for row in col.rows { visit(row, 0, clause.field, Weight {}, 1)? }
             return
@@ -400,7 +406,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         return
     }
     if clause.kind == "text_range" {
-        let (start, end) = text_interval(seg, clause)
+        let (start, end) = text_interval(seg, clause)?
         for term in start..end {
             let _ = scan_frequencies(seg, term, only) { hit =>
                 visit(hit.row, 0, clause.field, Weight {}, 1)?
@@ -496,7 +502,7 @@ priv fn single_list(seg: Segment, clause: SearchClause, query: Query, plan: Sear
 }
 
 priv fn allowed(seg: Segment, i: u64, query: Query, plan: SearchPlan) -> bool {
-    if !seg.live[i] { return false }
+    if !row_live(seg, i) { return false }
     if query.allowed_ids.is_some() {
         if seg.flat.digits != 0 {
             if !plan.allowed.contains(numbered_id(seg.flat, i)) { return false }

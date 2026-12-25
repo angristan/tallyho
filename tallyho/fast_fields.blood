@@ -145,7 +145,7 @@ pub fn visit_fast(index: Index, query: Query, field: FastField,
         if !query.clauses.is_empty() || !query.nodes.is_empty() {
             rows = match_rows(seg, query, search_plan, fields, mut json_work)?
         }
-        for i in 0..seg.live.len() {
+        for i in 0..row_count(seg) {
             if rows.is_empty() {
                 if !allowed(seg, i, query, search_plan) { continue }
             } else if rows[i].blocked { continue }
@@ -177,7 +177,7 @@ pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
                 while bits != 0 {
                     let i = col.pages[page] * 64 + bits.trailing_zeros()
                     bits &= bits - 1
-                    if !seg.live[i] { continue }
+                    if !row_live(seg, i) { continue }
                     let span = numeric_span(col, i)
                     if span.len == 0 { fail .Corrupt }
                     result.max_per_document = std.num.max(result.max_per_document, span.len)
@@ -193,8 +193,10 @@ pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
                 }
             }
         } else if seg.columns.tags.get_view(plan.name) is .Some(col) {
-            for i in col.rows {
-                if !seg.live[i] { continue }
+            let slots = if col.rows.is_empty() { col.ordinals.len() } else { col.rows.len() }
+            for slot in 0..slots {
+                let i = if col.rows.is_empty() { slot } else { col.rows[slot] }
+                if !row_live(seg, i) { continue }
                 let codes = tag_ordinals(col, i)
                 let count = codes.len()
                 if plan.repeated_tags {

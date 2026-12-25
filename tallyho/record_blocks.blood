@@ -26,9 +26,9 @@ priv fn pack_record_block(block: RecordBlock, mut out: Vec<u8>) {
 }
 
 priv fn read_record_block(bytes: [u8], mut r: bind.Reader, first: u64, remaining: u64,
-                          offset: u64, available: u64) -> RecordBlock fails { Error } {
-    let count = posting_uint(bytes, mut r, std.num.min(remaining, RECORD_BYTES / 2))?
-    let raw = posting_uint(bytes, mut r, RECORD_BYTES)?
+                          offset: u64, available: u64, limit: u64 = RECORD_BYTES) -> RecordBlock fails { Error } {
+    let count = posting_uint(bytes, mut r, std.num.min(remaining, limit / 2))?
+    let raw = posting_uint(bytes, mut r, limit)?
     let stored = posting_uint(bytes, mut r, std.num.min(raw, available))?
     // Even a minimal gzip member needs its header, deflate stream and trailer.
     if count < 2 || raw < count * 2 || stored < 20 || stored >= raw { fail .Corrupt }
@@ -43,14 +43,18 @@ priv fn standalone_record(bytes: [u8], mut row: Row, mut data: Vec<u8>) fails { 
     row.crc = record_crc(row.id, data.view_of()[offset..data.len()])
 }
 
-// The marker, three bounded varints and checksum cost at most 11 bytes.
+// The marker, three bounded varints and checksum cost at most 11 bytes
+// for 4 KiB, or 12 when the raw length is exactly 16 KiB.
 // Only larger records could have saved space with standalone gzip.
 priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first: u64, end: u64) -> bool {
-    if packed + 11 >= plain.len { return false }
-    let budget = plain.len - packed - 11
+    let overhead = if plain.len < 16384 { 11u64 } else { 12u64 }
+    if packed + overhead >= plain.len { return false }
+    let budget = plain.len - packed - overhead
     let large: u64 = 0
     for i in first..end {
-        if rows[i].length >= RECORD_GZIP_MIN { large += rows[i].length }
+        // Even a minimal gzip member costs 20 bytes and the original
+        // length word can shrink by at most two bytes.
+        if rows[i].length >= RECORD_GZIP_MIN { large += rows[i].length - 18 }
     }
     if large < budget { return true }
     for i in first..end {
@@ -58,8 +62,7 @@ priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first
         if row.length < RECORD_GZIP_MIN { continue }
         let size = std.compress.gzip.compress(plain[row.offset..row.offset + row.length]).len()
         if size < row.length {
-            // At most one extra varint byte for a length <= 4096.
-            let saving = row.length - size + 1
+            let saving = row.length - size + (if row.length < 8192 { 1u64 } else { 2u64 })
             if saving >= budget { return false }
             budget -= saving
         }
@@ -92,23 +95,28 @@ priv fn flush_records(plain: [u8], mut rows: Vec<Row>, first: u64, end: u64,
 
 priv fn store_records(batch: Batch, selective: bool, shared: Set<str>, mut rows: Vec<Row>,
                       mut data: Vec<u8>, enabled: bool) -> Vec<RecordBlock> fails { Error } {
+    store_sized_records(batch, selective, shared, mut rows, mut data, if enabled { RECORD_BYTES } else { 0u64 })?
+}
+
+priv fn store_sized_records(batch: Batch, selective: bool, shared: Set<str>, mut rows: Vec<Row>,
+                            mut data: Vec<u8>, limit: u64) -> Vec<RecordBlock> fails { Error } {
     let scratch: Vec<u8> = []
     let plain: Vec<u8> = []
     let blocks: Vec<RecordBlock> = []
     // Keep tiny segments independently addressable. Larger segments
     // may still end with short runs or contain oversized singletons.
-    let group = enabled && rows.len() >= 4
+    let group = limit != 0 && rows.len() >= 4
     let first: u64 = 0
     for i in 0..rows.len() {
         if selective { encode_selective_record(batch.documents[i], shared, mut scratch) }
         else { encode_record(batch.documents[i], mut scratch) }
         if scratch.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
-        if scratch.len() > RECORD_BYTES - plain.len() && !plain.is_empty() {
+        if scratch.len() > limit - plain.len() && !plain.is_empty() {
             flush_records(plain.view_of(), mut rows, first, i, mut blocks, mut data)?
             plain.clear()
             first = i
         }
-        if !group || scratch.len() > RECORD_BYTES {
+        if !group || scratch.len() > limit {
             standalone_record(scratch.view_of(), mut rows[i], mut data)?
             first = i + 1
         } else {
@@ -147,11 +155,12 @@ priv fn record_block(blocks: Vec<RecordBlock>, row: u64, cache: RecordCache) -> 
     .None
 }
 
-priv fn block_document(seg: Segment, row: u64, slot: u64, mut cache: RecordCache) -> Document fails { Error } {
+priv fn block_document(seg: Segment, row: u64, info: Row, slot: u64, mut cache: RecordCache) -> Document fails { Error } {
     if cache.bytes.is_empty() || cache.slot != slot {
         let block = seg.meta.record_blocks[slot]
         let data = segment_bytes(seg)
-        if block.raw > RECORD_BYTES || block.stored == 0 || block.stored >= block.raw ||
+        let limit = if seg.meta.packed { PACKED_RECORD_BYTES } else { RECORD_BYTES }
+        if block.raw > limit || block.stored == 0 || block.stored >= block.raw ||
            block.offset > data.len || block.stored > data.len - block.offset { fail .Corrupt }
         let bytes = data[block.offset..block.offset + block.stored]
         if std.hash.crc32(bytes) != block.crc { fail .Corrupt }
@@ -160,10 +169,10 @@ priv fn block_document(seg: Segment, row: u64, slot: u64, mut cache: RecordCache
         cache.bytes = move plain
         cache.slot = slot
     }
-    let info = seg.meta.rows[row]
     if info.compressed || info.offset > cache.bytes.len() ||
        info.length > cache.bytes.len() - info.offset { fail .Corrupt }
     let bytes = cache.bytes.view_of()[info.offset..info.offset + info.length]
     if record_crc(info.id, bytes) != info.crc { fail .Corrupt }
+    if seg.meta.split { return decode_record(bytes, info)? }
     unpack_record(bytes, seg.meta, row)?
 }

@@ -5,7 +5,7 @@ priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
     rewrite_segments(root, index, n, budget, false)?
 }
 
-// A flat base is untyped. Merge a bounded vector of map slots into its
+// An ordered base is untyped. Merge a bounded vector of map slots into its
 // live ID stream; never collect or sort the base documents in memory.
 priv fn merge_edit(index: Index, slot: u64, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
     let at = index.locations.values_view()[slot]
@@ -15,7 +15,7 @@ priv fn merge_edit(index: Index, slot: u64, mut out: Chunks) needs { std.sys.Fs 
     out.batch.documents.push(move doc)
 }
 
-priv fn merge_flat_base(index: Index, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+priv fn merge_ordered_base(index: Index, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
     let keys = index.locations.keys_view()
     let edits = Vec.with_capacity<u64>(keys.len())
     for i in 0..keys.len() { edits.push(i) }
@@ -24,9 +24,10 @@ priv fn merge_flat_base(index: Index, mut out: Chunks) needs { std.sys.Fs } fail
     for s in index.base_order {
         let seg = index.segments[s]
         if !seg.has_live { continue }
+        let cache = RecordCache {}
         for r in 0..row_count(seg) {
-            if !seg.live[r] { continue }
-            let doc = flat_document(seg, r)?
+            if !row_live(seg, r) { continue }
+            let doc = cached_document(seg, r, mut cache)?
             while next < edits.len() && keys[edits[next]].cmp(doc.id) is .Less {
                 merge_edit(index, edits[next], mut out)?
                 next += 1
@@ -40,7 +41,7 @@ priv fn merge_flat_base(index: Index, mut out: Chunks) needs { std.sys.Fs } fail
 
 priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportunistic: bool)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    if n > index.segments.len() { fail .Invalid }
+    if n > index.segments.len() || index.selected_tags.is_some() { fail .Invalid }
     let projection = snapshot_projection(index.schema)?
     let plans = if projection.json {
         compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
@@ -60,15 +61,15 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
     let ranges = if order.len == 0 { n } else { order.len }
     if !index.base_order.is_empty() && n == index.segments.len() && index.schema.is_none() &&
        index.locations.len() <= 262144 {
-        merge_flat_base(index, mut out)?
+        merge_ordered_base(index, mut out)?
         ranges = 0
     }
     for pos in 0..ranges {
         let s = if order.len == 0 { pos } else { order[pos] }
         if s >= n { continue }
         let cache = RecordCache {}
-        for r in 0..index.segments[s].live.len() {
-            if !index.segments[s].live[r] { continue }
+        for r in 0..row_count(index.segments[s]) {
+            if !row_live(index.segments[s], r) { continue }
             let doc = cached_document(index.segments[s], r, mut cache)?
             check_retained_source(index.schema, projection, doc)?
             let size = projected_size(doc, projection.shared)

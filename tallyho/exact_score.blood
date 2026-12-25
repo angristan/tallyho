@@ -39,11 +39,24 @@ priv fn exact_keyword(schema: Schema, c: Clause) -> bool fails { Error } {
 
 // Row metadata preserves repeats. Tag column ordinals deduplicate them.
 // Count every occurrence in the average, but each row at most once in DF.
-priv fn exact_values(row: Row, clause: SearchClause, mut work: u64) -> (u64, bool) fails { Error } {
+priv fn exact_values(seg: Segment, i: u64, clause: SearchClause, mut work: u64) -> (u64, bool) fails { Error } {
     let length: u64 = 0
     let matched = false
     // Charge for field name comparisons in 16-byte chunks.
     let units = 1 + clause.field.len() / 16
+    if !seg.table.records.is_empty() {
+        if clause.kind == "scored_number" {
+            json_charge(mut work, seg.columns.numbers.len() * units)?
+            let .Some(value) = column_number(seg.columns, i, clause.field) else { return (0, false) }
+            return (1, value == clause.numbers[0])
+        }
+        json_charge(mut work, seg.columns.tags.len() * units)?
+        let .Some(col) = seg.columns.tags.get_view(clause.field) else { return (0, false) }
+        let value = table_tag(col, i)
+        if value.len() == clause.words[0].len() { json_charge(mut work, value.len())? }
+        return (1, value == clause.words[0])
+    }
+    let row = seg.meta.rows[i]
     if clause.kind == "scored_number" {
         json_charge(mut work, row.numbers.len() * units)?
         for n in row.numbers {
@@ -81,8 +94,8 @@ priv fn add_exact_stats(index: Index, plan: SearchPlan, mut fields: Map<str, Fie
             if !seg.has_live || seg.flat.count != 0 { continue }
             json_charge(mut work, row_count(seg))?
             for i in 0..row_count(seg) {
-                if !plan.tantivy_stats && !seg.live[i] { continue }
-                let (length, matched) = exact_values(seg.meta.rows[i], clause, mut work)?
+                if !plan.tantivy_stats && !row_live(seg, i) { continue }
+                let (length, matched) = exact_values(seg, i, clause, mut work)?
                 if plan.tantivy_stats || length != 0 { stats[slot].documents += 1 }
                 stats[slot].length += length
                 if matched { df += 1 }

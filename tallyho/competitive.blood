@@ -15,6 +15,7 @@ priv struct ScoreCursor {
     weight: Weight
     boost: f64
     table: BlockTable
+    info: TermInfo
     frame: BlockFrame
     block: u64 = 0
     items: Vec<Frequency> = []
@@ -25,11 +26,12 @@ priv struct ScoreCursor {
 
 priv fn score_cursor(seg: Segment, term: u64, weight: Weight, boost: f64) -> ScoreCursor fails { Error } {
     // Validate the entire list CRC once, even if every block loses.
-    let data = term_bytes(seg, term)?
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
     let table = open_blocks_mode(data, row_count(seg), term_mode(seg, term))?
-    if table.df == 0 || table.df != term_info(seg, term).df { fail .Corrupt }
+    if table.df == 0 || table.df != info.df { fail .Corrupt }
     let frame = block_frame(data, table, 0)?
-    ScoreCursor { term, weight, boost, table, frame }
+    ScoreCursor { term, weight, boost, table, frame, info }
 }
 
 priv fn score_cursors(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStats>) -> Vec<ScoreCursor> fails { Error } {
@@ -50,7 +52,7 @@ priv fn score_cursors(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStat
 
 priv fn load_score_block(seg: Segment, mut cursor: ScoreCursor, mut execution: Execution) fails { Error } {
     if !cursor.items.is_empty() { return }
-    let t = term_info(seg, cursor.term)
+    let t = cursor.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     frame_counts(data, cursor.frame, mut items)?
@@ -81,7 +83,7 @@ priv fn advance_scores(seg: Segment, mut cursors: Vec<ScoreCursor>, start: u64, 
             c.items.clear()
             c.at = 0
             if c.block < c.table.blocks {
-                let t = term_info(seg, c.term)
+                let t = c.info
                 let data = segment_bytes(seg)[t.offset..t.offset + t.length]
                 c.frame = block_frame(data, c.table, c.block)?
             }
@@ -153,7 +155,7 @@ priv fn score_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query,
             for i in c.at..c.items.len() {
                 let row = c.items[i].row
                 if row >= end { break }
-                if row < start || !seg.live[row] { continue }
+                if row < start || !row_live(seg, row) { continue }
                 let slot = row - start
                 if exact && !seen[slot] {
                     seen[slot] = true

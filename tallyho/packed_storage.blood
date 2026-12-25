@@ -1,0 +1,46 @@
+namespace tallyho
+
+// One temporary directory per mapped segment; point reads only inflate
+// the selected block. Keep the existing 4 KiB bound on ordinary segments.
+priv const PACKED_DIRECTORY_BYTES: u64 = 16_777_216
+priv const PACKED_RECORD_BYTES: u64 = 16384
+
+priv fn packed_candidate(batch: Batch) -> bool {
+    if batch.documents.len() < 64 || !same_analysis(batch.analyzer, Analyzer {}) { return false }
+    for doc in batch.documents {
+        if doc.text.len() < 2 { return false }
+    }
+    true
+}
+
+// Preserve the generation patch at offset zero. The compressed image
+// contains a zero placeholder and otherwise uses the ordinary directory.
+priv fn encode_packed(meta: Metadata, capacity: u64, paths: Map<str, u64>, columns: Columns = empty_columns()) -> Vec<u8> fails { Error } {
+    let plain = if meta.split { encode_table(meta, columns, capacity)? }
+        else { encode_directory(meta, std.num.min(capacity, PACKED_DIRECTORY_BYTES), paths)? }
+    plain.put_u64_le(0, 0)
+    let gzip = std.compress.gzip.compress(plain.view_of())
+    if 12 + gzip.len() > capacity { fail .Limit }
+    let out: Vec<u8> = Vec.with_capacity(12 + gzip.len())
+    out.push_u64_le(meta.generation)
+    out.push_u32_le(plain.len().to_u32())
+    out.push_bytes(gzip.view_of())
+    if meta.split { append_stripes(meta.rows, columns, capacity, mut out)? }
+    move out
+}
+
+priv fn unpack_directory(bytes: [u8], size: u64) -> Vec<u8> fails { Error } {
+    if bytes.len < 32 || bytes.len > BUILDER_SEGMENT_LIMIT || size > BUILDER_SEGMENT_LIMIT - bytes.len {
+        fail .Corrupt
+    }
+    let raw = std.bytes.load_u32_le(bytes, 8).to_u64()
+    if raw < DIRECTORY_BYTES || raw > PACKED_DIRECTORY_BYTES || raw > BUILDER_SEGMENT_LIMIT - size {
+        fail .Corrupt
+    }
+    // gzip accepts padding. Require its size trailer at the frame boundary.
+    if std.bytes.load_u32_le(bytes, bytes.len - 4).to_u64() != raw { fail .Corrupt }
+    let plain = std.compress.gzip.decompress(bytes[12..bytes.len], raw) catch { _ => fail .Corrupt }
+    if plain.len() != raw || std.bytes.load_u64_le(plain.view_of(), 0) != 0 { fail .Corrupt }
+    plain.put_u64_le(0, std.bytes.load_u64_le(bytes, 0))
+    move plain
+}

@@ -1,0 +1,271 @@
+namespace tallyho
+
+priv fn paged_fixture(base: u64) -> Batch {
+    let batch = Batch {}
+    for i in 0..8193u64 {
+        let word = if i % 101 == 0 { "" }
+            else if i % 7 == 0 { "note ${i % 129} note planète" }
+            else { "note ${i % 129} orange plus key$i" }
+        let doc = competitive_doc("id${base + i}", word)
+        if i % 83 == 0 { doc.stored = "notes $i" }
+        batch.documents.push(move doc)
+    }
+    move batch
+}
+
+test "packed byte sums include the tail and handle maximal lanes" {
+    let data: Vec<u8> = Vec.filled(8089, 255u8)
+    for n in [0u64, 1, 7, 8, 63, 64, 1023, 1024, 1025, 8089] {
+        assert sum_norms(data.view_of()[0..n]) == n * 255
+    }
+    let sum: u64 = 0
+    for i in 0..data.len() {
+        data[i] = ((i * 43) % 256).to_u8()
+        sum += data[i].to_u64()
+    }
+    assert sum_norms(data.view_of()) == sum
+}
+
+test "paged and ordinary directories agree across sparse edits and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-paged")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = paged_fixture(10000)
+        let _ = commit(root, batch)?
+        let disk = open_index(root)?
+        defer close(move disk)
+        let ram = in_memory(batch)?
+        defer close(move ram)
+        let seg = disk.segments[0]
+        assert seg.meta.paged && seg.flat.norms != 0 && seg.flat.hot_count > 0
+        assert seg.meta.impacts && seg.live.is_empty() && seg.lengths.is_empty()
+        verify(disk)?
+        assert std.json.encode(field_stats(disk, "body")?) == std.json.encode(field_stats(ram, "body")?)
+        for i in [0u64, 1, 63, 64, 65, 83, 101, 555, 8192] {
+            let id = batch.documents[i].id
+            assert std.json.encode(get(disk, id)?) == std.json.encode(batch.documents[i])
+            assert header(disk, id)?.id == id
+        }
+        let request = TermQuery { field: "body", prefix: "key", limit: 32, after: .Some("key59") }
+        assert std.json.encode(terms(disk, request)?) == std.json.encode(terms(ram, request)?)
+        for c in [Clause { text: "note" }, Clause { text: "key1" }, Clause { kind: "prefix", text: "key71" },
+                  Clause { kind: "phrase", text: "orange plus" }, Clause { kind: "fuzzy_prefix", text: "planète" },
+                  Clause { kind: "regex", text: "key7[25]" }, Clause { kind: "all" }] {
+            let q = Query { clauses: [c.clone()], limit: 20, offset: 3 }
+            if c.kind != "all" { q.clauses[0].field = "body" }
+            let expected = search_exhaustive(ram, q)?
+            let found = search(disk, q)?
+            assert expected.total == found.total && std.json.encode(expected.hits) == std.json.encode(found.hits)
+            assert std.json.encode(top_k(disk, q)?) == std.json.encode(expected.hits)
+        }
+        let _ = commit(root, paged_fixture(30000))?
+        let _ = commit(root, Batch { documents: [competitive_doc("id10012", "new row")], deletes: ["id10083"] })?
+        let latest = open_index(root)?
+        defer close(move latest)
+        compare_paged_snapshot(latest)?
+        assert latest.segments[1].live.is_empty() && !latest.segments[2].all_live
+        let _ = compact(root)?
+        let merged = open_index(root)?
+        defer close(move merged)
+        compare_paged_snapshot(merged)?
+        assert get(disk, "id10083")?.stored == "notes 83"
+    }
+}
+
+priv fn compare_paged_snapshot(index: Index) fails { Error } {
+    assert index.count == 16385
+    assert (try header(index, "id10083")) is .Err(.Missing)
+    assert (try get(index, "id10083")) is .Err(.Missing)
+    assert get(index, "id10012")?.text[0].value == "new row"
+    let count = visit_headers(index) { id, tags, numbers =>
+        assert id != "id10083" && tags.is_empty() && numbers.is_empty()
+        true
+    }
+    assert count == index.count
+    assert headers(index).len() == count
+    let q = Query { clauses: [Clause { field: "body", text: "note" }], limit: 20 }
+    assert std.json.encode(search(index, q)?) == std.json.encode(search_exhaustive(index, q)?)
+    verify(index)?
+}
+
+test "the paged guard, header and every on-demand section detect damage" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-paged-verify")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, paged_fixture(10000))?
+        let saved = manifest(root)?
+        assert saved.guards == (FLAT_FORMAT | PAGED_FORMAT | IMPACT_FORMAT)
+        assert (try segment_format(FORMAT | PAGED_FORMAT)) is .Err(.Unsupported)
+        assert (try segment_format(FORMAT | PAGED_FORMAT | FLAT_FORMAT | PACKED_FORMAT)) is .Err(.Unsupported)
+        let missing = saved.clone()
+        missing.guards = FLAT_FORMAT | IMPACT_FORMAT
+        save_manifest(root, missing)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        save_manifest(root, saved)?
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        let source = open_index(root)?
+        let flat = source.segments[0].flat.clone()
+        let start = source.segments[0].start
+        close(move source)
+        let text = flat.dictionary + 16 * flat.words
+        for offset in [flat.norms, flat.records, flat.dictionary, text, flat.page_end - 1] {
+            let raw = original.clone()
+            raw[offset] ^= 1
+            publish(path, raw.view_of(), false)?
+            if offset == flat.norms {
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+                continue
+            }
+            let bad = open_index(root)?
+            defer close(move bad)
+            if offset == flat.records { assert (try get(bad, "id10000")) is .Err(.Corrupt) }
+            else if offset == flat.page_end - 1 {
+                assert (try term_word(bad.segments[0], flat.words - 1)) is .Err(.Corrupt)
+            } else { assert (try term_word(bad.segments[0], 0)) is .Err(.Corrupt) }
+            assert (try verify(bad)) is .Err(.Corrupt)
+        }
+        // Also reject impossible sizes and inconsistent duplicate descriptors
+        // after recomputing the enclosing checksum.
+        for offset in [flat.norms - 4, flat.hot - 4, flat.hot + 16] {
+            let raw = original.clone()
+            raw.put_u32_le(offset, std.u32.MAX)
+            let crc = std.hash.crc32(raw.view_of()[0..start])
+            raw.put_u32_le(raw.len() - 4, crc)
+            publish(path, raw.view_of(), false)?
+            if offset < flat.hot {
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+            } else {
+                let bad = open_index(root)?
+                defer close(move bad)
+                assert (try verify(bad)) is .Err(.Corrupt)
+            }
+        }
+    }
+}
+
+test "paged eligibility falls back for 256 tokens and handles an empty vocabulary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-paged-lengths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 { batch.documents.push(competitive_doc("id${10000 + i}", "")) }
+        let _ = commit(root, batch)?
+        let first = open_index(root)?
+        defer close(move first)
+        assert first.segments[0].meta.paged && first.segments[0].flat.words == 0
+        verify(first)?
+        batch.documents[41].text[0].value = std.text.repeat("one ", 256)
+        let _ = commit(root, batch)?
+        let second = open_index(root)?
+        defer close(move second)
+        assert second.segments[0].meta.flat && !second.segments[0].meta.paged
+        assert cached_length(second.segments[0], 41) == 256
+        verify(second)?
+    }
+}
+
+test "point and borrowed header reads preserve capability visibility and early stop" {
+    let index = in_memory_typed(shared_text_batch())?
+    defer close(move index)
+    let h = header(index, "x")?
+    assert std.json.encode(h) == std.json.encode(headers(index)[0])
+    let count = visit_headers(index) { id, tags, numbers =>
+        assert id == "x" && numbers.is_empty() && tags.len() == 1 && tags[0].name == "tag"
+        false
+    }
+    assert count == 1 && (try header(index, "missing")) is .Err(.Missing)
+    let plain = in_memory(Batch { documents: [competitive_doc("a", "foo"), competitive_doc("b", "bar")] })?
+    defer close(move plain)
+    let one = visit_headers(plain) { _id, _tags, _numbers => false }
+    assert one == 1
+}
+
+test "paged postings put majority lists first while retaining dictionary ordinals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cluster")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let word = if i < 4095 { "a b c d z" } else if i == 4095 { "b d z" } else { "d" }
+            batch.documents.push(competitive_doc("id${10000 + i}", word))
+        }
+        let _ = commit(root, batch)?
+        let path = "$root/seg-1.th"
+        let (hot, start) = {
+            let disk = open_index(root)?
+            defer close(move disk)
+            let seg = disk.segments[0]
+            verify(disk)?
+            assert seg.flat.majority == [1u32, 3, 4]
+            let end: u64 = 0
+            for ordinal in [1u64, 3, 4, 0, 2] {
+                let term = mapped_term(seg, ordinal)?
+                assert term.offset == end
+                end += term.length
+            }
+            assert end == seg.flat.start
+            let ram = in_memory(batch)?
+            defer close(move ram)
+            for word in ["a", "b", "c", "d", "z"] {
+                let q = Query { clauses: [Clause { field: "body", text: word.clone() }], limit: 33 }
+                assert std.json.encode(search(disk, q)?.hits) == std.json.encode(search_exhaustive(ram, q)?.hits)
+            }
+            (seg.flat.hot, seg.start)
+        }
+        let original = std.sys.Fs.read(path)?
+        // The three ordinals precede the hot descriptor count.
+        for at in [hot - 20, hot - 16, hot - 12, hot - 8] {
+            let raw = original.clone()
+            raw.put_u32_le(at, if at == hot - 12 { 1u32 } else { std.u32.MAX })
+            let crc = std.hash.crc32(raw.view_of()[0..start])
+            raw.put_u32_le(raw.len() - 4, crc)
+            publish(path, raw.view_of(), false)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "the FST checksum binds cold postings to their lexical ordinals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-routing")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        // Exhaust the 127 record codes and 1024 hot descriptors before
+        // y and z. Their ordinals are adjacent, only z occurs in half the rows.
+        let common = ""
+        for j in 0..127u64 { common.push("a$j ") }
+        for i in 0..8192u64 {
+            let text = if i < 4097 { common.clone() } else { "" }
+            for j in 0..4u64 { text.push("b${i % 256 * 4 + j} ") }
+            if i == 0 { text.push("y ") }
+            if i < 4096 { text.push("z") }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let (at, start, ordinal) = {
+            let index = open_index(root)?
+            defer close(move index)
+            let seg = index.segments[0]
+            assert seg.flat.majority.len() == 128 && seg.flat.hot_count == 1024
+            let z = seg.flat.words - 1
+            assert seg.flat.majority[127].to_u64() == z
+            assert term_word(seg, z - 1)? == "y" && term_word(seg, z)? == "z"
+            assert hot_term(seg, z - 1)?.is_none() && hot_term(seg, z)?.is_none()
+            verify(index)?
+            (seg.flat.hot - 8, seg.start, z)
+        }
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        raw.put_u32_le(at, (ordinal - 1).to_u32())
+        let crc = std.hash.crc32(raw.view_of()[0..start])
+        raw.put_u32_le(raw.len() - 4, crc)
+        publish(path, raw.view_of(), false)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+    }
+}

@@ -1,0 +1,362 @@
+namespace tallyho
+
+// Rectangular, untyped segments have one value per column per row.
+// Keep their names once, with contiguous ID and term buffers. The reader
+// constructs owned fields only when an API asks for a particular document.
+priv const TABLE_ROWS: u64 = 65536
+priv const TABLE_FIELDS: u64 = 16
+priv const TABLE_WORDS: u64 = 1048576
+
+@derive(Copy)
+priv struct RecordAddress { id_end: u32, at: u32, flags: u32, crc: u32 }
+@derive(Copy)
+priv struct TermAddress { end: u32, df: u32, crc: u32, word_end: u32 }
+priv struct TermBand { field: str, end: u64 }
+priv struct NormColumn { values: Vec<u32>, total: u64 = 0 }
+
+priv struct ColumnDirectory {
+    ordered: bool = true
+    ids: str = ""
+    records: Vec<RecordAddress> = []
+    norms: Map<str, NormColumn> = Map.new()
+    bands: Vec<TermBand> = []
+    terms: Vec<TermAddress> = []
+    vocabulary: str = ""
+}
+
+priv fn table_candidate(rows: Vec<Row>, terms: u64) -> bool {
+    if rows.len() < 512 || rows.len() > TABLE_ROWS || terms > TABLE_WORDS ||
+       rows[0].lengths.len() < 2 || rows[0].lengths.len() > TABLE_FIELDS ||
+       rows[0].numbers.len() > TABLE_FIELDS || !split_candidate(rows) { return false }
+    for field in rows[0].lengths { if field.name.len() > 64 { return false } }
+    for field in rows[0].numbers { if field.name.len() > 64 { return false } }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.lengths.len() != rows[0].lengths.len() || row.numbers.len() != rows[0].numbers.len() { return false }
+        for f in 0..row.lengths.len() { if row.lengths[f].name != rows[0].lengths[f].name { return false } }
+        for f in 0..row.numbers.len() { if row.numbers[f].name != rows[0].numbers[f].name { return false } }
+    }
+    true
+}
+
+priv fn encode_table(meta: Metadata, columns: Columns, capacity: u64) -> Vec<u8> fails { Error } {
+    let rows = meta.rows
+    let terms = meta.terms
+    let limit = std.num.min(capacity, PACKED_DIRECTORY_BYTES)
+    if DIRECTORY_BYTES + rows.len() * 8 + terms.len() * 8 > limit { fail .Limit }
+    let out: Vec<u8> = Vec.with_capacity(DIRECTORY_BYTES + rows.len() * 8 + terms.len() * 8)
+    let stored = if terms.is_empty() { 0u64 } else {
+        let t = terms[terms.len() - 1]
+        t.offset + t.length
+    }
+    out.push_u64_le(0)
+    out.push_u32_le(stored.to_u32())
+    out.push_u32_le(meta.fst_length.to_u32())
+    out.push_u32_le(meta.fst_crc)
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(terms.len().to_u32())
+    out.push_u32_le(1)
+    // Keep the high-entropy CRCs separate from lengths and repeated IDs.
+    let next: u64 = 0
+    for i in 0..rows.len() {
+        let row = rows[i]
+        bind.Pack.pack(row.id.len(), mut out.items)
+        if next < meta.record_blocks.len() && meta.record_blocks[next].first == i {
+            pack_record_block(meta.record_blocks[next], mut out)
+            next += 1
+        }
+        bind.Pack.pack(row.length * 2 + (if row.compressed { 1u64 } else { 0u64 }), mut out.items)
+    }
+    if next != meta.record_blocks.len() { fail .Invalid }
+    for row in rows { out.push_u32_le(row.crc) }
+    for row in rows {
+        if out.len() + row.id.len() > limit { fail .Limit }
+        out.push_str(row.id)
+    }
+    bind.Pack.pack(rows[0].lengths.len(), mut out.items)
+    for i in 0..rows[0].lengths.len() {
+        bind.Pack.pack(rows[0].lengths[i].name, mut out.items)
+        for row in rows { bind.Pack.pack(row.lengths[i].value.to_u64(), mut out.items) }
+        if out.len() > limit { fail .Limit }
+    }
+    bind.Pack.pack(rows[0].numbers.len(), mut out.items)
+    for n in rows[0].numbers {
+        let .Some(col) = columns.numbers.get_view(n.name) else { fail .Invalid }
+        bind.Pack.pack(n.name, mut out.items)
+        for block in col.blocks {
+            if block.multiple { fail .Invalid }
+            out.push_u64_le(block.base.to_u64())
+            out.push(block.width)
+        }
+        if out.len() + col.data.len() > limit { fail .Limit }
+        out.push_bytes(col.data.view_of())
+    }
+    let i: u64 = 0
+    while i < terms.len() {
+        let first = i
+        while i < terms.len() && terms[i].field == terms[first].field { i += 1 }
+        bind.Pack.pack(terms[first].field, mut out.items)
+        bind.Pack.pack(i - first, mut out.items)
+    }
+    for t in terms {
+        bind.Pack.pack(t.word.len(), mut out.items)
+        bind.Pack.pack(t.length, mut out.items)
+        bind.Pack.pack(t.df, mut out.items)
+        if out.len() > limit { fail .Limit }
+    }
+    if out.len() + 4 * terms.len() > limit { fail .Limit }
+    for t in terms { out.push_u32_le(t.crc) }
+    for t in terms {
+        if out.len() + t.word.len() > limit { fail .Limit }
+        out.push_str(t.word)
+    }
+    move out
+}
+
+priv fn read_table_records(bytes: [u8], mut r: bind.Reader, docs: u64, stored: u64, end: u64, blocked: bool,
+                           mut table: ColumnDirectory) -> Vec<RecordBlock> fails { Error } {
+    let records = Vec.with_capacity<RecordAddress>(docs)
+    let blocks: Vec<RecordBlock> = []
+    let at = stored
+    let remaining: u64 = 0
+    let inside: u64 = 0
+    let raw: u64 = 0
+    let ids: u64 = 0
+    for i in 0..docs {
+        let n = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+        ids += n
+        if n == 0 || ids > bytes.len { fail .Corrupt }
+        let flags = posting_uint(bytes, mut r, 2 * BUILDER_DOCUMENT_LIMIT + 1)?
+        if blocked && flags == 0 && remaining == 0 {
+            let block = read_record_block(bytes, mut r, i, docs - i, at, end - at, PACKED_RECORD_BYTES)?
+            blocks.push(block)
+            at += block.stored
+            remaining = block.count
+            inside = 0
+            raw = block.raw
+            flags = posting_uint(bytes, mut r, 2 * raw)?
+        }
+        let length = flags >> 1
+        if length == 0 { fail .Corrupt }
+        let offset = at
+        if remaining != 0 {
+            if (flags & 1) != 0 || length < 2 || length > raw - inside { fail .Corrupt }
+            offset = inside
+            inside += length
+            remaining -= 1
+            if remaining == 0 && inside != raw { fail .Corrupt }
+        } else {
+            if length > end - at { fail .Corrupt }
+            at += length
+        }
+        records.push(RecordAddress { id_end: ids.to_u32(), at: offset.to_u32(), flags: flags.to_u32(), crc: 0 })
+    }
+    if at != end || remaining != 0 || (blocked && blocks.is_empty()) || r.at + 4 * docs + ids > bytes.len {
+        fail .Corrupt
+    }
+    let start = r.at + 4 * docs
+    let keys = bytes[start..start + ids]
+    let text = std.bytes.to_str(keys) catch { _ => fail .Corrupt }
+    let previous: u64 = 0
+    let id: u64 = 0
+    for i in 0..docs {
+        records[i].crc = std.bytes.load_u32_le(bytes, r.at + i * 4)
+        let limit = records[i].id_end.to_u64()
+        if !text.is_char_boundary(limit) { fail .Corrupt }
+        if i != 0 && table.ordered && !ordered_words(keys, previous, id, limit) { table.ordered = false }
+        previous = id
+        id = limit
+    }
+    r.at = start + ids
+    table.ids = move text
+    table.records = move records
+    move blocks
+}
+
+priv fn table_name(bytes: [u8], mut r: bind.Reader, mut names: Set<str>) -> str fails { Error } {
+    let name = json_row_text(bytes, mut r, 64)?
+    if !valid_name(name) || !names.insert_str_view(name) { fail .Corrupt }
+    move name
+}
+
+priv fn read_table_columns(bytes: [u8], mut r: bind.Reader, docs: u64, mut table: ColumnDirectory,
+                           mut columns: Columns, mut names: Set<str>) fails { Error } {
+    let text = posting_uint(bytes, mut r, TABLE_FIELDS)?
+    if text < 2 || text * docs > bytes.len - r.at { fail .Corrupt }
+    for _ in 0..text {
+        let name = table_name(bytes, mut r, mut names)?
+        let col = NormColumn { values: Vec.with_capacity(docs) }
+        for _ in 0..docs {
+            let value = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+            col.total += value
+            col.values.push(value.to_u32())
+        }
+        table.norms.insert(move name, move col)
+    }
+    let numbers = posting_uint(bytes, mut r, TABLE_FIELDS)?
+    let pages = (docs + 63) / 64
+    for _ in 0..numbers {
+        let name = table_name(bytes, mut r, mut names)?
+        if pages * 9 > bytes.len - r.at { fail .Corrupt }
+        let col = NumericColumn { pages: Vec.with_capacity(pages), blocks: Vec.with_capacity(pages) }
+        let size: u64 = 0
+        for i in 0..pages {
+            let base = std.bytes.load_u64_le(bytes, r.at).to_i64()
+            let width = bytes[r.at + 8]
+            if width > 8 { fail .Corrupt }
+            let count = std.num.min(64u64, docs - i * 64)
+            col.pages.push(i)
+            col.blocks.push(NumericBlock { present: std.u64.mask_below(count), base, offset: size, width, multiple: false })
+            size += count * width.to_u64()
+            r.at += 9
+        }
+        if size > bytes.len - r.at { fail .Corrupt }
+        col.data.push_bytes(bytes[r.at..r.at + size])
+        r.at += size
+        columns.numbers.insert(move name, move col)
+    }
+}
+
+priv fn read_table_dictionary(bytes: [u8], mut r: bind.Reader, docs: u64, words: u64, stored: u64,
+                              mut table: ColumnDirectory) fails { Error } {
+    let n: u64 = 0
+    while n < words {
+        let name = json_row_text(bytes, mut r, 64)?
+        if !table.norms.contains(name) || (n != 0 && !(table.bands[table.bands.len() - 1].field.cmp(name) is .Less)) {
+            fail .Corrupt
+        }
+        let count = posting_uint(bytes, mut r, words - n)?
+        if count == 0 { fail .Corrupt }
+        n += count
+        table.bands.push(TermBand { field: move name, end: n })
+    }
+    if 8 * words > bytes.len - r.at { fail .Corrupt }
+    let terms = Vec.with_capacity<TermAddress>(words)
+    let letters: u64 = 0
+    let at: u64 = 0
+    for _ in 0..words {
+        let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+        let length = posting_uint(bytes, mut r, stored - at)?
+        let df = posting_uint(bytes, mut r, docs)?
+        if size == 0 || length == 0 || df == 0 { fail .Corrupt }
+        at += length
+        letters += size
+        if letters > bytes.len { fail .Corrupt }
+        terms.push(TermAddress { end: at.to_u32(), df: df.to_u32(), crc: 0, word_end: letters.to_u32() })
+    }
+    let start = r.at + 4 * words
+    if at != stored || start + letters != bytes.len { fail .Corrupt }
+    let words_data = bytes[start..bytes.len]
+    let text = std.bytes.to_str(words_data) catch { _ => fail .Corrupt }
+    let previous: u64 = 0
+    let pos: u64 = 0
+    let i: u64 = 0
+    for band in table.bands {
+        let first = i
+        while i < band.end {
+            terms[i].crc = std.bytes.load_u32_le(bytes, r.at + 4 * i)
+            let end = terms[i].word_end.to_u64()
+            if !text.is_char_boundary(end) || (i != first && !ordered_words(words_data, previous, pos, end)) { fail .Corrupt }
+            previous = pos
+            pos = end
+            i += 1
+        }
+    }
+    table.terms = move terms
+    table.vocabulary = move text
+}
+
+priv fn read_table(bytes: [u8], size: u64, wire: u32, selected: Option<Vec<str>>, mut source: TagSource,
+                   mut table: ColumnDirectory, mut columns: Columns) -> Metadata fails { Error } {
+    if bytes.len < 37 || bytes.len > BUILDER_SEGMENT_LIMIT || size > BUILDER_SEGMENT_LIMIT - bytes.len { fail .Corrupt }
+    let core = std.bytes.load_u32_le(bytes, bytes.len - 4).to_u64()
+    if core >= bytes.len - 4 { fail .Corrupt }
+    let plain = unpack_directory(bytes[0..core], size)?
+    let data = plain.view_of()
+    let generation = std.bytes.load_u64_le(data, 0)
+    let stored = std.bytes.load_u32_le(data, 8).to_u64()
+    let fst_length = std.bytes.load_u32_le(data, 12).to_u64()
+    let fst_crc = std.bytes.load_u32_le(data, 16)
+    let docs = std.bytes.load_u32_le(data, 20).to_u64()
+    let words = std.bytes.load_u32_le(data, 24).to_u64()
+    if docs < 512 || docs > TABLE_ROWS || words > TABLE_WORDS || words > stored || stored + fst_length > size ||
+       (words == 0) != (fst_length == 0) || std.bytes.load_u32_le(data, 28) != 1 ||
+       9 * docs + 8 * words > data.len - DIRECTORY_BYTES { fail .Corrupt }
+    let r = bind.reader_with_budget(DIRECTORY_BYTES, data.len, 0)
+    let names = Set.new<str>()
+    let blocks = read_table_records(data, mut r, docs, stored, size - fst_length, (wire & RECORD_FORMAT) != 0, mut table)?
+    read_table_columns(data, mut r, docs, mut table, mut columns, mut names)?
+    read_table_dictionary(data, mut r, docs, words, stored, mut table)?
+    read_stripes(bytes[0..bytes.len - 4], core, BUILDER_SEGMENT_LIMIT - size, selected, docs,
+                 mut names, mut columns, mut source)?
+    Metadata { generation, fst_length, fst_crc, packed: true, split: true, rows: [], terms: [], deletes: [],
+               record_blocks: move blocks }
+}
+
+priv fn table_id(table: ColumnDirectory, i: u64) -> view str from { table } {
+    let start = if i == 0 { 0u64 } else { table.records[i - 1].id_end.to_u64() }
+    table.ids[start..table.records[i].id_end.to_u64()]
+}
+
+priv fn table_lengths(table: ColumnDirectory, i: u64) -> Vec<Number> {
+    let lengths = Vec.with_capacity<Number>(table.norms.len())
+    for slot in 0..table.norms.len() {
+        lengths.push(Number { name: table.norms.keys_view()[slot].clone(),
+                              value: table.norms.values_view()[slot].values[i].to_i64() })
+    }
+    move lengths
+}
+
+priv fn table_numbers(columns: Columns, i: u64) -> Vec<Number> {
+    let values = Vec.with_capacity<Number>(columns.numbers.len())
+    for slot in 0..columns.numbers.len() {
+        let col = columns.numbers.values_view()[slot]
+        values.push(Number { name: columns.numbers.keys_view()[slot].clone(), value: numeric_at(col, numeric_span(col, i), 0) })
+    }
+    move values
+}
+
+priv fn table_tag(col: TagColumn, i: u64) -> view str from { col } {
+    col.dictionary.keys_view()[col.ordinals[i].to_u64()]
+}
+
+priv fn table_tags(columns: Columns, i: u64) -> Vec<Field> {
+    let tags = Vec.with_capacity<Field>(columns.tags.len())
+    for slot in 0..columns.tags.len() {
+        let value = table_tag(columns.tags.values_view()[slot], i)
+        tags.push(Field { name: columns.tags.keys_view()[slot].clone(), value: value.to_owned() })
+    }
+    move tags
+}
+
+priv fn table_row(table: ColumnDirectory, columns: Columns, i: u64) -> Row {
+    let record = table.records[i]
+    Row { id: table_id(table, i).to_owned(), offset: record.at.to_u64(), length: record.flags.to_u64() >> 1,
+          compressed: (record.flags & 1) != 0, crc: record.crc, lengths: table_lengths(table, i),
+          numbers: table_numbers(columns, i), tags: table_tags(columns, i) }
+}
+
+priv fn table_info(table: ColumnDirectory, i: u64) -> TermInfo {
+    let t = table.terms[i]
+    let offset = if i == 0 { 0u64 } else { table.terms[i - 1].end.to_u64() }
+    TermInfo { offset, length: t.end.to_u64() - offset, crc: t.crc, df: t.df.to_u64() }
+}
+
+priv fn table_word(table: ColumnDirectory, i: u64) -> str {
+    let start = if i == 0 { 0u64 } else { table.terms[i - 1].word_end.to_u64() }
+    table.vocabulary[start..table.terms[i].word_end.to_u64()].clone()
+}
+
+// Materialize the canonical dictionary only for full integrity checks.
+priv fn table_terms(table: ColumnDirectory) -> Vec<Term> {
+    let terms = Vec.with_capacity<Term>(table.terms.len())
+    for band in table.bands {
+        while terms.len() < band.end {
+            let i = terms.len()
+            let t = table_info(table, i)
+            terms.push(Term { field: band.field.clone(), word: table_word(table, i),
+                              offset: t.offset, length: t.length, df: t.df, crc: t.crc })
+        }
+    }
+    move terms
+}

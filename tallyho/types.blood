@@ -274,6 +274,10 @@ priv struct Row {
 @derive(std.Json)
 priv struct Metadata {
     flat: bool = false
+    paged: bool = false
+    packed: bool = false
+    split: bool = false
+    impacts: bool = false
     @std.Json(omit_empty: true) record_blocks: Vec<RecordBlock> = []
     path_ids: bool = false
     analyzer: Analyzer = Analyzer {}
@@ -294,6 +298,8 @@ priv struct Metadata {
 }
 
 priv linear struct Segment {
+    table: ColumnDirectory = ColumnDirectory {}
+    tag_source: TagSource = TagSource {}
     flat: FlatDirectory = FlatDirectory {}
     directory: Vec<u8> = []
     map: std.ReadMap
@@ -328,13 +334,14 @@ priv struct FieldTotals {
 }
 
 pub linear struct Index {
+    priv selected_tags: Option<Vec<str>> = .None
     priv schema: Option<Schema> = .None
     priv payload: str
     priv analyzer: Analyzer
     priv direct_ids: bool = false
     // Segment indices in ascending ID order for multi-segment direct lookup.
     priv id_order: Vec<u64> = []
-    // Disjoint older flat ranges. Only newer live entries need a map.
+    // Disjoint older ID ranges. Only newer live entries need a map.
     priv base_order: Vec<u64> = []
     priv locations: Map<str, Address>
     priv generation: u64

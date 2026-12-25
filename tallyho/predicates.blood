@@ -31,10 +31,10 @@ priv fn text_bound(bound: Option<str>, analyzer: Analyzer, mut work: u64) -> Opt
 
 // Bound both ends directly in the ordered (field, term) dictionary. An
 // open range still excludes records where the analyzer emitted no terms.
-priv fn text_interval(seg: Segment, c: SearchClause) -> (u64, u64) {
-    let start = if c.lower is .Some(lo) { term_bound(seg, c.field, lo, !c.include_lower) }
-                else { term_bound(seg, c.field, "", false) }
-    let end = if c.upper is .Some(hi) { term_bound(seg, c.field, hi, c.include_upper) }
+priv fn text_interval(seg: Segment, c: SearchClause) -> (u64, u64) fails { Error } {
+    let start = if c.lower is .Some(lo) { term_bound(seg, c.field, lo, !c.include_lower)? }
+                else { term_bound(seg, c.field, "", false)? }
+    let end = if c.upper is .Some(hi) { term_bound(seg, c.field, hi, c.include_upper)? }
               else { field_end(seg, start, c.field) }
     (start, std.num.max(start, end))
 }

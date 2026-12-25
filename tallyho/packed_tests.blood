@@ -1,0 +1,192 @@
+namespace tallyho
+
+priv fn packed_fixture(count: u64) -> Batch {
+    let batch = Batch {}
+    for i in 0..count {
+        let id = "00000000-0000-4000-8000-${100000000000 + i}"
+        let title = "Inspect component${i}x0 and verify the response in the integration suite."
+        let body = ""
+        for j in 0..10 {
+            body.push("Inspect component${i}x$j and verify the response in the integration suite.")
+            if j == 9 { body.push(if i % 10 == 0 { " Check quartztrail." } else { " Check cedarbridge." }) }
+            body.push("\n")
+        }
+        batch.documents.push(Document {
+            id: "codex:$id",
+            text: [Field { name: "title", value: title.clone() }, Field { name: "content", value: body.clone() }],
+            tags: [Field { name: "agent", value: "codex" }, Field { name: "directory", value: "/repo/api" },
+                   Field { name: "dir_lower", value: "/repo/api" },
+                   Field { name: "path", value: "/home/user/.codex/sessions/2026/06/28/rollout-2026-06-28T12-00-00-$id.jsonl" },
+                   Field { name: "marker", value: "1784111000:$i" }, Field { name: "caption", value: move title }],
+            numbers: [Number { name: "stamp", value: 1784111000 + i.to_i64() },
+                      Number { name: "turns", value: 10 }, Number { name: "bytes", value: body.len().to_i64() },
+                      Number { name: "yolo", value: 0 }]
+        })
+    }
+    move batch
+}
+
+test "packed directories and blocks reduce multi-field storage" {
+    let batch = packed_fixture(500)
+    let ordinary = build_segment(batch, 1)?
+    defer close_segment(move ordinary)
+    let packed = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move packed)
+    assert directory_format(packed.meta) == (FORMAT | PACKED_FORMAT | RECORD_FORMAT)
+    assert packed.meta.record_blocks[0].raw > RECORD_BYTES
+    let original = ordinary.directory.len() + ordinary.size
+    let total = packed.directory.len() + packed.size
+    assert total * 2 < original
+    let meta = decode_directory(packed.directory, packed.size, directory_format(packed.meta))?
+    assert meta.generation == 1 && meta.rows.len() == 500 && meta.packed
+}
+
+test "packed rows preserve headers, retrieval and filtered numeric sort across edits and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-pack")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(128)
+        for i in 0..batch.documents.len() {
+            if i % 3 == 0 {
+                batch.documents[i].text[0].value = "  こんにちは 🌍\nCAFÉ $i\tâ "
+                batch.documents[i].tags.push(Field { name: "agent", value: "猫" })
+            }
+            if i % 11 == 0 { batch.documents[i].text[1].value = "" }
+            if i % 13 == 0 { batch.documents[i].numbers[2].value = std.i64.MIN }
+            batch.documents[i].stored = "secret $i"
+        }
+        batch.documents[1].stored = std.text.repeat("large", 5000)
+        let memory = in_memory(batch)?
+        defer close(move memory)
+        assert commit_with_payload(root, batch, "checkpoint")? == 1
+        let saved = manifest(root)?
+        assert saved.guards == (PACKED_FORMAT | RECORD_FORMAT) && saved.payload == "checkpoint"
+        let list = saved.clone()
+        for incomplete in [RECORD_FORMAT, PACKED_FORMAT] {
+            list.guards = incomplete
+            save_manifest(root, list)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+        }
+        save_manifest(root, saved)?
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert std.json.encode(headers(index)) == std.json.encode(headers(memory))
+        for doc in batch.documents { assert std.json.encode(get(index, doc.id)?) == std.json.encode(doc) }
+        let query = Query { clauses: [Clause { field: "content", text: "quartztrail" }],
+                            tags: [Field { name: "agent", value: "codex" }], sort: "stamp", limit: 50 }
+        let page = search(index, query)?
+        assert page.total == 11 && std.json.encode(page.hits) == std.json.encode(search(memory, query)?.hits)
+        let replacement = batch.documents[10].clone()
+        replacement.text[1].value = "changed"
+        let deleted = batch.documents[20].id.clone()
+        assert commit(root, Batch { documents: [replacement.clone()], deletes: [deleted.clone()] })? == 2
+        assert manifest(root)?.guards == saved.guards
+        let mixed = open_index(root)?
+        defer close(move mixed)
+        verify(mixed)?
+        assert search(mixed, query)?.total == 9
+        let _ = compact(root)?
+        let next = open_index(root)?
+        defer close(move next)
+        verify(next)?
+        assert next.segments[0].meta.packed && next.count == 127
+        assert std.json.encode(get(next, replacement.id)?) == std.json.encode(replacement)
+        assert (try get(next, deleted)) is .Err(.Missing)
+        assert search(next, query)?.total == 9 && search(index, query)?.total == 11
+        let edits = Batch {}
+        for i in 0..100 { edits.deletes.push(batch.documents[i].id.clone()) }
+        let _ = commit(root, edits)?
+        let _ = compact(root)?
+        assert manifest(root)?.guards == 0
+    }
+}
+
+test "packed layout rejects bad versions, damaged gzip and incompatible block bounds" {
+    let wire = FORMAT | PACKED_FORMAT | RECORD_FORMAT
+    assert segment_format(wire)? == FORMAT
+    assert base_format(wire | FLAT_FORMAT)? == FORMAT
+    for bad in [wire | FLAT_FORMAT, PACKED_FORMAT | POSITION_FORMAT, PACKED_FORMAT | 1, wire | 0x80000000] {
+        assert (try segment_format(bad)) is .Err(.Unsupported)
+    }
+    let seg = build_configured_segment(packed_fixture(64), 7, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let bytes = seg.directory.view_of()
+    for stop in [0u64, 8, 11, 12, 31, 32, bytes.len - 1] {
+        assert (try decode_directory(bytes[0..stop], seg.size, wire)) is .Err(.Corrupt)
+    }
+    for at in [8u64, 11, 12, bytes.len / 2, bytes.len - 5, bytes.len - 1] {
+        let bad = seg.directory.clone()
+        bad[at] ^= 128
+        assert (try decode_directory(bad, seg.size, wire)) is .Err(.Corrupt)
+    }
+    let extra = seg.directory.clone()
+    extra.push(0)
+    assert (try decode_directory(extra, seg.size, wire)) is .Err(.Corrupt)
+    let plain = unpack_directory(bytes, seg.size)?
+    assert (try decode_directory(plain, seg.size, FORMAT | RECORD_FORMAT)) is .Err(.Corrupt)
+    assert (try decode_directory(bytes, seg.size, FORMAT | PACKED_FORMAT)) is .Err(.Corrupt)
+    assert (try decode_directory(bytes, std.u64.MAX, wire)) is .Err(.Corrupt)
+    let offset = seg.meta.record_blocks[0].offset
+    seg.data[offset] ^= 1
+    assert (try stored_document(seg, 0)) is .Err(.Corrupt)
+}
+
+test "packed directories reject resealed invalid rows and support standalone records" {
+    let batch = packed_fixture(64)
+    for doc in mut batch.documents {
+        doc.text[0].value = ""
+        doc.text[1].value = ""
+    }
+    let seg = build_configured_segment(batch, 9, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let wire = FORMAT | PACKED_FORMAT
+    assert directory_format(seg.meta) == wire
+    let columns = false
+    let meta = read_directory(seg.directory, seg.size, wire, RepeatedFields {}, true, mut columns)?
+    assert columns && meta.packed && meta.record_blocks.is_empty()
+    meta.rows[30].numbers[0].name = "content"
+    let bad = encode_packed(meta, MAX_FILE, Map.new())?
+    assert (try read_directory(bad, seg.size, wire, RepeatedFields {}, true, mut columns)) is .Err(.Corrupt)
+    assert (try decode_directory(seg.directory, seg.size, wire | RECORD_FORMAT)) is .Err(.Corrupt)
+}
+
+test "packed chunks mix with flat rows and carry guards through staged publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-pack-staged")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let ordered = flat_fixture()
+        let _ = commit(root, ordered)?
+        let previous = manifest(root)?.guards
+        let batch = packed_fixture(257)
+        for i in 0..batch.documents.len() {
+            let body = ""
+            let state = i + 71
+            for j in 0..80 {
+                state = (state * 1664525 + 1013904223) & 0xffff_ffff
+                body.push(" v${state % 5000}")
+                if j % 13 == 0 { body.push("\r\n café 💡 ") }
+            }
+            batch.documents[i].text[1].value = move body
+        }
+        let ordinary = build_segment(batch, 1)?
+        defer close_segment(move ordinary)
+        let packed = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+        defer close_segment(move packed)
+        assert 5 * (packed.directory.len() + packed.size) < 4 * (ordinary.directory.len() + ordinary.size)
+        let budget = 100 * builder_json_size(batch.documents[0])
+        let last = append_budget(root, batch, .None, budget)?
+        assert last >= 4
+        let saved = manifest(root)?
+        assert saved.guards == (previous | PACKED_FORMAT | RECORD_FORMAT)
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert index.count == 4096 + 257
+        assert get(index, "id10001")?.text[0].value == ordered.documents[1].text[0].value
+        for doc in batch.documents { assert std.json.encode(get(index, doc.id)?) == std.json.encode(doc) }
+        assert search(index, Query { clauses: [Clause { field: "content", text: "café" }] })?.total == 257
+    }
+}

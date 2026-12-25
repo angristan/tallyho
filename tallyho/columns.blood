@@ -24,6 +24,7 @@ priv struct TagColumn {
 }
 
 priv struct Columns {
+    unique_tags: bool = false
     numbers: Map<str, NumericColumn>
     tags: Map<str, TagColumn>
 }
@@ -208,6 +209,10 @@ priv fn column_in_range(columns: Columns, row: u64, name: str, low: i64, high: i
 }
 
 priv fn tag_ordinals(col: TagColumn, row: u64) -> [u32] {
+    if col.rows.is_empty() {
+        if row >= col.ordinals.len() { return col.ordinals.view_of()[0..0] }
+        return col.ordinals.view_of()[row..row + 1]
+    }
     let .Some(i) = column_slot(col.rows, row) else { return col.ordinals.view_of()[0..0] }
     tag_slot(col, i)
 }

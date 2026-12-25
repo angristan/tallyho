@@ -7,48 +7,71 @@ priv struct TermInfo { offset: u64, length: u64, df: u64, crc: u32 }
 
 @inline
 priv fn term_count(seg: Segment) -> u64 {
+    if !seg.table.terms.is_empty() { return seg.table.terms.len() }
     if seg.flat.count == 0 { seg.meta.terms.len() } else { seg.flat.words }
 }
 
 @inline
 priv fn term_field(seg: Segment, i: u64) -> view str from { seg } {
+    for band in seg.table.bands { if i < band.end { return band.field } }
     if seg.flat.count == 0 { seg.meta.terms[i].field } else { seg.flat.field }
 }
 
 @inline
-priv fn term_info(seg: Segment, i: u64) -> TermInfo {
+priv fn term_info(seg: Segment, i: u64) -> TermInfo fails { Error } {
+    if !seg.table.terms.is_empty() { return table_info(seg.table, i) }
     if seg.flat.count == 0 {
         let t = seg.meta.terms[i]
         return TermInfo { offset: t.offset, length: t.length, df: t.df, crc: t.crc }
     }
+    if seg.flat.hot_count > 0 && hot_term(seg, i)? is .Some(item) { return item }
+    mapped_term(seg, i)?
+}
+
+priv fn mapped_term(seg: Segment, i: u64) -> TermInfo fails { Error } {
     let bytes = seg.map.view_of()
+    let pos = i
+    let stride: u64 = 16
     let at = seg.flat.dictionary + 16 * i
-    let start = if i == 0 { 0u64 } else { std.bytes.load_u32_le(bytes, at - 16).to_u64() }
+    if seg.meta.paged {
+        if i >= seg.flat.words { fail .Corrupt }
+        pos = physical_term(seg.flat.majority, i)
+        stride = 12
+        at = seg.flat.dictionary + 4 * seg.flat.words + stride * pos
+        check_pages(seg, if pos == 0 { at } else { at - stride }, at + stride)?
+    }
+    let start = if pos == 0 { 0u64 } else { std.bytes.load_u32_le(bytes, at - stride).to_u64() }
     let end = std.bytes.load_u32_le(bytes, at).to_u64()
-    TermInfo { offset: start, length: end - start, df: std.bytes.load_u32_le(bytes, at + 4).to_u64(),
+    let df = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    if seg.meta.paged && (start >= end || end > seg.flat.start || df == 0 || df > seg.flat.count ||
+       (df * 2 >= seg.flat.count) != (pos < seg.flat.majority.len()) ||
+       (pos + 1 == seg.flat.words && end != seg.flat.start)) { fail .Corrupt }
+    TermInfo { offset: start, length: end - start, df,
                crc: std.bytes.load_u32_le(bytes, at + 8) }
 }
 
 @inline
-priv fn term_word(seg: Segment, i: u64) -> view str from { seg } {
-    if seg.flat.count == 0 { return seg.meta.terms[i].word }
+priv fn term_word(seg: Segment, i: u64) -> str fails { Error } {
+    if !seg.table.terms.is_empty() { return table_word(seg.table, i) }
+    if seg.flat.count == 0 { return seg.meta.terms[i].word.clone() }
+    if seg.meta.paged { return paged_word(seg, i)? }
     let bytes = seg.map.view_of()
     let at = seg.flat.dictionary + 16 * i
     let start = if i == 0 { 0u64 } else { std.bytes.load_u32_le(bytes, at - 4).to_u64() }
     let end = std.bytes.load_u32_le(bytes, at + 12).to_u64()
-    seg.flat.vocabulary[start..end]
+    seg.flat.vocabulary[start..end].clone()
 }
 
 // A single binary search works for a field, term, prefix or exclusive
 // pagination bound. The dictionary is ordered by (field, term).
-priv fn term_bound(seg: Segment, field: view str, word: view str, exclusive: bool) -> u64 {
+priv fn term_bound(seg: Segment, field: view str, word: view str, exclusive: bool) -> u64 fails { Error } {
     let a: u64 = 0
     let b = term_count(seg)
     while a < b {
         let i = a + (b - a) / 2
         let cmp = term_field(seg, i).cmp(field)
         let before = if cmp is .Equal {
-            let order = term_word(seg, i).cmp(word)
+            let order = term_word(seg, i)?.cmp(word)
             order is .Less || (exclusive && order is .Equal)
         } else { cmp is .Less }
         if before { a = i + 1 } else { b = i }
@@ -66,10 +89,11 @@ priv fn field_end(seg: Segment, start: u64, field: view str) -> u64 {
     a
 }
 
-priv fn exact_terms(seg: Segment, field: str, word: str) -> Vec<u64> {
+priv fn exact_terms(seg: Segment, field: str, word: str) -> Vec<u64> fails { Error } {
+    if !seg.table.terms.is_empty() { return lookup_terms(seg, field, word, "term")? }
     if seg.flat.count == 0 { return expand(seg.meta.terms, field, word, "term") }
     if !field.is_empty() && field != seg.flat.field { return [] }
-    let pos = term_bound(seg, seg.flat.field, word, false)
-    if pos < seg.flat.words && term_word(seg, pos) == word { return [pos] }
+    let pos = term_bound(seg, seg.flat.field, word, false)?
+    if pos < seg.flat.words && term_word(seg, pos)? == word { return [pos] }
     []
 }

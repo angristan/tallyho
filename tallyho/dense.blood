@@ -10,7 +10,7 @@ priv struct DenseRow {
 
 @inline
 priv fn dense_row(seg: Segment, row: u64, field: str, weight: Weight) -> DenseRow fails { Error } {
-    let length = if !seg.lengths.is_empty() { seg.lengths[row].to_u64() } else {
+    let length = if cached_lengths(seg) { cached_length(seg, row) } else {
         let .Some(n) = field_length(seg, row, field) else { fail .Corrupt }
         if n <= 0 { fail .Corrupt }
         n.to_u64()
@@ -39,7 +39,7 @@ priv fn dense_hit(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u
 
 priv fn dense_single(seg: Segment, c: ScoreCursor, k: u64, exact: bool, mut heap: std.BinaryHeap<Ranked>,
                      mut run: Execution) fails { Error } {
-    let t = term_info(seg, c.term)
+    let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let scored: u64 = 0
@@ -96,7 +96,7 @@ priv fn dense_skip(seg: Segment, mut cursors: Vec<ScoreCursor>, blocks: Vec<Dens
     }
     for i in 0..cursors.len() {
         if cursors[i].block == cursors[i].table.blocks || cursors[i].frame.bound.last >= end { continue }
-        let t = term_info(seg, cursors[i].term)
+        let t = cursors[i].info
         if cursors[i].at == 0 {
             run.skipped_blocks += 1
         } else {
@@ -115,7 +115,7 @@ priv fn dense_skip(seg: Segment, mut cursors: Vec<ScoreCursor>, blocks: Vec<Dens
 // Keep the unconsumed suffix of a straddling frame in place.
 priv fn dense_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start: u64, end: u64,
                   mut rows: [DenseRow; 512], mut run: Execution) fails { Error } {
-    let t = term_info(seg, c.term)
+    let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     while c.block < c.table.blocks && c.frame.bound.first < end {
         if c.at == 0 {

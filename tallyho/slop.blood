@@ -190,7 +190,7 @@ priv fn slop_order(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>
             if matches.is_empty() { return [] }
             term = matches[0]
         }
-        let info = term_info(seg, term)
+        let info = term_info(seg, term)?
         let slot = terms.len()
         if slots.lookup(term) is .Some(existing) {
             slot = existing
@@ -214,7 +214,7 @@ priv fn slop_counts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64
     let lists: Vec<SlopList> = []
     let budget = POSTING_UNITS
     for term in terms {
-        let info = term_info(seg, term)
+        let info = term_info(seg, term)?
         // Each delta occupies at least one byte; allow one extra position
         // per row for the last position stored with the frequency.
         slop_charge(mut budget, info.length)?
@@ -275,7 +275,7 @@ priv fn prepare_slop(seg: Segment, field: str, clause: SearchClause, mut work: u
     let order = slop_order(seg, first[0], clause.words, clause.positions, clause.slop, mut terms)?
     if order.is_empty() { return SlopPreview {} }
     let slots = Map.new<str, u64>()
-    for term in terms { slots.insert(term_word(seg, term).to_owned(), slots.len()) }
+    for term in terms { slots.insert(term_word(seg, term)?, slots.len()) }
     SlopPreview { order: move order, slots: move slots }
 }
 

@@ -1,0 +1,134 @@
+namespace tallyho
+
+test "projected tag columns recover original headers across layout changes and pinned generations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projected")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        let _ = commit(root, batch)?
+        let full = open_index(root)?
+        defer close(move full)
+        let slim = open_projected(root, ["dir_lower", "agent"])?
+        defer close(move slim)
+        assert full.segments[0].meta.split && slim.segments[0].tag_source.stripes.len() == 6
+        verify(full)?
+        verify(slim)?
+        assert (try merge_budget(root, slim, 1, CHUNK_BYTES)) is .Err(.Invalid)
+        let list = manifest(root)?
+        assert list.guards == (PACKED_FORMAT | RECORD_FORMAT | SPLIT_FORMAT)
+        assert (try segment_format(FORMAT | SPLIT_FORMAT)) is .Err(.Unsupported)
+        for i in [0u64, 1, 127, 128, 129, 511, 512] {
+            let item = batch.documents[i]
+            assert std.json.encode(get(full, item.id)?) == std.json.encode(item)
+            assert std.json.encode(original_header(slim, item.id)?) == std.json.encode(header(full, item.id)?)
+            let h = header(slim, item.id)?
+            assert h.tags.len() == 2 && h.tags[0].name == "agent" && h.tags[1].name == "dir_lower"
+            assert get(slim, item.id)?.tags.len() == 2
+        }
+        let q = Query { clauses: [Clause { field: "content", text: "quartztrail" }], tie_break: "stamp",
+                        tags: [Field { name: "agent", value: "codex" }] }
+        let hits = top_k(slim, q)?
+        hits.push(hits[0].clone())
+        assert std.json.encode(hit_headers(slim, hits)?) == std.json.encode(hit_headers(full, hits)?)
+        assert std.json.encode(search(full, q)?) == std.json.encode(search(slim, q)?)
+        q.tags[0] = batch.documents[0].tags[3].clone()
+        assert search(full, q)?.total == 1 && search(slim, q)?.total == 0
+        let tiny = packed_fixture(1)
+        tiny.documents[0].tags[5].value = "new caption"
+        tiny.deletes.push(batch.documents[128].id.clone())
+        let _ = commit(root, tiny)?
+        assert reload_if_changed(root, mut slim)?
+        assert original_header(slim, tiny.documents[0].id)?.tags[5].value == "new caption"
+        assert header(slim, tiny.documents[0].id)?.tags.len() == 2
+        assert (try original_header(slim, batch.documents[128].id)) is .Err(.Missing)
+        let _ = compact(root)?
+        let merged = open_index(root)?
+        defer close(move merged)
+        verify(merged)?
+        assert original_header(merged, tiny.documents[0].id)?.tags[5].value == "new caption"
+        assert header(full, batch.documents[128].id)?.tags.len() == 6
+        assert get(slim, tiny.documents[0].id)?.tags.len() == 2
+        assert reload_if_changed(root, mut slim)?
+        assert header(slim, tiny.documents[0].id)?.tags.len() == 2
+        assert std.json.encode(original_header(slim, tiny.documents[0].id)?) ==
+               std.json.encode(header(merged, tiny.documents[0].id)?)
+    }
+}
+
+test "legacy records validate original tags before projecting them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projected-legacy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let doc = Document { id: "x", tags: [
+            Field { name: "keep", value: "seen" }, Field { name: "omit", value: "hidden" }
+        ] }
+        let _ = commit(root, Batch { documents: [doc.clone()] })?
+        for version in [1u32, 2u32] {
+            let data = std.json.encode(doc)
+            let meta = Metadata { generation: 1, terms: [], deletes: [], rows: [
+                Row { id: doc.id.clone(), lengths: [], tags: doc.tags.clone(), numbers: [],
+                      offset: 0, length: data.len(), compressed: false, crc: std.hash.crc32(data) }
+            ] }
+            for damaged in [false, true] {
+                if damaged { meta.rows[0].tags[1].value = "changed" }
+                let raw = seal_version(SEG_MAGIC, version, std.json.encode(meta), data, MAX_FILE)?
+                if version == 1 {
+                    let crc = std.hash.crc32(raw.view_of()[0..raw.len() - 4])
+                    raw.put_u32_le(raw.len() - 4, crc)
+                }
+                std.sys.Fs.write("$root/seg-1.th", raw)?
+                let index = open_projected(root, ["keep"])?
+                defer close(move index)
+                if damaged {
+                    assert (try get(index, "x")) is .Err(.Corrupt)
+                    assert (try verify(index)) is .Err(.Corrupt)
+                } else {
+                    verify(index)?
+                    assert get(index, "x")?.tags.len() == 1
+                    assert original_header(index, "x")?.tags[1].value == "hidden"
+                }
+            }
+        }
+    }
+}
+
+test "projected tag blocks are bounded and checked on access and verification" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projected-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        let _ = commit(root, batch)?
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let start = check_frame(raw.view_of(), SEG_MAGIC)?
+        let at = {
+            let snapshot = open_projected(root, ["agent"])?
+            defer close(move snapshot)
+            let block = snapshot.segments[0].tag_source.stripes[5].blocks[3]
+            12 + block.offset
+        }
+        let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+        assert (try decode_directory(raw.view_of()[12..start], std.u64.MAX, wire)) is .Err(.Corrupt)
+        let core = std.bytes.load_u32_le(raw.view_of(), start - 4).to_u64()
+        let budget = std.bytes.load_u32_le(raw.view_of(), 20).to_u64()
+        let names = Set.new<str>()
+        let columns = empty_columns()
+        let source = TagSource {}
+        assert (try read_stripes(raw.view_of()[12..start - 4], core, budget, .None, 513,
+                                 mut names, mut columns, mut source)) is .Err(.Corrupt)
+        raw[at] ^= 1
+        // Reseal the frame to exercise independent gzip validation.
+        let crc = std.hash.crc32(raw.view_of()[0..start])
+        raw.put_u32_le(raw.len() - 4, crc)
+        std.sys.Fs.write(path, raw)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        let projected = open_projected(root, ["agent"])?
+        defer close(move projected)
+        assert original_header(projected, batch.documents[127].id)?.tags.len() == 6
+        assert (try original_header(projected, batch.documents[384].id)) is .Err(.Corrupt)
+        assert (try verify(projected)) is .Err(.Corrupt)
+    }
+}

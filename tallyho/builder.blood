@@ -226,32 +226,46 @@ priv fn build_configured_segment(batch: Batch, generation: u64, schema: Option<S
     let data: Vec<u8> = []
     let terms = builder_packed_dictionary(move lists, modes, mut data)?
     let flat = chunk_target.is_some() && schema.is_none() && flat_candidate(batch, rows)
+    let paged = flat && paged_candidate(rows)
+    if paged { cluster_postings(rows.len(), mut terms, mut data) }
+    let packed = chunk_target.is_some() && schema.is_none() && packed_candidate(batch)
     let common: Vec<u16> = []
     let blocks: Vec<RecordBlock> = []
     if flat { store_flat(batch, terms, mut common, mut rows, mut data)? }
-    else { blocks = store_records(batch, !layout.is_empty(), repeated.fast_text, mut rows, mut data, WRITE_RECORD_BLOCKS)? }
+    else if packed {
+        blocks = store_sized_records(batch, false, repeated.fast_text, mut rows, mut data, PACKED_RECORD_BYTES)?
+    } else { blocks = store_records(batch, !layout.is_empty(), repeated.fast_text, mut rows, mut data, WRITE_RECORD_BLOCKS)? }
 
     let fst: Vec<u8> = if terms.is_empty() { [] } else { encode_fst(terms)? }
-    builder_append(mut data, fst.view_of())?
+    if fst.len() > BUILDER_SEGMENT_LIMIT - data.len() { fail .Limit }
+    let capacity = BUILDER_SEGMENT_LIMIT - data.len() - fst.len()
     let columns = build_columns(rows)
     let live: Vec<bool> = Vec.filled(rows.len(), true)
     let meta = Metadata {
-        flat, json_rows: move json_rows, record_blocks: move blocks,
+        flat, packed, split: packed && batch.deletes.is_empty() && table_candidate(rows, terms.len()),
+        paged,
+        json_rows: move json_rows, record_blocks: move blocks,
         generation, analyzer: batch.analyzer.clone(), fst_length: fst.len(), fst_crc: std.hash.crc32(fst.view_of()),
         rows: move rows, terms: move terms, deletes: batch.deletes.clone(), extents: move extents,
         multi_text, value_order: move value_order, field_analyzers: move declarations, layout: move layout
     }
     let paths = json_path_plan(meta.json_rows)
     meta.path_ids = paths.len() != 0
-    let directory = if flat { encode_flat(meta, BUILDER_SEGMENT_LIMIT - data.len(), common)? }
-        else { encode_directory(meta, BUILDER_SEGMENT_LIMIT - data.len(), paths)? }
+    let directory = if flat { encode_flat(meta, capacity, common, mut data)? }
+        else if packed { encode_packed(meta, capacity, paths, columns)? }
+        else { encode_directory(meta, capacity, paths)? }
+    builder_append(mut data, fst.view_of())?
+    if flat {
+        let added = append_impacts(meta, common, data.view_of(), BUILDER_SEGMENT_LIMIT - data.len(), mut directory)?
+        meta.impacts = added
+    }
     Segment { version: storage_version(meta), directory: move directory, start: 0, size: data.len(), map: std.ReadMap.empty(),
               posting_modes: move modes, columns: move columns, meta: move meta, data: move data, live: move live }
 }
 
-priv fn builder_matches_row(doc: Document, row: Row) -> bool {
+priv fn builder_matches_row(doc: Document, row: Row, tags: Vec<Field>) -> bool {
     if doc.id.is_empty() || doc.id != row.id || !builder_valid_fields(doc, RepeatedFields {}) { return false }
-    if doc.text.len() != row.lengths.len() || doc.tags.len() != row.tags.len() ||
+    if doc.text.len() != row.lengths.len() || doc.tags.len() != tags.len() ||
         doc.numbers.len() != row.numbers.len() { return false }
     for i in 0..doc.text.len() {
         let length = row.lengths[i].value
@@ -259,7 +273,7 @@ priv fn builder_matches_row(doc: Document, row: Row) -> bool {
             length.to_u64() > doc.text[i].value.len() { return false }
     }
     for i in 0..doc.tags.len() {
-        if doc.tags[i].name != row.tags[i].name || doc.tags[i].value != row.tags[i].value {
+        if doc.tags[i].name != tags[i].name || doc.tags[i].value != tags[i].value {
             return false
         }
     }
@@ -278,10 +292,19 @@ priv fn stored_document(seg: Segment, row: u64) -> Document fails { Error } {
 
 priv fn cached_document(seg: Segment, row: u64, mut cache: RecordCache) -> Document fails { Error } {
     if seg.flat.count != 0 { return flat_document(seg, row)? }
+    if !seg.table.records.is_empty() {
+        if row >= seg.table.records.len() { fail .Corrupt }
+        let info = table_row(seg.table, seg.columns, row)
+        return read_stored_row(seg, row, info, mut cache)?
+    }
     let .Some(info) = seg.meta.rows.get_view(row) else { fail .Corrupt }
+    read_stored_row(seg, row, info, mut cache)?
+}
+
+priv fn read_stored_row(seg: Segment, row: u64, info: Row, mut cache: RecordCache) -> Document fails { Error } {
     if !seg.meta.record_blocks.is_empty() {
         if record_block(seg.meta.record_blocks, row, cache) is .Some(block) {
-            return block_document(seg, row, block, mut cache)?
+            return block_document(seg, row, info, block, mut cache)?
         }
     }
     let data = segment_bytes(seg)
@@ -292,8 +315,12 @@ priv fn cached_document(seg: Segment, row: u64, mut cache: RecordCache) -> Docum
     let bytes = data[info.offset..info.offset + info.length]
     if seg.version >= FORMAT {
         if record_crc(info.id, bytes) != info.crc { fail .Corrupt }
-        if !info.compressed { return unpack_record(bytes, seg.meta, row)? }
+        if !info.compressed {
+            if seg.meta.split { return decode_record(bytes, info)? }
+            return unpack_record(bytes, seg.meta, row)?
+        }
         let plain = std.compress.gzip.decompress(bytes, BUILDER_DOCUMENT_LIMIT) catch { _ => fail .Corrupt }
+        if seg.meta.split { return decode_record(plain, info)? }
         return unpack_record(plain, seg.meta, row)?
     }
     if seg.version == 2 && std.hash.crc32(bytes) != info.crc { fail .Corrupt }
@@ -303,6 +330,13 @@ priv fn cached_document(seg: Segment, row: u64, mut cache: RecordCache) -> Docum
     } else {
         std.json.decode_bytes<Document>(bytes) catch { _ => fail .Corrupt }
     }
-    if !builder_matches_row(doc, info) { fail .Corrupt }
+    // Legacy JSON records duplicate the entire tag directory. Validate
+    // even omitted values before applying the snapshot's projection.
+    if seg.tag_source.original.is_empty() {
+        if !builder_matches_row(doc, info, info.tags) { fail .Corrupt }
+    } else {
+        if !builder_matches_row(doc, info, seg.tag_source.original[row]) { fail .Corrupt }
+        doc.tags = info.tags.clone()
+    }
     doc
 }

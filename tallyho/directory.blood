@@ -175,6 +175,31 @@ priv fn decode_directory(bytes: [u8], size: u64, version: u32) -> Metadata fails
 priv fn read_directory(bytes: [u8], size: u64, wire: u32, repeated: RepeatedFields,
                        validate_rows: bool, mut has_columns: bool) -> Metadata fails { Error } {
     let version = segment_format(wire)?
+    if (wire & SPLIT_FORMAT) != 0 {
+        // Only callers explicitly requesting an owned directory expand
+        // all rows. A mapped snapshot keeps its column representation.
+        let source = TagSource {}
+        let table = ColumnDirectory {}
+        let columns = empty_columns()
+        let meta = read_table(bytes, size, wire, .None, mut source, mut table, mut columns)?
+        has_columns = true
+        for i in 0..table.records.len() { meta.rows.push(table_row(table, columns, i)) }
+        meta.terms = table_terms(table)
+        return move meta
+    }
+    if (wire & PACKED_FORMAT) != 0 {
+        let plain = unpack_directory(bytes, size)?
+        let meta = read_plain_directory(plain, size, wire, version, repeated, validate_rows, mut has_columns)?
+        if !same_analysis(meta.analyzer, Analyzer {}) { fail .Corrupt }
+        return move meta
+    }
+    read_plain_directory(bytes, size, wire, version, repeated, validate_rows, mut has_columns)?
+}
+
+priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, repeated: RepeatedFields,
+                             validate_rows: bool, mut has_columns: bool) -> Metadata fails { Error } {
+    let packed = (wire & PACKED_FORMAT) != 0
+    let block_limit = if packed { PACKED_RECORD_BYTES } else { RECORD_BYTES }
     let filtered = (wire & FILTER_FORMAT) != 0
     let extended = (wire & CHAIN_FORMAT) != 0
     let blocked = (wire & RECORD_FORMAT) != 0
@@ -210,7 +235,7 @@ priv fn read_directory(bytes: [u8], size: u64, wire: u32, repeated: RepeatedFiel
         let id: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
         let flags = posting_uint(bytes, mut r, 2 * BUILDER_DOCUMENT_LIMIT + 1)?
         if blocked && flags == 0 && remaining == 0 {
-            let block = read_record_block(bytes, mut r, i, docs - i, at, end - at)?
+            let block = read_record_block(bytes, mut r, i, docs - i, at, end - at, block_limit)?
             blocks.push(block)
             at += block.stored
             remaining = block.count
@@ -410,7 +435,7 @@ priv fn read_directory(bytes: [u8], size: u64, wire: u32, repeated: RepeatedFiel
         if table.next != table.paths.len() { fail .Corrupt }
     }
     if r.at != bytes.len { fail .Corrupt }
-    Metadata { generation, fst_length, fst_crc, record_blocks: move blocks, rows: move rows, terms: move terms,
+    Metadata { packed, generation, fst_length, fst_crc, record_blocks: move blocks, rows: move rows, terms: move terms,
                extents: move extents, path_ids, json_rows: move json_rows,
                multi_text, value_order: move value_order, field_analyzers: move declarations, layout: move layout,
                deletes: move deletes, analyzer: move analyzer }

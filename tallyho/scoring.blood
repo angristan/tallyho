@@ -24,30 +24,30 @@ priv fn scoring_terms(c: SearchClause) -> [str] {
 priv fn scan_cached_rows(seg: Segment, term: u64, visit: u64 -> ()) fails { Error } {
     let data = term_bytes(seg, term)?
     let table = open_blocks(data, row_count(seg))?
-    if table.df != term_info(seg, term).df { fail .Corrupt }
+    if table.df != term_info(seg, term)?.df { fail .Corrupt }
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     for b in 0..table.blocks {
         let frame = block_frame(data, table, b)?
         frame_counts(data, frame, mut items)?
         for i in 0..frame.n {
             let item = items[i]
-            if item.last >= seg.lengths[item.row].to_u64() { fail .Corrupt }
+            if item.last >= cached_length(seg, item.row) { fail .Corrupt }
             visit(item.row)
         }
     }
 }
 
 priv fn live_frequency(seg: Segment, term: u64, all_live: bool) -> u64 fails { Error } {
-    if all_live { return term_info(seg, term).df }
+    if all_live { return term_info(seg, term)?.df }
     let count: u64 = 0
-    if !seg.lengths.is_empty() {
+    if cached_lengths(seg) {
         scan_cached_rows(seg, term) { row =>
-            if seg.live[row] { count += 1 }
+            if row_live(seg, row) { count += 1 }
         }?
         return count
     }
     let _ = scan_frequencies(seg, term, .None) { item =>
-        if seg.live[item.row] { count += 1 }
+        if row_live(seg, item.row) { count += 1 }
         true
     }?
     count
@@ -223,7 +223,9 @@ priv fn retain_row(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: 
 }
 
 priv fn offer(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: u64, sort: str, score: f64) fails { Error } {
-    let key: Option<i64> = if sort.is_empty() || seg.flat.count != 0 { .None } else { number_value(seg.meta.rows[row].numbers, sort) }
+    let key: Option<i64> = if sort.is_empty() || seg.flat.count != 0 { .None }
+        else if !seg.table.records.is_empty() { column_number(seg.columns, row, sort) }
+        else { number_value(seg.meta.rows[row].numbers, sort) }
     retain_row(mut heap, k, seg, row, key, .None, score)?
 }
 

@@ -294,7 +294,9 @@ priv fn unmap(move backing: std.ReadMap) {
 }
 
 priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields,
-                      mut has_columns: bool, mut flat: FlatDirectory, mut lengths: Vec<u32>) -> Metadata fails { Error } {
+                      mut has_columns: bool, mut flat: FlatDirectory, mut lengths: Vec<u32>,
+                      selected: Option<Vec<str>>, mut source: TagSource, mut table: ColumnDirectory,
+                      mut columns: Columns) -> Metadata fails { Error } {
     let raw = backing.view_of()
     if raw.len() > MAX_FILE { fail .Corrupt }
     let start = check_frame(raw, SEG_MAGIC)?
@@ -304,7 +306,15 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
     if version < TEXT_FORMAT && (version == POSITION_FORMAT) != analyzer.tokenizer.is_some() { fail .Corrupt }
     if version < FORMAT && repeated.numbers.len() != 0 { fail .Corrupt }
     let meta = if (wire & FLAT_FORMAT) != 0 {
-        read_flat(raw[12..start], end - start, mut flat, mut lengths)?
+        let impacts = (wire & IMPACT_FORMAT) != 0
+        let n = if impacts { read_impacts(raw[12..start], mut flat.impacts)? } else { start - 12 }
+        let info = read_flat(raw[12..12 + n], end - start, mut flat, mut lengths,
+                             (wire & PAGED_FORMAT) != 0, start - 12 - n)?
+        for list in flat.impacts { if list.term >= flat.words { fail .Corrupt } }
+        info.impacts = impacts
+        move info
+    } else if (wire & SPLIT_FORMAT) != 0 {
+        read_table(raw[12..start], end - start, wire, selected, mut source, mut table, mut columns)?
     } else if version >= FORMAT {
         read_directory(raw[12..start], end - start, wire, repeated, true, mut has_columns)?
     } else {
@@ -312,7 +322,7 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
         std.json.decode_bytes<Metadata>(raw[12..start]) catch { e => fail .Corrupt }
     }
     if meta.generation != id || !same_analysis(meta.analyzer, analyzer) { fail .Corrupt }
-    if version < FORMAT && (meta.flat || !meta.record_blocks.is_empty() ||
+    if version < FORMAT && (meta.flat || meta.paged || meta.packed || meta.split || meta.impacts || !meta.record_blocks.is_empty() ||
        filtered_analysis(meta.analyzer) || extended_analysis(meta.analyzer)) { fail .Corrupt }
     if version >= FORMAT && directory_format(meta) != wire { fail .Corrupt }
     if version < POSITION_FORMAT && !meta.extents.is_empty() { fail .Corrupt }
@@ -325,25 +335,33 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
     if std.bytes.load_u32_le(raw, 4) == 1 {
         if meta.fst_length != 0 || !same_analysis(meta.analyzer, Analyzer {}) { fail .Corrupt }
     } else {
-        if (meta.terms.is_empty() && flat.words == 0) != (meta.fst_length == 0) { fail .Corrupt }
+        if (meta.terms.is_empty() && table.terms.is_empty() && flat.words == 0) != (meta.fst_length == 0) { fail .Corrupt }
         let bytes = raw[end - meta.fst_length..end]
-        if std.hash.crc32(bytes) != meta.fst_crc { fail .Corrupt }
+        let crc = std.hash.crc32(bytes)
+        if meta.paged { crc = routing_crc(flat, raw, crc) }
+        if crc != meta.fst_crc { fail .Corrupt }
         // Queries check visited paths. verify() also rebuilds the canonical FST.
     }
     move meta
 }
 
-priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields) -> Segment fails { Error } {
+priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields,
+                       selected: Option<Vec<str>>) -> Segment fails { Error } {
     errdefer unmap(move backing)
     let has_columns = false
     let flat = FlatDirectory {}
     let lengths: Vec<u32> = []
-    let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns, mut flat, mut lengths)?
-    let columns = if has_columns { build_columns(meta.rows) } else { empty_columns() }
+    let source = TagSource {}
+    let table = ColumnDirectory {}
+    let columns = empty_columns()
+    let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns, mut flat, mut lengths,
+                             selected, mut source, mut table, mut columns)?
+    if !meta.split && selected is .Some(names) { select_tags(names, mut meta.rows, mut source) }
+    if has_columns { columns = build_columns(meta.rows) }
     let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
     let version = segment_format(std.bytes.load_u32_le(backing.view_of(), 4))?
     let size = backing.len() - start - 4
-    Segment { start, size, version, map: move backing, columns: move columns,
+    Segment { start, size, version, map: move backing, columns: move columns, tag_source: move source, table: move table,
               meta: move meta, data: [], live: [], flat: move flat, lengths: move lengths }
 }
 
@@ -374,9 +392,15 @@ priv fn pin_manifest(root: str, move list: Manifest) -> Mapped needs { std.sys.F
 }
 
 priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
+    snapshot_projected(move pinned, .None)?
+}
+
+priv fn snapshot_projected(move pinned: Mapped, selected: Option<Vec<str>>) -> Index fails { Error } {
     defer close_maps(move pinned)
+    if selected.is_some() && pinned.list.schema.is_some() { fail .Invalid }
     let index = empty()
     errdefer close(move index)
+    index.selected_tags = selected.clone()
     index.generation = last_id(pinned.list)
     index.guards = pinned.list.guards
     index.analyzer = pinned.list.analyzer.clone()
@@ -387,9 +411,14 @@ priv fn snapshot(move pinned: Mapped) -> Index fails { Error } {
     while n > 0 {
         n -= 1
         let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
-        let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated)?
+        let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated, selected)?
         if (seg.meta.path_ids && (pinned.list.guards & JSON_PATH_FORMAT) == 0) ||
-           (seg.meta.flat && (pinned.list.guards & FLAT_FORMAT) == 0) {
+           (seg.meta.packed && ((pinned.list.guards & PACKED_FORMAT) == 0 ||
+            (!seg.meta.record_blocks.is_empty() && (pinned.list.guards & RECORD_FORMAT) == 0))) ||
+           (seg.meta.impacts && (pinned.list.guards & IMPACT_FORMAT) == 0) ||
+           (seg.meta.split && (pinned.list.guards & SPLIT_FORMAT) == 0) ||
+           (seg.meta.flat && (pinned.list.guards & FLAT_FORMAT) == 0) ||
+           (seg.meta.paged && (pinned.list.guards & PAGED_FORMAT) == 0) {
             close_segment(move seg)
             fail .Corrupt
         }

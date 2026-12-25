@@ -104,9 +104,9 @@ priv fn validate_flat_fst(seg: Segment) fails { Error } {
     let n = term_count(seg)
     if n == 0 { fail .Corrupt }
     for i in 1..n {
-        fst_add_word(mut b, mut word, term_word(seg, i - 1), term_word(seg, i)) catch { _ => fail .Corrupt }
+        fst_add_word(mut b, mut word, term_word(seg, i - 1)?, term_word(seg, i)?) catch { _ => fail .Corrupt }
     }
-    fst_add_word(mut b, mut word, term_word(seg, n - 1), "") catch { _ => fail .Corrupt }
+    fst_add_word(mut b, mut word, term_word(seg, n - 1)?, "") catch { _ => fail .Corrupt }
     let root = fst_pending(mut b, 0) catch { _ => fail .Corrupt }
     let offset = fst_intern(mut b, root) catch { _ => fail .Corrupt }
     b.bytes.push_u32_le(0)
@@ -253,13 +253,13 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
 }
 
 priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: str,
-                   maximum: u64, single: str = "", words: u64 = 0) -> Vec<u64> fails { Error } {
+                   maximum: u64, single: str = "", words: u64 = 0, bands: Vec<TermBand> = []) -> Vec<u64> fails { Error } {
     let q: Vec<u32> = []
     for c: u32 in word.chars() { q.push(c) }
     let fuzzy = kind == "fuzzy" || kind == "fuzzy_prefix"
     let prefix = kind == "prefix" || kind == "fuzzy_prefix"
     let initial = FstEdit { ahead: fuzzy && !q.is_empty() }
-    fst_traverse(data, terms, single, words, field, fuzzy, prefix, maximum, initial,
+    fst_traverse(data, terms, single, words, bands, field, fuzzy, prefix, maximum, initial,
         { state => fst_accepts(state, q.len()) },
         { state, c =>
             let next = fst_step(state, q, c, fuzzy)
@@ -267,7 +267,7 @@ priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: st
         })?
 }
 
-priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, single: str, words: u64, field: str, fuzzy: bool,
+priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, single: str, words: u64, bands: Vec<TermBand>, field: str, fuzzy: bool,
                               prefix: bool, maximum: u64, initial: T, accepts: (T) -> bool,
                               step: (T, u32) -> Option<T>) -> Vec<u64> fails { Error } {
     if words != 0 {
@@ -281,11 +281,12 @@ priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, single: str, words: 
         fst_walk(data[0..head], root, 0, words, fuzzy, prefix, maximum, mut matches, initial, accepts, step)?
         return move matches
     }
-    if terms.is_empty() && data.len() == 0 { return [] }
+    if terms.is_empty() && bands.is_empty() && data.len() == 0 { return [] }
     if data.len() < 4 || data.len() > MAX_FILE || terms.len() > MAX_FILE { fail .Corrupt }
     let tail = data.len() - 4
     let fields = std.bytes.load_u32_le(data, tail).to_u64()
-    if fields > tail / 8 || fields > terms.len() { fail .Corrupt }
+    if fields > tail / 8 || (bands.is_empty() && fields > terms.len()) ||
+       (!bands.is_empty() && fields != bands.len()) { fail .Corrupt }
     let stop = tail - fields * 8
     if fields == 0 { fail .Corrupt }
     let hits: Vec<u64> = []
@@ -294,6 +295,15 @@ priv fn fst_traverse<T: Copy>(data: [u8], terms: Vec<Term>, single: str, words: 
         let at = stop + i * 8
         if std.bytes.load_u32_le(data, at).to_u64() != base { fail .Corrupt }
         let root = std.bytes.load_u32_le(data, at + 4).to_u64()
+        if !bands.is_empty() {
+            let band = bands[i]
+            if root >= stop { fail .Corrupt }
+            if field.is_empty() || field == band.field {
+                fst_walk(data[0..stop], root, base, band.end, fuzzy, prefix, maximum, mut hits, initial, accepts, step)?
+            }
+            base = band.end
+            continue
+        }
         let end = terms.len()
         if i + 1 < fields { end = std.bytes.load_u32_le(data, at + 8).to_u64() }
         if base >= end || end > terms.len() || root >= stop { fail .Corrupt }

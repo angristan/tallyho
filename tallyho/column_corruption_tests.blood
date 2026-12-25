@@ -1,0 +1,191 @@
+namespace tallyho
+
+priv fn corruption_batch() -> Batch {
+    let batch = Batch {}
+    for i in 0..513 {
+        batch.documents.push(Document {
+            id: "海$i",
+            text: [Field { name: "a", value: "café zebra" }, Field { name: "b", value: "tea" }],
+            numbers: [Number { name: "n", value: i.to_i64() }],
+            tags: [Field { name: "k", value: if i == 0 { "x" } else { "y" } },
+                   Field { name: "v", value: "value$i" }]
+        })
+    }
+    move batch
+}
+
+priv fn table_core_size(directory: Vec<u8>) -> u64 {
+    std.bytes.load_u32_le(directory.view_of(), directory.len() - 4).to_u64()
+}
+
+// Rebuild the gzip member and relocate the unchanged stripes. The generation
+// lives outside gzip; unpack_directory has copied it into the plaintext.
+priv fn repack_table(seg: Segment, plain: Vec<u8>) -> Vec<u8> {
+    let data = plain.clone()
+    data.put_u64_le(0, 0)
+    let gzip = std.compress.gzip.compress(data.view_of())
+    let out: Vec<u8> = []
+    out.push_u64_le(seg.meta.generation)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(gzip.view_of())
+    let core = out.len()
+    out.push_bytes(seg.directory.view_of()[table_core_size(seg.directory)..seg.directory.len() - 4])
+    out.push_u32_le(core.to_u32())
+    move out
+}
+
+priv fn reject_table_core(seg: Segment, plain: Vec<u8>) {
+    let directory = repack_table(seg, plain)
+    assert (try decode_directory(directory, seg.size, directory_format(seg.meta))) is .Err(.Corrupt)
+}
+
+test "rectangular directories check layout markers, coverage and individual UTF-8 ID boundaries" {
+    let seg = build_configured_segment(corruption_batch(), 7, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let wire = directory_format(seg.meta)
+    assert wire == (FORMAT | PACKED_FORMAT | SPLIT_FORMAT | RECORD_FORMAT)
+    let core = table_core_size(seg.directory)
+    let plain = unpack_directory(seg.directory.view_of()[0..core], seg.size)?
+    assert decode_directory(repack_table(seg, plain), seg.size, wire)?.rows.len() == 513
+    for bit in [SPLIT_FORMAT, RECORD_FORMAT] {
+        assert (try decode_directory(seg.directory, seg.size, wire & ~bit)) is .Err(.Corrupt)
+    }
+    for end in [0u64, 31, core - 1, core + 1, seg.directory.len() - 4] {
+        let bad = seg.directory.clone()
+        bad.put_u32_le(bad.len() - 4, end.to_u32())
+        assert (try decode_directory(bad, seg.size, wire)) is .Err(.Corrupt)
+    }
+    let marker = plain.clone()
+    marker.put_u32_le(28, 2)
+    reject_table_core(seg, marker)
+    assert (try decode_directory(seg.directory, seg.size + 1, wire)) is .Err(.Corrupt)
+    let r = bind.reader_with_budget(DIRECTORY_BYTES, plain.len(), 0)
+    assert posting_uint(plain, mut r, 64)? == 4
+    assert posting_uint(plain, mut r, 1)? == 0
+    let _ = read_record_block(plain, mut r, 0, 513, 0, seg.size, PACKED_RECORD_BYTES)?
+    let _ = posting_uint(plain, mut r, 2 * PACKED_RECORD_BYTES)?
+    // Move one byte of the second 海 to the first ID without changing the total.
+    assert plain[r.at] == 4
+    plain[DIRECTORY_BYTES] += 1
+    plain[r.at] -= 1
+    reject_table_core(seg, plain)
+}
+
+test "rectangular numeric pages, term bands and word boundaries are checked inside valid gzip" {
+    let seg = build_configured_segment(corruption_batch(), 7, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let plain = unpack_directory(seg.directory.view_of()[0..table_core_size(seg.directory)], seg.size)?
+    let stored = std.bytes.load_u32_le(plain.view_of(), 8).to_u64()
+    let table = ColumnDirectory {}
+    let r = bind.reader_with_budget(DIRECTORY_BYTES, plain.len(), 0)
+    let _ = read_table_records(plain, mut r, 513, stored, seg.size - seg.meta.fst_length, true, mut table)?
+    let columns = empty_columns()
+    let names = Set.new<str>()
+    read_table_columns(plain, mut r, 513, mut table, mut columns, mut names)?
+    let bands = r.at
+    // The final page has one row. Supply the entire advertised delta so
+    // width alone distinguishes the two cases, with the bands still aligned.
+    let col = columns.numbers.values_view()[0]
+    let width = bands - col.data.len() - 1
+    assert plain[width] == 0
+    for bytes in [8u8, 9] {
+        let padded: Vec<u8> = []
+        padded.push_bytes(plain.view_of()[0..bands])
+        padded[width] = bytes
+        for _ in 0..bytes.to_u64() { padded.push(0) }
+        padded.push_bytes(plain.view_of()[bands..plain.len()])
+        if bytes == 8 {
+            let meta = decode_directory(repack_table(seg, padded), seg.size, directory_format(seg.meta))?
+            assert meta.rows[512].numbers[0].value == 512
+        } else { reject_table_core(seg, padded) }
+    }
+    assert json_row_text(plain, mut r, 64)? == "a" && posting_uint(plain, mut r, 3)? == 2
+    assert json_row_text(plain, mut r, 64)? == "b" && posting_uint(plain, mut r, 3)? == 1
+    for count in [0u8, 4] {
+        let broken = plain.clone()
+        broken[bands + 2] = count
+        reject_table_core(seg, broken)
+    }
+    for name in [plain[bands + 1], 110u8] {
+        let broken = plain.clone()
+        broken[bands + 4] = name // duplicate band or numeric field n
+        reject_table_core(seg, broken)
+    }
+    let first = r.at
+    assert posting_uint(plain, mut r, 64)? == 5
+    let _ = posting_uint(plain, mut r, stored)?
+    let _ = posting_uint(plain, mut r, 513)?
+    assert plain[r.at] == 5
+    // "café" and "zebra" still occupy ten bytes together.
+    plain[first] -= 1
+    plain[r.at] += 1
+    reject_table_core(seg, plain)
+}
+
+test "projecting away a dictionary still checks first use, range and coverage of all ordinals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordinals")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, corruption_batch())?
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let start = check_frame(raw.view_of(), SEG_MAGIC)?
+        let codes = {
+            let index = open_projected(root, ["v"])?
+            defer close(move index)
+            let stripe = index.segments[0].tag_source.stripes[0]
+            assert stripe.name == "k" && stripe.keys == ["x", "y"]
+            12 + stripe.codes
+        }
+        for mode in 0..3 {
+            let bad = raw.clone()
+            if mode == 0 {
+                bad[codes] = 1
+                bad[codes + 1] = 0
+            } else if mode == 1 { bad[codes + 512] = 2 }
+            else { for i in 1..513 { bad[codes + i] = 0 } }
+            let crc = std.hash.crc32(bad.view_of()[0..start])
+            bad.put_u32_le(bad.len() - 4, crc)
+            std.sys.Fs.write(path, bad)?
+            assert (try open_bad_projection(root, ["v"])) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "a projected final stripe defers rejection of an extra value inside valid gzip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-extra-value")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, corruption_batch())?
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let start = check_frame(raw.view_of(), SEG_MAGIC)?
+        let block = {
+            let index = open_projected(root, ["k"])?
+            defer close(move index)
+            index.segments[0].tag_source.stripes[1].blocks[4]
+        }
+        assert 12 + block.offset + block.length == start - 4
+        let plain = tag_block_data(raw.view_of()[12..start], block)?
+        plain.push(0) // a second, empty string for a one-row group
+        let packed = std.compress.gzip.compress(plain.view_of())
+        let directory: Vec<u8> = []
+        directory.push_bytes(raw.view_of()[12..12 + block.offset - 8])
+        directory.push_u32_le(plain.len().to_u32())
+        directory.push_u32_le(packed.len().to_u32())
+        directory.push_bytes(packed.view_of())
+        directory.push_bytes(raw.view_of()[start - 4..start])
+        let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+        let bad = seal_version(SEG_MAGIC, wire, directory, raw.view_of()[start..raw.len() - 4], MAX_FILE)?
+        std.sys.Fs.write(path, bad)?
+        assert (try open_bad_projection(root, ["v"])) is .Err(.Corrupt)
+        let index = open_projected(root, ["k"])?
+        defer close(move index)
+        assert header(index, "海512")?.tags.len() == 1
+        assert original_header(index, "海511")?.tags.len() == 2
+        assert (try original_header(index, "海512")) is .Err(.Corrupt)
+        assert (try verify(index)) is .Err(.Corrupt)
+    }
+}

@@ -93,7 +93,7 @@ priv fn store_flat(batch: Batch, terms: Vec<Term>, mut common: Vec<u16>, mut row
 priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Document fails { Error } {
     let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
     let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
-    if size < 8 || size < seg.lengths[row].to_u64() { fail .Corrupt }
+    if size < 8 || size < cached_length(seg, row) { fail .Corrupt }
     let buffer = std.bytes.Bytes.with_capacity(size)
     let first = true
     while buffer.len() < size {
@@ -118,7 +118,7 @@ priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Docum
             (code.to_u64() - 128) * 256 + bytes[r.at - 1].to_u64()
         }
         if ordinal >= term_count(seg) { fail .Corrupt }
-        let word = term_word(seg, ordinal)
+        let word = term_word(seg, ordinal)?
         if word.len() > size - buffer.len() { fail .Corrupt }
         buffer.push_bytes(word)
     }

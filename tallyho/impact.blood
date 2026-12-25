@@ -1,0 +1,207 @@
+namespace tallyho
+
+// Keep the shortest 32 (length, row) pairs independently for each TF.
+// Packed keys compare in the same order as the two unsigned components.
+priv const IMPACT_FORMAT: u32 = 0x08000000
+priv const IMPACT_K: u64 = 32
+priv const IMPACT_TF: u64 = 64
+priv const IMPACT_TERMS: u64 = 32
+
+@derive(Copy)
+priv struct ImpactList {
+    term: u64
+    start: u64
+    end: u64
+    crc: u32
+}
+
+priv fn impact_list(data: [u8], lengths: [u32]) -> Vec<u8> fails { Error } {
+    let table = open_blocks(data, lengths.len)?
+    let keys = Vec.filled(IMPACT_TF * IMPACT_K, 0u64)
+    let counts: [u64; 64] = [0; 64]
+    let items = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    for b in 0..table.blocks {
+        let frame = block_frame(data, table, b)?
+        frame_counts(data, frame, mut items)?
+        for i in 0..frame.n {
+            let item = items[i]
+            if item.count > IMPACT_TF { return [] }
+            let length = lengths[item.row].to_u64()
+            if item.last >= length || item.count == 0 { fail .Corrupt }
+            let tf = item.count - 1
+            let base = tf * IMPACT_K
+            let key = (length << 32) | item.row
+            let n = counts[tf]
+            counts[tf] += 1
+            if n >= IMPACT_K && key >= keys[base + IMPACT_K - 1] { continue }
+            let j = base + std.num.min(n, IMPACT_K - 1)
+            while j > base && key < keys[j - 1] {
+                keys[j] = keys[j - 1]
+                j -= 1
+            }
+            keys[j] = key
+        }
+    }
+    let out: Vec<u8> = []
+    for tf in 0..IMPACT_TF {
+        if counts[tf] == 0 { continue }
+        out.push_u32_le((tf + 1).to_u32())
+        out.push_u32_le(counts[tf].to_u32())
+        for j in 0..std.num.min(counts[tf], IMPACT_K) {
+            out.push_u64_le(keys[tf * IMPACT_K + j])
+        }
+    }
+    move out
+}
+
+// Append only complete lists. The trailer gives the byte length excluding
+// itself, so the legacy directory can be parsed without knowing this layout.
+priv fn append_impacts(meta: Metadata, common: Vec<u16>, data: [u8], capacity: u64,
+                       mut out: Vec<u8>) -> bool fails { Error } {
+    let start = out.len()
+    let lengths: Vec<u32> = []
+    for i in 0..std.num.min(common.len(), IMPACT_TERMS) {
+        let term = common[i].to_u64()
+        let t = meta.terms[term]
+        if t.df < 4096 || t.df * 16 < meta.rows.len() { break }
+        if lengths.is_empty() {
+            lengths = Vec.with_capacity(meta.rows.len())
+            for row in meta.rows { lengths.push(row.lengths[0].value.to_u32()) }
+        }
+        let list = impact_list(data[t.offset..t.offset + t.length], lengths.view_of())?
+        if list.is_empty() { continue }
+        if out.len() + 16 + list.len() > capacity { break }
+        out.push_u32_le(term.to_u32())
+        out.push_u32_le(list.len().to_u32())
+        out.push_u32_le(std.hash.crc32(list.view_of()))
+        out.push_bytes(list.view_of())
+    }
+    let size = out.len() - start
+    if size == 0 { return false }
+    out.push_u32_le(size.to_u32())
+    true
+}
+
+priv fn read_impacts(bytes: [u8], mut lists: Vec<ImpactList>) -> u64 fails { Error } {
+    if bytes.len < 4 { fail .Corrupt }
+    let end = bytes.len - 4
+    let size = std.bytes.load_u32_le(bytes, end).to_u64()
+    if size == 0 || size > end { fail .Corrupt }
+    let at = end - size
+    while at < end {
+        if lists.len() >= IMPACT_TERMS || end - at < 12 { fail .Corrupt }
+        let term = std.bytes.load_u32_le(bytes, at).to_u64()
+        let n = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let crc = std.bytes.load_u32_le(bytes, at + 8)
+        at += 12
+        if n < 16 || n > IMPACT_TF * (8 + 8 * IMPACT_K) || n > end - at { fail .Corrupt }
+        for prior in lists { if prior.term == term { fail .Corrupt } }
+        lists.push(ImpactList { term, start: 12 + at, end: 12 + at + n, crc })
+        at += n
+    }
+    end - size
+}
+
+priv fn impact_bytes(seg: Segment, list: ImpactList) -> [u8] fails { Error } {
+    let bytes = seg.map.view_of()[list.start..list.end]
+    if std.hash.crc32(bytes) != list.crc { fail .Corrupt }
+    bytes
+}
+
+priv fn verify_impacts(seg: Segment) fails { Error } {
+    if seg.flat.impacts.is_empty() { return }
+    let lengths: Vec<u32> = []
+    if seg.meta.paged {
+        lengths = Vec.with_capacity(row_count(seg))
+        for row in 0..row_count(seg) { lengths.push(cached_length(seg, row).to_u32()) }
+    }
+    for list in seg.flat.impacts {
+        let bytes = impact_bytes(seg, list)?
+        let data = term_bytes(seg, list.term)?
+        let expected = if seg.meta.paged { impact_list(data, lengths.view_of())? }
+                       else { impact_list(data, seg.lengths.view_of())? }
+        if !(std.bytes.cmp(expected.view_of(), bytes) is .Equal) { fail .Corrupt }
+    }
+}
+
+// For fixed TF, BM25 is nonincreasing with length, including rounded
+// arithmetic. A cutoff tie may cross either length boundary: an omitted
+// row of the cutoff length can precede a shorter retained row by ID.
+// Prove both strict drops before touching the heap.
+priv fn impact_search(seg: Segment, term: u64, weight: Weight, boost: f64, range: u64,
+                      k: u64, exact: bool, mut heap: std.BinaryHeap<OrderedHit>,
+                      mut run: Execution) -> bool fails { Error } {
+    if k > IMPACT_K { return false }
+    for list in seg.flat.impacts {
+        if list.term != term { continue }
+        let bytes = impact_bytes(seg, list)?
+        let df = term_info(seg, term)?.df
+        let total: u64 = 0
+        let prev: u64 = 0
+        let at: u64 = 0
+        let groups: u64 = 0
+        while at < bytes.len {
+            if bytes.len - at < 8 { fail .Corrupt }
+            let tf = std.bytes.load_u32_le(bytes, at).to_u64()
+            let n = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+            at += 8
+            total += n
+            at += 8 * std.num.min(n, IMPACT_K)
+            if tf <= prev || tf > IMPACT_TF || n == 0 || at > bytes.len { fail .Corrupt }
+            prev = tf
+            groups += 1
+            if n > IMPACT_K {
+                let length = std.bytes.load_u64_le(bytes, at - 8) >> 32
+                let first = std.bytes.load_u64_le(bytes, at - 8 * IMPACT_K) >> 32
+                if length < tf || first > length { fail .Corrupt }
+                let score = bm25_length(weight, length, tf)? * boost
+                if score <= bm25_length(weight, length + 1, tf)? * boost { return false }
+                if first < length && bm25_length(weight, length - 1, tf)? * boost <= score { return false }
+            }
+        }
+        if total != df { fail .Corrupt }
+        at = 0
+        // Check a repeated row across TF groups without growing a hash
+        // table on every small segment. Only higher ordinals need a set.
+        let seen: [u64; 1024] = [0; 1024]
+        let high = Set.new<u64>()
+        let floor = ordered_floor(heap, k)
+        while at < bytes.len {
+            let tf = std.bytes.load_u32_le(bytes, at).to_u64()
+            let n = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+            at += 8
+            let last: u64 = 0
+            for _ in 0..std.num.min(n, IMPACT_K) {
+                let key = std.bytes.load_u64_le(bytes, at)
+                at += 8
+                let row = key & 0xffff_ffff
+                let length = key >> 32
+                if key <= last || row >= row_count(seg) || length < tf || cached_length(seg, row) != length { fail .Corrupt }
+                if groups > 1 {
+                    if row < 65536 {
+                        let slot = row >> 6
+                        let mask = 1u64 << (row & 63)
+                        if (seen[slot] & mask) != 0 { fail .Corrupt }
+                        seen[slot] |= mask
+                    } else if !high.insert(row) { fail .Corrupt }
+                }
+                last = key
+                let score = bm25_length(weight, length, tf)? * boost
+                run.scored_rows += 1
+                if score < floor { continue }
+                if !score.is_finite() { fail .Invalid }
+                let hit = OrderedHit { range, row, score }
+                if heap.len() < k { heap.push(hit) }
+                else if heap.peek_view() is .Some(worst) && hit.cmp(worst) is .Less {
+                    let _ = heap.replace_top(hit)
+                }
+                floor = ordered_floor(heap, k)
+            }
+        }
+        if exact { run.page.total += df }
+        run.skipped_blocks += (df + 127) / 128
+        run.pruned_windows += 1
+        return true
+    }
+    false
+}

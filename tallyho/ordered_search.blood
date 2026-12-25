@@ -66,7 +66,7 @@ priv fn ordered_score(c: ScoreCursor, factors: OrderedFactors, length: u64, coun
 
 priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: bool,
                        factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution) fails { Error } {
-    let t = term_info(seg, c.term)
+    let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let floor = ordered_floor(heap, k)
@@ -82,7 +82,7 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
         run.scored_rows += frame.n
         for i in 0..frame.n {
             let item = items[i]
-            let length = seg.lengths[item.row].to_u64()
+            let length = cached_length(seg, item.row)
             if item.last >= length { fail .Corrupt }
             let score = ordered_score(c, factors, length, item.count)?
             ordered_offer(mut heap, k, range, item.row, score, mut floor)?
@@ -94,7 +94,7 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
 priv fn ordered_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start: u64, end: u64,
                     factors: OrderedFactors, mut seen: [u64; 64], mut scores: [f64; 4096],
                     mut next: u64, mut run: Execution) fails { Error } {
-    let t = term_info(seg, c.term)
+    let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     while c.block < c.table.blocks {
         if c.at == 0 {
@@ -112,7 +112,7 @@ priv fn ordered_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, sta
                 next = std.num.min(next, item.row)
                 return
             }
-            let length = seg.lengths[item.row].to_u64()
+            let length = cached_length(seg, item.row)
             if item.last >= length { fail .Corrupt }
             // A block skip can land inside another list's frame.
             if item.row < start { continue }
@@ -177,7 +177,7 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
            !clause.lexical || clause.kind != "term" || clause.words.len() != 1 || clause.basic { return false }
     }
     for seg in index.segments {
-        if seg.lengths.is_empty() || !seg.all_live || seg.version >= POSITION_FORMAT { return false }
+        if !cached_lengths(seg) || !seg.all_live || seg.version >= POSITION_FORMAT { return false }
     }
     // Each named leaf resolves to at most one list per segment. Retain the
     // ordinals from the statistics pass so ranking needn't walk the FST again.
@@ -192,7 +192,7 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
                 continue
             }
             if hits.len() != 1 { fail .Corrupt }
-            let n = term_info(seg, hits[0]).df
+            let n = term_info(seg, hits[0])?.df
             if n == 0 || n > row_count(seg) { fail .Corrupt }
             df[j] += n
             largest = std.num.max(largest, df[j])
@@ -221,6 +221,10 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
     for range in 0..index.segments.len() {
         let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
         let seg = index.segments[s]
+        if plan.clauses.len() == 1 && terms[s] != std.u64.MAX &&
+           impact_search(seg, terms[s], weights[0], plan.clauses[0].boost, range, plan.k, exact, mut heap, mut run)? {
+            continue
+        }
         let cursors: Vec<ScoreCursor> = Vec.with_capacity(plan.clauses.len())
         for j in 0..plan.clauses.len() {
             let term = terms[s * plan.clauses.len() + j]

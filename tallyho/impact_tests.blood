@@ -1,0 +1,223 @@
+namespace tallyho
+
+test "ordered impacts rescore across segments, offsets, ties and norm rounding" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["a", "z"] {
+            let docs: Vec<Document> = []
+            for i in 0..5000u64 {
+                let text = "red "
+                if i % 7 == 0 { text.push("red ") }
+                if i % 23 == 0 { text.push("red red ") }
+                let length = if prefix == "a" { 9 + i % 13 } else { 40 + (1 - i % 2) }
+                for _ in 0..(length - text.len() / 4) { text.push("pad ") }
+                docs.push(competitive_doc("$prefix${10000 + i}", text))
+            }
+            let _ = commit(root, Batch { documents: move docs })?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids && index.segments[0].flat.impacts.len() == 2
+        verify(index)?
+        for norms in [false, true] {
+            let q = Query { tantivy_norms: norms, limit: 20, offset: 12, clauses: [
+                Clause { field: "body", text: "red", boost: 1.7 },
+            ] }
+            for exact in [true, false] {
+                let run = check_competitive(index, q, exact)?
+                assert run.skipped_blocks >= 40
+                if norms { assert run.decoded_blocks > 0 }
+                else { assert run.decoded_blocks == 0 && run.scored_rows <= 256 }
+            }
+            q.offset = 13
+            assert check_competitive(index, q, true)?.decoded_blocks == 80
+            q.offset = 0
+            q.clauses[0].boost = std.f64.from_bits(1)
+            assert check_competitive(index, q, true)?.decoded_blocks == 80
+        }
+    }
+}
+
+test "impact list checksums, segment guards and canonical verification" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-verify")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..4096u64 {
+            batch.documents.push(competitive_doc("id${10000 + i}", "common"))
+        }
+        let _ = commit(root, batch)?
+        let saved = manifest(root)?
+        assert saved.guards == (FLAT_FORMAT | IMPACT_FORMAT)
+        assert (try segment_format(FORMAT | IMPACT_FORMAT)) is .Err(.Unsupported)
+        let missing = saved.clone()
+        missing.guards = FLAT_FORMAT
+        save_manifest(root, missing)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        save_manifest(root, saved)?
+        let path = "$root/seg-1.th"
+        let data = std.sys.Fs.read(path)?
+        let start = check_frame(data.view_of(), SEG_MAGIC)?
+        let lists: Vec<ImpactList> = []
+        let _ = read_impacts(data.view_of()[12..start], mut lists)?
+        assert lists.len() == 1
+        let list = lists[0]
+        let q = Query { clauses: [Clause { field: "body", text: "common" }], limit: 20 }
+        for mode in 0..3 {
+            let raw = data.clone()
+            if mode == 0 { raw.put_u32_le(start - 4, std.u32.MAX) }
+            else {
+                // A plausible but noncanonical replacement for the last retained row.
+                raw.put_u32_le(list.end - 8, 32)
+                if mode == 2 {
+                    let crc = std.hash.crc32(raw.view_of()[list.start..list.end])
+                    raw.put_u32_le(list.start - 4, crc)
+                }
+            }
+            let crc = std.hash.crc32(raw.view_of()[0..start])
+            raw.put_u32_le(data.len() - 4, crc)
+            std.sys.Fs.write(path, raw)?
+            if mode == 0 {
+                assert (try pin_stats(root)) is .Err(.Corrupt)
+                continue
+            }
+            let bad = open_index(root)?
+            defer close(move bad)
+            if mode == 1 { assert (try search(bad, q)) is .Err(.Corrupt) }
+            assert (try verify(bad)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "impact frequency limits apply per term and boosted overflow remains invalid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-tf")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let text = if i < 4096 { "red blue" } else { "gray gray gray gray gray gray gray gray" }
+            if i == 4095 {
+                for _ in 1..64 { text.push(" red blue") }
+                text.push(" blue")
+            }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        let q = Query { tantivy_stats: true, limit: 20, clauses: [Clause { field: "body", text: "red" }] }
+        assert check_competitive(index, q, true)?.decoded_blocks == 0
+        q.clauses[0].text = "blue"
+        assert check_competitive(index, q, true)?.decoded_blocks == 32
+        q.clauses[0].text = "red"
+        q.clauses[0].boost = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+        assert (try search(index, q)) is .Err(.Invalid)
+        assert (try top_k(index, q)) is .Err(.Invalid)
+    }
+}
+
+test "the cutoff length can tie a shorter row with a later ID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-ties")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..4096u64 {
+            let count = if i < 4065 { 40u64 } else { 39u64 }
+            let pad = std.text.repeat("pad ", count)
+            batch.documents.push(competitive_doc("id${10000 + i}", "common $pad"))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { tantivy_norms: true, limit: 32, clauses: [Clause { field: "body", text: "common" }] }
+        let page = check_competitive(index, q, true)?
+        assert page.decoded_blocks > 0 && page.page.hits.len() == 32
+        for i in 0..32u64 { assert page.page.hits[i].id == "id${10000 + i}" }
+        let _ = check_competitive(index, q, false)?
+        q.tantivy_norms = false
+        assert check_competitive(index, q, true)?.decoded_blocks == 0
+    }
+}
+
+test "impact search rejects a row repeated across frequency groups" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-repeat")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..4096u64 {
+            let text = if i < 2048 { "common filler" } else { "common common" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let start = check_frame(raw.view_of(), SEG_MAGIC)?
+        let lists: Vec<ImpactList> = []
+        let _ = read_impacts(raw.view_of()[12..start], mut lists)?
+        assert lists.len() == 1
+        let list = lists[0]
+        // Keep both groups individually sorted and all lengths correct.
+        raw.put_u32_le(list.start + 8 + 32 * 8 + 8, 0)
+        let crc = std.hash.crc32(raw.view_of()[list.start..list.end])
+        raw.put_u32_le(list.start - 4, crc)
+        let frame = std.hash.crc32(raw.view_of()[0..start])
+        raw.put_u32_le(raw.len() - 4, frame)
+        publish(path, raw.view_of(), false)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 32, clauses: [Clause { field: "body", text: "common" }] }
+        assert (try search(index, q)) is .Err(.Corrupt)
+        assert (try top_k(index, q)) is .Err(.Corrupt)
+        assert (try verify(index)) is .Err(.Corrupt)
+    }
+}
+
+test "impact row uniqueness spans the bitmap boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-boundary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..65538u64 {
+            let text = if i < 65535 { "common pad pad" } else if i < 65537 { "common pad" } else { "common common" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        let start = check_frame(original.view_of(), SEG_MAGIC)?
+        let q = Query { limit: 3, clauses: [Clause { field: "body", text: "common" }] }
+        let list = {
+            let index = open_index(root)?
+            defer close(move index)
+            let run = check_competitive(index, q, true)?
+            assert run.decoded_blocks == 0 && run.page.hits.len() == 3
+            assert run.page.hits[1].id == "id75535" && run.page.hits[2].id == "id75536"
+            let first = index.segments[0].flat.impacts[0]
+            assert first.term == 0
+            first
+        }
+        let at = list.start + 8 + 32 * 8 + 8
+        assert std.bytes.load_u32_le(original.view_of(), at) == 65537
+        for duplicate in [65535u32, 65536] {
+            let raw = original.clone()
+            raw.put_u32_le(at, duplicate)
+            let crc = std.hash.crc32(raw.view_of()[list.start..list.end])
+            raw.put_u32_le(list.start - 4, crc)
+            let frame = std.hash.crc32(raw.view_of()[0..start])
+            raw.put_u32_le(raw.len() - 4, frame)
+            publish(path, raw.view_of(), false)?
+            let index = open_index(root)?
+            defer close(move index)
+            assert (try search(index, q)) is .Err(.Corrupt)
+            assert (try top_k(index, q)) is .Err(.Corrupt)
+        }
+    }
+}

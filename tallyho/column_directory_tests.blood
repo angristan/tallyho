@@ -1,0 +1,137 @@
+namespace tallyho
+
+priv fn varied_columns(n: u64) -> Batch {
+    let batch = Batch {}
+    for i in 0..n {
+        let group = i % 4
+        let price = if i == 0 { std.i64.MIN } else if i == 1 { std.i64.MAX } else { i.to_i64() - 150 }
+        batch.documents.push(Document {
+            id: "café:$i/海", text: [Field { name: "title", value: "café: $group" },
+                Field { name: "empty", value: "" }, Field { name: "content", value: "green tea token$i" }],
+            tags: [Field { name: "id_tag", value: "individual $i" }, Field { name: "topic", value: "group$group" },
+                Field { name: "present", value: "" }],
+            numbers: [Number { name: "price", value: price }, Number { name: "constant", value: -7 }],
+            stored: "source $i",
+        })
+    }
+    move batch
+}
+
+priv fn check_column_queries(disk: Index, ram: Index) fails { Error } {
+    assert std.json.encode(headers(disk)) == std.json.encode(headers(ram))
+    for field in [FastField.Number("price"), .Number("constant"), .Keyword("topic"), .Keyword("id_tag")] {
+        assert std.json.encode(fast_stats(disk, field)?) == std.json.encode(fast_stats(ram, field)?)
+    }
+    for field in ["title", "content", "empty", "absent"] {
+        let req = TermQuery { field: field.clone(), limit: 600 }
+        assert std.json.encode(terms(disk, req)?) == std.json.encode(terms(ram, req)?)
+        assert std.json.encode(field_stats(disk, field)?) == std.json.encode(field_stats(ram, field)?)
+    }
+    for field in ["topic", "present", "id_tag"] {
+        let agg = Aggregation { levels: [Level { kind: "value_count", field: field.clone() }] }
+        assert std.json.encode(aggregate(disk, Query {}, agg)?) == std.json.encode(aggregate(ram, Query {}, agg)?)
+    }
+    for i in [0u64, 1, 63, 64, 127, 128, 512] {
+        let id = "café:$i/海"
+        assert std.json.encode(get(disk, id)?) == std.json.encode(get(ram, id)?)
+        let req = VectorRequest { id: id.clone() }
+        assert std.json.encode(term_vector(disk, req)?.terms) == std.json.encode(term_vector(ram, req)?.terms)
+        assert fast_number(disk, id, "price")? == fast_number(ram, id, "price")?
+    }
+    for c in [Clause { text: "tea" }, Clause { kind: "id", text: "café:25/海" },
+              Clause { kind: "prefix", text: "token45", field: "content" },
+              Clause { kind: "regex", text: "token45.*" }, Clause { kind: "fuzzy_prefix", text: "gren" },
+              Clause { kind: "phrase", field: "content", text: "green tea" },
+              Clause { kind: "tag_contains", field: "id_tag", text: "individual 4" },
+              Clause { kind: "tag_set", field: "topic", terms: ["group0", "group2"] },
+              Clause { kind: "tag", field: "present", text: "" },
+              Clause { kind: "number_set", field: "price", numbers: [std.i64.MAX, 0] },
+              Clause { field: "title", text: "café" }] {
+        let q = Query { clauses: [c.clone()], sort: "price", limit: 40 }
+        let a = search(disk, q)?
+        let b = search(ram, q)?
+        assert a.total == b.total && count(disk, q)? == b.total
+        assert std.json.encode(a.hits) == std.json.encode(b.hits)
+        assert std.json.encode(top_k(disk, q)?) == std.json.encode(b.hits)
+        if !a.hits.is_empty() {
+            let why = explain(disk, q, a.hits[0].id)?
+            assert why.matched && why.score == a.hits[0].score
+        }
+    }
+}
+
+test "columnar segments match ordinary ownership, filters and ranking with arbitrary UTF-8 IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-columns")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = varied_columns(513)
+        let memory = in_memory(batch)?
+        defer close(move memory)
+        let _ = commit(root, batch)?
+        let disk = open_index(root)?
+        defer close(move disk)
+        let seg = disk.segments[0]
+        assert !disk.direct_ids && seg.meta.split && seg.meta.rows.is_empty() && seg.meta.terms.is_empty()
+        assert seg.table.records.len() == 513 && !seg.table.terms.is_empty()
+        verify(disk)?
+        check_column_queries(disk, memory)?
+        let hidden = open_projected(root, [])?
+        defer close(move hidden)
+        assert (try open_bad_projection(root, ["topic", "topic"])) is .Err(.Invalid)
+        assert (try open_bad_projection(root, ["not a field"])) is .Err(.Invalid)
+        assert fast_stats(hidden, .Keyword("topic"))?.missing == 513
+        assert header(hidden, batch.documents[127].id)?.tags.is_empty()
+        assert std.json.encode(original_header(hidden, batch.documents[512].id)?) ==
+               std.json.encode(header(memory, batch.documents[512].id)?)
+        let raw = seg.map.view_of()
+        let decoded = decode_directory(raw[12..seg.start], seg.size, directory_format(seg.meta))?
+        assert decoded.rows.len() == 513 && decoded.terms.len() == term_count(seg)
+        let saved = manifest(root)?
+        let bad = saved.clone()
+        bad.guards &= ~SPLIT_FORMAT
+        save_manifest(root, bad)?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        save_manifest(root, saved)?
+        let _ = compact(root)?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        check_column_queries(fresh, memory)?
+    }
+}
+
+priv fn open_bad_projection(root: str, tags: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let reader = open_projected(root, tags)?
+    close(move reader)
+}
+
+test "empty columns, sparse fallback, repeated tags and outside bounds stay readable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-columns-empty")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = varied_columns(512)
+        for doc in mut batch.documents {
+            for field in mut doc.text { field.value = "" }
+            doc.numbers.clear()
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert index.segments[0].meta.split && term_count(index.segments[0]) == 0
+        assert search(index, Query { clauses: [Clause { text: "missing" }] })?.total == 0
+        assert get(index, batch.documents[2].id)?.text.len() == 3
+        batch.documents[0].tags[0].value = std.text.repeat("x", 2041)
+        batch.documents[1].tags.push(Field { name: "topic", value: "duplicate" })
+        batch.documents[2].text.push(Field { name: "other", value: "present" })
+        let _ = commit(root, batch)?
+        let mixed = open_projected(root, ["topic"])?
+        defer close(move mixed)
+        verify(mixed)?
+        assert mixed.segments[0].meta.packed && !mixed.segments[0].meta.split
+        assert header(mixed, batch.documents[1].id)?.tags.len() == 2
+        assert original_header(mixed, batch.documents[0].id)?.tags[0].value.len() == 2041
+        assert search(mixed, Query { clauses: [Clause { field: "other", text: "present" }] })?.total == 1
+    }
+}

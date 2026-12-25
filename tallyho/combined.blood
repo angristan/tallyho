@@ -7,7 +7,7 @@ pub struct CombinedPage {
     pub hits: Vec<Hit>
 }
 
-// In a partially masked flat range, enumerating one live ID can require
+// In a partially masked range, enumerating one live ID can require
 // examining thousands of rows. Charge that traversal and, when possible,
 // enumerate the other shard instead. Fully hidden ranges take one check.
 priv fn directory_work(index: Index) -> u64 {
@@ -33,7 +33,7 @@ priv fn disjoint_ids(small: Index, large: Index, mut work: u64, mut bytes: u64) 
             let seg = small.segments[s]
             if !seg.has_live { continue }
             for i in 0..row_count(seg) {
-                if seg.live[i] { check_disjoint_id(large, row_id(seg, i), mut bytes)? }
+                if row_live(seg, i) { check_disjoint_id(large, row_id(seg, i), mut bytes)? }
             }
         }
     }

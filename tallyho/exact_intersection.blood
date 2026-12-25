@@ -9,7 +9,7 @@ priv struct RequiredBlock {
 // A candidate only moves forward. Keep one decoded frame per list and
 // skip frames whose last row falls before the next candidate.
 priv fn required_frame(seg: Segment, mut c: ScoreCursor, mut block: RequiredBlock, row: u64) fails { Error } {
-    let t = term_info(seg, c.term)
+    let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     while c.block < c.table.blocks && c.frame.bound.last < row {
         dense_next(data, mut c)?
@@ -34,7 +34,7 @@ priv fn required_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Que
     }
     let plain = plain_rank(query)
     let total: u64 = 0
-    let t = term_info(seg, cursors[lead].term)
+    let t = cursors[lead].info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     for b in 0..cursors[lead].table.blocks {
         let frame = block_frame(data, cursors[lead].table, b)?

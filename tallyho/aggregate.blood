@@ -329,6 +329,16 @@ priv fn collect_level(mut state: Collector, level: Level, source: LevelSource, p
         // Ordinals deduplicate equal values. Row metadata retains every occurrence.
         let budget = FastTagBudget { work: state.work, bytes: state.bytes }
         let count: u64 = 0
+        if columns.unique_tags {
+            for key in columns.tags.keys_view() {
+                json_charge(mut budget.work, 1)?
+                json_charge(mut budget.bytes, key.len())?
+            }
+            if columns.tags.get_view(level.field) is .Some(col) {
+                json_charge(mut budget.bytes, table_tag(col, row).len())?
+                count = 1
+            }
+        }
         for tag in tags {
             if fast_tag_matches(tag, level.field, mut budget)? { count += 1 }
         }

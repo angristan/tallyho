@@ -1,0 +1,294 @@
+namespace tallyho
+
+// A packed segment with the same tag names in every row can move values
+// into independent column blocks. The normal reader still exposes all tags.
+priv const SPLIT_FORMAT: u32 = 0x10000000
+priv const TAG_ROWS: u64 = 128
+priv const TAG_FIELD_LIMIT: u64 = 16
+priv const TAG_BLOCK_BYTES: u64 = 262144
+
+@derive(Copy)
+priv struct TagBlock { offset: u64, length: u64, raw: u64 }
+priv struct TagStripe { name: str, blocks: Vec<TagBlock> = [], codes: u64 = 0, keys: Vec<str> = [] }
+
+priv struct TagSource {
+    // Older layouts have already decoded every row at open time.
+    original: Vec<Vec<Field>> = []
+    stripes: Vec<TagStripe> = []
+}
+
+priv fn split_candidate(rows: Vec<Row>) -> bool {
+    if rows.len() < 512 || rows[0].tags.is_empty() || rows[0].tags.len() > TAG_FIELD_LIMIT { return false }
+    let names = Set.new<str>()
+    for f in rows[0].tags {
+        if f.name.len() > 64 || !names.insert_str_view(f.name) { return false }
+    }
+    let work: u64 = 0
+    for row in rows {
+        if row.tags.len() != names.len() { return false }
+        for i in 0..row.tags.len() {
+            let f = row.tags[i]
+            if f.name != rows[0].tags[i].name || f.value.len() > 2040 { return false }
+            work += f.value.len() + 2
+        }
+    }
+    work <= PACKED_DIRECTORY_BYTES
+}
+
+// A short dictionary followed by one ordinal per row keeps low-cardinality
+// filters ready to use. Larger columns use independently readable gzip
+// blocks, so a projected reader can skip the values until the first hit.
+priv fn append_stripes(rows: Vec<Row>, columns: Columns, capacity: u64, mut out: Vec<u8>) fails { Error } {
+    let core = out.len()
+    let expanded = std.bytes.load_u32_le(out.view_of(), 8).to_u64()
+    let limit = std.num.min(capacity, PACKED_DIRECTORY_BYTES)
+    out.push(rows[0].tags.len().to_u8())
+    let plain: Vec<u8> = []
+    for field in 0..rows[0].tags.len() {
+        let start = out.len()
+        let name = rows[0].tags[field].name
+        bind.Pack.pack(name, mut out.items)
+        let .Some(col) = columns.tags.get_view(name) else { fail .Invalid }
+        if col.dictionary.len() <= 255 {
+            out.push(col.dictionary.len().to_u8())
+            for key in col.dictionary.keys_view() { bind.Pack.pack(key, mut out.items) }
+            for code in col.ordinals { out.push(code.to_u8()) }
+            expanded += out.len() - start
+        } else {
+            out.push(0)
+            expanded += out.len() - start
+            let first: u64 = 0
+            while first < rows.len() {
+                let end = std.num.min(rows.len(), first + TAG_ROWS)
+                plain.clear()
+                for row in first..end { bind.Pack.pack(rows[row].tags[field].value, mut plain.items) }
+                expanded += 8 + plain.len()
+                if plain.len() > TAG_BLOCK_BYTES || expanded > limit { fail .Limit }
+                let packed = std.compress.gzip.compress(plain.view_of())
+                if out.len() + packed.len() + 12 > capacity { fail .Limit }
+                out.push_u32_le(plain.len().to_u32())
+                out.push_u32_le(packed.len().to_u32())
+                out.push_bytes(packed.view_of())
+                first = end
+            }
+        }
+        if expanded + 5 > limit || out.len() + 4 > capacity { fail .Limit }
+    }
+    out.push_u32_le(core.to_u32())
+}
+
+priv fn tag_block_data(bytes: [u8], block: TagBlock) -> Vec<u8> fails { Error } {
+    let packed = bytes[block.offset..block.offset + block.length]
+    let plain = std.compress.gzip.decompress(packed, block.raw) catch { _ => fail .Corrupt }
+    if plain.len() != block.raw { fail .Corrupt }
+    move plain
+}
+
+priv fn read_tag_dictionary(bytes: [u8], mut r: bind.Reader, count: u64, docs: u64, wanted: bool,
+                            mut stripe: TagStripe, mut col: TagColumn) fails { Error } {
+    if count > docs { fail .Corrupt }
+    for _ in 0..count {
+        let key = json_row_text(bytes, mut r, 2040)?
+        let slot = col.dictionary.len()
+        if col.dictionary.ensure_str(key, 0) != slot { fail .Corrupt }
+        if !wanted { stripe.keys.push(move key) }
+    }
+    if docs > bytes.len - r.at { fail .Corrupt }
+    stripe.codes = r.at
+    let next: u64 = 0
+    for i in 0..docs {
+        let code = bytes[r.at + i].to_u64()
+        if code > next || code >= count { fail .Corrupt }
+        if code == next { next += 1 }
+        if wanted { col.ordinals.push(code.to_u32()) }
+    }
+    if next != count { fail .Corrupt }
+    r.at += docs
+}
+
+priv fn decode_stripe(bytes: [u8], stripe: TagStripe, docs: u64, mut col: TagColumn) fails { Error } {
+    let first: u64 = 0
+    for block in stripe.blocks {
+        let data = tag_block_data(bytes, block)?
+        let r = bind.reader_with_budget(0, data.len(), 0)
+        let end = std.num.min(docs, first + TAG_ROWS)
+        for _ in first..end {
+            let value = json_row_text(data.view_of(), mut r, 2040)?
+            let code = col.dictionary.ensure_str(value, 0)
+            col.ordinals.push(code.to_u32())
+        }
+        if r.at != data.len() { fail .Corrupt }
+        first = end
+    }
+}
+
+priv fn read_stripes(bytes: [u8], core: u64, capacity: u64, selected: Option<Vec<str>>, docs: u64,
+                     mut names: Set<str>, mut columns: Columns, mut source: TagSource) fails { Error } {
+    if docs < 512 || docs > TABLE_ROWS || core >= bytes.len || core < 32 { fail .Corrupt }
+    let fields = bytes[core].to_u64()
+    if fields == 0 || fields > TAG_FIELD_LIMIT { fail .Corrupt }
+    let r = bind.reader_with_budget(core + 1, bytes.len, 0)
+    let expanded = std.bytes.load_u32_le(bytes, 8).to_u64() + 5
+    let limit = std.num.min(capacity, PACKED_DIRECTORY_BYTES)
+    let stripes: Vec<TagStripe> = []
+    columns.unique_tags = true
+    for _ in 0..fields {
+        let start = r.at
+        let name = table_name(bytes, mut r, mut names)?
+        if r.at >= bytes.len { fail .Corrupt }
+        let count = bytes[r.at].to_u64()
+        r.at += 1
+        let wanted = if selected is .Some(keys) { keys.contains(name) } else { true }
+        let stripe = TagStripe { name: move name }
+        let col = TagColumn { dictionary: Map.new() }
+        if wanted { col.ordinals = Vec.with_capacity(docs) }
+        if count != 0 {
+            read_tag_dictionary(bytes, mut r, count, docs, wanted, mut stripe, mut col)?
+            expanded += r.at - start
+        } else {
+            expanded += r.at - start
+            let first: u64 = 0
+            while first < docs {
+                if bytes.len - r.at < 8 { fail .Corrupt }
+                let raw = std.bytes.load_u32_le(bytes, r.at).to_u64()
+                let length = std.bytes.load_u32_le(bytes, r.at + 4).to_u64()
+                r.at += 8
+                expanded += 8 + raw
+                if raw < std.num.min(TAG_ROWS, docs - first) || raw > TAG_BLOCK_BYTES ||
+                   expanded > limit || length < 20 || length > bytes.len - r.at ||
+                   std.bytes.load_u32_le(bytes, r.at + length - 4).to_u64() != raw { fail .Corrupt }
+                stripe.blocks.push(TagBlock { offset: r.at, length, raw })
+                r.at += length
+                first += TAG_ROWS
+            }
+            if wanted { decode_stripe(bytes, stripe, docs, mut col)? }
+        }
+        if expanded > limit { fail .Corrupt }
+        if wanted {
+            // Dense single-valued columns have an implicit identity slot map.
+            columns.tags.insert_str_view(stripe.name, move col)
+        }
+        stripes.push(move stripe)
+    }
+    if r.at != bytes.len { fail .Corrupt }
+    if columns.tags.len() != fields { source.stripes = move stripes }
+}
+
+priv fn select_tags(selected: Vec<str>, mut rows: Vec<Row>, mut source: TagSource) {
+    let omit = false
+    for row in rows {
+        for tag in row.tags { if !selected.contains(tag.name) { omit = true; break } }
+        if omit { break }
+    }
+    if !omit { return }
+    source.original = Vec.with_capacity(rows.len())
+    for row in mut rows {
+        let tags = std.mem.take(mut row.tags)
+        for f in tags { if selected.contains(f.name) { row.tags.push(f.clone()) } }
+        source.original.push(move tags)
+    }
+}
+
+// Read and validate a stripe group once, regardless of how many rows the
+// caller visits. The cache belongs to one operation on one segment.
+priv struct TagCache {
+    group: u64 = std.u64.MAX
+    rows: Vec<Vec<Field>> = []
+}
+
+priv fn load_tag_group(seg: Segment, group: u64, mut cache: TagCache) fails { Error } {
+    if cache.group == group { return }
+    let count = std.num.min(TAG_ROWS, row_count(seg) - group * TAG_ROWS)
+    let rows: Vec<Vec<Field>> = Vec.with_capacity(count)
+    for _ in 0..count { rows.push(Vec.with_capacity(seg.tag_source.stripes.len())) }
+    let bytes = seg.map.view_of()[12..seg.start - 4]
+    for stripe in seg.tag_source.stripes {
+        if seg.columns.tags.get_view(stripe.name) is .Some(col) {
+            for i in 0..count {
+                let value = table_tag(col, group * TAG_ROWS + i)
+                rows[i].push(Field { name: stripe.name.clone(), value: value.to_owned() })
+            }
+        } else if !stripe.keys.is_empty() {
+            for i in 0..count {
+                let code = bytes[stripe.codes + group * TAG_ROWS + i].to_u64()
+                rows[i].push(Field { name: stripe.name.clone(), value: stripe.keys[code].clone() })
+            }
+        } else {
+            let data = tag_block_data(bytes, stripe.blocks[group])?
+            let r = bind.reader_with_budget(0, data.len(), 0)
+            for row in mut rows {
+                let value = json_row_text(data.view_of(), mut r, 2040)?
+                row.push(Field { name: stripe.name.clone(), value: move value })
+            }
+            if r.at != data.len() { fail .Corrupt }
+        }
+    }
+    cache.rows = move rows
+    cache.group = group
+}
+
+priv fn verify_stripes(seg: Segment) fails { Error } {
+    if seg.tag_source.stripes.is_empty() { return }
+    let cache = TagCache {}
+    for group in 0..(row_count(seg) + TAG_ROWS - 1) / TAG_ROWS { load_tag_group(seg, group, mut cache)? }
+}
+
+/// Open an untyped read-only snapshot with just these tag columns.
+/// Search, aggregation, get and header see the projection. Text, numbers
+/// and stored strings are unchanged. This is not an access boundary.
+pub fn open_projected(root: str, tags: Vec<str>) -> Index needs { std.sys.Fs } fails { Error } {
+    if tags.len() > 128 { fail .Limit }
+    let names = Set.new<str>()
+    for name in tags {
+        if name.len() > 1024 || !valid_name(name) || !names.insert_str_view(name) { fail .Invalid }
+    }
+    finish_index(snapshot_projected(pin(root)?, .Some(tags.clone()))?)?
+}
+
+/// Return a complete header on a projected snapshot. Ordinary snapshots
+/// behave exactly as header(), including capability-based visibility.
+pub fn original_header(index: Index, id: str) -> Header fails { Error } {
+    let .Some(at) = locate_id(index, id) else { fail .Missing }
+    let cache = TagCache {}
+    full_row_header(index, at, mut cache)?
+}
+
+priv fn full_row_header(index: Index, at: Address, mut cache: TagCache) -> Header fails { Error } {
+    let seg = index.segments[at.segment]
+    if seg.tag_source.original.is_empty() && seg.tag_source.stripes.is_empty() {
+        return row_header(seg, at.row, hidden_columns(index.schema))
+    }
+    if !seg.tag_source.original.is_empty() {
+        let row = seg.meta.rows[at.row]
+        return Header { id: row.id.clone(), numbers: row.numbers.clone(), tags: seg.tag_source.original[at.row].clone() }
+    }
+    load_tag_group(seg, at.row / TAG_ROWS, mut cache)?
+    Header { id: row_id(seg, at.row), numbers: table_numbers(seg.columns, at.row), tags: cache.rows[at.row % TAG_ROWS].clone() }
+}
+
+@derive(Copy)
+priv struct HeaderSlot { at: Address, rank: u64 }
+
+/// Recover complete headers in hit order. Group point reads by physical
+/// location to inflate each needed tag block at most once per page.
+pub fn hit_headers(index: Index, hits: Vec<Hit>) -> Vec<Header> fails { Error } {
+    let order: Vec<HeaderSlot> = Vec.with_capacity(hits.len())
+    for i in 0..hits.len() {
+        let .Some(at) = locate_id(index, hits[i].id) else { fail .Missing }
+        order.push(HeaderSlot { at, rank: i })
+    }
+    if index.selected_tags.is_some() {
+        order.sort_unstable_by { a, b => a.at.segment.cmp(b.at.segment).then(a.at.row.cmp(b.at.row)) }
+    }
+    let results = Vec.filled(hits.len(), Header { id: "", tags: [], numbers: [] })
+    let cache = TagCache {}
+    let segment = std.u64.MAX
+    for slot in order {
+        if segment != slot.at.segment {
+            segment = slot.at.segment
+            cache.group = std.u64.MAX
+        }
+        results[slot.rank] = full_row_header(index, slot.at, mut cache)?
+    }
+    move results
+}

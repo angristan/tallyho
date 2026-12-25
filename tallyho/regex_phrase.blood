@@ -9,7 +9,7 @@ priv fn regex_phrase_matcher(pattern: str) -> regex.Matcher fails { Error } {
 // Charge each slot before opening posting lists, including repeated patterns.
 priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 = 16_777_216,
                            word_bytes: u64 = POSTING_BYTES) -> Vec<Vec<u64>> fails { Error } {
-    let begin = term_bound(seg, clause.field, "", false)
+    let begin = term_bound(seg, clause.field, "", false)?
     let end = field_end(seg, begin, clause.field)
     let remaining = std.num.min(clause.max_expansions, 1024)
     let work = candidates
@@ -21,16 +21,16 @@ priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 =
         // The same whole-term matcher and conservative prefix rules apply
         // to each slot. Only charge candidates actually tested by the regex.
         let prefix = regex_prefix(pattern)
-        let first = if prefix.is_empty() { begin } else { term_bound(seg, clause.field, prefix, false) }
+        let first = if prefix.is_empty() { begin } else { term_bound(seg, clause.field, prefix, false)? }
         let terms: Vec<u64> = []
         for i in first..end {
-            let key = term_word(seg, i)
+            let key = term_word(seg, i)?
             if !prefix.is_empty() && !key.starts_with(prefix) { break }
             if work == 0 || key.len() > bytes { fail .Limit }
             work -= 1
             bytes -= key.len()
             if !regex.matches_bytes(matcher, key) { continue }
-            let term = term_info(seg, i)
+            let term = term_info(seg, i)?
             if remaining == 0 { fail .Limit }
             remaining -= 1
             // Each position except the last occupies at least one byte.

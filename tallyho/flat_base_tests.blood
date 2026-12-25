@@ -16,7 +16,9 @@ priv fn compare_base(index: Index, reference: Index) fails { Error } {
     assert std.json.encode(stats(index)) == std.json.encode(stats(reference))
     assert std.json.encode(field_stats(index, "body")?) == std.json.encode(field_stats(reference, "body")?)
     for i in 0..index.segments.len() {
-        assert index.segments[i].live == reference.segments[i].live
+        for row in 0..row_count(index.segments[i]) {
+            assert row_live(index.segments[i], row) == reference.segments[i].live[row]
+        }
         assert index.segments[i].all_live == reference.segments[i].all_live
         assert index.segments[i].has_live == reference.segments[i].has_live
     }

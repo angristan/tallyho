@@ -1,0 +1,275 @@
+namespace tallyho
+
+// Keep the column read by every scorer inside the protected frame. Record
+// locations, the term table and spellings occupy independently checked pages
+// after the records. Offsets in FlatDirectory are absolute in the mapping.
+priv const DIRECTORY_PAGE: u64 = 512
+
+priv fn paged_candidate(rows: Vec<Row>) -> bool {
+    if rows.len() < 8192 { return false }
+    for row in rows { if row.lengths[0].value > 255 { return false } }
+    true
+}
+
+// Keep the lists covering at least half the rows together at the front
+// of the mapping. A dense union otherwise faults in unrelated neighbors
+// around each list. Neither the FST nor the record codes change order.
+priv fn cluster_postings(docs: u64, mut terms: Vec<Term>, mut data: Vec<u8>) {
+    let prefix: u64 = 0
+    let ordered = true
+    for i in 0..terms.len() {
+        if terms[i].df * 2 < docs { continue }
+        if i != prefix { ordered = false }
+        prefix += 1
+    }
+    if ordered { return }
+    let out = Vec.with_capacity<u8>(data.len())
+    for dense in [true, false] {
+        for t in mut terms {
+            if (t.df * 2 >= docs) != dense { continue }
+            let offset = t.offset
+            t.offset = out.len()
+            out.push_bytes(data.view_of()[offset..offset + t.length])
+        }
+    }
+    data = move out
+}
+
+// At most 510 terms can occur in half of the rows: paged rows have
+// at most 255 tokens. The ordinal table records the stable partition.
+priv fn physical_term(ordinals: Vec<u32>, i: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ordinals.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = ordinals[mid].to_u64()
+        if ord == i { return mid }
+        if ord < i { lo = mid + 1 } else { hi = mid }
+    }
+    ordinals.len() + i - lo
+}
+
+@inline
+priv fn cached_lengths(seg: Segment) -> bool {
+    seg.flat.norms != 0 || !seg.lengths.is_empty()
+}
+
+@inline
+priv fn cached_length(seg: Segment, row: u64) -> u64 {
+    if seg.flat.norms == 0 { return seg.lengths[row].to_u64() }
+    seg.map.view_of()[seg.flat.norms + row].to_u64()
+}
+
+// Sum pairs of unsigned bytes in four parallel u16 lanes. At most 128
+// groups contribute to a lane, so the worst case is 2 * 255 * 128.
+priv fn sum_norms(bytes: [u8]) -> u64 {
+    let mask: u64 = 0x00ff00ff00ff00ff
+    let at: u64 = 0
+    let total: u64 = 0
+    while at + 8 <= bytes.len {
+        let stop = std.num.min(bytes.len, at + 1024)
+        let lanes: u64 = 0
+        while at + 8 <= stop {
+            let v = std.bytes.load_u64_le(bytes, at)
+            lanes += (v & mask) + ((v >> 8) & mask)
+            at += 8
+        }
+        total += (lanes & 65535) + ((lanes >> 16) & 65535) + ((lanes >> 32) & 65535) + (lanes >> 48)
+    }
+    while at < bytes.len {
+        total += bytes[at].to_u64()
+        at += 1
+    }
+    total
+}
+
+priv fn encode_pages(meta: Metadata, capacity: u64, mut header: Vec<u8>, mut data: Vec<u8>) fails { Error } {
+    let start = data.len()
+    let bytes = 8 * meta.rows.len() + 16 * meta.terms.len()
+    let majority: Vec<u32> = []
+    for i in 0..meta.terms.len() {
+        if meta.terms[i].df * 2 >= meta.rows.len() { majority.push(i.to_u32()) }
+    }
+    let room = header.len() + 8 + meta.rows.len() + 4 * majority.len()
+    if bytes + room > capacity { fail .Limit }
+    for row in meta.rows {
+        let flag = if row.compressed { 1u32 } else { 0u32 }
+        data.push_u32_le((row.offset + row.length).to_u32() * 2 + flag)
+        data.push_u32_le(row.crc)
+    }
+    // Word ends are in lexical order. Posting ends, DFs and CRCs use
+    // physical order, so the predecessor still gives the list start.
+    let letters: u64 = 0
+    for t in meta.terms {
+        letters += t.word.len()
+        if bytes + room + letters > capacity { fail .Limit }
+        data.push_u32_le(letters.to_u32())
+    }
+    for dense in [true, false] {
+        for t in meta.terms {
+            if (t.df * 2 >= meta.rows.len()) != dense { continue }
+            data.push_u32_le((t.offset + t.length).to_u32())
+            data.push_u32_le(t.df.to_u32())
+            data.push_u32_le(t.crc)
+        }
+    }
+    for t in meta.terms { data.push_str(t.word) }
+    let size = data.len() - start
+    if room + size + 4 + 4 * ((size + DIRECTORY_PAGE - 1) / DIRECTORY_PAGE) > capacity { fail .Limit }
+    header.push_u32_le(size.to_u32())
+    for row in meta.rows { header.push(row.lengths[0].value.to_u8()) }
+    let at = start
+    while at < data.len() {
+        let stop = std.num.min(data.len(), at + DIRECTORY_PAGE)
+        header.push_u32_le(std.hash.crc32(data.view_of()[at..stop]))
+        at = stop
+    }
+    // The FST and this permutation jointly identify a posting list. Cover
+    // both with the routing checksum, even for terms without a hot copy.
+    let routing = header.len()
+    header.push_u32_le(majority.len().to_u32())
+    for ord in majority { header.push_u32_le(ord) }
+    let crc = std.hash.crc32_from(meta.fst_crc, header.view_of()[routing..header.len()])
+    header.put_u32_le(16, crc)
+    // Duplicate only the descriptors of lists that cover at least 1/256
+    // of this segment. An FST hit can locate them without paging through
+    // the cold dictionary. Never duplicate a posting or a word.
+    let mark = header.len()
+    header.push_u32_le(0)
+    let count: u32 = 0
+    for i in 0..meta.terms.len() {
+        let t = meta.terms[i]
+        if t.df * 256 < meta.rows.len() { continue }
+        if count == 1024 || header.len() + size + 20 > capacity { break }
+        header.push_u32_le(i.to_u32())
+        header.push_u32_le(t.offset.to_u32())
+        header.push_u32_le(t.length.to_u32())
+        header.push_u32_le(t.df.to_u32())
+        header.push_u32_le(t.crc)
+        count += 1
+    }
+    header.put_u32_le(mark, count)
+}
+
+priv fn read_pages(bytes: [u8], at: u64, size: u64, fst_length: u64, trailer: u64, mut flat: FlatDirectory) fails { Error } {
+    let docs = flat.count
+    let words = flat.words
+    if at + 4 + docs > bytes.len { fail .Corrupt }
+    let n = std.bytes.load_u32_le(bytes, at).to_u64()
+    let pages = (n + DIRECTORY_PAGE - 1) / DIRECTORY_PAGE
+    let split = at + 4 + docs + 4 * pages
+    if split + 8 > bytes.len { fail .Corrupt }
+    let count = std.bytes.load_u32_le(bytes, split).to_u64()
+    let hot = split + 4 + 4 * count
+    if count > 510 || hot + 4 > bytes.len { fail .Corrupt }
+    for i in 0..count {
+        let ord = std.bytes.load_u32_le(bytes, split + 4 + i * 4)
+        if ord.to_u64() >= words || (i != 0 && flat.majority[i - 1] >= ord) { fail .Corrupt }
+        flat.majority.push(ord)
+    }
+    flat.hot = hot + 16
+    flat.hot_count = std.bytes.load_u32_le(bytes, hot).to_u64()
+    if flat.hot_count > std.num.min(1024u64, words) || hot + 4 + 20 * flat.hot_count != bytes.len ||
+       n < 8 * docs + 17 * words ||
+       flat.start + docs + n + fst_length > size || (words == 0) != (flat.start == 0) ||
+       (words == 0 && n != 8 * docs) { fail .Corrupt }
+    flat.norms = 12 + at + 4
+    flat.total = sum_norms(bytes[at + 4..at + 4 + docs])
+    flat.page_end = 12 + bytes.len + trailer + size - fst_length
+    flat.records = flat.page_end - n
+    flat.dictionary = flat.records + 8 * docs
+}
+
+// read_pages proved the count and ordinals end just before the hot count.
+priv fn routing_crc(flat: FlatDirectory, raw: [u8], fst_crc: u32) -> u32 {
+    let end = flat.hot - 4
+    let start = end - 4 * (1 + flat.majority.len())
+    std.hash.crc32_from(fst_crc, raw[start..end])
+}
+
+priv fn hot_term(seg: Segment, i: u64) -> Option<TermInfo> fails { Error } {
+    let a: u64 = 0
+    let b = seg.flat.hot_count
+    let data = seg.map.view_of()
+    while a < b {
+        let mid = a + (b - a) / 2
+        let at = seg.flat.hot + mid * 20
+        let ord = std.bytes.load_u32_le(data, at).to_u64()
+        if ord < i { a = mid + 1; continue }
+        if ord > i { b = mid; continue }
+        let offset = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let length = std.bytes.load_u32_le(data, at + 8).to_u64()
+        let df = std.bytes.load_u32_le(data, at + 12).to_u64()
+        if length == 0 || offset + length > seg.flat.start || df == 0 || df > seg.flat.count { fail .Corrupt }
+        return .Some(TermInfo { offset, length, df, crc: std.bytes.load_u32_le(data, at + 16) })
+    }
+    .None
+}
+
+// The length and checksum table were bounded when the map was opened.
+// An access straddling a page boundary checks both pages, including the
+// predecessor's end offset when it determines the start of this entry.
+@inline
+priv fn check_pages(seg: Segment, start: u64, stop: u64) fails { Error } {
+    let base = seg.flat.records
+    if start < base || start >= stop || stop > seg.flat.page_end { fail .Corrupt }
+    let data = seg.map.view_of()
+    let checks = seg.flat.norms + seg.flat.count
+    let page = (start - base) / DIRECTORY_PAGE
+    let at = base + page * DIRECTORY_PAGE
+    while at < stop {
+        let end = std.num.min(seg.flat.page_end, at + DIRECTORY_PAGE)
+        if std.hash.crc32(data[at..end]) != std.bytes.load_u32_le(data, checks + page * 4) { fail .Corrupt }
+        at = end
+        page += 1
+    }
+}
+
+priv fn paged_word(seg: Segment, i: u64) -> str fails { Error } {
+    if i >= seg.flat.words { fail .Corrupt }
+    let data = seg.map.view_of()
+    let at = seg.flat.dictionary + 4 * i
+    check_pages(seg, if i == 0 { at } else { at - 4 }, at + 4)?
+    let text = seg.flat.dictionary + 16 * seg.flat.words
+    let start = if i == 0 { text } else { text + std.bytes.load_u32_le(data, at - 4).to_u64() }
+    let stop = text + std.bytes.load_u32_le(data, at).to_u64()
+    if start >= stop || stop > seg.flat.page_end || stop - start > BUILDER_DOCUMENT_LIMIT ||
+       (i + 1 == seg.flat.words && stop != seg.flat.page_end) { fail .Corrupt }
+    check_pages(seg, start, stop)?
+    std.bytes.to_str(data[start..stop]) catch { _ => fail .Corrupt }
+}
+
+// Full verification also proves ordering across pages and the canonical
+// assignment of the one-byte word codes, including frequency ties.
+priv fn verify_pages(seg: Segment) fails { Error } {
+    check_pages(seg, seg.flat.records, seg.flat.page_end)?
+    let previous: u64 = 0
+    for j in 0..seg.flat.hot_count {
+        let ord = std.bytes.load_u32_le(seg.map.view_of(), seg.flat.hot + 20 * j).to_u64()
+        if ord >= seg.flat.words || (j != 0 && ord <= previous) { fail .Corrupt }
+        let .Some(hot) = hot_term(seg, ord)? else { fail .Corrupt }
+        let t = mapped_term(seg, ord)?
+        if t.offset != hot.offset || t.length != hot.length || t.df != hot.df || t.crc != hot.crc { fail .Corrupt }
+        previous = ord
+    }
+    let tail: u64 = 0
+    let frequency = std.u64.MAX
+    let common = seg.flat.common.len()
+    for i in 0..common {
+        let code = seg.flat.common[i].to_u64()
+        let df = term_info(seg, code)?.df
+        if i != 0 && (df > frequency || (df == frequency && code <= tail)) { fail .Corrupt }
+        tail = code
+        frequency = df
+    }
+    let rank: u64 = 0
+    let prev = ""
+    for i in 0..seg.flat.words {
+        let df = term_info(seg, i)?.df
+        if i < 32768 && (df > frequency || (df == frequency && i <= tail)) { rank += 1 }
+        let word = paged_word(seg, i)?
+        if !(prev.cmp(word) is .Less) { fail .Corrupt }
+        prev = move word
+    }
+    if rank != common { fail .Corrupt }
+}

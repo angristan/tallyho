@@ -3,6 +3,7 @@ namespace tallyho
 priv struct PhraseCursor {
     term: u64
     table: BlockTable
+    info: TermInfo
     values: [Frequency; 128]
     block: u64 = 0
     at: u64 = 0
@@ -21,15 +22,15 @@ priv fn phrase_block(seg: Segment, mut c: PhraseCursor) fails { Error } {
         return
     }
     // term_bytes checked the range and checksum when opening this cursor.
-    let t = term_info(seg, c.term)
+    let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let f = block_frame(data, c.table, c.block)?
     frame_counts(data, f, mut c.values)?
-    let cached = !seg.lengths.is_empty() && term_field(seg, c.term) == term_field(seg, 0)
+    let cached = cached_lengths(seg) && term_field(seg, c.term) == term_field(seg, 0)
     for i in 0..f.n {
         let v = c.values[i]
         if cached {
-            if v.last >= seg.lengths[v.row].to_u64() { fail .Corrupt }
+            if v.last >= cached_length(seg, v.row) { fail .Corrupt }
         } else { check_last(seg, v.row, term_field(seg, c.term), v.last, v.count)? }
         if v.last >= BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
     }
@@ -166,11 +167,12 @@ priv fn phrase_counts_at(seg: Segment, first: u64, words: Vec<str>, sequence: Ve
         if slots.lookup(term) is .Some(slot) {
             order.push(slot)
         } else {
-            let data = term_bytes(seg, term)?
+            let info = term_info(seg, term)?
+            let data = list_bytes(seg, info)?
             let table = open_blocks(data, rows)?
-            if table.df != term_info(seg, term).df { fail .Corrupt }
+            if table.df != info.df { fail .Corrupt }
             let c = PhraseCursor {
-                term, table, values: [Frequency { row: 0, count: 0, last: 0 }; 128]
+                term, table, info, values: [Frequency { row: 0, count: 0, last: 0 }; 128]
             }
             phrase_block(seg, mut c)?
             target = std.num.max(target, c.row)
@@ -284,7 +286,7 @@ priv fn single_phrase(seg: Segment, clause: SearchClause, query: Query, plan: Se
     let field = term_field(seg, terms[0])
     let weight = if clause.boost > 0.0 { clause_weight(fields, field, clause)? } else { Weight {} }
     let plain = plain_rank(query)
-    let cached = !seg.lengths.is_empty() && field == term_field(seg, 0)
+    let cached = cached_lengths(seg) && field == term_field(seg, 0)
     let count: u64 = 0
     for hit in phrase_counts_at(seg, terms[0], clause.words, clause.positions, clause.slop)? {
         let i = hit.row
@@ -292,7 +294,7 @@ priv fn single_phrase(seg: Segment, clause: SearchClause, query: Query, plan: Se
         count += 1
         if plan.k == 0 { continue }
         let score = if clause.boost == 0.0 { 0.0 }
-            else if cached { bm25_length(weight, seg.lengths[i].to_u64(), hit.count)? * clause.boost }
+            else if cached { bm25_length(weight, cached_length(seg, i), hit.count)? * clause.boost }
             else { bm25(weight, seg, i, field, hit.count)? * clause.boost }
         if plain { dense_hit(mut heap, plan.k, seg, i, score)? }
         else { offer_row(mut heap, plan, seg, i, query, score)? }
