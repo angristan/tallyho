@@ -1,4 +1,4 @@
-# Tallyho
+# <img src="docs/brand/tallyho.svg" width="352" alt="Tallyho">
 
 Tallyho is an experimental embedded search library in Blood. Index documents
 by stable ID, search with BM25 and fetch a preview from the same snapshot.
@@ -10,6 +10,8 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 See the [native Tantivy comparison](docs/benchmarks/scale.md) for
 index sizes, latency, memory and ranking checks on up to two million documents.
+The [0.6 measurements](docs/benchmarks/portable.md) cover static Linux
+builds, recent results and the cost of refreshing an open index and graph.
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
@@ -19,10 +21,17 @@ or [packed multi-field](docs/packed.md) layout that older builds reject.
 ## Try it
 
 Run this script from the repository root with Nix. The [default build](default.nix)
-uses Blood from [pinned nixpkgs](pkgs.nix), copies the matching `regex` and
-`verify` packages, runs Blood tests, checks and lint, and builds the CLI and
-benchmark in release mode. The output contains `bin/th` and the
+uses [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
+from [grisetio/blood-nix 0.4.1](nix/blood.nix) with [pinned nixpkgs](pkgs.nix).
+It copies `regex` and `verify` from the compiler’s source, runs the native
+tests, checks and lint, then builds the CLI and benchmark in release mode.
+The output contains `bin/th` and the
 [third-party notices](THIRD_PARTY_NOTICES.md) under `share/doc/tallyho`.
+On Linux, `th` is a static musl executable for a generic CPU. An x86-64
+**build host** needs x86-64-v3 to run the compiler. To build for ARM64
+on Linux, pass `--argstr target aarch64-linux`. See
+[build targets and portability](docs/compatibility.md#build-targets)
+for size options, CPU checks and the experimental macOS targets.
 
 ```sh
 (
@@ -105,7 +114,11 @@ Replacing an ID replaces the whole document. Close every reader, including
 in-memory readers, as above. Reuse it for `search` and `get`, then call
 `reload_if_changed(root, mut index)?` between requests. For automatic
 refresh or a mutable in-memory index, see [live readers](docs/live-readers.md).
-Each CLI command opens its own snapshot. See the [API guide](docs/contracts.md)
+Each CLI command opens its own snapshot. For a long-running application,
+[keep a reader](docs/live-readers.md) across requests and
+[refresh its ANN graph](docs/ann.md) after writes. Interactive callers can
+[cancel superseded searches](docs/custom.md#cancel-a-search).
+See the [API guide](docs/contracts.md)
 for a persistent example, failure handling and limits.
 
 ## Choose a feature

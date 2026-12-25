@@ -12,7 +12,7 @@ vector per conversation with one per exchange.
 ## Run a fixture
 
 Use the [benchmark workspace](benchmark.md#prepare-the-workspace) with
-Blood 0.0.19 and the matching standard library. Run the following in
+Blood 0.0.23 and the matching standard library. Run the following in
 Bash, in the disposable checkout containing `bench-th`. The verifier
 uses only Python's standard library (3.12+ for `--check-cosine`). Keep
 inputs, embeddings and full rankings in a private directory. They can

@@ -4,7 +4,8 @@ The [passage search API](conversations.md) returns a conversation and
 the exchange that matched. The first benchmark asks how often each is
 correct. The second measures the cost and recall of grouped search as
 the index grows. Both use a native Blood executable and disposable
-indexes. See the [recorded results](benchmarks/passages.md).
+indexes. See the [answer quality study](benchmarks/passages.md) and
+[retained graph measurements](benchmarks/portable.md#refreshing-one-exchange).
 
 ## Replay questions with known answers
 
@@ -197,10 +198,19 @@ follow each method's own primary order. `paired_fallbacks` counts
 searches that needed a full scan.
 
 `update_ns` changes one exchange; `noop_ns` repeats the same source
-unchanged. Both open fresh snapshots. `graph_load_ns`, `reopen_ns`,
-`graph_sync_ns` and `graph_resave_ns` cover separate stages of refreshing
-the sidecar. The benchmark then opens a retained reader, checks the
-unchanged source 16 times (`warm_noop_ns`), restores the original
-exchange (`warm_update_ns`) and refreshes the reader (`reader_refresh_ns`).
-These update times include synthetic vector generation where required.
-They exclude neural inference.
+unchanged. Both open fresh snapshots. The benchmark applies the **same
+published edit** to two copies of the original graph. First, `ann_refresh_ns`
+measures `refresh_ann` on the reader and graph that just served the queries.
+It includes the reader reload. `ann_reused`
+counts the vectors carried forward without rereading them. `ann_noop_ns`
+repeats the call without intervening writes. Next, `graph_load_ns`,
+`reopen_ns`, `graph_sync_ns` and `graph_resave_ns` measure loading the
+saved graph, opening the index, synchronizing and saving separately. The
+driver checks that both paths reached the same generation and validates
+the change counts and reuse. Caches may be warm on both paths.
+
+Finally the benchmark opens a retained reader, checks the unchanged
+source 16 times (`warm_noop_ns`), restores the original exchange
+(`warm_update_ns`) and refreshes the reader (`reader_refresh_ns`).
+The update times include synthetic vector generation where required.
+They exclude neural inference. The retained refreshes exclude sidecar writes.

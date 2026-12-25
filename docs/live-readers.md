@@ -60,6 +60,37 @@ document and 256 MiB encoded segment limits apply. Batch edits together to
 avoid repeated rebuilds. For larger collections or durable checkpoints, use
 a [disk writer](writer.md).
 
+## Refresh a disk reader between requests
+
+Open `open_index(root)?` once, then call `reload_if_changed(root, mut index)?`
+after finishing all work on the previous view. For an untyped index, you
+can start with `open_projected(root, tags)?` instead. Reload keeps the
+[selected tags](packed.md#search-with-selected-tags) even after a full
+reopen. Open a separate reader to change the selection.
+
+In 0.6, a manual reload, a due `AutoReader` check and
+[ANN refresh](ann.md#refresh-and-recovery) share the same disk checks.
+Use the original directory throughout. The result of a manual reload
+describes what happened to the reader:
+
+| Disk state | `reload_if_changed` |
+| --- | --- |
+| Same manifest and matching pinned files | Returns `false` and keeps the view. |
+| New generation with the old segment list as a verified, reusable prefix | Returns `true` after mapping and decoding only the appended segments. |
+| Compatible snapshot that cannot reuse the old mappings | Returns `true` after a full reopen, even at the same generation. |
+| Check or open fails | Returns the error and keeps the previous view, including its generation and checkpoint. |
+
+An append can span several commits. Tallyho resolves replacements and
+deletes across them, hides superseded rows and updates ID lookups and
+ranking statistics before the next search. Read `stats(index).generation`
+and `payload(index)` from that same view. Other readers stay pinned.
+
+Even an unchanged check inspects the retained files. An append can also
+require updating old ID addresses or recomputing field totals when a
+whole segment loses its last live row. Budget for a full reopen after a
+merge that rewrites pinned segments, or when file identity or the format
+prevents reuse. See [lease and compatibility checks](writer.md#readers-and-merges).
+
 ## Refresh at the start of a request
 
 Open `open_auto_reader(root, 0)?` once to check `CURRENT` on every request.
@@ -91,15 +122,7 @@ shared lease. Idle readers do no work. A commit can race a check, and a
 long request keeps its original view. The interval controls check timing;
 it gives no deadline for a particular document to appear.
 
-The reader pins new files under the lease, then opens the replacement
-before releasing the old mappings. On failure `request_index` returns
-the error. The caller can explicitly use `current_index(reader)` to serve
-the last good view without disk access. The next request retries immediately.
-Opening checks the same structures as `open_index`; later reads can still
-discover corrupt data. Use `verify(index)?` for a full scan.
-
-Keep the directory in place. The reader rejects a generation rollback,
-different segment IDs, storage guards or checkpoint at the same generation,
-and incompatible analysis or schema. These checks cannot identify an unrelated index with
-matching metadata. Existing `open_index` readers keep their manual
-[reload behavior](writer.md#readers-and-merges).
+On failure `request_index` returns the error. To serve the last good
+view without checking disk, borrow `current_index(reader)`. The next
+request retries immediately. Opening and refreshing can leave corruption
+in unread data streams undetected. Use `verify(index)?` for a full scan.

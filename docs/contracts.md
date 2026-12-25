@@ -25,15 +25,32 @@ priv fn first_match(root: str, text: str) -> Option<tallyho.Document>
 }
 ```
 
-Every successful `open_index`, `empty`, `in_memory` or `in_memory_typed`
-returns a linear `Index`. Arrange `defer tallyho.close(move index)` immediately.
-The reader owns its maps or buffers. Another writer can commit or compact
-without changing the reader's view. Between requests, call
-`reload_if_changed(root, mut index)?` with the original root. It returns
-`false` for an unchanged manifest, replaces the reader on success and keeps
-the old reader on error. See the [reload checks](writer.md#readers-and-merges)
-for rollback and compatibility errors. Keep a reader pinned across pages
-and previews.
+Every successful `open_index`, `open_projected`, `empty`, `in_memory` or
+`in_memory_typed` returns a linear `Index`. Arrange `defer tallyho.close(move index)`
+unless you transfer ownership. The reader owns its maps or buffers.
+Keep the same view across pages and previews, even if a writer commits
+or compacts meanwhile.
+
+Choose how to [follow disk commits](live-readers.md#refresh-a-disk-reader-between-requests):
+
+- **Manual:** `reload_if_changed(root, mut index)?` works with ordinary and
+  projected disk readers. It retains eligible segments across appends and
+  preserves the tag selection. `false` means the manifest and pinned files
+  still match. `true` means an append or full reopen succeeded. Errors
+  leave the old reader usable.
+- **Automatic:** `open_auto_reader(root, interval_ns)?` owns an ordinary
+  disk reader. `request_index(mut reader)?` borrows the current view after
+  any due check. End the borrow before the next request. On error,
+  `current_index(reader)` still borrows the last good view. Close the
+  owner with `close_auto_reader(move reader)`.
+- **[ANN](ann.md#refresh-and-recovery):** `refresh_ann(root, move reader)?`
+  consumes the index and graph together, including on failure. Use
+  `ann_index(reader)` to borrow the paired snapshot and `close_ann(move reader)`
+  to close the returned pair.
+
+Use the same root throughout. `committed_generation(root)?` reads a
+notification hint. See [reload checks](writer.md#readers-and-merges)
+for file identity, rollback and compatibility rules.
 
 For [cursor pagination](collectors.md), `pages(move index, query)` takes
 ownership. In this case, defer cleanup on the cursor instead:

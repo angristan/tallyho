@@ -192,6 +192,9 @@ first result does not guarantee that the evidence answers the question.
 
 ### Opening, editing and refreshing
 
+These are the 0.5 timings. For the incremental reader and graph in 0.6,
+see [refreshing one exchange](portable.md#refreshing-one-exchange).
+
 | Operation | 32,000 passages | 80,000 passages |
 | --- | ---: | ---: |
 | Index bytes | 29,268,769 | 73,327,512 |

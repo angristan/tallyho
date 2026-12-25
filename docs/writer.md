@@ -237,15 +237,40 @@ still holds the published batch, check for later edits before using
 
 ## Readers and merges
 
-Call `reload_if_changed(root, mut reader)` with the same root passed to
-`open_index`. It returns `false` for an unchanged manifest. A newer
-generation is pinned under the same lease as the comparison and opened
-before releasing the old view. A rollback or a change to the segment IDs,
-storage guards or checkpoint at the same generation returns `Corrupt`.
-Incompatible schema or analysis returns `Invalid`. A failed reload keeps
-the reader valid. [Automatic readers](live-readers.md) use the same check.
-Generations are local to an index; avoid replacing the directory or
-comparing unrelated readers. A later write can race the check.
+Use `committed_generation(root)?` as a notification hint. It reads
+`CURRENT` without taking a lease or mapping segments. A successful read
+doesn't guarantee that the segments can be opened. Generations are local
+to one directory, and another publication can race any check.
+
+For a reader from `open_index` or `open_projected`, call
+`reload_if_changed(root, mut reader)?` with the original root. A rollback
+or a change to the segment list, storage guards or checkpoint at the same
+generation returns `Corrupt`. Incompatible analysis or schema returns
+`Invalid`. A failed reload leaves the old reader usable.
+
+During [refresh](live-readers.md#refresh-a-disk-reader-between-requests),
+Tallyho holds one shared lease on `LOCK` while it reads the manifest,
+checks the old files and pins any new mappings. It checks that `LOCK`
+still names a regular file with the held lock's file identity before
+releasing the lease, including on an unchanged result. A missing lock
+identity or detected lock replacement returns `Io`. Metadata decoding
+and live-row resolution run after the lease ends. Keep the root and
+`LOCK` in place and published segments immutable. The check cannot make
+directory swaps safe.
+
+An unchanged result (`false`) requires matching segment files as well as
+a matching manifest. Tallyho compares each retained file's device and
+file number, type, length, mode, modification time and change time with
+the metadata captured when mapping it. Missing file identity, a zero
+change timestamp or a mismatch forces a full reopen. A missing segment
+listed in `CURRENT` returns `Corrupt`.
+
+For a newer generation, reuse requires the old segment IDs in the same
+order at the start of the manifest, matching files and no loss of storage
+guards. Tallyho reopens the full snapshot for legacy segment versions
+below 3, versions 10 and above with snapshot-wide JSON posting limits,
+or an empty reader using direct ID lookup. Both a successful append and
+a successful full reopen return `true`.
 
 `merge_latest(root, n)` rewrites the newest `n` segments once, preserving
 the checkpoint and tombstones needed by older segments. Choose `1` through

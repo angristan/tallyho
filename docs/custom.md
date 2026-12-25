@@ -48,9 +48,35 @@ to preserve the original score.
 Both APIs propagate callback errors. Earlier callback effects remain visible.
 Capture the same `index` to read [fast fields](fast-fields.md) by ID.
 The collectors never fetch stored bodies. Call `tallyho.get` explicitly
-when you need one.
+when you need one, or [visit documents](packed.md#read-or-compare-documents)
+after ranking to read just the page.
 
 Matching uses one segment at a time plus query-wide scoring statistics.
 Custom search keeps at most `min(live count, offset + limit)` candidates
 with saturating addition, and keeps none for an empty window. Arbitrary
 rescoring requires visiting every match, even when the requested page is small.
+
+## Cancel a search
+
+Create a fresh `stop = std.sync.WaitFlag.new()` for the request. Pass it
+after `query` and before any callback. Signal `stop.notify_all()` from
+another task or from the callback.
+
+| Call | Successful result |
+| --- | --- |
+| `search_cancellable(index, query, stop)?` | `.Some(page)` with the exact total |
+| `visit_ranked_cancellable(index, query, stop, visit)?` | `.Some(count)`, including a visit that returned `false` |
+| `search_custom_cancellable(index, query, stop, score)?` | `.Some(page)` with the accepted total |
+
+An already set flag returns `.None` before planning. Cancellation is
+cooperative. Tallyho checks between segments. Depending on the plan,
+it also checks during live term frequency counts, between posting
+blocks or while collecting hits. A single phrase or JSON term can
+finish matching and ranking a whole segment before the next check.
+A checksum, expansion, sort or callback can also run to completion.
+Observing the flag discards the page or count. Errors still propagate.
+
+Both [custom collectors](../tallyho/custom.blood) may have called your
+callback before cancellation. Keep results local and publish them only
+on `.Some`. Returning `.None` from the scoring callback rejects just that
+match; `.None` from the search cancels the whole result.

@@ -44,19 +44,62 @@ any caller with the index can recover omitted tags.
 | `original_header(index, id)?` | Restores omitted tags for one live ID. On a regular reader, follows `header`, including typed visibility rules. |
 | `hit_headers(index, hits)?` | Complete headers in hit order, including duplicates. Groups projected reads by segment and row to inflate each needed tag block at most once per call. |
 
-[Header reads](../tallyho/index.blood) skip stored text. Use
-`get(index, id)?` for text and the stored string. A missing ID returns
-`.Missing`, including when any ID in `hit_headers` is missing.
+[Header reads](../tallyho/index.blood) skip stored text. A missing ID
+returns `.Missing`, including when any ID in `hit_headers` is missing.
+
+### Read or compare documents
+
+Use `get(index, id)?` for one document or `visit_documents(index, ids, visit)?`
+to borrow each document for one callback. The visitor follows caller order,
+including duplicates, with the same projection and typed visibility as
+`get`. Clone what you keep. The scan reuses the last record block within
+a segment. Returning `false` counts that visit and skips later IDs.
+A missing ID fails with `.Missing` when reached. Read and callback errors
+propagate; earlier callback effects remain.
+
+To check a batch before writing, pass complete untyped documents to
+[`matching_documents(index, docs)?`](../tallyho/matching.blood). It returns
+one boolean per input in order, even for repeated IDs. Missing IDs give
+`false`; typed indexes return `.Invalid`. The comparison includes omitted
+tags, numbers, text and the stored string. Field order and repetitions
+matter. It groups reads by segment and row and skips the record when the
+header already differs.
+
+### Count a tag or show recent hits
+
+With one exact tag and no clauses, nodes, allowed IDs or ranges,
+[`count`](../tallyho/collect.blood) uses the internal `count_tag` shortcut.
+It counts each live matching row once, even for repeated values. On an
+all-live segment with one dictionary value, the ordinal count gives the
+answer for that value. An omitted tag always gives zero.
+
+For a newest-first page, use `Query { tie_break: "stamp", limit: 20 }`
+with an optional exact tag. After validation, `search`, `top_k` and
+`search_cancellable` can use the [recent-page scan](../tallyho/recent.blood)
+with any numeric `tie_break`. Clauses (even `all`), nodes, an explicit
+`sort`, an allowed-ID list, ranges, multiple tags, `weight_by_field` or
+decay select other plans. `search_exhaustive` bypasses this shortcut.
+
+Scores are zero. The largest value per row sorts first, missing values
+last, then ID ascending within ties. The scan counts live matches before
+pagination, even for a zero limit. It compares the minimum values of the
+first and last populated 64-row pages. If the last minimum is higher,
+it scans backwards. Otherwise it scans forwards. This choice affects
+how quickly the heap fills with competitive hits. The scan can skip
+ranking a page whose upper bound falls strictly below the cutoff.
+Equal values still compete by ID. The [recent results benchmark](benchmark.md#recent-results)
+exercises ordered, scattered and tied values.
 
 ### Keep a reader open
 
 Resolve hits against the snapshot that ranked them. Between requests,
 call `reload_if_changed(root, mut index)?` with the original root. It
-returns `false` for an unchanged manifest and `true` after swapping in a
-newer snapshot with the same tag selection, even across compaction.
-Failure leaves the old maps usable. A generation rollback or changed
-guards, checkpoint or segment list at the same generation returns
-`.Corrupt`; incompatible analysis or schema returns `.Invalid`.
+returns `false` only when the manifest and pinned segment files match.
+Missing file stamps or changed files force a full reopen, which returns
+`true` on success even at the same generation. A missing listed segment
+returns `.Corrupt`. [Refresh](live-readers.md#refresh-a-disk-reader-between-requests)
+preserves the tag selection across appends and reopens. Failure leaves
+the old maps usable.
 
 Read `stats(index).generation` and `payload(index)` from that snapshot.
 Other open readers stay pinned until reloaded or closed. To change the
@@ -152,7 +195,8 @@ A final u32 gives the offset of the tag count from the directory start.
   raw and compressed lengths followed by compressed length-prefixed
   strings. The raw limit is 256 KiB per block. Open decodes selected
   columns and checks bounds and size trailers for skipped blocks.
-  Complete headers decode omitted blocks for the requested row group.
+  Complete headers validate every value in each omitted block for the
+  requested row group and copy only the requested rows' values.
 
 Other layouts already decode row tags at open. When a projection omits
 tags, the reader retains the originals for recovery and legacy record

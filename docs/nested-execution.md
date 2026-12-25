@@ -26,9 +26,10 @@ after the threshold check. If physical rows times clauses exceeds
 
 ## Sparse ranking
 
-For `search` and `top_k`, the [sparse matcher](../tallyho/sparse_nested.blood)
-can skip the per-row match array on segments of at least 256 rows. It
-tries trees outside the single-group shortcut that start with an exact
+When `search`, `search_cancellable` or `top_k` needs ranked hits, the
+[sparse matcher](../tallyho/sparse_nested.blood) can skip the per-row
+match array on segments of at least 256 rows. It tries trees outside
+the single-group shortcut that start with an exact
 term in clause order. Other leaves can use single-word terms, prefixes,
 fuzzy or regex expansions, `tag_contains` or `none`. Field variants and
 JSON use the ordinary matcher.
@@ -40,25 +41,34 @@ each field's first contribution in dictionary order, sorts the hit lists
 and visits distinct row IDs in order. It evaluates every candidate,
 including those outside the requested page.
 
-The sparse matcher allows one posting per 16 physical rows across all
-lists, capped at 16,777,216. This estimate includes duplicate and filtered
-postings and counts eligible tag matches. If a term would exceed this
-threshold, the matcher keeps all completed hit lists and the current
-dictionary expansion. It uses the ordinary per-row accumulator for the
-remaining clauses. Earlier hits still participate in ranking, including
-rows reached by those clauses alone.
+The matcher tracks cumulative work across clauses: all physical postings,
+including duplicates and filtered rows, plus eligible tag matches.
+Two thresholds apply, each rounded down and capped at 16,777,216:
+
+- Up to one posting per 16 physical rows, it sorts and deduplicates
+  candidate IDs. A clause expanding to multiple lists must fit this budget.
+- A clause resolving to one ordered list can bring the total to one
+  posting per two rows. Above the sorting budget the matcher visits the
+  union of candidate rows in order using a bitmap.
+
+If a term clause would exceed its threshold, the matcher keeps completed
+hit lists and the current dictionary expansion. It resumes with the
+per-row accumulator at that clause. Rows reached only by earlier clauses
+still participate in ranking.
 
 A `tag_contains` scan checks each dictionary key once. If no key matches,
 it skips the column. If every key matches, it visits just the rows that
 have values. Otherwise a single-value column needs one ordinal lookup per
 present row; a multi-value column stops at the first matching ordinal
-in each row. When a tag scan takes the query past the sparse threshold,
-it finishes the scan once. The matcher can then use a bitmap to visit the
-union of hit rows in order. A later nonempty term list can still switch
-to the per-row accumulator.
+in each row. A tag scan that crosses the sorting budget finishes once
+and selects the bitmap. A later nonempty term expansion still checks its
+own threshold against the cumulative total.
 
 The heap stays untouched until all clauses have been checked.
 `search_exhaustive` always uses the ordinary nested matcher.
+`search_cancellable` checks for [cancellation](custom.md#cancel-a-search)
+between clauses and during candidate evaluation, including after a switch
+to the per-row accumulator.
 
 ## Ordered hit lists
 

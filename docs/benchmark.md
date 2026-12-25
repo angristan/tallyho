@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [native results through two million documents](benchmarks/scale.md),
+See [static builds, reader refresh and recent pages](benchmarks/portable.md),
+[native results through two million documents](benchmarks/scale.md),
 the [earlier ordered index](benchmarks/ordered.md) and the
 [0.1.0 candidate measurements](benchmarks/0.1.0.md).
 Separate benchmarks measure [HNSW retrieval](ann-benchmark.md),
@@ -14,23 +15,38 @@ writable temporary directory with space for the batch and both indexes.
 
 ## Prepare the workspace
 
+On Linux, use [bench.nix](../bench.nix) to build the optional benchmark
+twice with the same compiler, generic CPU target and release optimization
+`3`. The host build uses glibc. The static build uses the same musl
+toolchain as the CLI. To compare a different checkout with these settings,
+pass `--arg src /absolute/path/to/checkout`.
+
+```sh
+bench=$(nix-build --no-out-link bench.nix)
+"$bench/bin/bench-th" --recent 100000 31 > recent.json
+"$bench/bin/bench-static" --recent 100000 31 > recent-static.json
+```
+
 The Nix package installs `th` and builds `bench-th` as a check. To keep
 both binaries, start in a clean disposable copy of the source tree. These
 commands use the compiler and library sources from [pkgs.nix](../pkgs.nix):
 
 ```sh
 compiler=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood')
-src=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood.src')
+src=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood.source')
 python=$(nix-build --no-out-link -E '(import ./pkgs.nix).python3')
 export PATH="$compiler/bin:$python/bin:$PATH"
-export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local
+export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local BLOOD_DAEMON=0
+export BLOOD_CACHE_DIR="$(mktemp -d)" BLOOD_CPU=generic
+trap 'rm -rf -- "$BLOOD_CACHE_DIR"' EXIT
+blood --version
 mkdir pkg
 cp -R "$src/pkg/regex" "$src/pkg/verify" pkg/
 blood build --release --opt 3 th.main -o ./th
 blood build --release --opt 3 measure.main -o ./bench-th
 ```
 
-The reference binding is a separate input. The compiler's nixpkgs
+The reference binding is a separate input. The project's nixpkgs
 revision supplies Tantivy 0.27.0; the comparisons here used **0.26.2**.
 Set `TANTIVY_PATH` to the trusted `site-packages` directory for that
 version. The x86-64 Linux reference used this signed Nix store artifact:
@@ -169,6 +185,77 @@ The response includes `open_ns`, `documents`, `segments` and parallel
 latency percentiles. Only `exact` reports a numeric total. Requests are
 limited to 1 MiB and 1–100,000 repetitions.
 
+### Replay the two-million-document workload
+
+The [0.6 comparison](benchmarks/portable.md#two-million-documents) uses
+the corpus and query definitions in [tests/tantivy.py](../tests/tantivy.py).
+These steps run just Tallyho. Use a private working directory on a
+filesystem with space for the 329 MB input and two 246 MB indexes.
+
+```sh
+(
+set -eu
+out=$(nix-build --no-out-link bench.nix)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+python3 -ISB - "$work" <<'PY'
+import json, runpy, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+driver = runpy.run_path("tests/tantivy.py")
+_, tokens = driver["corpus"](root / "stream", 2_000_000, 24, 50_000)
+assert tokens == 49_230_888
+queries = [
+    dict(limit=20, tantivy_norms=True, clauses=[
+        dict(field="body", kind=kind, text=t) for t in terms
+    ]) for kind, terms in driver["CASES"].values()
+]
+(root / "queries").write_text(json.dumps(dict(queries=queries, repeats=11)))
+PY
+for bin in bench-th bench-static; do
+  mkdir "$work/$bin"
+  "$out/bin/$bin" --stream "$work/$bin" < "$work/stream"
+  "$out/bin/$bin" --json "$work/$bin" < "$work/queries" > "$bin-2m.json"
+done
+)
+```
+
+Each result file contains one reader run. The comparison also uses
+`child` from the driver to time each process and record its peak RSS.
+Use a different output filename for each trial or revision.
+
+### Other workloads
+
 Use `./bench-th 10000` or `./bench-th 100000` for the
 [in-memory benchmark](performance.md). For nested exact, fuzzy and path
 queries, run the [session search benchmark](nested-execution.md#reproduce-the-session-search-benchmark).
+
+## Recent results
+
+```sh
+./bench-th --recent 100000 31 > recent.json
+```
+
+The [driver](../bench/recent.blood) builds one in-memory index. Ask for
+256–100,000 rows and 1–10,000 warm repetitions. Each query returns the
+first 50 IDs and the exact total. It uses a numeric `tie_break` with no
+text query. The three columns put the same rows in different orders:
+
+| Field | Value of row `i`, in seconds |
+| --- | --- |
+| `stamp` | `i` |
+| `spread` | `(i × 48271) mod 100003` |
+| `tied` | `0` |
+
+Tallyho stores each value in nanoseconds. Each field runs once over all
+rows and once with the tag `group=b`, which excludes multiples of four.
+Equal numbers sort by ID in ascending byte order (`doc10` precedes `doc2`).
+
+For each case, compare `search` with `exhaustive` on the same row set.
+Both include planning, ranking and result construction. Only the first
+call to `search` has `first_cold=true`; the index is already in memory.
+The p50, p95 and p99 exclude that first call for each method and case.
+The driver checks every repeated page, compares totals with `count` and
+the fixture, and compares IDs and scores with `search_exhaustive` and
+`top_k`. See [how the scan skips pages](packed.md#count-a-tag-or-show-recent-hits)
+and the [measurements](benchmarks/portable.md#recent-results).

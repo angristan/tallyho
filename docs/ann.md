@@ -49,7 +49,7 @@ tallyho.save_ann(cache_path, reader)?
 
 Use `ann_index(reader)` for exact searches and document lookups on the same
 snapshot. `ann_options`, `ann_count` and `ann_changes` report the graph
-configuration, live vector count and last sync's upserts, deletes and
+configuration, live vector count and last operation's upserts, deletes and
 unchanged vectors.
 
 ## Candidate limits and filters
@@ -89,18 +89,52 @@ clauses and nodes apply only to text. A document without a matching vector
 can still win on lexical evidence. `HybridPage.candidates` counts the union
 of the two windows. Each branch has a 16 MiB budget for retained IDs.
 Sync measures the longest live ID, including documents without vectors.
-If that length times `window` fits the budget, the lexical branch can
-use `top_k`. Otherwise it scans ranked matches and checks the budget as
+An append can raise this bound but never lowers it, even if the longest
+ID disappears. If the bound times `window` fits the budget, the lexical
+branch can use `top_k`. Otherwise it scans ranked matches and checks the budget as
 each hit enters the heap. The vector adapter resolves at most `ef`
 IDs per request, plus query planning and graph traversal. Stored-only
 fields can require a record read for each eligible candidate.
 
 ## Refresh and recovery
 
-A reader stays pinned across commits and compaction. To refresh in memory,
-open the new index, then pass `detach_ann(move reader)` as the second
-argument to `sync_ann`. Detaching closes the old snapshot. To resume from
-a saved cache:
+A reader stays pinned across commits and compaction. Between requests,
+pass the pair back to `refresh_ann` with the original disk root:
+
+```blood
+let first = tallyho.build_ann(tallyho.open_index(root)?, options)?
+// After serving requests, end all borrows of first.
+let next = tallyho.refresh_ann(root, move first)?
+defer tallyho.close_ann(move next)
+let changes = tallyho.ann_changes(next)
+let reused = tallyho.ann_reused(next)
+```
+
+**Refresh consumes the pair even on error.** Close only the returned
+reader. If refresh fails, reopen the index and build or sync again.
+If you must keep serving the previous snapshot on failure, prepare a
+separate pair before closing the old one.
+
+The [disk reader checks](writer.md#readers-and-merges) determine how
+much of the graph can be reused:
+
+- With an unchanged snapshot, all live vectors count as reused.
+- On a verified append, Tallyho checks deletions and decodes embeddings
+  only for the final live rows in the new segments. A delete followed by
+  a reinsertion across missed commits uses the reinserted document.
+  Graph maintenance can still include compaction.
+- A full reopen, for example after index compaction, runs `sync_ann`
+  against the entire snapshot. Reuse counts as zero even if every
+  vector checks out unchanged.
+
+`ann_reused` counts the subset of `ann_changes(reader).unchanged` kept
+without decoding. Replacing a document with identical coordinates can
+increase `unchanged` without increasing `ann_reused`. A build or full
+sync reports zero reused vectors.
+
+To release the snapshot and keep the graph, call `detach_ann(move reader)`.
+Pass the returned cache to `sync_ann` with a newly opened index. To resume
+from a saved cache:
 
 ```blood
 let cache = tallyho.load_ann(cache_path)?
@@ -108,7 +142,7 @@ let reader = tallyho.sync_ann(tallyho.open_index(root)?, move cache)?
 defer tallyho.close_ann(move reader)
 ```
 
-A detached cache cannot answer queries. Every sync scans physical rows,
+A detached cache cannot answer queries. A full sync scans physical rows,
 decodes live frames and compares stable IDs and BLAKE3 digests of the
 selected model's binary64 coordinates. On a digest match it also checks
 the graph's scaled coordinates or byte codes. Even unrelated indexes can

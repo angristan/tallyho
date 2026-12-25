@@ -105,6 +105,79 @@ It cannot detect a missing guard in an externally rewritten, correctly
 checksummed manifest without an earlier snapshot. Verify a restored
 index before admitting writers.
 
+## Build targets
+
+The [Nix build](../default.nix) runs tests and checks on the host. It
+cross-compiles only the requested executable. Both `target` and `opt`
+are strings; omitting them selects the host and release optimization `3`.
+
+| Build host | `target` | Status |
+| --- | --- | --- |
+| Linux x86-64 or ARM64 | `x86_64-linux`, `aarch64-linux` | Static musl. Built both on x86-64 Linux. |
+| Apple Silicon, macOS 15+ | `aarch64-darwin` | Experimental. Verified arm64 Mach-O object generation. |
+| Same Apple Silicon host | `x86_64-darwin` | Experimental. Uses full LTO as a workaround. No Intel Mac compiler package. |
+
+```sh
+x86=$(nix-build --no-out-link --argstr target x86_64-linux)
+arm=$(nix-build --no-out-link --argstr target aarch64-linux)
+small=$(nix-build --no-out-link --argstr target x86_64-linux --argstr opt z)
+wc -c "$x86/bin/th" "$arm/bin/th" "$small/bin/th"
+nix-store --query --references "$x86"
+```
+
+`opt=s` optimizes for size and `opt=z` favors smaller code more
+aggressively. Use `opt=3` for the default speed-oriented build.
+The [target helper](../nix/target.nix) sets `BLOOD_CPU=generic`. On Linux
+it uses the target's musl startup files and compiler-rt with Clang and
+LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
+shared-library dependencies or runtime library search paths. The two
+Linux outputs had no Nix store references. A copied `bin/th` needs
+neither Blood nor Nix at runtime.
+See the [measured sizes and platform checks](benchmarks/portable.md#build-targets).
+
+The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).
+The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
+uses [blood-nix v0.4.1](https://github.com/grisetio/blood-nix/releases/tag/v0.4.1)
+and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
+Keep the compiler, sealed standard library and `pkgs.blood.source`
+packages together. Nix may need network access to populate its store.
+The Linux standard library reseal and application builds run offline with
+the local toolchain and the Blood daemon disabled.
+
+On macOS, the [shared build settings](../pkgs.nix) select Apple's SDK
+15.5 from nixpkgs and a minimum deployment target of 15.0, including for
+host tests and helpers. The build uses blood-nix's Clang and checks the
+executable's architecture and minimum deployment version. Intel Mach-O
+assembly failed on a cross-module symbol difference when compiling each
+module separately. Full LTO resolved those references in a diagnostic
+library link with unresolved system symbols allowed. Neither Mac target
+has been linked against the Apple SDK or run on macOS in these tests.
+
+### Build a consumer pinned to 0.5
+
+A Nix consumer that checks the content hash of `tallyho/` needs the
+matching source. A cached store path can mask a mismatch after you
+advance a local checkout. If the consumer takes `tallyhoSrc`, export
+the pinned revision to a private directory and pass the repository
+root. This leaves both working trees in place.
+
+```sh
+(
+set -eu
+src=$(mktemp -d)
+trap 'rm -rf -- "$src"' EXIT
+git -C "$tallyho" archive a4e9e8620ce0db9f4157d4d6237140751c4fa017 |
+  tar -xf - -C "$src"
+nix hash path "$src/tallyho"
+nix-build --no-out-link "$consumer/default.nix" --arg tallyhoSrc "$src"
+)
+```
+
+Set `tallyho` and `consumer` to the absolute checkout paths. The 0.5
+library hash is `sha256-kk4F4HfWYMTU/NwGJS5yI5s8fsTDkum7fjmnULpvsIg=`.
+When updating a pin, review the source changes and test the consumer
+before accepting its new hash.
+
 ## Supported environment
 
 The tested host is Linux x86-64. The same index and model fixtures also
@@ -117,24 +190,23 @@ reuse after editing an exchange, ANN sidecar synchronization and
 rejection of damaged input. This covers two little-endian Linux targets.
 It gives no native ARM timing, big-endian, Windows or macOS guarantee.
 
-Run both executables on a shared temporary filesystem. For example, with
-an AArch64 loader and libraries available at the paths in the target ELF:
+Run both executables on a shared temporary filesystem. On an x86-64 host
+with QEMU user-mode executables on `PATH`, use the outputs above:
 
 ```sh
-python3 -ISB tests/cross_platform.py ./th ./th-arm64 --emulator qemu-aarch64
+qemu-x86_64 -cpu qemu64 "$x86/bin/th" --help
+QEMU_CPU=cortex-a53 python3 -ISB tests/cross_platform.py \
+  "$x86/bin/th" "$arm/bin/th" --emulator qemu-aarch64
 ```
 
-The tested ARM build used Blood 0.0.19
-`build --target aarch64-unknown-linux-gnu --emit ir th.main -o ./arm`.
-Clang compiled each LLVM IR file with the flags in `arm/MANIFEST.txt`
-(`-O3`, ARMv8.2-A with dot product and LSE, FP contraction off). LLD
-linked a PIE against AArch64 glibc. A wrapper that supplies a different
-sysroot can be passed as the second executable without `--emulator`.
+A wrapper can be passed as the second executable without `--emulator`.
+The static binaries need no target sysroot for these tests.
 
 ## Operational limits
 
-Use a trusted local filesystem with advisory locking, atomic rename,
-file and directory sync and Unix mapping lifetimes. Do not modify mapped
+Use a trusted local filesystem with advisory locking, stable file IDs for
+`LOCK`, atomic rename, file and directory sync and Unix mapping lifetimes.
+Keep the root and lock file in place while in use. Do not modify mapped
 files in place. Old mappings can keep retired disk space allocated.
 `Uncertain` means the manifest rename may already have succeeded: reopen
 and reconcile the checkpoint before retrying. [Recovery tests](stress.md)

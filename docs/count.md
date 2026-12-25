@@ -21,8 +21,11 @@ Compaction can change the order. Use [search](query.md) for ranked results.
 ## Work per query
 
 - With no clauses or filters, `count` returns the snapshot's live document
-  count after planning. `visit_ids` scans rows. With filters, both scan rows
-  and check the live mask, allowed IDs, tags and numeric ranges.
+  count after planning. With just one exact tag filter, it counts matching
+  ordinals and checks visibility where needed. On an all-live segment
+  with one distinct value, the dictionary and ordinal count suffice.
+  Other filter combinations and `visit_ids` scan rows and check visibility,
+  allowed IDs, tags and numeric ranges.
 - A single required or optional clause without nodes can scan directly
   when it plans as `term` with one word. This includes raw terms and
   one-token phrases. A segment with no matching list contributes nothing.
