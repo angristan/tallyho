@@ -1,0 +1,64 @@
+namespace tallyho
+
+// All topics share "guide". A connected vocabulary prevents the fit from
+// solving this fixture by simply partitioning disjoint term components.
+priv struct Topic {
+    context: str
+    labels: Vec<str>
+    queries: Vec<str>
+}
+
+test "held-out documents use context for unfamiliar wording and lexical search for unseen identifiers" {
+    let topics: Vec<Topic> = [
+        Topic { context: "platform carriage station", labels: ["train", "railway"], queries: ["locomotive", "rail", "express"] },
+        Topic { context: "harbor ocean tide", labels: ["ship", "ferry"], queries: ["boat", "sailing", "vessel"] },
+        Topic { context: "road pedals commute", labels: ["bicycle", "cycling"], queries: ["bike", "cyclist", "biking"] },
+        Topic { context: "wings runway terminal", labels: ["airplane", "flight"], queries: ["aircraft", "jet", "aviation"] },
+        Topic { context: "soil seeds garden", labels: ["plant", "flower"], queries: ["botany", "shrub", "bloom"] },
+        Topic { context: "flour dough oven", labels: ["bread", "baking"], queries: ["loaf", "bakery", "baguette"] },
+        Topic { context: "aperture lighting exposure", labels: ["camera", "photography"], queries: ["photo", "lens", "portrait"] },
+        Topic { context: "ridge summit trail", labels: ["mountain", "hiking"], queries: ["climb", "trek", "peak"] },
+    ]
+    let training: Vec<str> = []
+    let input = TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "body", kind: .Text },
+        SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
+    ] } }
+    for i in 0..topics.len() {
+        let t = topics[i]
+        for word in t.labels { training.push("guide ${t.context} $word") }
+        for word in t.queries { training.push("guide ${t.context} $word") }
+        let body = "${t.labels[0]} ${t.labels[1]} ref$i"
+        input.documents.push(TypedDocument { id: "doc$i", fields: [TypedField { name: "body", value: .Text(body) }] })
+    }
+    let fit = train_text_model(training, LsaOptions { dimensions: topics.len(), iterations: 24 })?
+    let bytes = encode_text_model(fit)?
+    let model = decode_text_model(bytes.view_of())?
+    let (batch, embedded) = embed_batch(model, move input, "body", "dense")?
+    assert embedded == topics.len()
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    for i in 0..topics.len() {
+        for word in topics[i].queries {
+            let q = TextSearch { text: word.clone(), k: 1 }
+            assert search_text(index, model, q)?.hits[0].id == "doc$i"
+            q.lexical_weight = 0.0
+            assert search_text(index, model, q)?.hits[0].id == "doc$i"
+            q.lexical_weight = 1.0
+            q.vector_weight = 0.0
+            assert search_text(index, model, q)?.hits.is_empty()
+        }
+        let exact = TextSearch { text: "ref$i", k: 1 }
+        let fallback = search_text(index, model, exact)?
+        assert fallback.hits[0].id == "doc$i" && fallback.hits[0].vector.is_none()
+        exact.lexical_weight = 0.0
+        assert search_text(index, model, exact)?.hits.is_empty()
+        exact.lexical_weight = 1.0
+        exact.vector_weight = 0.0
+        assert search_text(index, model, exact)?.hits[0].id == "doc$i"
+        let mixed = TextSearch { text: "${topics[i].queries[0]} ref$i", k: 1 }
+        let hit = search_text(index, model, mixed)?.hits[0]
+        assert hit.id == "doc$i" && hit.lexical is .Some(a) && a.rank == 1
+        assert hit.vector is .Some(b) && b.rank == 1
+    }
+}

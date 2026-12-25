@@ -1,11 +1,11 @@
-"""Compare a migrated index with a separate v1 reference."""
+"""Compare migrations with v1 and optionally check a pre-extension reader."""
 
+import argparse
 import json
 import math
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 import zlib
 
@@ -160,14 +160,87 @@ def exercise(v1, th, tmp, v2=None):
     compare(generation, 1, live)
 
 
+def guard_checks(previous, th, tmp):
+    def rejected(root):
+        state = files(root)
+        for op in ("stats", "verify", "commit", "compact"):
+            run(previous, root, op, data={"deletes": ["x"]}, reject="unsupported index version")
+            assert files(root) == state, (root, op)
+
+    root = tmp / "ordered"
+    docs = [{"id": f"d{i:04}", "text": [{"name": "body", "value": "blue fox"}]}
+            for i in range(4096)]
+    run(previous, root, "commit-with-payload", data={"payload": "offset", "batch": {"documents": docs}})
+    check_format(files(root)["CURRENT"], b"THCM", 3)
+    assert run(th, root, "verify")["documents"] == len(docs)
+    expected = run(previous, root, "query", "fox")
+    assert run(th, root, "query", "fox") == expected
+    run(th, root, "compact")
+    for name in ("CURRENT", "seg-2.th"):
+        check_format(files(root)[name], b"THCM" if name == "CURRENT" else b"THSG", 0x01000003)
+    rejected(root)
+    run(th, root, "commit", data={"deletes": ["d0000"]})
+    rejected(root)
+    assert run(th, root, "verify")["documents"] == 4095
+    run(th, root, "compact")
+    check_format(files(root)["CURRENT"], b"THCM", 3)
+    assert run(previous, root, "verify")["documents"] == 4095
+    assert run(previous, root, "payload") == "offset"
+    run(previous, root, "commit", data={"documents": docs[:1]})
+    assert run(th, root, "verify")["documents"] == 4096
+
+    # Default JSON and ordinary IP retain the previous layout, even
+    # after both writers have appended and the new writer has compacted.
+    typed = tmp / "typed"
+    fields = [{"name": "ip", "kind": "Ip"}, {"name": "meta", "kind": "Json", "fast": True}]
+    source = json.dumps({"ip": "192.0.2.1", "meta": {"event.when": "2025-01-02T03:04:05Z"}})
+    for i, writer in enumerate((previous, th)):
+        run(writer, typed, "import-json", data={
+            "schema": {"fields": fields}, "documents": [{"id": str(i), "source": source}]})
+    for phase in ("mixed", "rewritten"):
+        if phase == "rewritten":
+            run(th, typed, "compact")
+        assert run(previous, typed, "verify") == run(th, typed, "verify")
+        for i in ("0", "1"):
+            assert run(th, typed, "get-typed", i) == run(previous, typed, "get-typed", i)
+        for query in ("ip:192.0.2.1", 'meta:["event.when"]@term:"2025"'):
+            page = run(previous, typed, "query-typed", query)
+            assert page["total"] == 2 and run(th, typed, "query-typed", query) == page
+
+    for name, ip, options, bits in [
+            ("mapped", "IpMapped", {}, 0x10000),
+            ("explicit", "Ip", {"expand_dots": False}, 0x20000),
+            ("dates", "Ip", {"infer_dates": True}, 0x20000),
+            ("both", "IpMapped", {"expand_dots": True, "infer_dates": True}, 0x30000)]:
+        guarded = tmp / name
+        schema = {"fields": [dict(fields[0], kind=ip), dict(fields[1], **options)]}
+        run(th, guarded, "import-json", data={
+            "schema": schema, "documents": [{"id": "x", "source": source}]})
+        for generation in (1, 2):
+            if generation == 2:
+                run(th, guarded, "compact")
+            assert run(th, guarded, "verify")["documents"] == 1
+            for filename in ("CURRENT", f"seg-{generation}.th"):
+                version, = struct.unpack_from("<I", files(guarded)[filename], 4)
+                assert version & 0x300ff == bits | 11
+            rejected(guarded)
+    print("Pre-extension reader: compatible JSON/IP, guarded reads and writes, full rewrite and downgrade passed")
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("checks require Python assertions")
-    if len(sys.argv) not in (3, 4):
-        raise SystemExit("usage: python3 -ISB tests/migration.py ./th-v1 [./th-v2] ./th")
-    v1, *middle, th = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("v1")
+    parser.add_argument("v2", nargs="?")
+    parser.add_argument("current")
+    parser.add_argument("--previous", help="0.1.0 CLI without the flat, mapped IP or JSON option guards")
+    args = parser.parse_args()
+    v1, th = [Path(arg).resolve(strict=True) for arg in (args.v1, args.current)]
     with tempfile.TemporaryDirectory(prefix="tallyho-migration-") as directory:
         exercise(v1, th, Path(directory) / "direct")
-        if middle:
-            exercise(v1, th, Path(directory) / "mixed", middle[0])
+        if args.v2:
+            exercise(v1, th, Path(directory) / "mixed", Path(args.v2).resolve(strict=True))
+        if args.previous:
+            guard_checks(Path(args.previous).resolve(strict=True), th, Path(directory))
     print("Migration: legacy reads, mixed segments, analyzer rejection and v3 compaction passed")
