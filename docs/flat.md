@@ -3,7 +3,7 @@
 A disk writer can use a compact directory when a chunk has at least 4,096
 documents, no deletes, no typed schema, the default analyzer and one identical
 text field name of at most 23 bytes. Each document may also have an opaque
-stored string. Tags and numbers require the general directory. IDs must be
+stored string. Tags and numbers rule out this layout. IDs must be
 strictly increasing, ASCII and a fixed width of 1–256 bytes.
 
 ## Reading and writing
@@ -26,7 +26,7 @@ The directory uses little-endian integers. Its first 32 bytes contain the
 generation (u64), the end of the postings, the FST length and CRC32, the row
 and word counts (five u32s), the ID layout and the number of common codes
 (two u16s). The field name follows as a length-prefixed UTF-8 string.
-The remaining sections, in order, are:
+The first two variable sections are common to both flat layouts:
 
 1. Up to 127 common u16 ordinals. Select from the first 32,768 terms by
    descending document frequency, then by ascending ordinal.
@@ -35,11 +35,14 @@ The remaining sections, in order, are:
    of a consecutive decimal suffix (1–18 digits, ID width at most 23).
    Store the first ID only. The reader checks that the last number fits
    without carrying into the prefix. Gaps require literal IDs.
-3. Three u32s per row: exclusive record end shifted left one bit with a
+
+Without `PAGED_FORMAT`, the directory continues with:
+
+1. Three u32s per row: exclusive record end shifted left one bit with a
    gzip flag in the low bit, CRC32 over ID and record bytes, token count.
-4. Four u32s per term: exclusive posting end, document frequency, CRC32
+2. Four u32s per term: exclusive posting end, document frequency, CRC32
    of the posting list and exclusive word end within the vocabulary.
-5. The concatenated UTF-8 vocabulary. All word ends must lie on character
+3. The concatenated UTF-8 vocabulary. All word ends must lie on character
    boundaries and words must be strictly increasing in byte order.
 
 Posting and record ends are offsets into the data region after the directory.
@@ -47,6 +50,51 @@ The reader checks boundaries, order, counts, code selection and the FST
 checksum when opening. It keeps lengths contiguous, reads term offsets from
 the mapping and checks posting and record checksums on access. `verify`
 also rebuilds the canonical FST and reads every posting list and record.
+
+### Paged directory
+
+For at least 8,192 rows with at most 255 tokens each, the writer sets
+`PAGED_FORMAT` (`0x02000000`) alongside `FLAT_FORMAT`. The reader uses
+the exact length bytes directly in the mapping. It allocates a visibility
+mask for an ordered range only when a later segment hides a row.
+
+The [paged header](../tallyho/pages.blood) follows the common codes and
+IDs. It contains, in order:
+
+1. A u32 byte count for the metadata stored after the records, then one
+   unsigned length byte per row. The reader sums these for field statistics.
+2. One u32 CRC32 for every 512-byte page of that metadata. The last page
+   can be shorter.
+3. A u32 count followed by the increasing u32 ordinals of terms present
+   in at least half the rows. There can be at most 510. The CRC at header
+   byte 16 covers the FST followed by this count and these ordinals.
+   The reader checks it at open, so a change to the permutation cannot
+   silently redirect a list after the enclosing frame CRC is repaired.
+4. A u32 count and up to 1,024 copies of frequently used descriptors
+   in lexical order. Each stores the ordinal, posting offset, length,
+   document frequency and posting CRC32 as five u32s. Candidates occur
+   in at least 1/256 of the segment's documents. Duplicating these small
+   entries avoids reading unrelated metadata pages for frequent terms.
+
+The data region holds postings, records, paged metadata, then the FST.
+Lists present in at least half the rows come first to reduce the number
+of pages touched by a dense union. Both groups retain lexical order.
+The FST and word codes always use lexical ordinals.
+
+The paged metadata holds two u32s per record (flagged end and CRC32),
+one u32 word end per lexical ordinal, three u32s per **physical** list
+(posting end, document frequency and CRC32), and the UTF-8 vocabulary.
+An access checks the relevant metadata pages, including the preceding
+end offset where required. `verify` checks all pages, compares the
+duplicate descriptors, checks vocabulary and code ordering, rebuilds
+the FST and validates the data. A successful open alone gives no such
+guarantee.
+
+Either flat layout can end its header with [impact lists](impact.md)
+under `IMPACT_FORMAT` (`0x08000000`). The full header, including these
+lists, is covered by the frame CRC32. Keep all required bits in `CURRENT`.
+
+### Stored text
 
 A record beginning with byte `3` holds the original text byte count, a
 space-delimited sequence of codes, then the ordinary length-prefixed
@@ -67,6 +115,12 @@ the touched rows in each 4,096-row window, including rows with score zero.
 Top-k can skip windows with a losing upper bound. Highly skewed list sizes
 fall back to the existing [MaxScore collector](execution.md). Exact counts
 still include losing rows.
+
+For one frequent term on all-live ordered ranges, a page ending at
+rank 32 or earlier may only need the [shortest rows per frequency](impact.md).
+The collector computes exact BM25 for the requested statistics, verifies
+that rounding cannot change the cutoff and falls back to the full postings
+when necessary.
 
 Two distinct terms at fixed phrase positions use an ordered intersection.
 Short position lists can be matched with shifted bit sets. Other cases

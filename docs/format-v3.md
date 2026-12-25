@@ -38,19 +38,22 @@ with the applicable extension bits:
 | `IP_MAPPED_FORMAT` (`0x10000`) | 9–11 | 9–11 | A field uses [mapped IP keys](ip-compatibility.md) |
 | `JSON_OPTIONS_FORMAT` (`0x20000`) | 10–11 | 10–11 | Explicit [dot or date options](json-compatibility.md), including false |
 | `FLAT_FORMAT` (`0x01000000`) | 3 | 3 | Downgrade guard in `CURRENT`; [ordered single-field directory](flat.md) in a segment |
+| `PAGED_FORMAT` (`0x02000000`) | 3 | 3 | [Mapped lengths and paged metadata](flat.md#paged-directory); requires `FLAT_FORMAT` |
+| `PACKED_FORMAT` (`0x04000000`) | 3 | 3 | [Compressed multi-field directory](packed.md) |
+| `IMPACT_FORMAT` (`0x08000000`) | 3 | 3 | [Secondary posting lists](impact.md); requires `FLAT_FORMAT` |
+| `SPLIT_FORMAT` (`0x10000000`) | 3 | 3 | [Rectangular directory and tag stripes](packed.md#directory-and-tag-stripes); requires `PACKED_FORMAT` |
 
 For example, `0x308` combines `FILTER_FORMAT` and `RECORD_FORMAT` on base 8.
-Bases 5 and 6
-are manifest-only. Unknown bits, unknown bases and disallowed combinations
-return `Unsupported`. On a supported version, inconsistent analyzer
-declarations or malformed metadata return `Corrupt`.
+Bases 5 and 6 are manifest-only. Unknown bits, unknown bases and
+disallowed combinations return `Unsupported`. On a supported version,
+inconsistent analyzer declarations or malformed metadata return `Corrupt`.
 
-The manifest guards for record blocks, JSON path dictionaries and ordered directories protect
-against older writers that read only `CURRENT` before appending. Each bit
-is independent and lives in the frame version. [Publication](../tallyho/transaction.blood)
+The manifest guards for record blocks, JSON path dictionaries and alternate
+directories protect against older writers that read only `CURRENT` before
+appending. The guards live in the frame version. [Publication](../tallyho/transaction.blood)
 adds the bits for every new segment and retains the old bits if any old
 segment survives. A partial merge can therefore leave a guard set after
-the last use of that encoding. A full rewrite derives all three guards from
+the last use of that encoding. A full rewrite derives the guards from
 the output, which may use the same encodings again. See
 [downgrading](record-blocks.md#downgrading) before using an older writer.
 
@@ -82,9 +85,12 @@ typed indexes. The last ID is the generation, or zero for an empty list.
 
 ## Metadata
 
-For a segment with `FLAT_FORMAT`, use the [ordered directory layout](flat.md#reading-and-writing)
-instead of the general layout below. A flat segment has no other extension
-bits. The same index may contain segments using either layout. See
+Use the [ordered directory layout](flat.md#reading-and-writing) for a
+segment with `FLAT_FORMAT`. Its only valid extra bits are `PAGED_FORMAT`
+and `IMPACT_FORMAT`, independently. A segment with `PACKED_FORMAT` uses
+the [compressed directory](packed.md#wire-format-and-compatibility) and
+can also set `SPLIT_FORMAT` and `RECORD_FORMAT`. Other segments use
+the general layout below. A single manifest can cover all three. See
 [compatibility and upgrades](compatibility.md) before changing versions.
 
 Fixed fields are little-endian. Strings are UTF-8 prefixed by their byte
@@ -207,6 +213,10 @@ See the [storage measurements](json-study.md#path-dictionary-results).
 ## Data
 
 Concatenate [posting lists](blocks.md), stored records and the [FST](fst.md).
+[Paged segments](flat.md#paged-directory) put metadata pages between
+the records and FST and group the densest posting lists at the start.
+Flat segments can also use [word-coded records](flat.md#stored-text)
+with marker 3. Other layouts follow these rules:
 Derive individual offsets by accumulating lengths after checking against
 the section sizes. Through format 8 a record starts with byte 1 followed
 by one string per text occurrence. Formats 9–11 use byte 2 and omit text
@@ -226,12 +236,17 @@ uncompressed record.
 ## Verification
 
 Open checks the frame, directory layout, generation, analyzer and FST CRC.
+Paged readers also check the posting permutation with the FST. They
+validate metadata pages on demand. A projected reader can skip inflation
+of omitted tag blocks in a rectangular segment.
 Typed snapshots also check indexed fields against the schema. Posting
 lists and records have separate checksums, checked on access. Damage to
 one stored record can leave searches and other records usable.
 
 `verify(index)` (CLI: `th verify INDEX`) validates the FST against the term
 directory, decodes all posting lists and reads every stored record. It
+checks deferred metadata pages and tag blocks and reconstructs any
+[impact lists](impact.md) from their primary postings. It
 checks retained typed source against the indexed fields. From format 4
 it also reanalyzes text and compares token counts and position extents.
 It does not rebuild every posting from source.

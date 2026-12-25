@@ -6,6 +6,9 @@ distinct document and query prompts the model requires. Tallyho stores the
 coordinates, ranks by cosine similarity, and can fuse that ranking with a text
 query. These APIs need no model files or network access.
 To learn a projection from local examples, see [Train a local text encoder](lsa.md).
+For approximate retrieval on the same typed index, see
+[HNSW with optional exact reranking](ann.md) and the
+[recall and memory comparison](ann-benchmark.md).
 
 ## Try the CLI
 

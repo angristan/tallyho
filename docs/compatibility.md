@@ -1,9 +1,11 @@
 # Compatibility and upgrades
 
 **Upgrade all readers and writers before the first write or compaction.**
-Even with the same schema and analysis, the writer can now choose a
-[compact directory](flat.md) automatically. The 0.1.0 candidate rejects
-that extension. A reader already holding a snapshot can finish using it.
+With the same schema and analysis, the writer can now choose a
+[compact directory](flat.md) or [packed multi-field storage](packed.md)
+automatically. A reader that understands only the original flat directory
+can reject a new manifest. A reader already holding a snapshot can finish
+using it.
 
 This contract covers the local development line after the
 [0.1.0 candidate](release-0.1.0.md), commit
@@ -51,6 +53,12 @@ documents when moving from another engine such as Tantivy.
   `Bytes` fields. Earlier readers may see those bytes without understanding
   their meaning. Do not let a writer unaware of the embedding replace a
   document that needs one. [Learned models](lsa.md) are separate files.
+- The [HNSW graph](hnsw.md) (`THG` v1) and [snapshot cache](ann.md)
+  (`THA` v1) are independent of segment versions. Rebuild the cache
+  from the typed index if the cache cannot be loaded. A read-only
+  query syncs in memory; `sync-ann` writes the refreshed file.
+- [Suggestions and autocomplete](suggestions.md) and [spelling repair](relevance.md#typo-tolerant-bm25-for-natural-language-queries)
+  are separate requests. Existing query defaults stay the same.
 
 ## Changing versions safely
 
@@ -68,11 +76,15 @@ documents when moving from another engine such as Tantivy.
    changes since the backup's checkpoint. Close readers before replacing
    their root. Never clear a guard bit by hand.
 
-The three new required bits are `0x01000000` for eligible ordered
+The previous flat writer (`419480d`) supports `0x01000000` for ordered
 single-field segments, `0x10000` for `IpMapped` and `0x20000` for JSON
-projection options, including explicit `false`. A full rewrite can clear
-the first bit when no output segment qualifies. It cannot change field
-declarations. See the [complete version table](format-v3.md#compatibility)
+projection options, including explicit `false`. This version adds
+`0x02000000` for paged directories, `0x04000000` for packed directories,
+`0x08000000` for impacts and `0x10000000` for rectangular directories.
+Appends and partial merges preserve guards for retained segments.
+A full rewrite can remove a storage guard when no output segment uses
+that layout. It cannot change field declarations or guarantee a downgrade.
+See the [complete version table](format-v3.md#compatibility)
 and the [early record-block exception](record-blocks.md#downgrading).
 An ordinary append trusts the current manifest for retained segments.
 It cannot detect a missing guard in an externally rewritten, correctly
@@ -84,8 +96,9 @@ index before admitting writers.
 The tested host is Linux x86-64. The same index and model fixtures also
 ran through a Linux AArch64 executable under QEMU user-mode emulation.
 The [cross-platform driver](../tests/cross_platform.py) swaps reader and
-writer roles. It checks UTF-8 retrieval, ordered and gapped IDs, updates,
-compaction, typed queries, model reuse, cosine and fused rankings, and
+writer roles. It checks UTF-8 retrieval, ordered and gapped IDs, paged
+postings, impacts, packed columns, updates, compaction, typed queries,
+model reuse, cosine and fused rankings, ANN sidecar synchronization and
 rejection of damaged input. This covers two little-endian Linux targets.
 It gives no native ARM timing, big-endian, Windows or macOS guarantee.
 
@@ -121,8 +134,10 @@ The [migration driver](../tests/migration.py) reads and rewrites mixed
 legacy segments. The optional `--previous` argument checks the 0.1.0
 reader and writer against compatible typed indexes, automatic upgrades,
 extension rejection without file changes and a rewrite back to a
-compatible layout. The following commands use the local archive branches
-and the candidate commit. They leave the source checkout untouched.
+compatible layout. `--ordered` checks an index created with the earlier
+flat writer before and after a full rewrite, including posting and column
+guards, checkpoint retention and safe refusal of old writes. The following
+commands use local Git history and leave the source checkout untouched.
 
 ```sh
 (
@@ -138,8 +153,9 @@ build_old() {
 v1=$(build_old v1 archive/format-1)
 v2=$(build_old v2 archive/format-2)
 previous=$(build_old previous 7124eac16ca268ffd680fa86da44e7d3b03d2310)
+ordered=$(build_old ordered 419480d716037253065133b2c2348d3d4c06f6f2)
 current=$(nix-build --no-out-link)
 python3 -ISB tests/migration.py "$v1/bin/th" "$v2/bin/th" "$current/bin/th" \
-  --previous "$previous/bin/th"
+  --previous "$previous/bin/th" --ordered "$ordered/bin/th"
 )
 ```

@@ -15,6 +15,12 @@ For semantic search, use [external vectors](hybrid.md) with
 `commit-vectors`, `knn` and `hybrid`, or [train a local encoder](lsa.md)
 with `train-model`, `model-info`, `encode-text`, `commit-text` and
 `search-text`. A model path is separate from the index directory.
+For [approximate search](ann.md#try-the-cli), use `build-ann`, `sync-ann`,
+`ann-knn` and `ann-hybrid` with a separate `.ann` file. For text input,
+use [`suggest` or `typo-search`](suggestions.md) for short queries and
+[`spelling-search`](relevance.md#typo-tolerant-bm25-for-natural-language-queries)
+for longer queries. `th header INDEX ID` retrieves tags and numbers
+without reading the stored text.
 
 ## Preview tokens and queries
 

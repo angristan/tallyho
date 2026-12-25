@@ -8,13 +8,13 @@ CLI exposes the engine through JSON and needs no running service.
 Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
-See the [native Tantivy comparison](docs/benchmarks/ordered.md) for
+See the [native Tantivy comparison](docs/benchmarks/scale.md) for
 index sizes, latency, memory and ranking checks on up to two million documents.
 
-**Upgrading from the [0.1.0 candidate](docs/release-0.1.0.md)?** Read
+**Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
-An ordinary commit or compaction can now choose a smaller
-[ordered directory](docs/flat.md) that older builds reject.
+An ordinary commit or compaction can select an [ordered](docs/flat.md)
+or [packed multi-field](docs/packed.md) layout that older builds reject.
 
 ## Try it
 
@@ -125,12 +125,17 @@ for a persistent example, failure handling and limits.
   [fast ranges and presence tests](docs/parse-operators.md), [expansion limits](docs/expansion.md)
   and [scoring](docs/scoring.md). Rank by [exact typed term rarity](docs/exact-score.md)
   or [a numeric signal](docs/weight.md). Find [similar documents](docs/relevance.md#finding-similar-documents)
-  from an indexed ID or external text. Enable
+  from an indexed ID or external text. [Suggest completions](docs/suggestions.md)
+  or [repair misspellings](docs/relevance.md#typo-tolerant-bm25-for-natural-language-queries).
+  See [judged retrieval results](docs/relevance.md#measured-quality) on
+  Cranfield and SciFact. Enable
   [Tantivy Boolean parsing and wildcard scores](docs/boolean-compatibility.md)
   independently of scoring and phrase options.
 - **Semantic search:** [train a local text encoder](docs/lsa.md) on your
   corpus or supply your own [dense embeddings](docs/hybrid.md). Search
-  by cosine similarity or combine vector and lexical ranks.
+  by exact cosine similarity, use a [full or quantized HNSW graph](docs/ann.md)
+  for approximate neighbors, or combine vector and lexical ranks.
+  Compare [recall, latency and reader memory](docs/ann-benchmark.md).
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
   and [facets](docs/facet-collector.md).
@@ -147,6 +152,8 @@ for a persistent example, failure handling and limits.
   [Filter terms and include empty buckets or metrics](docs/aggregation-compatibility.md).
   [Collect hits and aggregations together](docs/multi-collect.md).
 - **Storage:** [buffered writes and retries](docs/writer.md),
+  [ordered postings and mapped lengths](docs/flat.md),
+  [packed fields and projected readers](docs/packed.md),
   [appending documents with generated IDs](docs/writer.md#append-independent-documents),
   [writer limits](docs/writer.md#choosing-limits), [atomic transactions](docs/transactions.md),
   [deletes with pending writes](docs/ordered-delete.md), [maintenance](docs/maintenance.md),

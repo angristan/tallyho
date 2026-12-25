@@ -1,0 +1,127 @@
+# Search a typed snapshot with HNSW
+
+Build one `Ann` reader per field, model and dimension count. Reuse it across
+requests to amortize the initial scan. The typed index holds the original
+[embedding frames](hybrid.md) and determines which documents are live.
+The graph supplies approximate candidates.
+
+## Try the CLI
+
+Create the two-document `demo` index from the [exact search example](hybrid.md#try-the-cli).
+Keep the graph outside the index. The CLI requires a `.ann` suffix.
+
+```sh
+./th build-ann demo demo.ann <<'JSON'
+{"field":"dense","model":"example/v1","dimensions":2,"quantized":true}
+JSON
+./th ann-knn demo demo.ann <<'JSON'
+{"query":{"embedding":{"field":"dense","model":"example/v1","values":[1,0]},"k":1},
+ "search":{"ef":20,"rerank":true}}
+JSON
+./th ann-hybrid demo demo.ann <<'JSON'
+{"query":{"lexical":{"clauses":[{"field":"body","text":"kitten"}]},
+          "embedding":{"field":"dense","model":"example/v1","values":[1,0]},
+          "window":2,"k":2}}
+JSON
+./th sync-ann demo demo.ann
+```
+
+The nearest hit is `b`; fusion ranks `a` first. The last command reports
+two unchanged vectors. `build-ann` and `sync-ann` replace the cache.
+Both query commands load and synchronize in memory without saving.
+Each invocation pays those costs. Use the library for repeated queries.
+
+## Reuse a reader in Blood
+
+```blood
+let options = tallyho.HnswOptions { field: "dense", model: "example/v1", dimensions: 2 }
+let reader = tallyho.build_ann(tallyho.open_index(root)?, options)?
+defer tallyho.close_ann(move reader)
+let vector = tallyho.Embedding { field: "dense", model: "example/v1", values: [1.0, 0.0] }
+let search = tallyho.AnnSearch { ef: 200, rerank: true }
+let page = tallyho.ann_knn(reader, tallyho.KnnQuery { embedding: vector.clone(), k: 10 }, search)?
+let hybrid = tallyho.ann_hybrid(reader, tallyho.HybridQuery {
+    lexical: tallyho.Query { clauses: [tallyho.Clause { field: "body", text: "kitten" }] },
+    embedding: move vector, window: 100, k: 10, vector_weight: 2.0
+}, search)?
+tallyho.save_ann(cache_path, reader)?
+```
+
+Use `ann_index(reader)` for exact searches and document lookups on the same
+snapshot. `ann_options`, `ann_count` and `ann_changes` report the graph
+configuration, live vector count and last sync's upserts, deletes and
+unchanged vectors.
+
+## Candidate limits and filters
+
+`AnnSearch.ef` defaults to 100. It sets both the graph search breadth and
+the number of candidates requested. Choose `k <= ef <= 10000` for `ann_knn`
+or `k <= window <= ef <= 10000` for hybrid with an enabled vector branch.
+`rerank` defaults to true: Tallyho recomputes exact cosine from the original
+coordinates for eligible candidates, then selects the best scores with
+ascending ID as the tie-break. Set it to false to use graph scores, which
+may reflect quantization. Both modes check the live document and model.
+
+The graph can visit documents outside the filters. Before ranking, the
+adapter resolves each returned ID in the pinned snapshot and applies tags,
+inclusive ranges and `allowed_ids`. `AnnPage.candidates` counts eligible
+candidates before trimming to `k`. Selective filters can leave fewer than
+`k` hits even when more matches exist. Increase `ef` for recall or use
+`knn` for exhaustive results and a total. Reranking cannot recover omitted
+neighbors. Use separate graphs for security boundaries that require
+independent traversal, timing or recall.
+
+`ann_hybrid` uses the same [weighted reciprocal rank fusion](hybrid.md)
+and evidence as `hybrid_search`. Put shared filters in `lexical`. Lexical
+clauses and nodes apply only to text. A document without a matching vector
+can still win on lexical evidence. `HybridPage.candidates` counts the union
+of the two windows. Each branch has a 16 MiB budget for retained IDs.
+Sync measures the longest live ID, including documents without vectors.
+If that length times `window` fits the budget, the lexical branch can
+use `top_k`. Otherwise it scans ranked matches and checks the budget as
+each hit enters the heap. The vector adapter resolves at most `ef`
+IDs per request, plus query planning and graph traversal. Stored-only
+fields can require a record read for each eligible candidate.
+
+## Refresh and recovery
+
+A reader stays pinned across commits and compaction. To refresh in memory,
+open the new index, then pass `detach_ann(move reader)` as the second
+argument to `sync_ann`. Detaching closes the old snapshot. To resume from
+a saved cache:
+
+```blood
+let cache = tallyho.load_ann(cache_path)?
+let reader = tallyho.sync_ann(tallyho.open_index(root)?, move cache)?
+defer tallyho.close_ann(move reader)
+```
+
+A detached cache cannot answer queries. Every sync scans physical rows,
+decodes live frames and compares stable IDs and BLAKE3 digests of the
+selected model's binary64 coordinates. On a digest match it also checks
+the graph's scaled coordinates or byte codes. Even unrelated indexes can
+have the same generation. Only new or changed vectors need graph upserts.
+Deletes, missing embeddings and model changes remove old entries.
+Retired slots retain IDs and coordinates for traversal until graph
+compaction. Compaction of the typed index alone preserves the live vectors.
+Sync temporarily holds both old and new ID and digest tables.
+Rebuild with `build_ann` to change options or discard graph history
+after heavy churn.
+
+`save_ann` atomically replaces a separate file chosen by the caller. Keep
+it outside the index and protect it like the source data. The 1 GiB limit
+covers the versioned ID and digest table, graph frame and BLAKE3 trailer.
+Loading and saving buffer the file in memory. Checksums detect accidental
+damage; use only trusted caches. Saving runs independently of index
+commits. A failed save can leave the old cache or, on `Uncertain`, a
+published replacement. Either needs sync on load.
+
+For a missing, damaged or unsupported cache, build from the typed snapshot
+and save again. A failed build or sync closes the supplied index; reopen
+it before retrying. Malformed live frames or inconsistent dimensions for
+the selected model require fixing the source documents. Other models
+and missing embeddings are skipped. The exact APIs work without a cache.
+
+See the [standalone graph](hnsw.md) for construction settings and
+[benchmark results](ann-benchmark.md) for the cost of filtering,
+quantization and exact reranking.

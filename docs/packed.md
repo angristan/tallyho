@@ -1,0 +1,182 @@
+# Packed multi-field segments
+
+The disk writer chooses a layout per chunk, including during compaction.
+Use `open_index(root)?` for all fields. If queries need only a few tags,
+use `open_projected` and recover the rest for the hits you display.
+Both readers accept a mix of layouts.
+
+## Search with selected tags
+
+Suppose `title` and `content` are text fields, `topic` is a filter and
+`path` is a tag you display only on the results page. Keep `topic` in the
+projection and fetch complete headers after ranking:
+
+```blood
+priv fn results(root: str) -> Vec<tallyho.Header> needs { std.sys.Fs } fails { tallyho.Error } {
+    let index = tallyho.open_projected(root, ["topic"])?
+    defer tallyho.close(move index)
+    let query = tallyho.Query {
+        clauses: [tallyho.Clause { field: "content", text: "tea" }],
+        tags: [tallyho.Field { name: "topic", value: "food" }],
+        limit: 20
+    }
+    let hits = tallyho.top_k(index, query)?
+    tallyho.hit_headers(index, hits)?
+}
+```
+
+`open_projected(root, [])?` hides all tags. Supply up to 128 distinct
+names (`.Limit` above that). Each must match `[A-Za-z_][A-Za-z0-9_]*`
+and fit in 1,024 bytes. Duplicate or invalid names and typed indexes
+return `.Invalid`. A valid name need not occur in the index.
+
+Search, filters, aggregation, fast fields and `get` see omitted tags as
+absent. An exact filter on `path` in the example would return no hits.
+Selected tags retain their original order and repetitions. Text, numbers
+and the stored string are unchanged. Projection is a read optimization;
+any caller with the index can recover omitted tags.
+
+| Header API | Result |
+| --- | --- |
+| `header(index, id)?` | One live ID with its visible tags and numbers. |
+| `headers(index)` | All live headers in snapshot order. |
+| `visit_headers(index, visit)` | Calls `visit(id, tags, numbers)` in snapshot order. Returning `false` stops the scan and counts that visit. |
+| `original_header(index, id)?` | Restores omitted tags for one live ID. On a regular reader, follows `header`, including typed visibility rules. |
+| `hit_headers(index, hits)?` | Complete headers in hit order, including duplicates. Groups projected reads by segment and row to inflate each needed tag block at most once per call. |
+
+[Header reads](../tallyho/index.blood) skip stored text. Use
+`get(index, id)?` for text and the stored string. A missing ID returns
+`.Missing`, including when any ID in `hit_headers` is missing.
+
+### Keep a reader open
+
+Resolve hits against the snapshot that ranked them. Between requests,
+call `reload_if_changed(root, mut index)?` with the original root. It
+returns `false` for an unchanged manifest and `true` after swapping in a
+newer snapshot with the same tag selection, even across compaction.
+Failure leaves the old maps usable. A generation rollback or changed
+guards, checkpoint or segment list at the same generation returns
+`.Corrupt`; incompatible analysis or schema returns `.Invalid`.
+
+Read `stats(index).generation` and `payload(index)` from that snapshot.
+Other open readers stay pinned until reloaded or closed. To change the
+selection, open another reader. Use `compact(root)?` for a full rewrite;
+the merger rejects projected input to avoid dropping omitted tags.
+
+## How the writer chooses a layout
+
+[Packed output](../tallyho/packed_storage.blood) requires an untyped disk
+chunk with the default `Analyzer {}`, at least 64 documents and at least
+two text fields per document. Empty text counts. UTF-8 IDs may vary in
+length and order. In-memory indexes keep the ordinary layout. A chunk
+outside these conditions uses the general writer or, when eligible, the
+[flat single-field layout](flat.md).
+
+The writer packs a gzip-compressed [layout 3 directory](format-v3.md)
+unless the chunk qualifies for the [rectangular directory](../tallyho/column_directory.blood).
+That variant requires all of the following:
+
+- 512–65,536 documents, no deletes and at most 1,048,576 field/term pairs.
+- Every row has the same names in the same order within each group:
+  2–16 text fields, 0–16 numbers and 1–16 tags. Names are unique across
+  the row and each fits in 64 bytes.
+- Each tag value fits in 2,040 bytes. Summing the byte length plus two
+  bytes for every tag value in the chunk gives at most 16 MiB.
+
+For example, 513 rows with `title`, `content`, `topic` and `path` can
+qualify. Omit `path` on one row, repeat `topic`, or include a delete in
+the chunk and the writer keeps the packed row directory. A missing second
+text field rules out both packed layouts.
+
+The [writer](../tallyho/transaction.blood) targets 16 MiB of input per
+chunk. The expanded directory has a separate 16 MiB ceiling, including
+tag stripes, block headers and the stripe count and footer. Both the
+stored and expanded directories must fit alongside the data and 16 bytes
+of framing in a 256 MiB segment. On a construction `.Limit`, staging
+bisects the documents and deletes and retries each half, checking layout
+eligibility again. A single item that still exceeds a limit fails with
+`.Limit`. The untyped document's JSON size and its encoded record each
+have a 16 MiB limit.
+
+## Wire format and compatibility
+
+The [frame version](../tallyho/analysis_format.blood) uses base 3 with
+these required bits. No other extensions are valid on a packed segment.
+
+| Guard | Meaning on a segment |
+| --- | --- |
+| `PACKED_FORMAT` (`0x04000000`) | Packed directory, including the rectangular variant. |
+| `SPLIT_FORMAT` (`0x10000000`) | Rectangular core and separate tag stripes. Requires `PACKED_FORMAT`. |
+| `RECORD_FORMAT` (`0x200`) | At least one stored-record block, independent of tag compression. |
+
+`CURRENT` must cover each packed segment's guards and can also carry
+guards for other layouts. Unsupported combinations return `.Unsupported`;
+missing manifest coverage returns `.Corrupt` on open. The manifest bits
+also protect against older writers that read only `CURRENT` before
+appending. Appends and partial merges retain old guards. A full rewrite
+recomputes them from its output and can select packed storage again.
+
+Before downgrading, rebuild from source with a compatible writer or fully
+rewrite with a writer that reads the existing guards and emits only
+supported layouts. Disabling `WRITE_RECORD_BLOCKS` alone leaves packed
+blocks enabled. Verify with the target reader before resuming writes.
+
+### Directory and tag stripes
+
+After the 12-byte frame prefix come the generation (u64), expanded core
+length (u32) and gzip core. Fixed-width integers are little-endian.
+Publication patches the outer generation. Open checks the gzip size
+trailer, exact expanded length (32 bytes to 16 MiB) and zero generation
+placeholder before restoring the outer generation. A packed row directory
+ends here and uses the ordinary row and term decoder.
+
+The rectangular core starts with a 32-byte header: generation, postings
+end, FST length and CRC32, row count, term count and layout marker `1`
+(u64 then six u32s). It groups ID and record lengths, flags, CRCs and ID
+bytes, then text lengths by field and numeric values by column. Each
+64-row numeric page stores a minimum and a delta width of 0–8 bytes;
+constant pages need no delta bytes. Terms are grouped by field, with
+lengths, document frequencies, CRCs and concatenated vocabulary. The
+reader retains compact tables and builds owned fields on demand.
+
+A one-byte tag count follows the gzip core. Each [tag stripe](../tallyho/tag_storage.blood)
+starts with a length-prefixed name and a one-byte dictionary count.
+A final u32 gives the offset of the tag count from the directory start.
+
+- **1–255 distinct values:** store length-prefixed keys in first-use order,
+  then one zero-based byte per row. Open checks unique keys, ordinal
+  bounds, first-use order and coverage even for omitted tags. A projected
+  reader keeps omitted keys and reads codes from the map.
+- **256 or more distinct values:** write count zero, then independent gzip
+  blocks of 128 rows, with a possibly shorter last block. Each has u32
+  raw and compressed lengths followed by compressed length-prefixed
+  strings. The raw limit is 256 KiB per block. Open decodes selected
+  columns and checks bounds and size trailers for skipped blocks.
+  Complete headers decode omitted blocks for the requested row group.
+
+Other layouts already decode row tags at open. When a projection omits
+tags, the reader retains the originals for recovery and legacy record
+validation. Only rectangular storage can skip tag block inflation.
+
+### Stored records and integrity
+
+Both packed layouts try [record blocks](../tallyho/record_blocks.blood)
+of 2–8,192 whole records totaling 512 bytes to 16 KiB before compression.
+The writer keeps a block only if it beats standalone storage after
+overhead. Oversized records, singletons and unprofitable runs stay
+standalone, with individual gzip when it saves space on records of at
+least 512 bytes. A point read can inflate a whole block. Traversals can
+reuse one block; the snapshot keeps no record plaintext cache.
+
+The frame CRC32 covers the prefix and stored directory, including stripes.
+Open checks directory structure, UTF-8 boundaries, term ordering, physical
+spans and the FST checksum. Posting lists and records have separate CRCs;
+record blocks check compressed bytes and each member's ID-bound CRC.
+Run `verify(index)?` to check all postings, records, the canonical FST and
+even skipped tag blocks. A damaged gzip payload behind a valid frame CRC
+can otherwise surface only when a complete header needs that group.
+
+See the [packed](../tallyho/packed_tests.blood),
+[rectangular](../tallyho/column_directory_tests.blood) and
+[projection](../tallyho/tag_storage_tests.blood) tests for mixed layouts,
+reader parity, reloads and corruption cases.
