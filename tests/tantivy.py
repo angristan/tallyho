@@ -238,6 +238,38 @@ def validate(reports, expected, limit, size, reference="tantivy_py"):
     return rows
 
 
+def audit_cutoffs(args, th, tv, queries, reports, rows, path):
+    """Re-score both pages' IDs in both engines when their top-k sets disagree."""
+    for i, (name, row) in enumerate(rows.items()):
+        pages = [reports[e]["exact"][i]["hits"] for e in ("tallyho", "tantivy_rs")]
+        a, b = [{hit["id"] for hit in page} for page in pages]
+        if a == b:
+            continue
+        ids = sorted(a | b)
+        if len(ids) > 10_000:
+            raise ValueError(f"{name}: more than 10,000 rescore IDs")
+        path.write_text(json.dumps(dict(queries[i], limit=len(ids), allowed_ids=ids)))
+        audit = {}
+        scores = []
+        commands = ([args.th, "search", th], [args.native, "score", tv])
+        for label, page, command in zip(("tallyho", "tantivy_rs"), pages, commands, strict=True):
+            rerun, _ = child(command, path)
+            actual = {hit["id"]: hit["score"] for hit in rerun["hits"]}
+            if len(actual) != len(ids) or set(actual) != set(ids) or not all(map(math.isfinite, actual.values())):
+                raise ValueError(f"{name}: missing or invalid {label} score")
+            for hit in page:
+                if actual[hit["id"]] != hit["score"]:
+                    raise ValueError(f"{name}: {label} rescore changed")
+            cutoff = page[-1]["score"]
+            ties = sum(actual[key] == cutoff for key in a ^ b)
+            audit[label] = dict(cutoff=cutoff, tied_ids=ties)
+            scores.append(actual)
+        x, y = scores
+        row["cutoff_audit"] = dict(checked=len(ids), differing_ids=len(a ^ b),
+                                   all_tied=all(v["tied_ids"] == len(a ^ b) for v in audit.values()),
+                                   max_abs_score_delta=max(abs(x[k] - y[k]) for k in ids), **audit)
+
+
 def store_checks(args, th, tv, source):
     results = {}
     for seed, mode in [(0, "sequential"), (SEED, "random")]:
@@ -269,7 +301,7 @@ def compare(args, profile, size, length, verify):
         tv.mkdir()
         if args.native:
             reference = "tantivy_rs"
-            build_reference = [args.native, "build", tv]
+            build_reference = [args.native, "stream" if args.batch_size else "build", tv]
             read_reference = [args.native, "read", tv]
         else:
             reference = "tantivy_py"
@@ -287,6 +319,8 @@ def compare(args, profile, size, length, verify):
                 batches = math.ceil(size / args.batch_size)
                 if receipt["documents"] != size or receipt["batches"] != batches:
                     raise ValueError(f"{engine}: incomplete ingest")
+                if engine == reference and receipt["commits"] != batches:
+                    raise ValueError(f"{engine}: wrong publication count")
                 writer["receipt"] = receipt
             report, reader = child(read, request)
             reports[engine] = report
@@ -295,6 +329,8 @@ def compare(args, profile, size, length, verify):
                                    index_bytes=sum(p.stat().st_size for p in directory.rglob("*")
                                                    if p.is_file()))
         rows = validate(reports, expected, limit, size, reference)
+        if args.native:
+            audit_cutoffs(args, th, tv, queries, reports, rows, root / "rescore.json")
         extra = {}
         if not verify and args.gets:
             extra["gets"] = store_checks(args, th, tv, request)
@@ -310,6 +346,7 @@ def compare(args, profile, size, length, verify):
                     if a["hits"] != b["hits"] or a.get("total") != b.get("total"):
                         raise ValueError("compaction changed rankings")
             extra["compaction"] = dict(before=before, after=after, verify_before=verify_before,
+                                       index_bytes=sum(p.stat().st_size for p in th.rglob("*") if p.is_file()),
                                        verify_after=verify_after, writer=compact, reader=reader,
                                        open_ns=fresh["open_ns"], p50_ns=[x["p50_ns"] for x in fresh["exact"]])
         return dict(profile=profile, full_membership=verify, documents=size, tokens=tokens,

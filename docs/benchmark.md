@@ -2,7 +2,8 @@
 
 See the [0.1.0 candidate results and trial data](benchmarks/0.1.0.md).
 The [driver](../tests/tantivy.py) needs Linux, release builds of `th` and
-`bench-th`, Python 3.14 and the official Tantivy Python binding. Use a
+`bench-th`, Python 3.14 and either the [native Rust comparator](../tests/native-tantivy/README.md)
+or the official Tantivy Python binding. Use a
 writable temporary directory with space for the batch and both indexes.
 
 ## Prepare the workspace
@@ -46,6 +47,36 @@ short-record run, use `--short 100000`. Keep each batch below the CLI's
 256 MiB input limit. `-ISB` isolates Python from the script directory, user
 packages and `PYTHONPATH`. Only the Tantivy workers add the trusted binding
 directory to `sys.path`, so `tests/tantivy.py` cannot shadow the package.
+
+## Native Rust and larger runs
+
+Build the [two Rust probes](../tests/native-tantivy/README.md) separately.
+They are optional test dependencies. Neither the engine nor `th` links
+against Tantivy. To measure a 2-million-document corpus in bounded batches:
+
+```sh
+python3 -ISB tests/tantivy.py ./th ./bench-th \
+  --native ./tests/native-tantivy/target/release/native-tantivy \
+  --short 2000000 --long 2000 --limit 20 --repeats 11 --tantivy-norms \
+  --batch-size 50000 --gets 512 --compact > large.json
+```
+
+With `--batch-size` both writers commit every batch. Keep each serialized
+batch below 32 MiB. The generator writes a temporary file and keeps one byte
+per document per query for membership checks. The output includes each
+writer's receipt and Linux peak RSS for individual child processes.
+`--gets` compares random and sequential retrieval against native Tantivy.
+The driver checks count, body bytes and CRC32 over each sequence.
+`--compact` measures Tallyho's rewrite and verification separately, then
+checks the exact and top-k pages against the pre-compaction results. It
+doesn't request a forced Tantivy merge.
+
+If exact top-k ID sets differ, `cutoff_audit` records how many IDs appeared
+in only one set. Each engine scores the union again outside the timers.
+`all_tied` means every differing ID scored exactly at the last returned
+score **in each engine**. Scores from the two engines can differ slightly.
+The audit checks the returned pages; it cannot detect a better result
+omitted by both engines.
 
 ## What the driver checks
 

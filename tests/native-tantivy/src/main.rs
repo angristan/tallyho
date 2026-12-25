@@ -1,9 +1,11 @@
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::time::Instant;
 
 use serde_json::{json, Value as Json};
 use tantivy::collector::{Count, DocSetCollector, TopDocs};
-use tantivy::query::{BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::query::{
+    BooleanQuery, EnableScoring, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
+};
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT};
 use tantivy::{doc, DocAddress, Index, Score, Searcher, TantivyDocument, Term};
 
@@ -27,7 +29,7 @@ struct Body {
     value: String,
 }
 
-fn build(root: &str) -> Result<Json> {
+fn build(root: &str, publish_batches: bool) -> Result<Json> {
     let mut schema = Schema::builder();
     let body = schema.add_text_field("body", TEXT | STORED);
     let id = schema.add_text_field("id", STRING | STORED);
@@ -40,13 +42,25 @@ fn build(root: &str) -> Result<Json> {
     let mut line = Vec::new();
     let mut decode_ns = 0u128;
     let mut batches = 0u64;
+    let limit = if publish_batches { 32 << 20 } else { 256 << 20 };
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
+        if input
+            .by_ref()
+            .take(limit + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
             break;
+        }
+        if line.len() as u64 > limit && line.last() != Some(&b'\n') {
+            return Err("oversized batch".into());
         }
         let start = Instant::now();
         let batch: Batch = serde_json::from_slice(&line)?;
+        if batch.documents.is_empty() {
+            return Err("empty batch".into());
+        }
         decode_ns += start.elapsed().as_nanos();
         batches += 1;
         for row in batch.documents {
@@ -57,13 +71,21 @@ fn build(root: &str) -> Result<Json> {
             writer.add_document(doc!(id => row.id, body => field.value))?;
             documents += 1;
         }
+        if publish_batches {
+            writer.commit()?;
+        }
     }
     if documents == 0 {
         return Err("empty corpus".into());
     }
-    writer.commit()?;
+    if !publish_batches {
+        writer.commit()?;
+    }
     writer.wait_merging_threads()?;
-    Ok(json!({"documents": documents, "batches": batches, "decode_ns": decode_ns}))
+    let commits = if publish_batches { batches } else { 1 };
+    Ok(
+        json!({"documents": documents, "batches": batches, "commits": commits, "decode_ns": decode_ns}),
+    )
 }
 
 fn clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
@@ -188,6 +210,46 @@ fn read(root: &str) -> Result<Json> {
     }))
 }
 
+// Compare the union of disagreeing result pages outside all search timers.
+// Each lookup uses the original weight and segment, with no score-changing filter.
+fn score(root: &str) -> Result<Json> {
+    let request: Json = serde_json::from_reader(io::stdin().lock())?;
+    let index = Index::open_in_dir(root)?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let id = index.schema().get_field("id")?;
+    let body = index.schema().get_field("body")?;
+    let q = query(body, &request)?;
+    let weight = q.weight(EnableScoring::enabled_from_searcher(&searcher))?;
+    let ids = request["allowed_ids"]
+        .as_array()
+        .ok_or("expected allowed_ids")?;
+    if ids.len() > 10_000 {
+        return Err("too many rescore IDs".into());
+    }
+    let mut hits = Vec::new();
+    for key in ids {
+        let name = key.as_str().ok_or("expected string ID")?;
+        let term = Term::from_field_text(id, name);
+        let by_id = TermQuery::new(term, IndexRecordOption::Basic);
+        let mut matches = searcher.search(&by_id, &DocSetCollector)?.into_iter();
+        let addr = matches.next().ok_or("missing fixture id")?;
+        if matches.next().is_some() {
+            return Err("duplicate fixture id".into());
+        }
+        let mut scorer = weight.scorer(searcher.segment_reader(addr.segment_ord), 1.0)?;
+        if scorer.doc() > addr.doc_id || scorer.seek(addr.doc_id) != addr.doc_id {
+            return Err("rescore ID does not match".into());
+        }
+        let score = scorer.score();
+        if !score.is_finite() {
+            return Err("non-finite rescore".into());
+        }
+        hits.push(json!({"id": key, "score": score}));
+    }
+    Ok(json!({"hits": hits}))
+}
+
 fn get(root: &str, count: usize, seed: u64) -> Result<Json> {
     let index = Index::open_in_dir(root)?;
     let reader = index.reader()?;
@@ -243,10 +305,17 @@ fn get(root: &str, count: usize, seed: u64) -> Result<Json> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let report = match args.as_slice() {
-        [cmd, root] if cmd == "build" => build(root)?,
+        [cmd, root] if cmd == "build" => build(root, false)?,
+        [cmd, root] if cmd == "stream" => build(root, true)?,
         [cmd, root] if cmd == "read" => read(root)?,
+        [cmd, root] if cmd == "score" => score(root)?,
         [cmd, root, count, seed] if cmd == "get" => get(root, count.parse()?, seed.parse()?)?,
-        _ => return Err("usage: native-tantivy {build ROOT|read ROOT|get ROOT COUNT SEED}".into()),
+        _ => {
+            return Err(
+                "usage: native-tantivy {build|stream|read|score} ROOT or get ROOT COUNT SEED"
+                    .into(),
+            )
+        }
     };
     println!("{report}");
     Ok(())
