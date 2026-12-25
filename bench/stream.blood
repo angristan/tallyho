@@ -1,0 +1,56 @@
+namespace measure
+
+// One publication per line. We time deserialization separately and never
+// hold the complete corpus. Each line contains a fresh, synthetic Batch.
+@derive(std.Json)
+priv struct Ingest {
+    documents: u64 = 0
+    batches: u64 = 0
+    generation: u64 = 0
+    decode_ns: u64 = 0
+    commit_ns: u64 = 0
+}
+
+priv const STREAM_BYTES: u64 = 32 * 1024 * 1024
+
+priv fn ingest_batch(root: str, data: [u8], mut report: Ingest) needs { std.sys.Fs } fails { tallyho.Error } {
+    if data.len == 0 { fail .Invalid }
+    if data.len > STREAM_BYTES { fail .Limit }
+    let before = std.perf.now_ns()
+    let batch = std.json.decode_bytes<tallyho.Batch>(data) catch { _ => fail tallyho.Error.Invalid }
+    let parsed = std.perf.now_ns()
+    if batch.documents.is_empty() || !batch.deletes.is_empty() { fail .Invalid }
+    let generation = tallyho.commit(root, batch)?
+    report.commit_ns += std.perf.now_ns() - parsed
+    report.decode_ns += parsed - before
+    report.batches += 1
+    report.documents += batch.documents.len()
+    report.generation = generation
+}
+
+priv fn ingest_bytes(root: str, data: [u8], mut line: std.bytes.Bytes, mut report: Ingest)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let at: u64 = 0
+    while at < data.len {
+        let end = std.bytes.find_byte(data, at, data.len, 10)
+        if end - at > STREAM_BYTES - line.len() { fail .Limit }
+        line.push_bytes(data[at..end])
+        if end == data.len { return }
+        ingest_batch(root, line.view_of(), mut report)?
+        line.clear()
+        at = end + 1
+    }
+}
+
+priv fn ingest(root: str) -> Ingest needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let report = Ingest {}
+    while (std.sys.Stdio.read_in(mut chunk) catch { _ => fail tallyho.Error.Io }) != 0 {
+        ingest_bytes(root, chunk.view_of(), mut line, mut report)?
+        chunk.clear()
+    }
+    if line.len() != 0 { ingest_batch(root, line.view_of(), mut report)? }
+    if report.batches == 0 { fail .Invalid }
+    move report
+}

@@ -1,0 +1,27 @@
+namespace measure
+
+test "streamed writes accept split UTF-8, multiple batches and a final unterminated line" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stream")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let line = std.bytes.Bytes.new()
+        let report = Ingest {}
+        let input = std.bytes.Bytes.new()
+        input.push_str("{\"documents\":[{\"id\":\"a\",\"stored\":\"🏁\"}]}\n")
+        let mid = input.len() - 6
+        input.push_str("{\"documents\":[{\"id\":\"b\"}]}\n{\"documents\":[{\"id\":\"c\"}]}")
+        let data = input.view_of()
+        ingest_bytes(root, data[0..mid], mut line, mut report)?
+        assert report.batches == 0
+        ingest_bytes(root, data[mid..data.len], mut line, mut report)?
+        assert report.batches == 2
+        ingest_batch(root, line.view_of(), mut report)?
+        assert report.batches == 3 && report.documents == 3 && report.generation == 3
+        assert (try ingest_batch(root, data[0..mid], mut report)) is .Err(.Invalid)
+        assert (try ingest_batch(root, data[0..0], mut report)) is .Err(.Invalid)
+        let index = tallyho.open_index(root)?
+        defer tallyho.close(move index)
+        assert tallyho.stats(index).documents == 3 && tallyho.get(index, "a")?.stored == "🏁"
+    }
+}

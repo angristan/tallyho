@@ -26,13 +26,32 @@ CASES = {
 }
 
 
-def corpus(path, size, length):
+class Members:
+    """Keep the streamed oracle to one byte per document per query."""
+
+    def __init__(self, size):
+        self.bits = bytearray(size)
+
+    def __len__(self):
+        return self.bits.count(1)
+
+    def issuperset(self, ids):
+        for key in ids:
+            if len(key) != 9 or key[0] != "d" or not key[1:].isascii() or not key[1:].isdigit():
+                return False
+            i = int(key[1:])
+            if i >= len(self.bits) or not self.bits[i]:
+                return False
+        return True
+
+
+def corpus(path, size, length, batch_size=0):
     rng = random.Random(SEED)
     vocab = [f"w{i}" for i in range(16384)]
     weights = [(i + 1) ** -1.12 for i in range(len(vocab))]
     for i in range(1, len(weights)):
         weights[i] += weights[i - 1]
-    expected = {name: set() for name in CASES}
+    expected = {name: Members(size) if batch_size else set() for name in CASES}
     tokens = 0
     with path.open("w") as stream:
         stream.write('{"documents":[')
@@ -63,9 +82,13 @@ def corpus(path, size, length):
                     match = bool(unique & {"migration", "migratory"})
                 else:
                     match = not unique.isdisjoint(terms)
-                if match:
+                if match and batch_size:
+                    expected[name].bits[i] = 1
+                elif match:
                     expected[name].add(key)
-            if i:
+            if batch_size and i and i % batch_size == 0:
+                stream.write(']}\n{"documents":[')
+            elif i:
                 stream.write(",")
             stream.write(json.dumps(dict(id=key, text=[dict(name="body", value=body)])))
         stream.write("]}")
@@ -174,7 +197,7 @@ def child(command, source):
                       user_s=float(user), system_s=float(system))
 
 
-def validate(reports, expected, limit, size):
+def validate(reports, expected, limit, size, reference="tantivy_py"):
     rows = {}
     for i, name in enumerate(CASES):
         valid = expected[name]
@@ -200,7 +223,7 @@ def validate(reports, expected, limit, size):
                     rankings[engine] = dict(zip(ids, scores))
                 elif engine == "tallyho" and hits != report["exact"][i]["hits"]:
                     raise ValueError(f"{name}: Tallyho collectors disagree")
-        a, b = rankings["tallyho"], rankings["tantivy_py"]
+        a, b = rankings["tallyho"], rankings[reference]
         shared = a.keys() & b.keys()
         # Count strict reversals only; either engine may tie a pair.
         pairs = reversals = 0
@@ -215,11 +238,26 @@ def validate(reports, expected, limit, size):
     return rows
 
 
+def store_checks(args, th, tv, source):
+    results = {}
+    for seed, mode in [(0, "sequential"), (SEED, "random")]:
+        cmd = [args.bench, "--store", mode, th, str(args.gets), "1"]
+        if seed:
+            cmd.append(str(seed))
+        ours, _ = child(cmd, source)
+        theirs, _ = child([args.native, "get", tv, str(args.gets), str(seed)], source)
+        for key in ("mode", "count", "documents", "seed", "digest"):
+            if ours[key] != theirs[key]:
+                raise ValueError(f"{mode}: disagreed on {key}")
+        results[mode] = dict(tallyho=ours, tantivy_rs=theirs)
+    return results
+
+
 def compare(args, profile, size, length, verify):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         batch, request = root / "batch", root / "request"
-        expected, tokens = corpus(batch, size, length)
+        expected, tokens = corpus(batch, size, length, args.batch_size)
         limit = size if verify else args.limit
         repeats = 1 if verify else args.repeats
         queries = [dict(limit=limit, tantivy_norms=args.tantivy_norms, clauses=[dict(field="body", kind=kind, text=t)
@@ -229,30 +267,66 @@ def compare(args, profile, size, length, verify):
         th, tv = root / "th", root / "tv"
         th.mkdir()
         tv.mkdir()
-        worker = [sys.executable, "-ISB", __file__, "--worker", args.binding, str(tv)]
+        if args.native:
+            reference = "tantivy_rs"
+            build_reference = [args.native, "build", tv]
+            read_reference = [args.native, "read", tv]
+        else:
+            reference = "tantivy_py"
+            worker = [sys.executable, "-ISB", __file__, "--worker", args.binding, str(tv)]
+            build_reference = worker + ["write"]
+            read_reference = worker + ["read"]
+        build = [args.bench, "--stream", th] if args.batch_size else [args.th, "commit", th]
         reports, metrics = {}, {}
         for engine, directory, write, read in (
-            ("tallyho", th, [args.th, "commit", th], [args.bench, "--json", th]),
-            ("tantivy_py", tv, worker + ["write"], worker + ["read"]),
+            ("tallyho", th, build, [args.bench, "--json", th]),
+            (reference, tv, build_reference, read_reference),
         ):
-            _, writer = child(write, batch)
+            receipt, writer = child(write, batch)
+            if args.batch_size:
+                batches = math.ceil(size / args.batch_size)
+                if receipt["documents"] != size or receipt["batches"] != batches:
+                    raise ValueError(f"{engine}: incomplete ingest")
+                writer["receipt"] = receipt
             report, reader = child(read, request)
             reports[engine] = report
             metrics[engine] = dict(writer=writer, reader=reader, open_ns=report["open_ns"],
                                    segments=report["segments"],
                                    index_bytes=sum(p.stat().st_size for p in directory.rglob("*")
                                                    if p.is_file()))
-        rows = validate(reports, expected, limit, size)
+        rows = validate(reports, expected, limit, size, reference)
+        extra = {}
+        if not verify and args.gets:
+            extra["gets"] = store_checks(args, th, tv, request)
+        if not verify and args.compact:
+            before, verify_before = child([args.th, "verify", th], request)
+            _, compact = child([args.th, "compact", th], request)
+            after, verify_after = child([args.th, "verify", th], request)
+            fresh, reader = child([args.bench, "--json", th], request)
+            if before["documents"] != size or after["documents"] != size:
+                raise ValueError("compaction changed document count")
+            for mode in ("exact", "top_k"):
+                for a, b in zip(reports["tallyho"][mode], fresh[mode], strict=True):
+                    if a["hits"] != b["hits"] or a.get("total") != b.get("total"):
+                        raise ValueError("compaction changed rankings")
+            extra["compaction"] = dict(before=before, after=after, verify_before=verify_before,
+                                       verify_after=verify_after, writer=compact, reader=reader,
+                                       open_ns=fresh["open_ns"], p50_ns=[x["p50_ns"] for x in fresh["exact"]])
         return dict(profile=profile, full_membership=verify, documents=size, tokens=tokens,
                     input_bytes=batch.stat().st_size, repeats=repeats, limit=limit,
-                    tantivy_version=reports["tantivy_py"]["version"], engines=metrics, queries=rows)
+                    tantivy_version=reports[reference]["version"], engines=metrics, queries=rows, **extra)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("th")
     parser.add_argument("bench")
-    parser.add_argument("--binding", required=True, help="trusted site-packages directory")
+    reference = parser.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--binding", help="trusted site-packages directory")
+    reference.add_argument("--native", help="release build of tests/native-tantivy")
+    parser.add_argument("--batch-size", type=int, default=0, help="stream batches of this many documents")
+    parser.add_argument("--gets", type=int, default=0, help="also check random and sequential ID lookups")
+    parser.add_argument("--compact", action="store_true", help="verify the Tallyho rewrite and rerun queries")
     parser.add_argument("--tantivy-norms", action="store_true")
     parser.add_argument("--short", type=int, default=10000)
     parser.add_argument("--long", type=int, default=2000)
@@ -261,11 +335,17 @@ def main():
     args = parser.parse_args()
     if min(args.short, args.long, args.limit, args.repeats) < 1 or args.repeats > 100000:
         parser.error("sizes and limit must be positive; repeats must be in 1..100000")
+    if not 0 <= args.gets <= 1_000_000 or args.batch_size < 0:
+        parser.error("gets must be in 0..1000000 and batch-size must be nonnegative")
+    if (args.batch_size or args.gets) and not args.native:
+        parser.error("batch-size and gets require --native")
+    if max(args.short, args.long) > 100_000_000:
+        parser.error("fixture IDs have eight decimal digits")
     profiles = [("short", args.short, 24), ("long", args.long, 1024)]
     runs = [compare(args, name, 256 if check else size, length, check)
             for check in (True, False) for name, size, length in profiles]
     print(json.dumps(dict(seed=SEED, tantivy_norms=args.tantivy_norms, python=sys.version, tantivy_heap_bytes=HEAP,
-                          cases=CASES, runs=runs), indent=2, allow_nan=False))
+                          batch_size=args.batch_size, cases=CASES, runs=runs), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

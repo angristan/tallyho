@@ -1,0 +1,253 @@
+use std::io::{self, BufRead};
+use std::time::Instant;
+
+use serde_json::{json, Value as Json};
+use tantivy::collector::{Count, DocSetCollector, TopDocs};
+use tantivy::query::{BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT};
+use tantivy::{doc, DocAddress, Index, Score, Searcher, TantivyDocument, Term};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Hits = Vec<(Score, DocAddress)>;
+
+#[derive(serde::Deserialize)]
+struct Batch {
+    documents: Vec<Row>,
+}
+
+#[derive(serde::Deserialize)]
+struct Row {
+    id: String,
+    text: [Body; 1],
+}
+
+#[derive(serde::Deserialize)]
+struct Body {
+    name: String,
+    value: String,
+}
+
+fn build(root: &str) -> Result<Json> {
+    let mut schema = Schema::builder();
+    let body = schema.add_text_field("body", TEXT | STORED);
+    let id = schema.add_text_field("id", STRING | STORED);
+    std::fs::create_dir_all(root)?;
+    let index = Index::create_in_dir(root, schema.build())?;
+    let mut writer = index.writer_with_num_threads::<TantivyDocument>(1, 128_000_000)?;
+
+    let mut documents = 0u64;
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    let mut decode_ns = 0u128;
+    let mut batches = 0u64;
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let start = Instant::now();
+        let batch: Batch = serde_json::from_slice(&line)?;
+        decode_ns += start.elapsed().as_nanos();
+        batches += 1;
+        for row in batch.documents {
+            let [field] = row.text;
+            if field.name != "body" {
+                return Err("expected one body field".into());
+            }
+            writer.add_document(doc!(id => row.id, body => field.value))?;
+            documents += 1;
+        }
+    }
+    if documents == 0 {
+        return Err("empty corpus".into());
+    }
+    writer.commit()?;
+    writer.wait_merging_threads()?;
+    Ok(json!({"documents": documents, "batches": batches, "decode_ns": decode_ns}))
+}
+
+fn clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
+    if input["field"] != "body" {
+        return Err("only body queries are supported".into());
+    }
+    let text = input["text"].as_str().ok_or("expected query text")?;
+    let term = |word: &str| Term::from_field_text(body, word);
+    match input["kind"].as_str() {
+        Some("term") => Ok(Box::new(TermQuery::new(
+            term(text),
+            IndexRecordOption::WithFreqs,
+        ))),
+        Some("fuzzy_prefix") => Ok(Box::new(FuzzyTermQuery::new_prefix(term(text), 1, true))),
+        Some("phrase") => {
+            let terms: Vec<_> = text.split_whitespace().map(term).collect();
+            if terms.len() < 2 {
+                return Err("a phrase needs at least two terms".into());
+            }
+            Ok(Box::new(PhraseQuery::new(terms)))
+        }
+        _ => Err("unsupported clause kind".into()),
+    }
+}
+
+fn query(body: Field, input: &Json) -> Result<Box<dyn Query>> {
+    let clauses = input["clauses"].as_array().ok_or("expected clauses")?;
+    match clauses.as_slice() {
+        [] => Err("empty query".into()),
+        [one] => clause(body, one),
+        many => {
+            let mut disjunction = Vec::with_capacity(many.len());
+            for item in many {
+                disjunction.push((Occur::Should, clause(body, item)?));
+            }
+            Ok(Box::new(BooleanQuery::new(disjunction)))
+        }
+    }
+}
+
+fn stored(doc: &TantivyDocument, field: Field) -> Result<&str> {
+    doc.get_first(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing stored string".into())
+}
+
+fn measure(
+    searcher: &Searcher,
+    id: Field,
+    repeats: usize,
+    first_cold: bool,
+    search: impl Fn() -> tantivy::Result<(Hits, Option<usize>)>,
+) -> Result<Json> {
+    let start = Instant::now();
+    let expected = search()?;
+    let first_ns = start.elapsed().as_nanos();
+    let mut samples = Vec::with_capacity(repeats);
+    for _ in 0..repeats {
+        let start = Instant::now();
+        let actual = search()?;
+        samples.push(start.elapsed().as_nanos());
+        if actual != expected {
+            return Err("unstable Tantivy ranking, scores or count".into());
+        }
+    }
+    samples.sort_unstable();
+    let percentile = |p: usize| samples[(p * repeats - 1) / 100];
+    let (ranking, total) = expected;
+    let mut hits = Vec::with_capacity(ranking.len());
+    for (score, addr) in ranking {
+        if !score.is_finite() {
+            return Err("non-finite score".into());
+        }
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        hits.push(json!({"id": stored(&doc, id)?, "score": score}));
+    }
+    Ok(json!({
+        "first_ns": first_ns, "first_cold": first_cold, "total": total, "hits": hits,
+        "p50_ns": percentile(50), "p95_ns": percentile(95), "p99_ns": percentile(99)
+    }))
+}
+
+fn read(root: &str) -> Result<Json> {
+    let request: Json = serde_json::from_reader(io::stdin().lock())?;
+    let repeats = request["repeats"]
+        .as_u64()
+        .filter(|n| (1..=100_000).contains(n))
+        .ok_or("expected repeats in 1..=100000")? as usize;
+    let queries = request["queries"].as_array().ok_or("expected queries")?;
+
+    let start = Instant::now();
+    let index = Index::open_in_dir(root)?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let open_ns = start.elapsed().as_nanos();
+
+    let schema = index.schema();
+    let id = schema.get_field("id")?;
+    let body = schema.get_field("body")?;
+    let mut exact = Vec::new();
+    let mut top_k = Vec::new();
+    for input in queries {
+        let q = query(body, input)?;
+        let limit = input["limit"]
+            .as_u64()
+            .filter(|n| (1..=u32::MAX as u64).contains(n))
+            .ok_or("expected positive 32-bit limit")? as usize;
+        let both = (TopDocs::with_limit(limit).order_by_score(), Count);
+        let top = TopDocs::with_limit(limit).order_by_score();
+        exact.push(measure(&searcher, id, repeats, exact.is_empty(), || {
+            let (hits, count) = searcher.search(q.as_ref(), &both)?;
+            Ok((hits, Some(count)))
+        })?);
+        top_k.push(measure(&searcher, id, repeats, false, || {
+            Ok((searcher.search(q.as_ref(), &top)?, None))
+        })?);
+    }
+    Ok(json!({
+        "version": tantivy::version_string(), "open_ns": open_ns,
+        "documents": searcher.num_docs(), "segments": searcher.segment_readers().len(),
+        "exact": exact, "top_k": top_k
+    }))
+}
+
+fn get(root: &str, count: usize, seed: u64) -> Result<Json> {
+    let index = Index::open_in_dir(root)?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let n = searcher.num_docs();
+    if !(1..=100_000_000).contains(&n) || !(1..=1_000_000).contains(&count) || seed >= 2147483647 {
+        return Err("invalid fixture size, count or seed".into());
+    }
+    let id = index.schema().get_field("id")?;
+    let body = index.schema().get_field("body")?;
+    let mut state = seed;
+    let mut keys = Vec::with_capacity(count);
+    for i in 0..count {
+        state = (state * 48271) % 2147483647;
+        let number = if seed == 0 { i as u64 % n } else { state % n };
+        keys.push(format!("d{number:08}"));
+    }
+
+    let fetch = || -> Result<(u64, u32)> {
+        let mut bytes = 0u64;
+        let mut crc = crc32fast::Hasher::new();
+        for key in &keys {
+            let term = Term::from_field_text(id, key);
+            let query = TermQuery::new(term, IndexRecordOption::Basic);
+            let mut matches = searcher.search(&query, &DocSetCollector)?.into_iter();
+            let addr = matches.next().ok_or("missing fixture id")?;
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            if matches.next().is_some() || stored(&doc, id)? != key {
+                return Err("duplicate or mismatched fixture id".into());
+            }
+            let text = stored(&doc, body)?;
+            bytes += text.len() as u64;
+            crc.update(key.as_bytes());
+            crc.update(text.as_bytes());
+        }
+        Ok((bytes, crc.finalize()))
+    };
+    let expected = fetch()?;
+    let start = Instant::now();
+    let actual = fetch()?;
+    let elapsed_ns = start.elapsed().as_nanos();
+    if actual != expected {
+        return Err("unstable store digest".into());
+    }
+    Ok(json!({
+        "mode": if seed == 0 { "sequential" } else { "random" },
+        "documents": n, "segments": searcher.segment_readers().len(),
+        "count": count, "repeats": 1, "seed": seed, "elapsed_ns": elapsed_ns,
+        "digest": {"body_bytes": actual.0, "crc32": actual.1}
+    }))
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let report = match args.as_slice() {
+        [cmd, root] if cmd == "build" => build(root)?,
+        [cmd, root] if cmd == "read" => read(root)?,
+        [cmd, root, count, seed] if cmd == "get" => get(root, count.parse()?, seed.parse()?)?,
+        _ => return Err("usage: native-tantivy {build ROOT|read ROOT|get ROOT COUNT SEED}".into()),
+    };
+    println!("{report}");
+    Ok(())
+}

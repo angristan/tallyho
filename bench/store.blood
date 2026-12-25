@@ -57,11 +57,12 @@ priv fn store_reads(root: str, mode: str, count: u64, repeats: u64, seed: u64)
     defer tallyho.close(move index)
     let stats = tallyho.stats(index)
     let n = stats.documents
-    if n == 0 || n > 1000000 { fail .Limit }
+    if n == 0 || n > 100_000_000 { fail .Limit }
     let report = StoreReport {
         mode: mode.clone(), documents: n, segments: stats.segments, count, repeats, seed
     }
     if mode == "verify" {
+        if n > 1000000 { fail .Limit }
         report.count = n
         tallyho.verify(index)?
         let start = std.perf.now_ns()
