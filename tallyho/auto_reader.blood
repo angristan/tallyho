@@ -1,0 +1,62 @@
+namespace tallyho
+
+/// Owns the current generation. Each request borrows one immutable Index.
+pub linear struct AutoReader {
+    priv root: str
+    priv current: Index
+    priv interval_ns: u64
+    priv checked_ns: u64
+}
+
+/// Zero checks CURRENT at every request. Positive intervals use monotonic nanoseconds.
+pub fn open_auto_reader(root: str, interval_ns: u64) -> AutoReader needs { std.sys.Fs } fails { Error } {
+    let checked_ns = std.perf.now_ns()
+    let current = open_index(root)?
+    AutoReader { root: root.clone(), current: move current, interval_ns, checked_ns }
+}
+
+pub fn close_auto_reader(move reader: AutoReader) {
+    let AutoReader { current, .. } = move reader
+    close(move current)
+}
+
+/// Borrow the last successfully opened generation without checking disk.
+pub fn current_index(reader: AutoReader) -> view Index { reader.current }
+
+/// Check at most once per interval, retrying failed checks on the next request.
+pub fn request_index(mut reader: AutoReader) -> view Index needs { std.sys.Fs } fails { Error } {
+    check_reader(mut reader, std.perf.now_ns())?
+    reader.current
+}
+
+priv fn check_reader(mut reader: AutoReader, now: u64) needs { std.sys.Fs } fails { Error } {
+    if now >= reader.checked_ns && now - reader.checked_ns < reader.interval_ns { return }
+    refresh_current(mut reader)?
+    reader.checked_ns = now
+}
+
+// Compare and pin under one shared lease. A stale manifest must never move
+// a long-lived reader backwards, even if the old files are still present.
+priv fn refresh_current(mut reader: AutoReader) needs { std.sys.Fs } fails { Error } {
+    let pinned = {
+        let lock = lease(reader.root, .Shared)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let list = manifest(reader.root)?
+        let generation = last_id(list)
+        if generation < reader.current.generation { fail .Corrupt }
+        if !same_analysis(reader.current.analyzer, list.analyzer) ||
+           !same_schema(reader.current.schema, list.schema) { fail .Invalid }
+        if generation == reader.current.generation {
+            let n = list.segments.len()
+            if list.payload != reader.current.payload || n != reader.current.segments.len() { fail .Corrupt }
+            for i in 0..n {
+                if list.segments[i] != reader.current.segments[n - 1 - i].meta.generation { fail .Corrupt }
+            }
+            return
+        }
+        pin_manifest(reader.root, move list)?
+    }
+    let fresh = finish_index(snapshot(move pinned)?)?
+    let old = std.mem.replace(mut reader.current, move fresh)
+    close(move old)
+}

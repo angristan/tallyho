@@ -1,0 +1,100 @@
+namespace tallyho
+
+/// An exclusively updated, filesystem-free publisher. Borrow its current Index
+/// for short reads or take an independent snapshot with pin_memory.
+pub linear struct MemoryIndex { priv current: Index }
+
+pub fn open_memory(analyzer: Analyzer) -> MemoryIndex fails { Error } {
+    configured_memory(analyzer, .None)?
+}
+
+pub fn open_typed_memory(analyzer: Analyzer, schema: Schema) -> MemoryIndex fails { Error } {
+    validate_schema(schema)?
+    configured_memory(analyzer, .Some(schema.clone()))?
+}
+
+priv fn configured_memory(analyzer: Analyzer, schema: Option<Schema>) -> MemoryIndex fails { Error } {
+    let _ = compile_analysis(analyzer, field_declarations(schema))?
+    let index = empty()
+    index.analyzer = analyzer.clone()
+    index.schema = schema.clone()
+    MemoryIndex { current: finish_index(move index)? }
+}
+
+pub fn close_memory(move memory: MemoryIndex) {
+    let MemoryIndex { current } = move memory
+    close(move current)
+}
+
+pub fn memory_view(memory: MemoryIndex) -> view Index { memory.current }
+
+/// Copy the owned buffers, then derive lookup and scoring state from the copy.
+/// The returned Index remains usable after publication or close_memory.
+pub fn pin_memory(memory: MemoryIndex) -> Index fails { Error } {
+    let base = memory.current
+    let index = empty()
+    index.generation = base.generation
+    index.analyzer = base.analyzer.clone()
+    index.schema = base.schema.clone()
+    index.payload = base.payload.clone()
+    for seg in base.segments {
+        index.segments.push_linear(Segment {
+            start: 0, size: seg.size, version: seg.version, map: std.ReadMap.empty(),
+            meta: seg.meta.clone(), data: seg.data.clone(), columns: seg.columns.clone(),
+            live: seg.live.clone()
+        })
+    }
+    finish_index(move index)?
+}
+
+/// Publish the whole batch and checkpoint together. None preserves the checkpoint.
+pub fn commit_memory(mut memory: MemoryIndex, batch: Batch, checkpoint: Option<str>) -> u64 fails { Error } {
+    if memory.current.schema.is_some() { fail .Invalid }
+    publish_memory(mut memory, batch.clone(), checkpoint)?
+}
+
+/// Typed counterpart of commit_memory, with the same stable ID rules.
+pub fn commit_memory_typed(mut memory: MemoryIndex, batch: TypedBatch, checkpoint: Option<str>)
+    -> u64 fails { Error } {
+    let .Some(schema) = memory.current.schema else { fail .Invalid }
+    if !same_fields(schema, batch.schema) { fail .Invalid }
+    publish_memory(mut memory, typed_projection(batch)?, checkpoint)?
+}
+
+priv fn publish_memory(mut memory: MemoryIndex, move batch: Batch, checkpoint: Option<str>) -> u64 fails { Error } {
+    let next = memory_candidate(memory.current, move batch, checkpoint)?
+    let generation = next.generation
+    let old = std.mem.replace(mut memory.current, move next)
+    close(move old)
+    generation
+}
+
+// Rebuild just the live set. Read private records directly so indexed-only
+// values and retained source survive unrelated edits, as in disk compaction.
+priv fn memory_candidate(base: Index, move batch: Batch, checkpoint: Option<str>) -> Index fails { Error } {
+    if base.generation == std.u64.MAX { fail .Limit }
+    if checkpoint is .Some(value) && value.len() > MAX_LIST / 2 { fail .Limit }
+    if !same_analysis(base.analyzer, batch.analyzer) { fail .Invalid }
+    let changed = Set.new<str>()
+    for id in batch.deletes {
+        if id.is_empty() || !changed.insert_str_view(id) { fail .Invalid }
+    }
+    for doc in batch.documents {
+        if doc.id.is_empty() || !changed.insert_str_view(doc.id) { fail .Invalid }
+    }
+    batch.deletes.clear()
+    batch.analyzer = base.analyzer.clone()
+    for seg in base.segments {
+        let cache = RecordCache {}
+        for r in 0..seg.meta.rows.len() {
+            if !changed.contains(seg.meta.rows[r].id) {
+                batch.documents.push(cached_document(seg, r, mut cache)?)
+            }
+        }
+    }
+    let next = memory_index(batch, base.schema)?
+    next.generation = base.generation + 1
+    next.segments[0].meta.generation = next.generation
+    next.payload = if checkpoint is .Some(value) { value.clone() } else { base.payload.clone() }
+    move next
+}

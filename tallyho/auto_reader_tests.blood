@@ -1,0 +1,115 @@
+namespace tallyho
+
+test "auto reader pins one request across a publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_with_payload(root, Batch { documents: [Document { id: "x", stored: "old" }] }, "first")? == 1
+        let reader = open_auto_reader(root, 0)?
+        defer close_auto_reader(move reader)
+        {
+            let view1 = request_index(mut reader)?
+            assert stats(view1).generation == 1
+            assert commit_with_payload(root, Batch { documents: [Document { id: "x", stored: "new" }] }, "next")? == 2
+            assert payload(view1) == "first" && get(view1, "x")?.stored == "old"
+        }
+        let view2 = request_index(mut reader)?
+        assert stats(view2).generation == 2
+        assert payload(view2) == "next" && get(view2, "x")?.stored == "new"
+    }
+}
+
+priv fn request_generation(mut reader: AutoReader) -> u64 needs { std.sys.Fs } fails { Error } {
+    stats(request_index(mut reader)?).generation
+}
+
+test "failed automatic refresh preserves old mappings across compaction and retries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit_with_payload(root, Batch { documents: [Document { id: "x", stored: "old" }] }, "first")? == 1
+        let reader = open_auto_reader(root, 0)?
+        defer close_auto_reader(move reader)
+        let old = std.sys.Fs.read("$root/CURRENT")?
+        assert commit_with_payload(root, Batch { deletes: ["x"] }, "next")? == 2
+        assert compact(root)? == 3
+        std.sys.Fs.rename("$root/seg-3.th", "$root/saved")?
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        assert payload(current_index(reader)) == "first" && get(current_index(reader), "x")?.stored == "old"
+        std.sys.Fs.rename("$root/saved", "$root/seg-3.th")?
+        assert request_generation(mut reader)? == 3
+        assert payload(current_index(reader)) == "next" && (try get(current_index(reader), "x")) is .Err(.Missing)
+        let latest = std.sys.Fs.read("$root/CURRENT")?
+        std.sys.Fs.write("$root/CURRENT", old)?
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        assert stats(current_index(reader)).generation == 3
+        std.sys.Fs.remove("$root/CURRENT")?
+        assert (try request_generation(mut reader)) is .Err(.Missing)
+        assert payload(current_index(reader)) == "next"
+        std.sys.Fs.write("$root/CURRENT", latest)?
+        assert request_generation(mut reader)? == 3
+    }
+}
+
+test "automatic refresh waits until the interval boundary and retries a failed check immediately" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch {})? == 1
+        let reader = open_auto_reader(root, 100)?
+        defer close_auto_reader(move reader)
+        let start = reader.checked_ns
+        assert commit_with_payload(root, Batch {}, "new")? == 2
+        check_reader(mut reader, start + 99)?
+        assert stats(current_index(reader)).generation == 1
+        check_reader(mut reader, start + 100)?
+        assert stats(current_index(reader)).generation == 2
+        std.sys.Fs.rename("$root/CURRENT", "$root/saved")?
+        check_reader(mut reader, start + 199)?
+        assert (try check_reader(mut reader, start + 200)) is .Err(.Missing)
+        assert (try check_reader(mut reader, start + 201)) is .Err(.Missing)
+        assert payload(current_index(reader)) == "new"
+        std.sys.Fs.rename("$root/saved", "$root/CURRENT")?
+        assert commit(root, Batch {})? == 3
+        check_reader(mut reader, start + 202)?
+        assert stats(current_index(reader)).generation == 3
+    }
+}
+
+test "auto reader rejects conflicting manifests and invalid segment metadata before swapping" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, Batch { documents: [Document { id: "x", stored: "old" }] })? == 1
+        assert commit_with_payload(root, Batch {}, "saved")? == 2
+        let reader = open_auto_reader(root, 0)?
+        defer close_auto_reader(move reader)
+        assert request_generation(mut reader)? == 2
+        let prior = manifest(root)?
+        let conflict = prior.clone()
+        conflict.payload = "other"
+        save_manifest(root, conflict)?
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        conflict.payload = "saved"
+        conflict.segments = [2]
+        save_manifest(root, conflict)?
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        conflict.analyzer = Analyzer { language: "en" }
+        save_manifest(root, conflict)?
+        assert (try request_generation(mut reader)) is .Err(.Invalid)
+        save_manifest(root, prior)?
+        assert commit(root, Batch { deletes: ["x"] })? == 3
+        // Substitute a valid segment with the wrong generation for the new file.
+        std.sys.Fs.rename("$root/seg-3.th", "$root/saved")?
+        std.sys.Fs.write("$root/seg-3.th", std.sys.Fs.read("$root/seg-1.th")?)?
+        assert (try request_generation(mut reader)) is .Err(.Corrupt)
+        assert payload(current_index(reader)) == "saved" && get(current_index(reader), "x")?.stored == "old"
+        std.sys.Fs.rename("$root/saved", "$root/seg-3.th")?
+        assert request_generation(mut reader)? == 3
+        assert stats(current_index(reader)).documents == 0
+    }
+}

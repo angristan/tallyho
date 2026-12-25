@@ -1,0 +1,107 @@
+namespace tallyho
+
+priv fn live_doc(id: str, word: str) -> Document {
+    Document { id: id.clone(), text: [Field { name: "body", value: word.clone() }], stored: word.clone() }
+}
+
+test "memory publication replaces a live set and keeps independent generations" {
+    let (before, after) = {
+        let memory = open_memory(Analyzer {})?
+        defer close_memory(move memory)
+        assert stats(memory_view(memory)).generation == 0
+        let first = Batch { documents: [live_doc("a", "red"), live_doc("b", "red"), live_doc("c", "green")] }
+        assert commit_memory(mut memory, first, .Some("first"))? == 1
+        let before = pin_memory(memory)?
+        errdefer close(move before)
+        let edits = Batch { documents: [live_doc("a", "blue"), live_doc("d", "blue")], deletes: ["b", "missing"] }
+        assert commit_memory(mut memory, edits, .Some("second"))? == 2
+        let after = pin_memory(memory)?
+        errdefer close(move after)
+        assert commit_memory(mut memory, Batch { deletes: ["a", "c", "d"] }, .None)? == 3
+        assert stats(memory_view(memory)).documents == 0 && payload(memory_view(memory)) == "second"
+        (move before, move after)
+    }
+    defer close(move before)
+    defer close(move after)
+    assert stats(before).generation == 1 && payload(before) == "first"
+    assert count(before, parse("red")?)? == 2 && get(before, "b")?.stored == "red"
+    assert stats(after).generation == 2 && payload(after) == "second"
+    assert count(after, parse("blue")?)? == 2 && count(after, parse("red")?)? == 0
+    assert (try get(after, "b")) is .Err(.Missing) && get(after, "c")?.stored == "green"
+    verify(before)?
+    verify(after)?
+}
+
+test "typed memory publication checks schema and retains unchanged documents" {
+    let schema = catalog_schema()
+    let memory = open_typed_memory(Analyzer {}, schema)?
+    defer close_memory(move memory)
+    let first = TypedBatch { schema: schema.clone(), documents: [catalog_input("a"), catalog_input("b")] }
+    assert commit_memory_typed(mut memory, first, .Some("starting"))? == 1
+    let pin = pin_memory(memory)?
+    defer close(move pin)
+    let invalid = TypedBatch { schema: schema.clone(), documents: [catalog_input("c"), TypedDocument { id: "d" }], deletes: ["a"] }
+    assert (try commit_memory_typed(mut memory, invalid, .Some("reject"))) is .Err(.Invalid)
+    assert payload(memory_view(memory)) == "starting"
+    assert (try commit_memory(mut memory, Batch { deletes: ["a"] }, .None)) is .Err(.Invalid)
+    let edits = TypedBatch { schema: schema.clone(), documents: [catalog_input("c")], deletes: ["a"] }
+    assert commit_memory_typed(mut memory, edits, .None)? == 2
+    let current = memory_view(memory)
+    assert stats(current).documents == 2 && payload(current) == "starting"
+    assert get_typed(pin, "a")?.id == "a" && (try get_typed(current, "a")) is .Err(.Missing)
+    assert std.json.encode(get_typed(current, "b")?) == std.json.encode(catalog_input("b"))
+    verify(current)?
+}
+
+test "rejected memory batches preserve every edit and checkpoint for retry" {
+    let memory = open_memory(Analyzer {})?
+    defer close_memory(move memory)
+    let empty_pin = pin_memory(memory)?
+    defer close(move empty_pin)
+    assert commit_memory(mut memory, Batch { documents: [live_doc("a", "initial")] }, .Some("saved"))? == 1
+    let invalid = Document { id: "bad", text: [Field { name: "2", value: "invalid" }] }
+    for batch in [
+        Batch { documents: [live_doc("b", "new"), move invalid], deletes: ["a"] },
+        Batch { documents: [live_doc("b", "new"), live_doc("b", "duplicate")], deletes: ["a"] },
+        Batch { documents: [live_doc("a", "new")], deletes: ["a"] },
+        Batch { deletes: ["a", "a"] },
+        Batch { deletes: ["a", ""] },
+        Batch { analyzer: Analyzer { language: "en" }, deletes: ["a"] },
+    ] {
+        assert (try commit_memory(mut memory, batch, .Some("not published"))) is .Err(.Invalid)
+    }
+    let too_large = std.text.repeat("x", MAX_LIST / 2 + 1)
+    assert (try commit_memory(mut memory, Batch { deletes: ["a"] }, .Some(move too_large))) is .Err(.Limit)
+    assert stats(memory_view(memory)).generation == 1 && payload(memory_view(memory)) == "saved"
+    assert get(memory_view(memory), "a")?.stored == "initial" && stats(memory_view(memory)).documents == 1
+    assert commit_memory(mut memory, Batch {}, .Some(""))? == 2
+    assert payload(memory_view(memory)) == "" && count(memory_view(memory), parse("initial")?)? == 1
+    assert stats(empty_pin).generation == 0 && stats(empty_pin).documents == 0
+}
+
+test "typed memory edits preserve indexed private fields and independent fast columns" {
+    for retain in [false, true] {
+        let input = json_index_fixture(retain)
+        let memory = open_typed_memory(Analyzer {}, input.schema)?
+        defer close_memory(move memory)
+        assert commit_memory_typed(mut memory, input, .None)? == 1
+        let first = pin_memory(memory)?
+        defer close(move first)
+        let mismatch = input.clone()
+        mismatch.schema.fields[0].name = "renamed"
+        assert (try commit_memory_typed(mut memory, mismatch, .Some("reject"))) is .Err(.Invalid)
+        let edits = TypedBatch { schema: input.schema.clone(), deletes: ["c"], documents: [
+            TypedDocument { id: "b", fields: [text_value("title", "changed")] }
+        ] }
+        assert commit_memory_typed(mut memory, edits, .Some("new"))? == 2
+        let second = pin_memory(memory)?
+        defer close(move second)
+        let q = parse_typed(input.schema, "title:first AND meta:[\"ok\"]@bool:true", ParseOptions {})?
+        assert count(second, q)? == 1 && fast_values(second, "a", .Typed("title"))?.len() == 2
+        assert fast_values(first, "b", .Typed("title"))?[0] is .Text("second")
+        assert fast_values(second, "b", .Typed("title"))?[0] is .Text("changed")
+        assert stats(first).documents == 3 && stats(second).documents == 2
+        verify(first)?
+        verify(second)?
+    }
+}
