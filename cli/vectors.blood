@@ -10,6 +10,7 @@ priv struct VectorDocument {
 
 @derive(std.Json)
 priv struct VectorBatch {
+    storage: tallyho.EmbeddingStorage = .F64
     schema: tallyho.Schema
     analyzer: tallyho.Analyzer = tallyho.Analyzer {}
     documents: Vec<VectorDocument> = []
@@ -46,7 +47,7 @@ priv fn commit_vectors(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fai
             }
         }
         for embedding in item.embeddings {
-            tallyho.add_embedding(batch.schema, mut doc, embedding)?
+            tallyho.add_embedding_as(batch.schema, mut doc, embedding, input.storage)?
             check_dimension(mut dimensions, embedding)?
         }
         batch.documents.push(move doc)

@@ -12,6 +12,8 @@ pub struct Embedding {
 pub struct KnnQuery {
     pub embedding: Embedding
     pub k: u64 = 10
+    /// Inclusive lower bound on the reported cosine. Absent accepts every score.
+    @std.Json(omit_empty: true) pub min_cosine: Option<f64> = .None
     pub tags: Vec<Field> = []
     pub ranges: Vec<Range> = []
     pub allowed_ids: Option<Vec<str>> = .None
@@ -35,13 +37,7 @@ priv fn embedding_scale(e: Embedding) -> f64 fails { Error } {
 
 /// Bind the field name inside the frame so a copied blob cannot be relabeled.
 pub fn embedding_field(embedding: Embedding) -> TypedField fails { Error } {
-    let _ = embedding_scale(embedding)?
-    let bytes: Vec<u8> = [84, 72, 86, 1]
-    bind.Pack.pack(embedding.field, mut bytes.items)
-    bind.Pack.pack(embedding.model, mut bytes.items)
-    bind.Pack.pack(embedding.values.len(), mut bytes.items)
-    for value in embedding.values { bytes.push_u64_le(value.to_bits()) }
-    TypedField { name: embedding.field.clone(), value: .Bytes(move bytes) }
+    embedding_field_as(embedding, .F64)?
 }
 
 priv struct DecodedEmbedding {
@@ -51,17 +47,15 @@ priv struct DecodedEmbedding {
 
 priv fn read_embedding(name: str, bytes: [u8]) -> DecodedEmbedding fails { Error } {
     if bytes.len < 4 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 86 { fail .Corrupt }
-    if bytes[3] != 1 { fail .Unsupported }
+    if bytes[3] < 1 || bytes[3] > 3 { fail .Unsupported }
     let r = bind.reader_with_budget(4, 2048, 0)
     let field = json_row_text(bytes, mut r, 1024)?
-    if field != name { fail .Corrupt }
+    if field != name || !valid_name(field) { fail .Corrupt }
     let model = json_row_text(bytes, mut r, 1024)?
+    if model.trim().is_empty() { fail .Corrupt }
     let n = posting_uint(bytes, mut r, EMBEDDING_DIMENSIONS)?
-    if bytes.len - r.at != n * 8 { fail .Corrupt }
-    let values: Vec<f64> = Vec.with_capacity(n)
-    for i in 0..n { values.push(std.f64.from_bits(std.bytes.load_u64_le(bytes, r.at + i * 8))) }
+    let (values, scale) = embedding_values(bytes[3], bytes[r.at..], n)?
     let e = Embedding { field: move field, model: move model, values: move values }
-    let scale = embedding_scale(e) catch { _ => fail .Corrupt }
     DecodedEmbedding { value: move e, scale }
 }
 
@@ -73,9 +67,14 @@ pub fn decode_embedding(field: TypedField) -> Embedding fails { Error } {
 
 /// Validate the declaration and projected Bytes size before insertion.
 pub fn add_embedding(schema: Schema, mut doc: TypedDocument, embedding: Embedding) fails { Error } {
+    add_embedding_as(schema, mut doc, embedding, .F64)?
+}
+
+pub fn add_embedding_as(schema: Schema, mut doc: TypedDocument, embedding: Embedding,
+                        storage: EmbeddingStorage) fails { Error } {
     let column = embedding_column(schema, embedding.field)?
     for item in doc.fields { if item.name == embedding.field { fail .Invalid } }
-    let field = embedding_field(embedding)?
+    let field = embedding_field_as(embedding, storage)?
     if column && field.value is .Bytes(bytes) && bytes.len() > 32768 { fail .Limit }
     doc.fields.push(move field)
 }
@@ -128,11 +127,18 @@ priv fn cosine_score(query: Vec<f64>, norm: f64, candidate: DecodedEmbedding) ->
     std.num.max(-1.0, std.num.min(1.0, dot / std.f64.sqrt(norm * squared)))
 }
 
+priv fn cosine_floor(minimum: Option<f64>) -> f64 fails { Error } {
+    let value = minimum ?? -1.0
+    if !value.is_finite() || value < -1.0 || value > 1.0 { fail .Invalid }
+    value
+}
+
 /// Exact cosine ranking of eligible live documents in this snapshot.
-/// Page.total counts matching embeddings, including those outside the heap.
+/// Page.total counts embeddings meeting the minimum, including those outside the heap.
 pub fn knn(index: Index, request: KnnQuery) -> Page fails { Error } {
     if request.k == 0 { fail .Invalid }
     if request.k > VECTOR_WINDOW { fail .Limit }
+    let minimum = cosine_floor(request.min_cosine)?
     let scale = embedding_scale(request.embedding)?
     let .Some(schema) = index.schema else { fail .Invalid }
     let column = embedding_column(schema, request.embedding.field)?
@@ -155,6 +161,7 @@ pub fn knn(index: Index, request: KnnQuery) -> Page fails { Error } {
             let .Some(candidate) = row_embedding(seg, row, schema, projection, request.embedding.field, column)? else { continue }
             if candidate.value.model != request.embedding.model { continue }
             let score = cosine_score(query, norm, candidate)?
+            if score < minimum { continue }
             keep_ranked(mut heap, request.k, seg.meta.rows[row].id, score, .None, .None, mut budget)?
             total += 1
         }

@@ -9,6 +9,8 @@ pub struct HybridQuery {
     pub rank_constant: u64 = 60
     pub lexical_weight: f64 = 1.0
     pub vector_weight: f64 = 1.0
+    /// Filter vector evidence before fusion. Lexical matches remain eligible.
+    @std.Json(omit_empty: true) pub min_cosine: Option<f64> = .None
 }
 
 @derive(Copy, std.Json)
@@ -57,6 +59,7 @@ priv struct Fusion {
     rank_constant: u64
     lexical_weight: f64
     vector_weight: f64
+    min_cosine: Option<f64>
 }
 
 /// Weighted reciprocal rank fusion. Tags, ranges and allowed IDs restrict
@@ -64,7 +67,7 @@ priv struct Fusion {
 pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { Error } {
     fuse_search(index, request.lexical, request.embedding.field, .Some(request.embedding.clone()), Fusion {
         k: request.k, window: request.window, rank_constant: request.rank_constant,
-        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight
+        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     })?
 }
 
@@ -76,7 +79,7 @@ priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Op
     if request.vector_weight > 0.0 && embedding.is_some() {
         let .Some(value) = move embedding else { fail .Invalid }
         let page = knn(index, KnnQuery {
-            embedding: move value, k: request.window,
+            embedding: move value, k: request.window, min_cosine: request.min_cosine,
             tags: lexical.tags.clone(), ranges: lexical.ranges.clone(), allowed_ids: lexical.allowed_ids.clone()
         })?
         fuse_hits(mut hits, mut slots, page.hits, false, request.vector_weight, request.rank_constant)?
@@ -112,6 +115,7 @@ priv fn fusion_lexical(index: Index, lexical: Query, window: u64, longest_id: u6
 }
 
 priv fn check_fusion(lexical: Query, request: Fusion) fails { Error } {
+    let _ = cosine_floor(request.min_cosine)?
     if request.window > VECTOR_WINDOW || request.rank_constant > 1_000_000 { fail .Limit }
     if request.k == 0 || request.k > request.window || request.rank_constant == 0 ||
        !request.lexical_weight.is_finite() || request.lexical_weight < 0.0 ||

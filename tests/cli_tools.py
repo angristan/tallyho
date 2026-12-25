@@ -576,6 +576,27 @@ def check_vector_frames(root):
     valid = dict(id="c", embeddings=[vector])
     assert value("commit-vectors", index, schema=schema, documents=[raw, valid])["generation"] == 2
     assert value("knn", index, embedding=vector)["total"] == 3
+    for version, mode in enumerate(("F64", "F32", "I8"), 1):
+        doc = dict(id=mode, embeddings=[dict(vector, values=[-1, 0.1])])
+        value("commit-vectors", index, schema=schema, storage=mode, documents=[doc])
+        frame = value("get-typed", index, mode)["fields"][0]["value"]["Bytes"]["value"]
+        assert frame[:4] == [84, 72, 86, version]
+    invoke("commit-vectors", index, data=dict(schema=schema, storage="I4", deletes=["a"]), reject=True)
+    assert value("verify", index)["generation"] == 5
+    assert value("knn", index, embedding=vector, min_cosine=0)["total"] == 3
+    assert value("knn", index, embedding=vector)["total"] == 6
+    invoke("knn", index, data=dict(embedding=vector, min_cosine=1.1), reject=True)
+    modes = ("F64", "F32", "I8")
+    frames = [value("get-typed", index, mode) for mode in modes]
+    original = value("knn", index, embedding=vector)["hits"]
+    assert value("compact", index)["generation"] == 6
+    assert value("verify", index)["documents"] == 6
+    assert [value("get-typed", index, mode) for mode in modes] == frames
+    assert value("knn", index, embedding=vector)["hits"] == original
+    # An explicit batch mode applies only to supplied coordinates, never raw fields.
+    raw = dict(frames[-1], id="copy")
+    value("commit-vectors", index, schema=schema, storage="F32", documents=[raw, valid])
+    assert value("get-typed", index, "copy") == raw
 
 
 def check_ann_and_suggestions(root):
@@ -595,6 +616,12 @@ def check_ann_and_suggestions(root):
     assert value("build-ann", index, graph, **options) == dict(
         generation=1, vectors=2, changes=dict(upserts=2, deletes=0, unchanged=0))
     query = dict(embedding=dict(space, values=[1, 0]), k=2)
+    cutoff = dict(query, min_cosine=0.1)
+    assert value("ann-knn", index, graph, query=cutoff)["candidates"] == 1
+    mixed = dict(cutoff, lexical=dict(clauses=[dict(field="body", text="summer")]))
+    page = value("ann-hybrid", index, graph, query=mixed)
+    assert page == value("hybrid", index, **mixed)
+    assert page["hits"][1]["id"] == "b" and page["hits"][1]["vector"] is None
     invoke("ann-knn", index, graph, data=dict(query=query, search=dict(ef=1)), reject=True)
     typo = dict(field="body", text="sumemr rea")
     suggestion, = value("suggest", index, **typo)

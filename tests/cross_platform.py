@@ -230,6 +230,15 @@ def vectors(writer, reader, index):
     assert reader("sync-ann", index, graph)["changes"] == dict(upserts=1, deletes=1, unchanged=1)
     assert writer("sync-ann", index, graph)["changes"] == dict(upserts=0, deletes=0, unchanged=2)
     assert ids(page(writer, reader, "ann-knn", index, graph, query=query)) == ["stone", "kitten"]
+    for mode, word, coordinates in (("I8", "puma", [.75, -.25]), ("F32", "moon", [-.3, .15])):
+        writer("commit-vectors", index, schema=SCHEMA, storage=mode,
+               documents=[dict(document(word), embeddings=[vector(*coordinates)])])
+        compare(writer("get-typed", index, word), reader("get-typed", index, word))
+    assert reader("sync-ann", index, graph)["changes"] == dict(upserts=2, deletes=0, unchanged=2)
+    cutoff = dict(embedding=vector(1, 0), min_cosine=.9)
+    nearest = page(writer, reader, "knn", index, **cutoff)
+    assert ids(nearest) == ["stone", "puma"] and nearest["total"] == 2
+    compare(page(writer, reader, "ann-knn", index, graph, query=cutoff)["hits"], nearest["hits"])
 
 
 def main():

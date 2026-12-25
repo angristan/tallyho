@@ -1,0 +1,68 @@
+namespace tallyho
+
+/// Precision of the persisted coordinates, independent of graph quantization.
+/// F64 preserves the input. F32 and I8 permanently round each stored value.
+@derive(Copy, std.Json)
+pub enum EmbeddingStorage { F64, F32, I8 }
+
+// THV v3 stores max(abs(x)), not max(abs(x)) / 127, which can underflow.
+priv fn embedding_code(value: f64, scale: f64) -> u8 {
+    let q = std.f64.round(value / scale * 127.0)
+    if q < 0.0 { (256.0 + q).to_u8() } else { q.to_u8() }
+}
+
+pub fn embedding_field_as(embedding: Embedding, storage: EmbeddingStorage) -> TypedField fails { Error } {
+    let scale = embedding_scale(embedding)?
+    let version: u8 = match storage { .F64 => 1, .F32 => 2, .I8 => 3 }
+    let bytes: Vec<u8> = [84, 72, 86, version]
+    bind.Pack.pack(embedding.field, mut bytes.items)
+    bind.Pack.pack(embedding.model, mut bytes.items)
+    bind.Pack.pack(embedding.values.len(), mut bytes.items)
+    match storage {
+        .F64 => { for value in embedding.values { bytes.push_u64_le(value.to_bits()) } },
+        .F32 => {
+            if !scale.to_f32().is_finite() || scale.to_f32() == 0.0 { fail .Invalid }
+            for value in embedding.values { bytes.push_u32_le(value.to_f32().to_bits()) }
+        },
+        .I8 => {
+            bytes.push_u64_le(scale.to_bits())
+            for value in embedding.values { bytes.push(embedding_code(value, scale)) }
+        },
+    }
+    TypedField { name: embedding.field.clone(), value: .Bytes(move bytes) }
+}
+
+priv fn embedding_values(version: u8, data: [u8], n: u64) -> (Vec<f64>, f64) fails { Error } {
+    let size = match version { 1 => n * 8, 2 => n * 4, 3 => n + 8, _ => fail .Unsupported }
+    if data.len != size { fail .Corrupt }
+    let values: Vec<f64> = Vec.with_capacity(n)
+    let scale = 0.0
+    if version != 3 {
+        for i in 0..n {
+            let value = if version == 1 { std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)) }
+                else { std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)).to_f64() }
+            if !value.is_finite() { fail .Corrupt }
+            scale = std.num.max(scale, value.abs())
+            values.push(value)
+        }
+        if scale == 0.0 { fail .Corrupt }
+    } else {
+        scale = std.f64.from_bits(std.bytes.load_u64_le(data, 0))
+        if !scale.is_finite() || scale <= 0.0 { fail .Corrupt }
+        let peak = 0.0
+        for code in data[8..] {
+            // Bias two's complement to avoid an unpredictable sign branch.
+            let q = (code ^ 128).to_f64() - 128.0
+            peak = std.num.max(peak, q.abs())
+            let value = q / 127.0 * scale
+            values.push(value)
+        }
+        // A full-scale code must exist, and -128 is reserved.
+        if peak != 127.0 { fail .Corrupt }
+        // At subnormal scales not every code has a representable preimage.
+        if scale < std.f64.MIN_POSITIVE {
+            for i in 0..n { if embedding_code(values[i], scale) != data[8 + i] { fail .Corrupt } }
+        }
+    }
+    (move values, scale)
+}

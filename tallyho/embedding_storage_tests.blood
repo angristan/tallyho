@@ -1,0 +1,129 @@
+namespace tallyho
+
+test "embedding storage fixes wire versions and preserves legacy bytes" {
+    let e = Embedding { field: "x", model: "m", values: [1.0, -0.5] }
+    let legacy: Vec<u8> = [84, 72, 86, 1, 1, 120, 1, 109, 2,
+                           0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 224, 191]
+    let .Bytes(original) = embedding_field(e)?.value else { fail Error.Invalid }
+    assert original == legacy
+    for mode in [EmbeddingStorage.F64, .F32, .I8] {
+        let field = embedding_field_as(e, mode)?
+        let .Bytes(bytes) = field.value else { fail Error.Invalid }
+        match mode {
+            .F64 => assert bytes == legacy,
+            .F32 => assert bytes == [84, 72, 86, 2, 1, 120, 1, 109, 2, 0, 0, 128, 63, 0, 0, 0, 191],
+            .I8 => assert bytes == [84, 72, 86, 3, 1, 120, 1, 109, 2, 0, 0, 0, 0, 0, 0, 240, 63, 127, 192],
+        }
+        let decoded = decode_embedding(field)?
+        assert std.json.encode(embedding_field_as(decoded, mode)?) == std.json.encode(field)
+        for i in 0..bytes.len() { assert (try read_embedding("x", bytes.view_of()[0..i])) is .Err(.Corrupt) }
+        let extra = bytes.clone()
+        extra.push(0)
+        assert (try read_embedding("x", extra.view_of())) is .Err(.Corrupt)
+    }
+}
+
+test "compact storage handles extremes and rejects noncanonical coordinates" {
+    let large = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    let tiny = std.f64.from_bits(1)
+    for x in [large, tiny] {
+        let e = sample_embedding(-x, x)
+        assert (try embedding_field_as(e, .F32)) is .Err(.Invalid)
+        assert decode_embedding(embedding_field_as(e, .I8)?)?.values == e.values
+    }
+    let sub = sample_embedding(std.f32.from_bits(1).to_f64(), -tiny)
+    let copy = decode_embedding(embedding_field_as(sub, .F32)?)?
+    assert copy.values[0] == sub.values[0] && copy.values[1].to_bits() == (-0.0f64).to_bits()
+    let .Bytes(floats) = embedding_field_as(sub, .F32)?.value else { fail Error.Invalid }
+    let raw = floats.clone()
+    raw.truncate(raw.len() - 8)
+    raw.push_u64_le(0)
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Corrupt)
+    raw[raw.len() - 1] = 127
+    raw[raw.len() - 2] = 128
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Corrupt)
+    let .Bytes(codes) = embedding_field_as(sample_embedding(tiny, 0.0), .I8)?.value else { fail Error.Invalid }
+    let data = codes.clone()
+    let n = data.len()
+    for bad in [128u8, 1] {
+        data[n - 1] = bad
+        assert (try read_embedding("dense", data.view_of())) is .Err(.Corrupt)
+    }
+    data[n - 1] = 0
+    data[n - 2] = 0
+    assert (try read_embedding("dense", data.view_of())) is .Err(.Corrupt)
+    for bits in [0u64, 0x8000_0000_0000_0001, 0x7ff0_0000_0000_0000, 0x7ff8_0000_0000_0000] {
+        data.truncate(n - 10)
+        data.push_u64_le(bits)
+        data.push(127)
+        data.push(0)
+        assert (try read_embedding("dense", data.view_of())) is .Err(.Corrupt)
+    }
+}
+
+test "all embedding readers validate identifiers and counts before accepting coordinates" {
+    let e = Embedding { field: "x", model: "m", values: [1.0] }
+    for mode in [EmbeddingStorage.F64, .F32, .I8] {
+        let .Bytes(bytes) = embedding_field_as(e, mode)?.value else { fail Error.Invalid }
+        let invalid = bytes.clone()
+        invalid[5] = '-'
+        assert (try read_embedding("-", invalid.view_of())) is .Err(.Corrupt)
+        invalid[5] = 'x'
+        invalid[7] = ' '
+        assert (try read_embedding("x", invalid.view_of())) is .Err(.Corrupt)
+        invalid[7] = 'm'
+        invalid[8] = 0
+        invalid.truncate(if mode is .I8 { 17 } else { 9 })
+        assert (try read_embedding("x", invalid.view_of())) is .Err(.Corrupt)
+    }
+}
+
+test "compact storage respects dimension and projected frame limits" {
+    let schema = vector_schema(true, false)
+    let doc = TypedDocument { id: "doc" }
+    let e = sample_embedding(0.0, 0.0)
+    e.values = Vec.filled<f64>(16385, 1.0)
+    assert (try add_embedding_as(schema, mut doc, e, .I8)) is .Err(.Limit)
+    e.values.truncate(16384)
+    assert (try add_embedding_as(schema, mut doc, e, .F32)) is .Err(.Limit)
+    add_embedding_as(schema, mut doc, e, .I8)?
+    assert decode_embedding(doc.fields[0])?.values == e.values
+}
+
+test "I8 decodes every signed code and rejects a reserved code alongside a valid peak" {
+    let e = sample_embedding(0.0, 0.0)
+    e.values = []
+    for i in 0..255 { e.values.push(i.to_f64() - 127.0) }
+    let field = embedding_field_as(e, .I8)?
+    assert decode_embedding(field)?.values == e.values
+    let .Bytes(bytes) = field.value else { fail Error.Invalid }
+    let raw = bytes.clone()
+    raw[raw.len() - 128] = 128
+    assert (try read_embedding("dense", raw.view_of())) is .Err(.Corrupt)
+}
+
+test "mixed storage reads and reranks the authoritative rounded coordinates" {
+    for column in [false, true] {
+        let schema = vector_schema(column, false)
+        let docs: Vec<TypedDocument> = [vector_doc("legacy", "old", -1.0, 0.0)?]
+        for mode in [EmbeddingStorage.F32, .I8] {
+            let doc = TypedDocument { id: if mode is .I8 { "byte" } else { "float" } }
+            add_embedding_as(schema, mut doc, sample_embedding(3.1, 4.0), mode)?
+            docs.push(move doc)
+        }
+        let index = in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+        let reader = build_ann(move index, ann_example())?
+        defer close_ann(move reader)
+        let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+        let exact = knn(ann_index(reader), q)?
+        assert exact.total == 3 && exact.hits[2].id == "legacy"
+        assert std.json.encode(ann_knn(reader, q, AnnSearch {})?.hits) == std.json.encode(exact.hits)
+        for i in 0..2 {
+            let hit = exact.hits[i]
+            let doc = get_typed(ann_index(reader), hit.id)?
+            let x = if hit.id == "byte" { 98.0 / 127.0 * 4.0 } else { 3.1f32.to_f64() }
+            assert decode_embedding(doc.fields[0])?.values == [x, 4.0]
+            assert (hit.score - x / std.f64.sqrt(x * x + 16.0)).abs() < 1e-14
+        }
+    }
+}

@@ -13,6 +13,7 @@ pub struct TextSearch {
     pub rank_constant: u64 = 60
     pub lexical_weight: f64 = 1.0
     pub vector_weight: f64 = 1.0
+    @std.Json(omit_empty: true) pub min_cosine: Option<f64> = .None
 }
 
 /// Encode one text field. An out-of-vocabulary document keeps its original
@@ -72,6 +73,6 @@ pub fn search_text(index: Index, model: TextModel, request: TextSearch) -> Hybri
         else { parse_index(index, request.text, ParseOptions { default_fields: [request.source.clone()] })? }
     fuse_search(index, lexical, request.field, move embedding, Fusion {
         k: request.k, window: request.window, rank_constant: request.rank_constant,
-        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight
+        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     })?
 }
