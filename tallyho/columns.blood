@@ -170,8 +170,11 @@ priv fn packed_number_uint(col: NumericColumn, offset: u64, width: u64) -> u64 {
 
 priv fn numeric_span(col: NumericColumn, row: u64) -> NumericSpan {
     let .Some(slot) = column_slot(col.pages, row / 64) else { return NumericSpan {} }
-    let block = col.blocks[slot]
-    let bit = row % 64
+    block_span(col, col.blocks[slot], row % 64)
+}
+
+// A page scan already knows the block, including in sparse columns.
+priv fn block_span(col: NumericColumn, block: NumericBlock, bit: u64) -> NumericSpan {
     if ((block.present >> bit) & 1) == 0 { return NumericSpan {} }
     let rank = (block.present & std.u64.mask_below(bit)).popcount()
     let width = block.width.to_u64()

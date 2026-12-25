@@ -36,32 +36,43 @@ priv fn recent_masks(seg: Segment, tags: Vec<Field>, stop: std.sync.WaitFlag) ->
     move masks
 }
 
-// Walk backwards to fill the heap early on append-ordered data. A packed
-// delta cannot reach the cutoff if the gap needs more bits than its width.
-// Use unsigned distance across zero; equality still needs the ID tiebreak.
+// Start at the end with the higher page minimum to fill the heap early
+// on ascending or descending data. Prefer forward order on ties. Neither
+// choice assumes that the intervening values or IDs are sorted.
 priv fn recent_segment(seg: Segment, col: NumericColumn, masks: Vec<u64>, k: u64,
                        mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
     let n = row_count(seg)
-    let page = (n + 63) / 64
+    let pages = (n + 63) / 64
+    let backwards = !col.blocks.is_empty() && col.blocks[0].base < col.blocks[col.blocks.len() - 1].base
     let total: u64 = 0
-    while page > 0 {
-        page -= 1
-        if page % 32 == 0 && stop.is_set() { return 0 }
+    for p in 0..pages {
+        let page = if backwards { pages - 1 - p } else { p }
+        if p % 32 == 0 && stop.is_set() { return 0 }
         let bits = if masks.is_empty() { std.u64.mask_below(std.num.min(64u64, n - page * 64)) } else { masks[page] }
         total += bits.popcount()
         if bits == 0 || k == 0 { continue }
+        // A missing page has no present bits. Its rows can still fill a
+        // short page of results while the cutoff is missing.
+        let block = if column_slot(col.pages, page) is .Some(slot) { col.blocks[slot] } else {
+            NumericBlock { base: 0, offset: 0, width: 0, multiple: false, present: 0 }
+        }
         if heap.len() == k && heap.peek_view() is .Some(worst) && worst.tie is .Some(cutoff) {
-            let .Some(slot) = column_slot(col.pages, page) else { continue }
-            let block = col.blocks[slot]
+            // A packed delta cannot reach the cutoff if the unsigned gap
+            // needs more bits than its width. Equality still competes by ID.
             if block.base < cutoff && cutoff.to_u64().wrapping_sub(block.base.to_u64()) >
                std.u64.mask_below(block.width.to_u64() * 8) { continue }
             bits &= block.present
         }
         while bits != 0 {
-            let bit = 63 - bits.leading_zeros()
+            let bit = if backwards { 63 - bits.leading_zeros() } else { bits.trailing_zeros() }
             bits ^= 1u64 << bit
             let row = page * 64 + bit
-            let tie = span_sort_number(col, numeric_span(col, row), false)
+            if block.width == 0 {
+                let key: Option<i64> = if (block.present >> bit) & 1 == 0 { .None } else { .Some(block.base) }
+                retain_row(mut heap, k, seg, row, .None, key, 0.0)?
+                continue
+            }
+            let tie = span_sort_number(col, block_span(col, block, bit), false)
             if heap.len() == k && heap.peek_view() is .Some(worst) && compare_keys(tie, worst.tie) is .Greater { continue }
             retain_row(mut heap, k, seg, row, .None, tie, 0.0)?
         }

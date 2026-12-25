@@ -181,3 +181,28 @@ test "recent pages on projected dense tags keep exact totals and equal cutoff ID
         assert page.total == 513 && page.hits[0].id == batch.documents[7].id
     }
 }
+
+test "recent pages scan decreasing values, repeated constants and gaps in either direction" {
+    let schema = Schema { fields: [SchemaField { name: "v", kind: .I64, multiple: true }] }
+    for reverse in [false, true] {
+        let batch = TypedBatch { schema: schema.clone() }
+        for i in 0..387 {
+            let doc = TypedDocument { id: "doc${(i * 47) % 389}" }
+            let page = i / 64
+            // A whole page and some individual rows have no value. Repeats
+            // on a constant page have a count directory but no delta bytes.
+            if page != 2 && i % 7 != 0 {
+                let value = if reverse { 3 - page.to_i64() } else { page.to_i64() - 3 }
+                doc.fields.push(TypedField { name: "v", value: .I64(value) })
+                if i % 5 == 0 { doc.fields.push(TypedField { name: "v", value: .I64(value) }) }
+                if page == 4 && i % 3 == 0 { doc.fields.push(TypedField { name: "v", value: .I64(-1000) }) }
+            }
+            batch.documents.push(move doc)
+        }
+        let index = in_memory_typed(batch)?
+        defer close(move index)
+        for offset in [0u64, 1u64, 63u64, 210u64, 285u64, 376u64] {
+            check_recent(index, Query { tie_break: "v", limit: 11, offset })?
+        }
+    }
+}
