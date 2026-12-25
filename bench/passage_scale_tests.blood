@@ -1,0 +1,19 @@
+namespace measure
+
+test "passage scale checks grouped probes, selective refill and one-exchange update" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        assert passage_scale(["99"]) == 2 && passage_scale(["100", "129"]) == 2
+        let report = scale_study(16, 2)?
+        assert report.passages == 256 && report.exact.len() == 2
+        assert report.ann.len() == 3 && report.ann[1].probes.len() == 2
+        assert report.warm_noop_ns.len() == 16 && report.paired_exact_ns.len() == 2
+        assert report.paired_ann_total == 20 && report.paired_ann_correct == 20
+        assert report.paired_opportunities == 20 && report.paired_fallbacks == 0
+        assert report.paired_exact_ordinals.len() == 20 && report.paired_ann_ordinals.len() == 20
+        assert report.lexical_ns.len() == 2 && report.lexical_rare_ns.len() == 2
+        assert report.index_bytes > 0 && report.sidecar_bytes > 0
+        assert report.ordinal_zero_ef10.is_some()
+        assert report.update.encoded == 1 && report.noop.unchanged == 16
+        assert report.changes.unchanged == 255
+    }
+}

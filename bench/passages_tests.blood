@@ -1,0 +1,76 @@
+namespace measure
+
+priv fn passage_sample() -> PassageData {
+    PassageData { scope: "sample", sources: [
+        tallyho.PassageSource { id: "s", messages: [
+            tallyho.PassageMessage { id: "u", role: "user", text: "rail" },
+            tallyho.PassageMessage { id: "a", role: "assistant", text: "train" },
+            tallyho.PassageMessage { id: "v", role: "user", text: "road" },
+            tallyho.PassageMessage { id: "b", role: "assistant", text: "bus" }
+        ] }
+    ], queries: [PassageTopic { id: "q", text: "train", source: "s", message: "b", group: "test" }] }
+}
+
+test "passage replay validates the export order, bodies and assistant labels" {
+    let data = passage_sample()
+    let docs = passage_documents(data)?
+    assert docs.len() == 3 && docs[0].body == "rail\ntrain\nroad\nbus"
+    assert docs[1].body == "rail\ntrain" && docs[2].body == "road\nbus"
+    data.documents = move docs
+    data.documents[1].body = "changed"
+    assert (try passage_space(data, RecallOptions {})) is .Err(.Invalid)
+    data.documents[1].body = "rail\ntrain"
+    data.documents[1].id = "whole:0"
+    assert (try passage_space(data, RecallOptions {})) is .Err(.Invalid)
+    data.queries[0].message = "u"
+    assert (try passage_documents(data)) is .Err(.Invalid)
+    data.queries[0].message = "b"
+    data.sources[0].messages[3].text = std.text.repeat("x", 1537)
+    assert (try passage_documents(data)) is .Err(.Invalid)
+    data.queries[0].message = "a"
+    assert passage_documents(data)?.len() == 5
+    data.scope = std.text.repeat("x", 1025)
+    assert (try passage_documents(data)) is .Err(.Limit)
+    data.scope = "sample"
+    data.sources[0].id = std.text.repeat("海", 342)
+    assert (try passage_documents(data)) is .Err(.Limit)
+    data = passage_sample()
+    data.queries[0].message = "n0:a"
+    provide { std.sys.SystemFs } {
+        assert (try longer_conversations(mut data, "missing")) is .Err(.Invalid)
+    }
+}
+
+test "passage replay excludes adjacent answers from ranked message hits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = passage_sample()
+        let docs = passage_documents(data)?
+        data.documents = move docs
+        let options = RecallOptions {}
+        let space = passage_space(data, options)?
+        let requests = passage_requests(data, space)?
+        let study = passage_study(data, space, options, requests, false)?
+        let lexical = study.methods[0]
+        assert lexical.parent.hit1 == 1 && lexical.queries[0].hits[0].ordinal == 0
+        assert lexical.queries[0].primary_ns.is_some() && lexical.queries[0].query_ns.is_some()
+        let .Some(counts) = lexical.answer else { fail tallyho.Error.Invalid }
+        let .Some(context) = lexical.with_context else { fail tallyho.Error.Invalid }
+        let .Some(second) = lexical.with_second else { fail tallyho.Error.Invalid }
+        assert counts.hit5 == 0 && context.hit1 == 1 && second.hit5 == 0
+        let topic = data.queries[0]
+        let other = PassageMethod { method: "test", answer: .Some(PassageCounts {}),
+            with_context: .Some(PassageCounts {}), with_second: .Some(PassageCounts {}) }
+        let parts = tallyho.split_passages(data.sources[0].messages, tallyho.PassageOptions {})?
+        let hit = tallyho.PassageHit { id: "p", source: "s", score: 1.0, lexical: .None, vector: .None,
+            passage: parts[0].clone(), second_match: .Some(tallyho.PassageAlternative {
+                id: "next", score: 0.5, passage: parts[1].clone()
+            }) }
+        let page = tallyho.PassagePage { generation: 1, scope: "sample", candidates: 1,
+            exact_fallback: false, hits: [move hit] }
+        passage_record(mut other, topic, page, 0, 0, false)
+        let .Some(primary) = other.answer else { fail tallyho.Error.Invalid }
+        let .Some(paired) = other.with_second else { fail tallyho.Error.Invalid }
+        let .Some(adjacent) = other.with_context else { fail tallyho.Error.Invalid }
+        assert primary.hit5 == 0 && paired.hit1 == 1 && adjacent.hit5 == 0
+    }
+}

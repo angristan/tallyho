@@ -1,0 +1,337 @@
+namespace measure
+
+priv const EXCHANGES: u64 = 16
+
+@derive(std.Json)
+priv struct ScaleProbe {
+    ns: u64
+    ordered: Vec<str> = []
+    fallback: bool
+    parents: u64 = 0
+    passages: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ScaleRun {
+    ef: u64
+    probes: Vec<ScaleProbe> = []
+    fallbacks: u64 = 0
+    worst_parent_overlap: f64 = 1.0
+    worst_passage_overlap: f64 = 1.0
+    mean_parent_overlap: f64 = 0.0
+    mean_passage_overlap: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ScaleReport {
+    vectors: str = "artificial clustered synthetic/v1, 256 dimensions, I8, quantized HNSW + rerank"
+    sources: u64
+    passages: u64
+    queries: u64
+    k: u64 = ANN_K
+    context: u64 = 1
+    build_ns: u64
+    open_ns: u64
+    graph_build_ns: u64 = 0
+    graph_save_ns: u64 = 0
+    index_bytes: u64 = 0
+    sidecar_bytes: u64 = 0
+    exact: Vec<ScaleProbe> = []
+    ann: Vec<ScaleRun> = []
+    ordinal_zero_exact: Option<ScaleProbe> = .None
+    ordinal_zero_ef10: Option<ScaleProbe> = .None
+    update_ns: u64 = 0
+    update: tallyho.PassageReceipt = tallyho.PassageReceipt {}
+    noop_ns: u64 = 0
+    noop: tallyho.PassageReceipt = tallyho.PassageReceipt {}
+    reopen_ns: u64 = 0
+    graph_load_ns: u64 = 0
+    graph_sync_ns: u64 = 0
+    graph_resave_ns: u64 = 0
+    changes: tallyho.AnnChanges = tallyho.AnnChanges {}
+    warm_noop_ns: Vec<u64> = []
+    warm_update_ns: u64 = 0
+    reader_refresh_ns: u64 = 0
+    lexical_ns: Vec<u64> = []
+    lexical_rare_ns: Vec<u64> = []
+    paired_exact_ns: Vec<u64> = []
+    paired_ann_ns: Vec<u64> = []
+    paired_exact_ordinals: Vec<u64> = []
+    paired_ann_ordinals: Vec<u64> = []
+    paired_opportunities: u64 = 0
+    paired_fallbacks: u64 = 0
+    paired_ann_correct: u64 = 0
+    paired_ann_total: u64 = 0
+}
+
+// Passage, edit and held-out query streams are disjoint. Text only tests
+// splitting, storage and citation identity; no semantic encoder is involved.
+priv fn scale_batch(first: u64, end: u64, edit: bool) -> tallyho.PassageBatch {
+    let batch = tallyho.PassageBatch { scope: "scale", model: "synthetic/v1", dimensions: 256, storage: .I8 }
+    for i in first..end {
+        let source = tallyho.PassageSource { id: "$i", messages: [] }
+        for j in 0..EXCHANGES {
+            let topic = i * EXCHANGES + j
+            let answer = if edit && j == EXCHANGES / 2 { "revised" } else { "ready" }
+            source.messages.push(tallyho.PassageMessage {
+                id: "$i:$j:q", role: "user", text: "Check project $topic"
+            })
+            source.messages.push(tallyho.PassageMessage {
+                id: "$i:$j:a", role: "assistant", text: "Project $topic is $answer"
+            })
+        }
+        batch.sources.push(move source)
+    }
+    move batch
+}
+
+priv fn scale_write(root: str, first: u64, end: u64, edit: bool)
+    -> tallyho.PassageReceipt needs { std.sys.Fs } fails { tallyho.Error } {
+    let .Some(update) = tallyho.plan_passages(root, scale_batch(first, end, edit))? else { fail .Corrupt }
+    let vectors: Vec<Vec<f64>> = []
+    for input in tallyho.passage_plan(update).inputs {
+        let i = std.num.parse_u64(input.source) catch { _ => fail .Corrupt }
+        if edit && (i != first || input.ordinal != EXCHANGES / 2) { fail .Corrupt }
+        let sample = if edit { 100000 } else { i * EXCHANGES + input.ordinal }
+        let embedding = ann_vector(sample, true, 256)
+        vectors.push(std.mem.take(mut embedding.values))
+    }
+    let .Some(receipt) = tallyho.publish_passages(move update, vectors)? else { fail .Corrupt }
+    receipt
+}
+
+priv fn scale_chunk(chunk: tallyho.PassageChunk, source: str, ordinal: u64) fails { tallyho.Error } {
+    if chunk.ordinal != ordinal || chunk.parts.len() != 2 ||
+       chunk.parts[0].message_id != "$source:$ordinal:q" ||
+       chunk.parts[1].message_id != "$source:$ordinal:a" { fail .Corrupt }
+}
+
+priv fn scale_probe(page: tallyho.PassagePage, ns: u64, truth: tallyho.PassagePage, filtered: bool)
+    -> ScaleProbe fails { tallyho.Error } {
+    if page.hits.len() != ANN_K { fail .Corrupt }
+    let probe = ScaleProbe { ns, fallback: page.exact_fallback }
+    let seen = Set.new<str>()
+    for hit in page.hits {
+        let .Some(vector) = hit.vector else { fail .Corrupt }
+        let j = vector.ordinal
+        if !seen.insert_str_view(hit.source) || j >= EXCHANGES || (filtered && j != 0) { fail .Corrupt }
+        scale_chunk(hit.passage, hit.source, j)?
+        let before: u64 = if j > 0 { 1 } else { 0 }
+        let after: u64 = if !filtered && j + 1 < EXCHANGES { 1 } else { 0 }
+        if hit.before.len() != before || hit.after.len() != after { fail .Corrupt }
+        if before == 1 { scale_chunk(hit.before[0], hit.source, j - 1)? }
+        if after == 1 { scale_chunk(hit.after[0], hit.source, j + 1)? }
+        probe.ordered.push("${hit.source}:$j")
+        for winner in truth.hits {
+            if hit.source == winner.source {
+                probe.parents += 1
+                if j == winner.passage.ordinal { probe.passages += 1 }
+                break
+            }
+        }
+    }
+    move probe
+}
+
+// Count all top-ten slots as well as the subset with the same primary.
+// Record both runner-up lists for independent checks against the corpus.
+priv fn scale_pairs(reader: tallyho.Ann, query: tallyho.PassageQuery, truth: tallyho.PassagePage,
+                    approximate: tallyho.PassagePage, mut report: ScaleReport) fails { tallyho.Error } {
+    let both = query.clone()
+    both.second_match = true
+    let start = std.perf.now_ns()
+    let exact = tallyho.search_passages(tallyho.ann_index(reader), both)?
+    report.paired_exact_ns.push(std.perf.now_ns() - start)
+    let begin = std.perf.now_ns()
+    let page = tallyho.ann_passages(reader, both, tallyho.AnnSearch { ef: 500 })?
+    report.paired_ann_ns.push(std.perf.now_ns() - begin)
+    if page.hits.len() != ANN_K || exact.hits.len() != ANN_K { fail .Corrupt }
+    if page.exact_fallback { report.paired_fallbacks += 1 }
+    if page.exact_fallback != approximate.exact_fallback { fail .Corrupt }
+    for i in 0..ANN_K {
+        let hit = page.hits[i]
+        if exact.hits[i].id != truth.hits[i].id || hit.id != approximate.hits[i].id { fail .Corrupt }
+        let .Some(truth_second) = exact.hits[i].second_match else { fail .Corrupt }
+        let .Some(second) = hit.second_match else { fail .Corrupt }
+        if truth_second.id == exact.hits[i].id || second.id == hit.id { fail .Corrupt }
+        scale_chunk(truth_second.passage, exact.hits[i].source, truth_second.passage.ordinal)?
+        scale_chunk(second.passage, hit.source, second.passage.ordinal)?
+        report.paired_exact_ordinals.push(truth_second.passage.ordinal)
+        report.paired_ann_ordinals.push(second.passage.ordinal)
+        report.paired_opportunities += 1
+        for winner in exact.hits {
+            if winner.id != hit.id { continue }
+            let .Some(expected) = winner.second_match else { fail .Corrupt }
+            report.paired_ann_total += 1
+            if second.id == expected.id { report.paired_ann_correct += 1 }
+            break
+        }
+    }
+}
+
+priv fn scale_lexical(index: tallyho.Index, i: u64, mut report: ScaleReport) fails { tallyho.Error } {
+    let q = tallyho.PassageQuery { scope: "scale", k: ANN_K,
+        lexical: tallyho.Query { clauses: [tallyho.Clause { field: "body", text: "ready" }] } }
+    let start = std.perf.now_ns()
+    let common = tallyho.search_passages(index, q)?
+    report.lexical_ns.push(std.perf.now_ns() - start)
+    if common.hits.len() != ANN_K { fail .Corrupt }
+    let target = i * 139 % report.passages
+    q.lexical.clauses[0].text = "$target"
+    let begin = std.perf.now_ns()
+    let rare = tallyho.search_passages(index, q)?
+    report.lexical_rare_ns.push(std.perf.now_ns() - begin)
+    if rare.hits.len() != 1 || rare.hits[0].source != "${target / EXCHANGES}" ||
+       rare.hits[0].passage.ordinal != target % EXCHANGES { fail .Corrupt }
+}
+
+priv fn scale_queries(reader: tallyho.Ann, mut report: ScaleReport) fails { tallyho.Error } {
+    for ef in [100u64, 500, 1000] { report.ann.push(ScaleRun { ef }) }
+    for i in 0..=report.queries {
+        let filtered = i == report.queries
+        let query = tallyho.PassageQuery { scope: "scale", k: ANN_K, context: 1,
+            embedding: .Some(ann_vector(200000 + i, true, 256)) }
+        if filtered { query.lexical.ranges = [tallyho.Range { name: "ordinal", low: 0, high: 0 }] }
+        let start = std.perf.now_ns()
+        let truth = tallyho.search_passages(tallyho.ann_index(reader), query)?
+        let exact = scale_probe(truth, std.perf.now_ns() - start, truth, filtered)?
+        if filtered {
+            let begin = std.perf.now_ns()
+            let page = tallyho.ann_passages(reader, query, tallyho.AnnSearch { ef: ANN_K, rerank: true })?
+            let probe = scale_probe(page, std.perf.now_ns() - begin, truth, true)?
+            if !probe.fallback || std.json.encode(page.hits) != std.json.encode(truth.hits) { fail .Corrupt }
+            report.ordinal_zero_exact = .Some(move exact)
+            report.ordinal_zero_ef10 = .Some(move probe)
+            break
+        }
+        report.exact.push(move exact)
+        for slot in 0..report.ann.len() {
+            let ef = report.ann[slot].ef
+            let begin = std.perf.now_ns()
+            let page = tallyho.ann_passages(reader, query, tallyho.AnnSearch { ef, rerank: true })?
+            let probe = scale_probe(page, std.perf.now_ns() - begin, truth, false)?
+            if ef == 500 && i < 16 { scale_pairs(reader, query, truth, page, mut report)? }
+            if probe.fallback { report.ann[slot].fallbacks += 1 }
+            let parents = probe.parents.to_f64() / ANN_K.to_f64()
+            let passages = probe.passages.to_f64() / ANN_K.to_f64()
+            if parents < report.ann[slot].worst_parent_overlap { report.ann[slot].worst_parent_overlap = parents }
+            if passages < report.ann[slot].worst_passage_overlap { report.ann[slot].worst_passage_overlap = passages }
+            report.ann[slot].mean_parent_overlap += parents
+            report.ann[slot].mean_passage_overlap += passages
+            report.ann[slot].probes.push(move probe)
+        }
+        if i < 16 { scale_lexical(tallyho.ann_index(reader), i, mut report)? }
+    }
+    for run in mut report.ann {
+        run.mean_parent_overlap /= report.queries.to_f64()
+        run.mean_passage_overlap /= report.queries.to_f64()
+    }
+}
+
+priv fn scale_reader(root: str, i: u64, mut report: ScaleReport) needs { std.sys.Fs } fails { tallyho.Error } {
+    let reader = tallyho.open_auto_reader(root, 0)?
+    defer tallyho.close_auto_reader(move reader)
+    for _ in 0..16 {
+        let start = std.perf.now_ns()
+        let .Some(update) = tallyho.plan_passages_with_reader(mut reader, scale_batch(i, i + 1, true))?
+            else { fail .Corrupt }
+        let .Some(clean) = tallyho.publish_passages(move update, [])? else { fail .Corrupt }
+        report.warm_noop_ns.push(std.perf.now_ns() - start)
+        if clean.generation != report.noop.generation || clean.unchanged != EXCHANGES { fail .Corrupt }
+    }
+    // Restore the original exchange with the reader already pinned.
+    let start = std.perf.now_ns()
+    let .Some(plan) = tallyho.plan_passages_with_reader(mut reader, scale_batch(i, i + 1, false))?
+        else { fail .Corrupt }
+    let original = ann_vector(i * EXCHANGES + EXCHANGES / 2, true, 256)
+    let .Some(done) = tallyho.publish_passages(move plan, [move original.values])? else { fail .Corrupt }
+    report.warm_update_ns = std.perf.now_ns() - start
+    if done.encoded != 1 || done.unchanged != EXCHANGES - 1 { fail .Corrupt }
+    let begin = std.perf.now_ns()
+    let refreshed = tallyho.request_index(mut reader)?
+    report.reader_refresh_ns = std.perf.now_ns() - begin
+    if tallyho.stats(refreshed).generation != done.generation { fail .Corrupt }
+}
+
+priv fn scale_update(root: str, path: str, mut report: ScaleReport) needs { std.sys.Fs } fails { tallyho.Error } {
+    let i = report.sources / 2
+    let start = std.perf.now_ns()
+    report.update = scale_write(root, i, i + 1, true)?
+    let updated = std.perf.now_ns()
+    report.update_ns = updated - start
+    report.noop = scale_write(root, i, i + 1, true)?
+    report.noop_ns = std.perf.now_ns() - updated
+    let change = report.update
+    let noop = report.noop
+    if change.encoded != 1 || change.upserts != 1 || change.deletes != 0 ||
+       change.reused != EXCHANGES - 1 || change.unchanged != EXCHANGES - 1 ||
+       noop.generation != change.generation || noop.encoded != 0 || noop.upserts != 0 ||
+       noop.deletes != 0 || noop.reused != EXCHANGES || noop.unchanged != EXCHANGES { fail .Corrupt }
+    let begin = std.perf.now_ns()
+    let cache = tallyho.load_ann(path)?
+    let loaded = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    let opened = std.perf.now_ns()
+    let reader = tallyho.sync_ann(move index, move cache)?
+    defer tallyho.close_ann(move reader)
+    let synced = std.perf.now_ns()
+    tallyho.save_ann(path, reader)?
+    report.graph_resave_ns = std.perf.now_ns() - synced
+    report.graph_load_ns = loaded - begin
+    report.reopen_ns = opened - loaded
+    report.graph_sync_ns = synced - opened
+    let delta = tallyho.ann_changes(reader)
+    if delta.upserts != 1 || delta.deletes != 0 || delta.unchanged != report.passages - 1 { fail .Corrupt }
+    report.changes = delta
+}
+
+priv fn scale_study(sources: u64, queries: u64)
+    -> ScaleReport needs { std.sys.Env, std.sys.Fs } fails { tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-scale") catch { _ => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "index") catch { _ => fail .Io }
+    let path = std.r#test.TempDir.join(temp, "scale.ann") catch { _ => fail .Io }
+    let start = std.perf.now_ns()
+    let first: u64 = 0
+    while first < sources {
+        let end = if first + 250 < sources { first + 250 } else { sources }
+        let receipt = scale_write(root, first, end, false)?
+        if receipt.encoded != (end - first) * EXCHANGES { fail .Corrupt }
+        first = end
+    }
+    let built = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    let opened = std.perf.now_ns()
+    let report = ScaleReport { sources, queries, passages: sources * EXCHANGES,
+        build_ns: built - start, open_ns: opened - built }
+    let reader = tallyho.build_ann(move index, tallyho.HnswOptions {
+        field: "dense", model: "synthetic/v1", dimensions: 256, quantized: true
+    })?
+    let ready = std.perf.now_ns()
+    report.graph_build_ns = ready - opened
+    {
+        defer tallyho.close_ann(move reader)
+        tallyho.save_ann(path, reader)?
+        report.graph_save_ns = std.perf.now_ns() - ready
+        let stats = tallyho.stats(tallyho.ann_index(reader))
+        if stats.documents != report.passages || tallyho.ann_count(reader) != report.passages { fail .Corrupt }
+        report.index_bytes = segment_size(root, stats.segments)? + file_size("$root/CURRENT")?
+        report.sidecar_bytes = file_size(path)?
+        scale_queries(reader, mut report)?
+    }
+    scale_update(root, path, mut report)?
+    scale_reader(root, sources / 2, mut report)?
+    move report
+}
+
+priv fn passage_scale(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 2 { return 2 }
+    let n = if args.is_empty() { 1000u64 } else { (try std.num.parse_u64(args[0])).ok() ?? 0 }
+    let q = if args.len() < 2 { 24u64 } else { (try std.num.parse_u64(args[1])).ok() ?? 0 }
+    if n < 100 || n > 5000 || q == 0 || q > 128 { return 2 }
+    let report = scale_study(n, q) catch {
+        e => { std.sys.Stdio.eprintln("passage-scale: ${benchmark_error(e)}"); return 1 }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

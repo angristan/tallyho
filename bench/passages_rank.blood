@@ -1,0 +1,265 @@
+namespace measure
+
+@derive(std.Json)
+priv struct SecondResult {
+    ordinal: u64
+    score: f64
+    messages: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct PassageResult {
+    source: str
+    ordinal: u64
+    score: f64
+    messages: Vec<str> = []
+    @std.Json(omit_empty: true) second: Option<SecondResult> = .None
+    @std.Json(omit_empty: true) neighbors: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct PassageRanking {
+    id: str
+    group: str
+    // Absent when a missing query projection skipped the vector search.
+    primary_ns: Option<u64> = .None
+    query_ns: Option<u64> = .None
+    exact_fallback: bool = false
+    missing_embedding: bool = false
+    hits: Vec<PassageResult> = []
+}
+
+@derive(Copy, std.Json)
+priv struct PassageCounts {
+    hit1: u64 = 0
+    hit5: u64 = 0
+}
+
+@derive(std.Json)
+priv struct PassageMethod {
+    method: str
+    parent: PassageCounts = PassageCounts {}
+    @std.Json(omit_empty: true) answer: Option<PassageCounts> = .None
+    @std.Json(omit_empty: true) with_second: Option<PassageCounts> = .None
+    @std.Json(omit_empty: true) with_context: Option<PassageCounts> = .None
+    queries: Vec<PassageRanking> = []
+}
+
+@derive(std.Json)
+priv struct PassageStudy {
+    documents: u64
+    commit_ns: u64
+    open_ns: u64
+    index_bytes: u64
+    graph_ns: u64 = 0
+    graph_bytes: u64 = 0
+    graph_vectors: u64 = 0
+    graph_candidates: Vec<u64> = []
+    methods: Vec<PassageMethod> = []
+}
+
+@derive(std.Json)
+priv struct PassageReport {
+    model: str
+    dimensions: u64
+    storage: tallyho.EmbeddingStorage
+    fitted: u64
+    ef: u64
+    whole: PassageStudy
+    passage: PassageStudy
+}
+
+// Build the same probes for both indexes. Only the text and its embedding
+// participate in ranking; judgments are consumed after search.
+priv fn passage_requests(data: PassageData, space: RecallSpace)
+    -> Vec<tallyho.PassageQuery> fails { tallyho.Error } {
+    let requests: Vec<tallyho.PassageQuery> = []
+    let plain = RecallData { documents: [], queries: [] }
+    for q in data.queries {
+        let topic = RecallTopic { id: q.id.clone(), text: q.text.clone(), judgments: [] }
+        requests.push(tallyho.PassageQuery {
+            scope: data.scope.clone(), k: 5, window: 12, context: 1,
+            lexical: recall_query(plain, topic)?,
+            embedding: recall_embedding(space, data.dimensions, q.text, q.vector)?
+        })
+    }
+    move requests
+}
+
+priv fn passage_request(base: tallyho.PassageQuery, method: str, whole: bool) -> tallyho.PassageQuery {
+    let request = base.clone()
+    if whole { request.context = 0 } else { request.second_match = true }
+    if method == "lexical" { request.embedding = .None }
+    if method == "vector" { request.lexical = tallyho.Query {} }
+    if method == "weighted" {
+        request.rank_constant = 1
+        request.vector_weight = 2.0
+    }
+    move request
+}
+
+priv fn count_answer(mut counts: Option<PassageCounts>, first: bool) {
+    if counts is .Some(previous) {
+        let next = previous
+        if first { next.hit1 += 1 }
+        next.hit5 += 1
+        counts = .Some(next)
+    }
+}
+
+priv fn passage_record(mut method: PassageMethod, topic: PassageTopic, page: tallyho.PassagePage,
+                       elapsed: u64, primary: u64, missing: bool) {
+    let row = PassageRanking { id: topic.id.clone(), group: topic.group.clone(),
+                               query_ns: .Some(elapsed), primary_ns: .Some(primary),
+                               exact_fallback: page.exact_fallback, missing_embedding: missing }
+    for hit in page.hits {
+        let result = PassageResult { source: hit.source.clone(), ordinal: hit.passage.ordinal, score: hit.score }
+        let first = row.hits.is_empty()
+        for part in hit.passage.parts { result.messages.push(part.message_id.clone()) }
+        let other_answer = false
+        if hit.second_match is .Some(other) {
+            let second = SecondResult { ordinal: other.passage.ordinal, score: other.score }
+            for part in other.passage.parts {
+                second.messages.push(part.message_id.clone())
+                if part.message_id == topic.message { other_answer = true }
+            }
+            result.second = .Some(move second)
+        }
+        for chunk in hit.before { for part in chunk.parts { result.neighbors.push(part.message_id.clone()) } }
+        for chunk in hit.after { for part in chunk.parts { result.neighbors.push(part.message_id.clone()) } }
+        // Exactly one hit per source. Never credit an adjacent or second
+        // passage to the primary answer metric.
+        if hit.source == topic.source {
+            if first { method.parent.hit1 += 1 }
+            method.parent.hit5 += 1
+            let found = result.messages.contains(topic.message)
+            if found { count_answer(mut method.answer, first) }
+            if found || other_answer { count_answer(mut method.with_second, first) }
+            if found || result.neighbors.contains(topic.message) {
+                count_answer(mut method.with_context, first)
+            }
+        }
+        row.hits.push(move result)
+    }
+    method.queries.push(move row)
+}
+
+priv fn timed_retrieval(index: tallyho.Index, reader: Option<view tallyho.Ann>,
+                        request: tallyho.PassageQuery, search: tallyho.AnnSearch)
+    -> (tallyho.PassagePage, u64) fails { tallyho.Error } {
+    let start = std.perf.now_ns()
+    let page = match reader {
+        .Some(graph) if request.embedding.is_some() => tallyho.ann_passages(graph, request, search)?,
+        _ => tallyho.search_passages(index, request)?
+    }
+    (move page, std.perf.now_ns() - start)
+}
+
+// Check the cost of loading extra evidence separately. Alternate which
+// variant runs first and require identical primary rankings and scores.
+priv fn timed_pair(index: tallyho.Index, reader: Option<view tallyho.Ann>, request: tallyho.PassageQuery,
+                   search: tallyho.AnnSearch, control_first: bool)
+    -> (tallyho.PassagePage, u64, u64) fails { tallyho.Error } {
+    if !request.second_match && request.context == 0 {
+        let (page, ns) = timed_retrieval(index, reader, request, search)?
+        return (move page, ns, ns)
+    }
+    let control = request.clone()
+    control.context = 0
+    control.second_match = false
+    let (a, first) = timed_retrieval(index, reader, if control_first { control } else { request }, search)?
+    let (b, last) = timed_retrieval(index, reader, if control_first { request } else { control }, search)?
+    if a.exact_fallback != b.exact_fallback || a.candidates != b.candidates || a.hits.len() != b.hits.len() {
+        fail .Corrupt
+    }
+    for i in 0..a.hits.len() {
+        if a.hits[i].id != b.hits[i].id || a.hits[i].score != b.hits[i].score { fail .Corrupt }
+    }
+    if control_first { (move b, last, first) } else { (move a, first, last) }
+}
+
+priv fn passage_measure(mut study: PassageStudy, topics: Vec<PassageTopic>, requests: Vec<tallyho.PassageQuery>,
+                        whole: bool, index: tallyho.Index, reader: Option<view tallyho.Ann>, ef: u64,
+                        dense: bool) fails { tallyho.Error } {
+    let search = tallyho.AnnSearch { ef, rerank: true }
+    for name in ["lexical", "vector", "hybrid", "weighted"] {
+        if !dense && name != "lexical" { break }
+        let method = PassageMethod { method: name.clone() }
+        if !whole {
+            method.answer = .Some(PassageCounts {})
+            method.with_context = .Some(PassageCounts {})
+            method.with_second = .Some(PassageCounts {})
+        }
+        for i in 0..topics.len() {
+            let request = passage_request(requests[i], name, whole)
+            let missing = name != "lexical" && !request.embedding.is_some()
+            // LSA can have no projection for an out-of-vocabulary question.
+            // Count a vector miss and let hybrids run the lexical branch alone.
+            if missing && name == "vector" {
+                method.queries.push(PassageRanking { id: topics[i].id.clone(), group: topics[i].group.clone(),
+                                                     missing_embedding: true })
+                continue
+            }
+            let (page, elapsed, primary) = timed_pair(index, reader, request, search, i % 2 == 0)?
+            passage_record(mut method, topics[i], page, elapsed, primary, missing)
+        }
+        study.methods.push(move method)
+    }
+}
+
+priv fn passage_study(data: PassageData, space: RecallSpace, options: RecallOptions,
+                      requests: Vec<tallyho.PassageQuery>, whole: bool)
+    -> PassageStudy needs { std.sys.Env, std.sys.Fs } fails { tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-passages") catch { _ => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "index") catch { _ => fail .Io }
+    let batch = passage_batch(data, space, options.storage, whole)
+    let offset = if whole { 0u64 } else { data.sources.len() }
+    let documents = if whole { data.sources.len() } else { data.documents.len() - offset }
+    let vectors = passage_vectors(data, space, offset, documents)?
+    let before = std.perf.now_ns()
+    let .Some(update) = tallyho.plan_passages(root, batch)? else { fail .Invalid }
+    let plan = tallyho.passage_plan(update)
+    if plan.inputs.len() != vectors.len() { fail .Invalid }
+    for i in 0..plan.inputs.len() {
+        if plan.inputs[i].text != data.documents[offset + i].body { fail .Invalid }
+    }
+    let receipt = tallyho.publish_passages(move update, vectors)?
+    if !receipt.is_some() { fail .Invalid }
+    let commit_ns = std.perf.now_ns() - before
+    let start = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    let open_ns = std.perf.now_ns() - start
+    let study = PassageStudy { documents, commit_ns, open_ns, index_bytes: 0 }
+    if options.ef == 0 {
+        defer tallyho.close(move index)
+        tallyho.verify(index)?
+        study.index_bytes = segment_size(root, tallyho.stats(index).segments)? + file_size("$root/CURRENT")?
+        passage_measure(mut study, data.queries, requests, whole, index, .None, 0, space.dimensions > 0)?
+    } else {
+        let begin = std.perf.now_ns()
+        let reader = tallyho.build_ann(move index, tallyho.HnswOptions {
+            field: "dense", model: space.model.clone(), dimensions: space.dimensions, quantized: true
+        })?
+        defer tallyho.close_ann(move reader)
+        study.graph_ns = std.perf.now_ns() - begin
+        tallyho.verify(tallyho.ann_index(reader))?
+        study.index_bytes = segment_size(root, tallyho.stats(tallyho.ann_index(reader)).segments)? + file_size("$root/CURRENT")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann") catch { _ => fail .Io }
+        tallyho.save_ann(path, reader)?
+        study.graph_bytes = file_size(path)?
+        passage_measure(mut study, data.queries, requests, whole, tallyho.ann_index(reader),
+                        .Some(reader), options.ef, true)?
+        // Replay the deterministic graph walk outside the timers. Every
+        // document in this study has the same scope and a matching vector.
+        study.graph_vectors = tallyho.ann_count(reader)
+        if study.graph_vectors != documents { fail .Corrupt }
+        for request in requests {
+            let .Some(e) = request.embedding else { fail .Invalid }
+            let probe = tallyho.ann_knn(reader, tallyho.KnnQuery { embedding: e.clone(), k: 1 },
+                                         tallyho.AnnSearch { ef: options.ef, rerank: false })?
+            study.graph_candidates.push(probe.candidates)
+        }
+    }
+    move study
+}

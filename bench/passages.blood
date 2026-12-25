@@ -1,0 +1,195 @@
+namespace measure
+
+@derive(std.Json)
+priv struct PassageTopic {
+    id: str
+    text: str
+    source: str
+    message: str
+    group: str
+    @std.Json(omit_empty: true) vector: str = ""
+}
+
+@derive(std.Json)
+priv struct PassageData {
+    scope: str
+    sources: Vec<tallyho.PassageSource>
+    queries: Vec<PassageTopic>
+    documents: Vec<RecallDocument> = []
+    model: str = ""
+    dimensions: u64 = 0
+}
+
+priv fn passage_input() -> PassageData needs { std.sys.Stdio } fails { tallyho.Error } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
+        if buf.len() > 96 * 1024 * 1024 { fail .Limit }
+    }
+    let raw = buf.to_str() catch { _ => fail tallyho.Error.Invalid }
+    std.json.decode<PassageData>(raw) catch { _ => fail tallyho.Error.Invalid }
+}
+
+priv fn check_conversation_id(id: str) fails { tallyho.Error } {
+    if id.len() > 1024 { fail .Limit }
+    for c in id.chars() { if !std.text.is_whitespace(c) { return } }
+    fail .Invalid
+}
+
+// Recreate the document order and text. The caller is responsible for
+// binding those documents and questions to outputs from a trusted encoder.
+priv fn passage_documents(data: PassageData) -> Vec<RecallDocument> fails { tallyho.Error } {
+    check_conversation_id(data.scope)?
+    if data.sources.is_empty() || data.queries.is_empty() { fail .Invalid }
+    if data.sources.len() > 5000 || data.queries.len() > 512 { fail .Limit }
+    let docs: Vec<RecallDocument> = []
+    let ids = Set.new<str>()
+    for i in 0..data.sources.len() {
+        let source = data.sources[i]
+        check_conversation_id(source.id)?
+        if !ids.insert_str_view(source.id) { fail .Invalid }
+        let body = ""
+        for message in source.messages {
+            if !body.is_empty() { body.push("\n") }
+            body.push(message.text)
+            if body.len() > 65536 { fail .Limit }
+        }
+        docs.push(RecallDocument { id: "whole:$i", title: "", body: move body })
+    }
+    let answers = Map.new<str, Set<str>>()
+    for i in 0..data.sources.len() {
+        let source = data.sources[i]
+        let chunks = tallyho.split_passages(source.messages, tallyho.PassageOptions {})?
+        let split = Set.new<str>()
+        for chunk in chunks {
+            if docs.len() == 10000 { fail .Limit }
+            docs.push(RecallDocument { id: "passage:$i:${chunk.ordinal}", title: "", body: chunk.text.clone() })
+            for part in chunk.parts {
+                if part.start != 0 { let _ = split.insert_str_view(part.message_id) }
+            }
+        }
+        let messages = Set.new<str>()
+        for message in source.messages {
+            // Judgments name a whole reply. A fragment cannot earn credit.
+            if message.role == "assistant" && !split.contains(message.id) {
+                let _ = messages.insert_str_view(message.id)
+            }
+        }
+        answers.insert(source.id.clone(), move messages)
+    }
+    let topics = Set.new<str>()
+    for q in data.queries {
+        if q.id.trim().is_empty() || !topics.insert_str_view(q.id) || q.text.trim().is_empty() ||
+           q.text.len() > 4096 { fail .Invalid }
+        let .Some(messages) = answers.get_view(q.source) else { fail .Invalid }
+        if !messages.contains(q.message) { fail .Invalid }
+    }
+    move docs
+}
+
+priv fn passage_space(data: PassageData, options: RecallOptions) -> RecallSpace fails { tallyho.Error } {
+    let expected = passage_documents(data)?
+    if expected.len() != data.documents.len() { fail .Invalid }
+    for i in 0..expected.len() {
+        let doc = data.documents[i]
+        if doc.id != expected[i].id || doc.body != expected[i].body ||
+           !doc.title.is_empty() || !doc.scope.is_empty() { fail .Invalid }
+    }
+    let training = RecallData { documents: [], queries: [], model: data.model.clone(), dimensions: data.dimensions }
+    if options.lsa { training.documents = expected.slice(data.sources.len(), expected.len()) }
+    recall_space(training, options)?
+}
+
+priv fn passage_batch(data: PassageData, space: RecallSpace, storage: tallyho.EmbeddingStorage,
+                      whole: bool) -> tallyho.PassageBatch {
+    let batch = tallyho.PassageBatch { scope: data.scope.clone(), model: space.model.clone(),
+                                       dimensions: space.dimensions, storage }
+    if whole {
+        batch.options.max_bytes = 65536
+        for i in 0..data.sources.len() {
+            batch.sources.push(tallyho.PassageSource { id: data.sources[i].id.clone(), messages: [
+                tallyho.PassageMessage { id: "whole", text: data.documents[i].body.clone() }
+            ] })
+        }
+    } else {
+        batch.sources = data.sources.clone()
+    }
+    move batch
+}
+
+priv fn passage_vectors(data: PassageData, space: RecallSpace, start: u64, count: u64)
+    -> Vec<Vec<f64>> fails { tallyho.Error } {
+    let vectors: Vec<Vec<f64>> = []
+    if space.dimensions > 0 {
+        for i in start..(start + count) {
+            let doc = data.documents[i]
+            let .Some(e) = recall_embedding(space, data.dimensions, recall_text(doc), doc.vector)? else { fail .Invalid }
+            vectors.push(move e.values)
+        }
+    }
+    move vectors
+}
+
+@derive(std.Json)
+priv struct Distractors { documents: Vec<RecallDocument> }
+
+// Controlled length stress: interleave the judged exchanges with 64
+// distinct notes from the 81-document bilingual fixture. No query labels
+// determine the selection, the order or the target's position.
+priv fn longer_conversations(mut data: PassageData, path: str) needs { std.sys.Fs } fails { tallyho.Error } {
+    // Validate the original labels before adding any new assistant IDs.
+    let _ = passage_documents(data)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1024 * 1024) catch { _ => fail .Io }
+    let notes = std.json.decode_bytes<Distractors>(bytes.view_of()) catch { _ => fail .Invalid }
+    if notes.documents.len() != 81 || data.sources.len() > 100 { fail .Invalid }
+    for i in 0..data.sources.len() {
+        let original = std.mem.take(mut data.sources[i].messages)
+        let turns = original.len() / 2
+        if turns == 0 || turns * 2 != original.len() || turns > 64 { fail .Invalid }
+        let messages: Vec<tallyho.PassageMessage> = []
+        let j: u64 = 0
+        for t in 0..=turns {
+            while j < (t + 1) * 64 / (turns + 1) {
+                let note = notes.documents[(i * 13 + j * 17) % 81]
+                if note.title.len() + note.body.len() > 1535 { fail .Limit }
+                messages.push(tallyho.PassageMessage { id: "n$j:q", role: "user", text: note.title.clone() })
+                messages.push(tallyho.PassageMessage { id: "n$j:a", role: "assistant", text: note.body.clone() })
+                j += 1
+            }
+            if t == turns { break }
+            if original[2 * t].role != "user" || original[2 * t + 1].role != "assistant" { fail .Invalid }
+            messages.push(original[2 * t].clone())
+            messages.push(original[2 * t + 1].clone())
+        }
+        data.sources[i].messages = move messages
+    }
+}
+
+priv fn passage_run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+    if (args.len() == 1 && args[0] == "export") || (args.len() == 2 && args[0] == "export-long") {
+        let data = passage_input()?
+        // Never carry query vectors over to a freshly generated export.
+        data.model = ""
+        data.dimensions = 0
+        for q in mut data.queries { q.vector = "" }
+        if args.len() == 2 { longer_conversations(mut data, args[1])? }
+        let docs = passage_documents(data)?
+        data.documents = move docs
+        return std.json.encode(data)
+    }
+    let options = recall_options(args)?
+    let data = passage_input()?
+    let space = passage_space(data, options)?
+    let queries = passage_requests(data, space)?
+    let whole = passage_study(data, space, options, queries, true)?
+    let passage = passage_study(data, space, options, queries, false)?
+    std.json.encode(PassageReport { model: space.model.clone(), dimensions: space.dimensions,
+        storage: options.storage, fitted: space.fitted, ef: options.ef, whole: move whole, passage: move passage })
+}
+
+priv fn passages(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let output = passage_run(args) catch {
+        e => { std.sys.Stdio.eprintln("passages: ${benchmark_error(e)}"); return 1 }
+    }
+    std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
