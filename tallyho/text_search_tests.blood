@@ -1,0 +1,52 @@
+namespace tallyho
+
+test "a learned projection finds related text, permits model changes and falls back on unknown words" {
+    let model = topic_model()?
+    let batch = TypedBatch { schema: vector_schema(true, true), documents: [
+        vector_doc("a", "cycling", 0.0, 0.0)?,
+        vector_doc("b", "sailing", 0.0, 0.0)?,
+        vector_doc("c", "skateboard", 0.0, 0.0)?
+    ] }
+    for i in 0..3 {
+        let found = add_document_embedding(model, batch.schema, mut batch.documents[i], "body", "dense")?
+        assert found == (i < 2)
+    }
+    assert (try add_document_embedding(model, batch.schema, mut batch.documents[0], "body", "dense")) is .Err(.Invalid)
+    assert (try add_document_embedding(model, batch.schema, mut batch.documents[2], "absent", "dense")) is .Err(.Invalid)
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let page = search_text(index, model, TextSearch { text: "bicycle", k: 1 })?
+    assert page.hits.len() == 1 && page.hits[0].id == "a" && page.hits[0].lexical.is_none()
+    assert page.hits[0].vector is .Some(rank) && rank.score > 0.99
+    let query = TextSearch { text: "skateboard" }
+    let lexical = search_text(index, model, query)?
+    assert lexical.candidates == 1 && lexical.hits[0].id == "c" && lexical.hits[0].vector.is_none()
+    query.lexical_weight = 0.0
+    assert search_text(index, model, query)?.hits.is_empty()
+    query.text = "bicycle"
+    let changed = train_text_model(["bicycle", "cycling"], LsaOptions {})?
+    assert search_text(index, changed, query)?.hits.is_empty()
+    query.lexical = .Some(Query { allowed_ids: .Some(["b"]) })
+    assert search_text(index, model, query)?.hits[0].id == "b"
+    query.window = 2
+    assert (try search_text(index, model, query)) is .Err(.Invalid)
+}
+
+test "model decoding checks lengths, weights and dimensions even with a recomputed checksum" {
+    let model = topic_model()?
+    let body = model_body(model)?
+    let n = body.len()
+    let last = n - 8
+    for bits in [0x7ff8_0000_0000_0000u64, 0x7ff0_0000_0000_0000u64, 0x4000_0000_0000_0000u64] {
+        let bad = body.slice(0, last)
+        bad.push_u64_le(bits)
+        let checksum = std.hash.blake3(bad.view_of())
+        bad.push_bytes(checksum)
+        assert (try decode_text_model(bad.view_of())) is .Err(.Corrupt)
+    }
+    let extra = body.clone()
+    extra.push(0)
+    let digest = std.hash.blake3(extra.view_of())
+    extra.push_bytes(digest)
+    assert (try decode_text_model(extra.view_of())) is .Err(.Corrupt)
+}

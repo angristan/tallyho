@@ -1,0 +1,77 @@
+namespace tallyho
+
+/// Search text in a fitted space. Supply a separate lexical request for
+/// filters or query syntax different from the text passed to the encoder.
+@derive(std.Json)
+pub struct TextSearch {
+    pub text: str
+    pub source: str = "body"
+    pub field: str = "dense"
+    pub lexical: Option<Query> = .None
+    pub k: u64 = 10
+    pub window: u64 = 100
+    pub rank_constant: u64 = 60
+    pub lexical_weight: f64 = 1.0
+    pub vector_weight: f64 = 1.0
+}
+
+/// Encode one text field. An out-of-vocabulary document keeps its original
+/// fields for lexical retrieval. A required vector field rejects it at commit.
+pub fn add_document_embedding(model: TextModel, schema: Schema, mut doc: TypedDocument,
+                              source: str, field: str) -> bool fails { Error } {
+    let _ = embedding_column(schema, field)?
+    let encoder = model_encoder(model.analyzer)?
+    encode_document(model, mut encoder, mut doc, source, field)?
+}
+
+/// Consume the input so a rejected batch cannot expose partially encoded
+/// documents. Reuse the analyzer and bound the generated frames to 16 MiB.
+pub fn embed_batch(model: TextModel, move input: TypedBatch, source: str, field: str)
+    -> (TypedBatch, u64) fails { Error } {
+    if input.documents.len() > 65536 { fail .Limit }
+    validate_schema(input.schema)?
+    let _ = embedding_column(input.schema, field)?
+    let encoder = model_encoder(model.analyzer)?
+    let embedded: u64 = 0
+    for doc in mut input.documents {
+        if encode_document(model, mut encoder, mut doc, source, field)? { embedded += 1 }
+    }
+    (move input, embedded)
+}
+
+priv fn encode_document(model: TextModel, mut encoder: ModelEncoder, mut doc: TypedDocument,
+                        source: str, field: str) -> bool fails { Error } {
+    let seen = false
+    let vector: Option<Embedding> = .None
+    for item in doc.fields {
+        if item.name == field { fail .Invalid }
+        if item.name != source { continue }
+        if seen { fail .Invalid }
+        let .Text(text) = item.value else { fail .Invalid }
+        vector = project_text(model, field, text, mut encoder)?
+        seen = true
+    }
+    if !seen { fail .Invalid }
+    let .Some(value) = vector else { return false }
+    // Even the largest learned frame fits a projected Bytes field: at
+    // most 128 doubles, a 1 KiB name, model fingerprint and frame header.
+    let frame = embedding_field(value)?
+    let .Bytes(bytes) = frame.value else { fail .Invalid }
+    if bytes.len() > encoder.frames { fail .Limit }
+    encoder.frames -= bytes.len()
+    doc.fields.push(move frame)
+    true
+}
+
+/// Missing coordinates leave the lexical branch intact. With a zero
+/// lexical weight and no usable coordinates the result is an empty page.
+pub fn search_text(index: Index, model: TextModel, request: TextSearch) -> HybridPage fails { Error } {
+    let embedding = embed_text(model, request.field, request.text)?
+    let lexical = if request.lexical is .Some(q) { q.clone() }
+        else if request.lexical_weight == 0.0 { Query {} }
+        else { parse_index(index, request.text, ParseOptions { default_fields: [request.source.clone()] })? }
+    fuse_search(index, lexical, request.field, move embedding, Fusion {
+        k: request.k, window: request.window, rank_constant: request.rank_constant,
+        lexical_weight: request.lexical_weight, vector_weight: request.vector_weight
+    })?
+}

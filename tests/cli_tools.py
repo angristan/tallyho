@@ -30,7 +30,8 @@ def check_text():
     for op in ("search-after", "search-sorted-after", "search-highlighted", "commit-typed", "get-typed", "schema", "analyzer",
                "typed-aggregate", "tokenize", "with-stopwords", "analyze-tokens", "parse", "parse-lenient",
                "commit-with-payload", "commit-typed-with-payload", "import-json-with-payload", "append INDEX",
-               "query-typed", "parse-typed",
+               "query-typed", "parse-typed", "train-model", "encode-text", "model-info",
+               "commit-text", "search-text", "commit-vectors", "knn", "hybrid",
                "fast-values", "fast-field-values", "terms-with-prefix", "fast-stats",
                "top-hits", "search-sorted", "numeric-buckets",
                "fast-json", "fast-json-stats", "visit-fast-json", "typed-fast-range", "import-json",
@@ -560,7 +561,63 @@ def check_append(root):
     assert value("stats", typed)["generation"] == 1
 
 
+def check_vector_frames(root):
+    schema = dict(fields=[dict(name="dense", kind="Bytes", indexed=False, stored=True, fast=True)])
+    vector = dict(field="dense", model="v1", values=[1, 0])
+    index = root + "/frames"
+    value("commit-vectors", index, schema=schema, documents=[dict(id="a", embeddings=[vector])])
+    raw = value("get-typed", index, "a")
+    raw["id"] = "b"
+    wrong = dict(id="c", embeddings=[dict(vector, values=[1, 0, 0])])
+    for pair in [[raw, wrong], [wrong, raw]]:
+        invoke("commit-vectors", index, data=dict(schema=schema, documents=pair), reject=True)
+        assert value("verify", index)["generation"] == 1
+    valid = dict(id="c", embeddings=[vector])
+    assert value("commit-vectors", index, schema=schema, documents=[raw, valid])["generation"] == 2
+    assert value("knn", index, embedding=vector)["total"] == 3
+
+
+def check_semantic(root):
+    model, index = root + "/topics.thl", root + "/topics"
+    training = [item + " pedals road commute" for item in ("bike", "bicycle", "cycling", "cyclist")]
+    training += [item + " harbor ocean tide" for item in ("boat", "ship", "ferry", "sailing")]
+    info = value("train-model", model, documents=training, options=dict(dimensions=2, iterations=24))
+    assert info["terms"] == 14 and info["dimensions"] == 2 and info["model"].startswith("lsa-v1:")
+    assert value("model-info", model) == info
+    embedding = value("encode-text", model, text="bicycle")
+    assert embedding["model"] == info["model"] and len(embedding["values"]) == 2
+    assert value("encode-text", model, text="skateboard") is None
+    schema = dict(fields=[dict(name="body", kind="Text"),
+                          dict(name="dense", kind="Bytes", indexed=False, stored=True, fast=True)])
+    docs = [dict(id=word, fields=[dict(name="body", value=dict(Text=dict(value=word)))])
+            for word in ("cycling", "sailing", "skateboard")]
+    receipt = value("commit-text", index, model, batch=dict(schema=schema, documents=docs))
+    assert receipt == dict(generation=1, embedded=2, model=info["model"])
+    invoke("commit-text", index, model, data=dict(batch=dict(schema=schema, documents=docs + [dict(id="bad")])),
+           reject=True)
+    assert value("verify", index)["generation"] == 1
+    for generation in (1, 2):
+        hits = value("search-text", index, model, text="bicycle", k=1)["hits"]
+        assert len(hits) == 1 and hits[0]["id"] == "cycling" and hits[0]["vector"]["score"] > .99
+        assert value("knn", index, embedding=embedding, k=1)["hits"][0]["id"] == "cycling"
+        fallback = value("search-text", index, model, text="skateboard")
+        assert fallback["generation"] == generation and fallback["candidates"] == 1
+        assert fallback["hits"][0]["id"] == "skateboard" and fallback["hits"][0]["vector"] is None
+        assert value("search-text", index, model, text="skateboard", lexical_weight=0)["hits"] == []
+        if generation == 1:
+            assert value("compact", index)["generation"] == 2
+    changed = value("train-model", model, documents=["bicycle", "cycling"])
+    assert changed["model"] != info["model"]
+    assert value("search-text", index, model, text="bicycle", lexical_weight=0)["hits"] == []
+    with open(model, "r+b") as f:
+        f.truncate(20)
+    invoke("model-info", model, reject=True)
+    assert value("verify", index)["documents"] == 3
+
+
 with TemporaryDirectory() as root:
+    check_vector_frames(root)
+    check_semantic(root)
     check_append(root)
     check_text()
     check_filters()

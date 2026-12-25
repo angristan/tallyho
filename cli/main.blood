@@ -58,6 +58,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
         "filter-buckets" | "missing-bucket" | "multi-terms" | "multi-collect" |
         "collect-facets" | "facet-filter" | "best-passage" | "similar-text" => 2,
         "commit-vectors" | "knn" | "hybrid" => 2,
+        "train-model" | "encode-text" | "model-info" => 2,
+        "commit-text" | "search-text" => 3,
         "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
         "commit-with-payload" | "commit-typed-with-payload" |
         "schema" | "analyzer" | "payload" | "typed-aggregate" | "aggregate-tree" |
@@ -86,6 +88,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.
 
 priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
     let root = args[1]
+    if op == "train-model" || op == "encode-text" || op == "model-info" { return model_command(op, root)? }
+    if op == "commit-text" { return commit_text(root, args[2])? }
     if op == "commit-vectors" { return commit_vectors(root)? }
     if op == "commit" {
         let batch = request<tallyho.Batch>()?
@@ -120,6 +124,7 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
     let index = tallyho.open_index(root)?
     defer tallyho.close(move index)
     match op {
+        "search-text" => std.json.encode(tallyho.search_text(index, tallyho.load_text_model(args[2])?, request<tallyho.TextSearch>()?)?),
         "knn" => std.json.encode(tallyho.knn(index, request<tallyho.KnnQuery>()?)?),
         "hybrid" => std.json.encode(tallyho.hybrid_search(index, request<tallyho.HybridQuery>()?)?),
         "field-stats" => std.json.encode(tallyho.field_stats(index, request<FieldRequest>()?.field)?),

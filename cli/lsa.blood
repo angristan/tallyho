@@ -1,0 +1,37 @@
+namespace th
+
+@derive(std.Json)
+priv struct FitRequest {
+    documents: Vec<str>
+    options: tallyho.LsaOptions = tallyho.LsaOptions {}
+}
+
+@derive(std.Json)
+priv struct EncodeRequest { text: str, field: str = "dense" }
+
+@derive(std.Json)
+priv struct TextBatch { batch: tallyho.TypedBatch, source: str = "body", field: str = "dense" }
+
+@derive(std.Json)
+priv struct TextReceipt { generation: u64, embedded: u64, model: str }
+
+priv fn model_command(op: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    if op == "train-model" {
+        let fit = request<FitRequest>()?
+        let model = tallyho.train_text_model(fit.documents, fit.options)?
+        tallyho.save_text_model(path, model)?
+        return std.json.encode(tallyho.model_info(model))
+    }
+    let model = tallyho.load_text_model(path)?
+    if op == "model-info" { return std.json.encode(tallyho.model_info(model)) }
+    let item = request<EncodeRequest>()?
+    std.json.encode(tallyho.embed_text(model, item.field, item.text)?)
+}
+
+priv fn commit_text(root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let model = tallyho.load_text_model(path)?
+    let input = request<TextBatch>()?
+    let (batch, embedded) = tallyho.embed_batch(model, move input.batch, input.source, input.field)?
+    let generation = tallyho.commit_typed(root, batch)?
+    std.json.encode(TextReceipt { generation, embedded, model: tallyho.model_info(model).model })
+}

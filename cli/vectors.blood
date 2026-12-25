@@ -16,6 +16,13 @@ priv struct VectorBatch {
     deletes: Vec<str> = []
 }
 
+priv fn check_dimension(mut dimensions: Map<str, u64>, embedding: tallyho.Embedding) fails { tallyho.Error } {
+    // Valid field names cannot contain the separator.
+    let key = "${embedding.field}:${embedding.model}"
+    let slot = dimensions.ensure_str(key, embedding.values.len())
+    if dimensions.values_view()[slot] != embedding.values.len() { fail tallyho.Error.Invalid }
+}
+
 priv fn commit_vectors(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
     let input = request<VectorBatch>()?
     let batch = tallyho.TypedBatch {
@@ -23,14 +30,24 @@ priv fn commit_vectors(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fai
     }
     tallyho.validate_schema(batch.schema)?
     let dimensions = Map.new<str, u64>()
+    let columns = Set.new<str>()
+    for item in input.documents {
+        for embedding in item.embeddings {
+            if embedding.field.len() > 1024 { fail tallyho.Error.Limit }
+            let _ = columns.insert_str_view(embedding.field)
+        }
+    }
     for item in move input.documents {
         let doc = tallyho.TypedDocument { id: move item.id, fields: move item.fields, stored: move item.stored }
+        for raw in doc.fields {
+            if columns.contains(raw.name) {
+                let vector = tallyho.decode_embedding(raw) catch { _ => fail tallyho.Error.Invalid }
+                check_dimension(mut dimensions, vector)?
+            }
+        }
         for embedding in item.embeddings {
             tallyho.add_embedding(batch.schema, mut doc, embedding)?
-            // Valid field names cannot contain the separator.
-            let key = "${embedding.field}:${embedding.model}"
-            let slot = dimensions.ensure_str(key, embedding.values.len())
-            if dimensions.values_view()[slot] != embedding.values.len() { fail tallyho.Error.Invalid }
+            check_dimension(mut dimensions, embedding)?
         }
         batch.documents.push(move doc)
     }

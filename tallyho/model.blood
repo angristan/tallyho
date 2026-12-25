@@ -1,0 +1,101 @@
+namespace tallyho
+
+// This digest identifies a coordinate system, including analyzer and weights.
+// It detects accidental damage; it does not authenticate the training source.
+priv fn model_fingerprint(body: [u8]) -> str {
+    let digest = std.hash.blake3(body)
+    "lsa-v1:${std.enc.hex_str(digest)}"
+}
+
+priv fn model_body(model: TextModel) -> Vec<u8> fails { Error } {
+    let data: Vec<u8> = [84, 72, 76, 1]
+    let analysis = std.json.encode(model.analyzer)
+    bind.Pack.pack(analysis, mut data.items)
+    bind.Pack.pack(model.idf.len(), mut data.items)
+    bind.Pack.pack(model.basis.len(), mut data.items)
+    for i in 0..model.idf.len() {
+        bind.Pack.pack(model.vocabulary.keys_view()[i], mut data.items)
+        data.push_u64_le(model.idf[i].to_bits())
+    }
+    for axis in model.basis {
+        for x in axis { data.push_u64_le(x.to_bits()) }
+    }
+    if data.len() > LSA_BYTES - 32 { fail .Limit }
+    move data
+}
+
+/// The 32-byte trailer also determines the model ID stored with each vector.
+pub fn encode_text_model(model: TextModel) -> Vec<u8> fails { Error } {
+    let data = model_body(model)?
+    let digest = std.hash.blake3(data.view_of())
+    if model.identity != "lsa-v1:${std.enc.hex_str(digest)}" { fail .Corrupt }
+    data.push_bytes(digest)
+    move data
+}
+
+pub fn decode_text_model(bytes: [u8]) -> TextModel fails { Error } {
+    if bytes.len > LSA_BYTES { fail .Limit }
+    if bytes.len < 36 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 76 { fail .Corrupt }
+    if bytes[3] != 1 { fail .Unsupported }
+    let data = bytes[0..bytes.len - 32]
+    let digest = std.hash.blake3(data)
+    if !std.bytes.eq(digest, bytes[data.len..bytes.len]) { fail .Corrupt }
+    let r = bind.reader_with_budget(4, LSA_BYTES, 0)
+    let analysis = json_row_text(data, mut r, 1048576)?
+    let analyzer = std.json.decode<Analyzer>(analysis) catch { _ => fail .Corrupt }
+    validate_analyzer(analyzer) catch { _ => fail .Corrupt }
+    if std.json.encode(analyzer) != analysis { fail .Corrupt }
+    let n = posting_uint(data, mut r, LSA_WORDS)?
+    let dims = posting_uint(data, mut r, LSA_DIMENSIONS)?
+    if dims == 0 || dims > n || n * dims > LSA_CELLS ||
+       r.at + n * (9 + 8 * dims) > data.len { fail .Corrupt }
+    let vocabulary = Map.with_capacity<str, u64>(n)
+    let idf = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let term = json_row_text(data, mut r, 1024)?
+        if r.at + 8 > data.len || vocabulary.ensure(move term, i) != i { fail .Corrupt }
+        let value = std.f64.from_bits(std.bytes.load_u64_le(data, r.at))
+        if !value.is_finite() || value < 1.0 || value > 13.0 { fail .Corrupt }
+        idf.push(value)
+        r.at += 8
+    }
+    if r.at + n * dims * 8 != data.len { fail .Corrupt }
+    let basis = Vec.with_capacity<Vec<f64>>(dims)
+    for _ in 0..dims {
+        let axis = Vec.with_capacity<f64>(n)
+        let norm = 0.0
+        for _ in 0..n {
+            let value = std.f64.from_bits(std.bytes.load_u64_le(data, r.at))
+            if !value.is_finite() || value.abs() > 1.00000001 { fail .Corrupt }
+            norm += value * value
+            axis.push(value)
+            r.at += 8
+        }
+        if (norm - 1.0).abs() > 0.00000001 { fail .Corrupt }
+        for previous in basis {
+            let dot = 0.0
+            for i in 0..n { dot += previous[i] * axis[i] }
+            if dot.abs() > 0.00000001 { fail .Corrupt }
+        }
+        basis.push(move axis)
+    }
+    TextModel { analyzer: move analyzer, vocabulary: move vocabulary, idf: move idf, basis: move basis,
+                identity: "lsa-v1:${std.enc.hex_str(digest)}" }
+}
+
+/// Atomically replace an explicit model path. Keep it separate from index files.
+pub fn save_text_model(path: str, model: TextModel) needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { fail .Invalid }
+    let data = encode_text_model(model)?
+    publish(path, data.view_of(), true)?
+}
+
+pub fn load_text_model(path: str) -> TextModel needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, LSA_BYTES) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    decode_text_model(bytes.view_of())?
+}

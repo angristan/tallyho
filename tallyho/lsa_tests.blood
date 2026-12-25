@@ -1,0 +1,135 @@
+namespace tallyho
+
+priv fn topic_model() -> TextModel fails { Error } {
+    train_text_model([
+        "cycling pedals road commute", "bicycle pedals road commute",
+        "bike pedals road commute", "cyclist pedals road commute",
+        "ferry harbor ocean tide", "boat harbor ocean tide",
+        "ship harbor ocean tide", "sailing harbor ocean tide"
+    ], LsaOptions { dimensions: 2, iterations: 24 })?
+}
+
+test "latent axes learn neighbors with no common query term and survive serialization" {
+    let model = topic_model()?
+    let info = model_info(model)
+    assert info.dimensions == 2 && info.terms == 14
+    let bytes = encode_text_model(model)?
+    let loaded = decode_text_model(bytes.view_of())?
+    assert model_info(loaded).model == info.model && model_info(topic_model()?).model == info.model
+    let .Some(query) = embed_text(loaded, "dense", "BICYCLE")? else { fail Error.Invalid }
+    let .Some(same) = embed_text(model, "dense", "cycling")? else { fail Error.Invalid }
+    let .Some(other) = embed_text(model, "dense", "sailing")? else { fail Error.Invalid }
+    assert (query.values[0] * same.values[0] + query.values[1] * same.values[1]) > 0.99
+    assert (query.values[0] * other.values[0] + query.values[1] * other.values[1]).abs() < 0.01
+    assert embed_text(loaded, "dense", "unknown")?.is_none()
+    assert embed_text(loaded, "dense", "")?.is_none()
+    assert (try embed_text(loaded, "bad field", "cycling")) is .Err(.Invalid)
+    for cut in 0..bytes.len() {
+        assert (try decode_text_model(bytes.view_of()[0..cut])).is_err()
+    }
+    bytes[10] ^= 1
+    assert (try decode_text_model(bytes.view_of())) is .Err(.Corrupt)
+    bytes[3] = 2
+    assert (try decode_text_model(bytes.view_of())) is .Err(.Unsupported)
+}
+
+test "a smaller numerical rank, a vocabulary cutoff and blank training rows are handled explicitly" {
+    let model = train_text_model(["apple apple", "APPLE", "", "pear"], LsaOptions { dimensions: 4, min_documents: 2 })?
+    assert model_info(model).dimensions == 1
+    assert embed_text(model, "dense", "apple")?.is_some()
+    assert embed_text(model, "dense", "pear")?.is_none()
+    assert (try train_text_model([], LsaOptions {})) is .Err(.Invalid)
+    assert (try train_text_model(["", "!!!"], LsaOptions {})) is .Err(.Invalid)
+    assert (try train_text_model(["hello"], LsaOptions { dimensions: 0 })) is .Err(.Invalid)
+    assert (try train_text_model(["hello"], LsaOptions { iterations: 65 })) is .Err(.Limit)
+    assert (try train_text_model(["hello"], LsaOptions { dimensions: 129 })) is .Err(.Limit)
+    let low = train_text_model(["apple pear", "apple pear", "apple pear"], LsaOptions {})?
+    assert model_info(low).dimensions == 1
+}
+
+test "model files load without a training corpus and cannot silently switch encoders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-model")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.r#test.TempDir.join(temp, "words.thl")?
+        let model = topic_model()?
+        assert (try load_text_model(path)) is .Err(.Missing)
+        save_text_model(path, model)?
+        assert model_info(load_text_model(path)?).model == model_info(model).model
+        save_text_model(path, train_text_model(["blue", "green"], LsaOptions {})?)?
+        assert model_info(load_text_model(path)?).model != model_info(model).model
+    }
+}
+
+test "discarded candidates and compound analysis share a training budget" {
+    let analyzer = Analyzer { compounds: [std.text.repeat("x", 256)] }
+    let one = std.text.repeat("a", 255)
+    assert train_text_model([one.clone()], LsaOptions { analyzer: analyzer.clone() })?.basis.len() == 1
+    let docs: Vec<str> = Vec.filled(8, one)
+    assert (try train_text_model(docs, LsaOptions { analyzer: analyzer.clone() })) is .Err(.Limit)
+    let stop = Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["skip"] }) }
+    let encoder = model_encoder(stop)?
+    encoder.stream.candidates = 2
+    assert model_tokens(mut encoder, "skip")?.is_empty()
+    assert model_tokens(mut encoder, "skip")?.is_empty()
+    assert (try model_tokens(mut encoder, "third")) is .Err(.Limit)
+}
+
+test "weak disconnected components are not normalized into false neighbors" {
+    let corpora: Vec<Vec<str>> = [["apple", "apple", "pear"], ["pear", "apple", "apple"]]
+    for docs in corpora {
+        let model = train_text_model(docs, LsaOptions { dimensions: 1, iterations: 8 })?
+        assert embed_text(model, "dense", "apple")?.is_some()
+        assert embed_text(model, "dense", "pear")?.is_none()
+        let both = train_text_model(docs, LsaOptions { dimensions: 2, iterations: 8 })?
+        let .Some(a) = embed_text(both, "dense", "apple")? else { fail Error.Invalid }
+        let .Some(b) = embed_text(both, "dense", "pear")? else { fail Error.Invalid }
+        assert a.values[0] * b.values[0] + a.values[1] * b.values[1] == 0.0
+    }
+    let connected = train_text_model(["a b", "c d", "b c", "e"], LsaOptions { dimensions: 1 })?
+    for word in ["a", "b", "c", "d"] { assert embed_text(connected, "dense", word)?.is_some() }
+    assert embed_text(connected, "dense", "e")?.is_none()
+}
+
+test "one iteration chooses the stronger fitted topic despite a poor initial direction" {
+    let model = train_text_model(["apple pear", "apple pear", "apple pear", "banana"],
+                                 LsaOptions { dimensions: 1, iterations: 1 })?
+    for word in ["apple", "pear"] { assert embed_text(model, "dense", word)?.is_some() }
+    assert embed_text(model, "dense", "banana")?.is_none()
+}
+
+test "model decoding rejects duplicate unit axes with a recomputed checksum" {
+    let model = topic_model()?
+    let body = model_body(model)?
+    let width = model.idf.len() * 8
+    let n = body.len()
+    let duplicate = body.slice(0, n - width)
+    duplicate.push_bytes(body.view_of()[n - 2 * width..n - width])
+    let digest = std.hash.blake3(duplicate.view_of())
+    duplicate.push_bytes(digest)
+    assert (try decode_text_model(duplicate.view_of())) is .Err(.Corrupt)
+}
+
+test "learned batch encoding charges the full frame before modifying the document" {
+    let model = topic_model()?
+    let encoder = model_encoder(model.analyzer)?
+    let first = vector_doc("a", "bicycle", 0.0, 0.0)?
+    let before = encoder.frames
+    assert encode_document(model, mut encoder, mut first, "body", "dense")?
+    let size = before - encoder.frames
+    assert size > model.basis.len() * 8
+    let next = vector_doc("b", "cycling", 0.0, 0.0)?
+    let saved = std.json.encode(next)
+    encoder.frames = size - 1
+    assert (try encode_document(model, mut encoder, mut next, "body", "dense")) is .Err(.Limit)
+    assert std.json.encode(next) == saved
+    encoder.frames = size
+    assert encode_document(model, mut encoder, mut next, "body", "dense")?
+    assert encoder.frames == 0
+    let input = TypedBatch { schema: vector_schema(true, true), documents: [
+        vector_doc("a", "bicycle", 0.0, 0.0)?, vector_doc("b", "absent", 0.0, 0.0)?
+    ] }
+    let (batch, embedded) = embed_batch(model, move input, "body", "dense")?
+    assert embedded == 1 && batch.documents.len() == 2
+    assert std.json.encode(batch.documents[0]) == std.json.encode(first)
+}

@@ -1,0 +1,312 @@
+namespace tallyho
+
+/// Fit a local, truncated latent semantic space on representative plain texts.
+/// These limits bound a single fit, independent of the size of the search index.
+@derive(std.Json)
+pub struct LsaOptions {
+    pub dimensions: u64 = 16
+    pub iterations: u64 = 8
+    pub min_documents: u64 = 1
+    pub analyzer: Analyzer = Analyzer {}
+}
+
+pub struct TextModel {
+    priv analyzer: Analyzer
+    priv vocabulary: Map<str, u64>
+    priv idf: Vec<f64>
+    priv basis: Vec<Vec<f64>>
+    priv identity: str = ""
+}
+
+@derive(std.Json)
+pub struct ModelInfo {
+    pub model: str
+    pub dimensions: u64
+    pub terms: u64
+}
+
+pub fn model_info(model: TextModel) -> ModelInfo {
+    ModelInfo { model: model.identity.clone(), dimensions: model.basis.len(), terms: model.idf.len() }
+}
+
+pub fn model_analyzer(model: TextModel) -> view Analyzer { model.analyzer }
+
+priv const LSA_WORDS: u64 = 65536
+priv const LSA_CELLS: u64 = 2_097_152
+priv const LSA_DIMENSIONS: u64 = 128
+priv const LSA_TERMS: u64 = 1_048_576
+priv const LSA_BYTES: u64 = 32 * 1024 * 1024
+
+// Fit and batch encoding share the same cumulative analysis limits. Reuse
+// the compiled plan, but start positions at zero for every document.
+priv struct ModelEncoder {
+    plan: AnalysisPlan
+    stream: TokenStream
+    source: u64 = BUILDER_DOCUMENT_LIMIT
+    frames: u64 = BUILDER_DOCUMENT_LIMIT
+}
+
+priv fn model_encoder(analyzer: Analyzer) -> ModelEncoder fails { Error } {
+    let work: u64 = 16_777_216
+    let plan = bounded_analysis_plan(analyzer, mut work)?
+    let stream = analysis_stream(plan)
+    stream.candidates = LSA_TERMS
+    stream.filter_work = work
+    ModelEncoder { plan: move plan, stream: move stream }
+}
+
+priv fn model_tokens(mut encoder: ModelEncoder, text: str) -> Vec<Token> fails { Error } {
+    if text.len() > 262144 || text.len() > encoder.source { fail .Limit }
+    encoder.source -= text.len()
+    // Keep the per-value allocation limit even with unused batch capacity.
+    let available = encoder.stream.candidates
+    let cap = std.num.min(available, 262144u64)
+    encoder.stream.candidates = cap
+    let items = analyze_value(text, encoder.plan, mut encoder.stream)?
+    encoder.stream.candidates += available - cap
+    move items
+}
+
+@derive(Copy)
+priv struct Coordinate { slot: u64, weight: f64 }
+
+priv struct TrainingRows {
+    vocabulary: Map<str, u64> = Map.new()
+    df: Vec<u64> = []
+    rows: Vec<Vec<Coordinate>> = []
+    bytes: u64 = 0
+    tokens: u64 = 0
+    entries: u64 = 0
+}
+
+priv fn training_row(mut set: TrainingRows, text: str, mut encoder: ModelEncoder) fails { Error } {
+    if text.len() > BUILDER_DOCUMENT_LIMIT - set.bytes { fail .Limit }
+    set.bytes += text.len()
+    let words = model_tokens(mut encoder, text)?
+    if words.len() > LSA_TERMS - set.tokens { fail .Limit }
+    set.tokens += words.len()
+    let counts = Map.new<u64, u64>()
+    for word in words {
+        if word.text.len() > 1024 { fail .Limit }
+        let slot = set.vocabulary.ensure_str(word.text, set.df.len())
+        if slot == set.df.len() {
+            if slot == LSA_WORDS || word.text.len() > BUILDER_DOCUMENT_LIMIT - set.bytes { fail .Limit }
+            set.bytes += word.text.len()
+            set.df.push(0)
+        }
+        let i = counts.ensure(slot, 0)
+        let frequencies = counts.values_view_mut()
+        frequencies[i] += 1
+    }
+    let row = Vec.with_capacity<Coordinate>(counts.len())
+    for i in 0..counts.len() {
+        let slot = counts.keys_view()[i]
+        set.df[slot] += 1
+        row.push(Coordinate { slot, weight: 1.0 + std.f64.ln(counts.values_view()[i].to_f64()) })
+    }
+    set.rows.push(move row)
+}
+
+// Apply the document-frequency cutoff, then normalize each sparse document
+// to unit length. Long training texts cannot dominate purely by repetition.
+priv fn prepare_matrix(mut set: TrainingRows, mut model: TextModel, minimum: u64) {
+    let ids = Vec.filled(set.df.len(), std.u64.MAX)
+    for i in 0..set.df.len() {
+        if set.df[i] < minimum { continue }
+        ids[i] = model.idf.len()
+        model.vocabulary.insert_str_view(set.vocabulary.keys_view()[i], ids[i])
+        let ratio = (1 + set.rows.len()).to_f64() / (1 + set.df[i]).to_f64()
+        model.idf.push(1.0 + std.f64.ln(ratio))
+    }
+    let entries: u64 = 0
+    for row in mut set.rows {
+        let used: u64 = 0
+        let norm = 0.0
+        for i in 0..row.len() {
+            let item = row[i]
+            let slot = ids[item.slot]
+            if slot == std.u64.MAX { continue }
+            let weight = item.weight * model.idf[slot]
+            norm += weight * weight
+            row[used] = Coordinate { slot, weight }
+            used += 1
+        }
+        row.truncate(used)
+        entries += used
+        if used > 0 {
+            let scale = 1.0 / std.f64.sqrt(norm)
+            for item in mut row { item.weight *= scale }
+        }
+    }
+    set.entries = entries
+}
+
+priv fn unit_vector(mut values: Vec<f64>) -> bool {
+    let norm = 0.0
+    for x in values { norm += x * x }
+    if norm <= 1e-24 || !norm.is_finite() { return false }
+    let scale = 1.0 / std.f64.sqrt(norm)
+    for x in mut values { x *= scale }
+    true
+}
+
+// Two passes of modified Gram-Schmidt remove round-off along previous axes.
+priv fn orthogonalize(mut axis: Vec<f64>, basis: Vec<Vec<f64>>) -> bool {
+    for _ in 0..2 {
+        for component in basis {
+            let dot = 0.0
+            for i in 0..axis.len() { dot += component[i] * axis[i] }
+            for i in 0..axis.len() { axis[i] -= component[i] * dot }
+        }
+    }
+    unit_vector(mut axis)
+}
+
+priv fn component_root(mut parent: Vec<u64>, slot: u64) -> u64 {
+    let i = slot
+    while parent[i] != i {
+        let next = parent[parent[i]]
+        parent[i] = next
+        i = next
+    }
+    i
+}
+
+// X'X is block diagonal across disconnected term groups. A finite power
+// iteration can leave tiny weights in a weaker block. Normalizing a text
+// drawn solely from that block would turn the residual into a unit vector.
+priv fn term_components(set: TrainingRows, words: u64) -> Vec<u64> {
+    let parent = Vec.with_capacity<u64>(words)
+    for i in 0..words { parent.push(i) }
+    let count = words
+    for row in set.rows {
+        if row.len() < 2 { continue }
+        let root = component_root(mut parent, row[0].slot)
+        for i in 1..row.len() {
+            let other = component_root(mut parent, row[i].slot)
+            if other == root { continue }
+            let first = std.num.min(root, other)
+            parent[std.num.max(root, other)] = first
+            root = first
+            count -= 1
+            if count == 1 { return [] }
+        }
+    }
+    for i in 0..words {
+        let root = component_root(mut parent, i)
+        parent[i] = root
+    }
+    move parent
+}
+
+// Compare ||Xv||² / ||v||² on the final direction in each disjoint block.
+// The previous iterate can still include the matrix's null space, especially
+// after just one iteration. Break numerical ties in vocabulary order.
+priv fn isolate_axis(set: TrainingRows, groups: Vec<u64>, mut axis: Vec<f64>) -> bool {
+    if groups.is_empty() { return true }
+    let norm = Vec.filled<f64>(axis.len(), 0.0)
+    let energy = Vec.filled<f64>(axis.len(), 0.0)
+    for i in 0..axis.len() { norm[groups[i]] += axis[i] * axis[i] }
+    for row in set.rows {
+        if row.is_empty() { continue }
+        let score = 0.0
+        for item in row { score += item.weight * axis[item.slot] }
+        energy[groups[row[0].slot]] += score * score
+    }
+    let best = 0.0
+    let winner: u64 = 0
+    for i in 0..norm.len() {
+        if norm[i] <= 1e-20 { continue }
+        let ratio = energy[i] / norm[i]
+        if ratio > best + 1e-12 {
+            best = ratio
+            winner = i
+        }
+    }
+    if best == 0.0 { return false }
+    for i in 0..axis.len() { if groups[i] != winner { axis[i] = 0.0 } }
+    unit_vector(mut axis)
+}
+
+// Apply X'X through the sparse document rows; never build a vocabulary-square
+// covariance matrix. The seed initializes the eigensolver only. All encoder
+// coordinates come from the fitted projection stored in the model.
+priv fn latent_axes(set: TrainingRows, mut model: TextModel, options: LsaOptions) fails { Error } {
+    let words = model.idf.len()
+    let dims = std.num.min(options.dimensions, std.num.min(words, set.rows.len()))
+    if dims == 0 { fail .Invalid }
+    let work = (options.iterations + 1) * dims * (2 * set.entries + set.rows.len() + (2 * dims + 3) * words) +
+        6 * words * dims + set.entries
+    if dims * words > LSA_CELLS || work > 1_000_000_000 { fail .Limit }
+    let groups = term_components(set, words)
+    let seed: u64 = 173
+    let next: Vec<f64> = Vec.filled(words, 0.0)
+    for _ in 0..dims {
+        let axis = Vec.with_capacity<f64>(words)
+        for _ in 0..words {
+            seed = (seed * 48271) % 2147483647
+            axis.push(seed.to_f64() / 1073741824.0 - 1.0)
+        }
+        if !orthogonalize(mut axis, model.basis) { break }
+        for _ in 0..options.iterations {
+            for i in 0..words { next[i] = 0.0 }
+            for row in set.rows {
+                let score = 0.0
+                for item in row { score += item.weight * axis[item.slot] }
+                for item in row { next[item.slot] += score * item.weight }
+            }
+            if !orthogonalize(mut next, model.basis) { return }
+            std.mem.swap(mut axis, mut next)
+        }
+        if !isolate_axis(set, groups, mut axis) { break }
+        model.basis.push(move axis)
+    }
+}
+
+/// Fit a deterministic sparse TF-IDF / truncated SVD encoder. The effective
+/// rank can be smaller than requested when the corpus has dependent rows.
+pub fn train_text_model(documents: Vec<str>, options: LsaOptions) -> TextModel fails { Error } {
+    if options.dimensions == 0 || options.iterations == 0 || options.min_documents == 0 ||
+       options.min_documents > documents.len() { fail .Invalid }
+    if options.dimensions > LSA_DIMENSIONS || options.iterations > 64 || documents.len() > 65536 ||
+       builder_json_size(options.analyzer) > 1048576 { fail .Limit }
+    let encoder = model_encoder(options.analyzer)?
+    let set = TrainingRows {}
+    for text in documents { training_row(mut set, text, mut encoder)? }
+    let model = TextModel { analyzer: options.analyzer.clone(), vocabulary: Map.new(), idf: [], basis: [] }
+    prepare_matrix(mut set, mut model, options.min_documents)
+    latent_axes(set, mut model, options)?
+    if model.basis.is_empty() { fail .Invalid }
+    let data = model_body(model)?
+    model.identity = model_fingerprint(data.view_of())
+    move model
+}
+
+/// None means the input has no usable projection in this vocabulary.
+pub fn embed_text(model: TextModel, field: str, text: str) -> Option<Embedding> fails { Error } {
+    let encoder = model_encoder(model.analyzer)?
+    project_text(model, field, text, mut encoder)?
+}
+
+priv fn project_text(model: TextModel, field: str, text: str, mut encoder: ModelEncoder)
+    -> Option<Embedding> fails { Error } {
+    if !valid_name(field) { fail .Invalid }
+    if field.len() > 1024 { fail .Limit }
+    let counts = Map.new<u64, u64>()
+    for word in model_tokens(mut encoder, text)? {
+        if model.vocabulary.lookup_str(word.text) is .Some(slot) {
+            let at = counts.ensure(slot, 0)
+            let frequencies = counts.values_view_mut()
+            frequencies[at] += 1
+        }
+    }
+    if counts.len() == 0 { return .None }
+    let values: Vec<f64> = Vec.filled(model.basis.len(), 0.0)
+    for i in 0..counts.len() {
+        let slot = counts.keys_view()[i]
+        let weight = model.idf[slot] * (1.0 + std.f64.ln(counts.values_view()[i].to_f64()))
+        for j in 0..values.len() { values[j] += weight * model.basis[j][slot] }
+    }
+    if !unit_vector(mut values) { return .None }
+    .Some(Embedding { field: field.clone(), model: model.identity.clone(), values: move values })
+}

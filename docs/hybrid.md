@@ -5,6 +5,7 @@ model revision and preprocessing for the whole embedding space, including any
 distinct document and query prompts the model requires. Tallyho stores the
 coordinates, ranks by cosine similarity, and can fuse that ranking with a text
 query. These APIs need no model files or network access.
+To learn a projection from local examples, see [Train a local text encoder](lsa.md).
 
 ## Try the CLI
 
@@ -43,8 +44,10 @@ is `1/61 + 1/62`. Document `b` receives only `1/61`.
 
 `commit-vectors` accepts the same `schema`, `analyzer`, `documents` and
 `deletes` as `commit-typed`, with an optional `embeddings` array on each
-document. The CLI rejects inconsistent dimensions for a field and model
-within a batch. Repeat the schema on every commit. Each upsert replaces the whole
+document. For any field named in `embeddings`, the CLI checks every value
+in that batch, including raw `Bytes` frames in `fields`. Invalid frames and
+inconsistent dimensions for a field and model fail the batch. Other `Bytes`
+fields remain opaque. Repeat the schema on every commit. Each upsert replaces the whole
 document. Omitting its embedding removes the previous vector. Set `required`
 on the field if every document must have a value.
 
