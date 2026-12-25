@@ -83,6 +83,8 @@ and empty-key generation also spend the 16,777,216 work units. Collected
 buckets before trimming and generated keys count toward `max_buckets`.
 [Multi-collect](multi-collect.md) shares these budgets across collectors.
 
+Each `filter` or `filters` query can use [global filters](query.md#global-filters)
+such as `tag_filters` and excluded ranges to narrow its bucket.
 Pagination never limits membership. `top_hits` children use the base
 query's scores. Even a [scored JSON term](json-lexical.md) inside a
 selection only filters documents. All leaves share

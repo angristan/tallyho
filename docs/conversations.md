@@ -186,8 +186,9 @@ the graph's field, model and width.
 | `rank_constant` | 60 | Reciprocal rank offset, 1–1,000,000 |
 | `lexical_weight`, `vector_weight` | 1 each | Finite nonnegative weights. Zero disables a branch. |
 
-Put shared `tags`, inclusive `ranges` and `allowed_ids` in `lexical`,
-even on a vector-only search. A `source` tag restricts the conversation;
+Put shared `tags`, `tag_filters`, `ranges` and `allowed_ids` in `lexical`,
+even on a vector-only search. These [filters](query.md#global-filters) apply
+to exact and ANN searches. A `source` tag restricts the conversation;
 an `ordinal` range restricts positions. ID masks use passage IDs. Scope
 and these filters apply to both rankings, both matches and neighboring
 context. A missing or denied neighbor stops that direction. Lexical
@@ -246,5 +247,5 @@ source before treating a retrieved claim as a decision.
   and graph limits still apply.
 - `lexical` must fit 16 MiB when serialized, including at most 100,000
   entries in `allowed_ids`. The required scope uses one of the 1,024
-  tag and range slots. The serialized result page has its own 16 MiB
-  limit; reduce `k`, `context` or `second_match` on `Limit`.
+  slots shared by `tags`, `tag_filters` and `ranges`. The serialized result
+  page has its own 16 MiB limit; reduce `k`, `context` or `second_match` on `Limit`.

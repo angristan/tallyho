@@ -33,9 +33,9 @@ to enable fast access on an unindexed field.
 For [fast JSON](json-fast.md), use a path and scalar kind, for example
 `fast_json(index, hit.id, "meta", ["price"], .U64)?`. The result keeps
 duplicates in source order and reports path presence and nulls separately.
-Both typed selectors reject `Json` in all three operations below.
+Both typed selectors reject `Json` in the operations below.
 
-Choose a `FastField` for `fast_values`, `visit_fast` and `fast_stats`:
+Choose a `FastField` for `fast_values`, `visit_fast`, `fast_complete` and `fast_stats`:
 
 - `.Number(name)` returns all `.I64` sortable keys in input order,
   including duplicates. For `[7, 2, 7]`, `fast_number` returns `.Some(7)`.
@@ -69,7 +69,8 @@ and a declared fast field. Field names follow the index naming rules.
 Invalid names fail with `Error.Invalid`; names over 65,536 bytes fail with
 `Error.Limit`.
 
-On an indexed numeric field, a range matches when one value satisfies both inclusive bounds.
+On an indexed numeric field, a [positive range](query.md#global-filters)
+matches when one value satisfies both inclusive bounds.
 For example, `[2, 7]` misses the range `3..=6`. Separate predicates can
 match different values.
 
@@ -113,6 +114,16 @@ read postings. The visitor holds one document's values at a time; the matcher
 can also allocate state for a segment.
 
 ## Inspect a whole snapshot
+
+`fast_complete(index, field)?` checks presence without collecting values.
+It returns `true` if every live document has at least one value, including
+when there are no live documents. An empty keyword counts as present.
+
+`visit_number_range(index, name, low, high, stop) { value => ... }?` visits
+each live raw `i64` key in `low..=high` in storage order, including duplicates.
+It uses the same fast field access as `fast_number`. Reversed bounds return
+`Error.Invalid`. Return `false` from the callback to stop immediately.
+The scan also checks `stop` (`std.sync.WaitFlag`) periodically.
 
 `fast_stats(index, field)` scans live column entries and returns `FastStats`:
 

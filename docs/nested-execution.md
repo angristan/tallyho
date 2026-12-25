@@ -64,11 +64,35 @@ in each row. A tag scan that crosses the sorting budget finishes once
 and selects the bitmap. A later nonempty term expansion still checks its
 own threshold against the cumulative total.
 
-The heap stays untouched until all clauses have been checked.
+The general sparse path checks every clause before filling the heap.
 `search_exhaustive` always uses the ordinary nested matcher.
 `search_cancellable` checks for [cancellation](custom.md#cancel-a-search)
 between clauses and during candidate evaluation, including after a switch
 to the per-row accumulator.
+
+## Several leaves, one posting list
+
+An exact term and its fuzzy prefix can resolve to the same term in a
+segment. The [shared-list collector](../tallyho/shared_list.blood) scans
+the list once when every nonempty expansion selects that one ordinal
+and no `tag_contains` key matches. The same query can use different
+plans on other segments.
+
+This shortcut applies within sparse ranking to 2–8 clauses, at most
+one exact tag, no allowed-ID list, and at most 16,777,216 physical rows
+times clauses. A `tag_contains` dictionary with more than 256 keys
+also rules it out. A tree that matches with no hits still uses the general
+matcher. If the shortcut fails, the matcher reuses completed expansions
+and reports errors in ordinary clause order.
+
+The collector checks eligibility at each hit for lists covering at most
+one row in 64. For denser lists it prepares filter masks first. It
+evaluates the original tree with each leaf's boost and keeps the result
+by field length for single occurrences shorter than 512 tokens. Decay,
+numeric weights and tie-breaking still use each row's own values.
+Ranking can begin during decoding. The collector finishes validating
+the list before reporting a ranking error, so a damaged later frame
+still takes precedence. An error or cancellation discards the page.
 
 ## Ordered hit lists
 

@@ -39,9 +39,10 @@ with the applicable extension bits:
 | `JSON_OPTIONS_FORMAT` (`0x20000`) | 10–11 | 10–11 | Explicit [dot or date options](json-compatibility.md), including false |
 | `FLAT_FORMAT` (`0x01000000`) | 3 | 3 | Downgrade guard in `CURRENT`; [ordered single-field directory](flat.md) in a segment |
 | `PAGED_FORMAT` (`0x02000000`) | 3 | 3 | [Mapped lengths and paged metadata](flat.md#paged-directory); requires `FLAT_FORMAT` |
-| `PACKED_FORMAT` (`0x04000000`) | 3 | 3 | [Compressed multi-field directory](packed.md) |
+| `PACKED_FORMAT` (`0x04000000`) | 3 | 3 | [Packed multi-field directory](packed.md) |
 | `IMPACT_FORMAT` (`0x08000000`) | 3 | 3 | [Secondary posting lists](impact.md); requires `FLAT_FORMAT` |
 | `SPLIT_FORMAT` (`0x10000000`) | 3 | 3 | [Rectangular directory and tag stripes](packed.md#directory-and-tag-stripes); requires `PACKED_FORMAT` |
+| `MAPPED_TABLE_FORMAT` (`0x20000000`) | 3 | 3 | [Directly readable rectangular core](packed.md#mapped-rectangular-core); requires `SPLIT_FORMAT` and `PACKED_FORMAT` |
 
 For example, `0x308` combines `FILTER_FORMAT` and `RECORD_FORMAT` on base 8.
 Bases 5 and 6 are manifest-only. Unknown bits, unknown bases and
@@ -88,8 +89,9 @@ typed indexes. The last ID is the generation, or zero for an empty list.
 Use the [ordered directory layout](flat.md#reading-and-writing) for a
 segment with `FLAT_FORMAT`. Its only valid extra bits are `PAGED_FORMAT`
 and `IMPACT_FORMAT`, independently. A segment with `PACKED_FORMAT` uses
-the [compressed directory](packed.md#wire-format-and-compatibility) and
-can also set `SPLIT_FORMAT` and `RECORD_FORMAT`. Other segments use
+the [packed directory](packed.md#wire-format-and-compatibility) and
+can also set `SPLIT_FORMAT`, `MAPPED_TABLE_FORMAT` and `RECORD_FORMAT`.
+Other segments use
 the general layout below. A single manifest can cover all three. See
 [compatibility and upgrades](compatibility.md) before changing versions.
 
@@ -237,15 +239,16 @@ uncompressed record.
 
 Open checks the frame, directory layout, generation, analyzer and FST CRC.
 Paged readers also check the posting permutation with the FST. They
-validate metadata pages on demand. A projected reader can skip inflation
-of omitted tag blocks in a rectangular segment.
+validate metadata pages on demand. Mapped rectangular readers check term
+checkpoints at open and decode groups of up to 16 terms on access.
+A projected reader can skip inflation of omitted tag blocks in a rectangular segment.
 Typed snapshots also check indexed fields against the schema. Posting
 lists and records have separate checksums, checked on access. Damage to
 one stored record can leave searches and other records usable.
 
 `verify(index)` (CLI: `th verify INDEX`) validates the FST against the term
 directory, decodes all posting lists and reads every stored record. It
-checks deferred metadata pages and tag blocks and reconstructs any
+checks deferred metadata pages, term groups and tag blocks and reconstructs any
 [impact lists](impact.md) from their primary postings. It
 checks retained typed source against the indexed fields. From format 4
 it also reanalyzes text and compares token counts and position extents.

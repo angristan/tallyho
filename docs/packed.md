@@ -67,18 +67,20 @@ header already differs.
 
 ### Count a tag or show recent hits
 
-With one exact tag and no clauses, nodes, allowed IDs or ranges,
+With one exact tag and no clauses, nodes, allowed IDs, `tag_filters` or ranges,
 [`count`](../tallyho/collect.blood) uses the internal `count_tag` shortcut.
 It counts each live matching row once, even for repeated values. On an
 all-live segment with one dictionary value, the ordinal count gives the
 answer for that value. An omitted tag always gives zero.
 
 For a newest-first page, use `Query { tie_break: "stamp", limit: 20 }`
-with an optional exact tag. After validation, `search`, `top_k` and
+with an optional exact tag. You can also add [grouped tag filters and
+numeric ranges](query.md#global-filters). After validation, `search`, `top_k` and
 `search_cancellable` can use the [recent-page scan](../tallyho/recent.blood)
 with any numeric `tie_break`. Clauses (even `all`), nodes, an explicit
-`sort`, an allowed-ID list, ranges, multiple tags, `weight_by_field` or
-decay select other plans. `search_exhaustive` bypasses this shortcut.
+`sort`, an allowed-ID list, multiple exact `tags`, `weight_by_field` or
+decay select other plans. Ranges on a live set of at most 64 documents
+use the general plan. `search_exhaustive` bypasses this shortcut.
 
 Scores are zero. The largest value per row sorts first, missing values
 last, then ID ascending within ties. The scan counts live matches before
@@ -87,7 +89,9 @@ first and last populated 64-row pages. If the last minimum is higher,
 it scans backwards. Otherwise it scans forwards. This choice affects
 how quickly the heap fills with competitive hits. The scan can skip
 ranking a page whose upper bound falls strictly below the cutoff.
-Equal values still compete by ID. The [recent results benchmark](benchmark.md#recent-results)
+Equal values still compete by ID. Once a constant page ties the cutoff,
+the scan can compare literal IDs directly. Numbered and prefix-compressed
+rows keep their usual comparison rules. The [recent results benchmark](benchmark.md#recent-results)
 exercises ordered, scattered and tied values.
 
 ### Keep a reader open
@@ -127,9 +131,13 @@ That variant requires all of the following:
   bytes for every tag value in the chunk gives at most 16 MiB.
 
 For example, 513 rows with `title`, `content`, `topic` and `path` can
-qualify. Omit `path` on one row, repeat `topic`, or include a delete in
-the chunk and the writer keeps the packed row directory. A missing second
-text field rules out both packed layouts.
+qualify. With at least 1,024 qualifying rows, the writer first tries a
+[memory-mapped core](#mapped-rectangular-core). This trades some disk
+space for faster opening. If the mapped directory exceeds its budget,
+the writer retries with a gzip core. Omit `path` on one row, repeat
+`topic`, or include a delete in the chunk and the writer keeps the
+packed row directory. A missing second text field rules out both
+packed layouts.
 
 The [writer](../tallyho/transaction.blood) targets 16 MiB of input per
 chunk. The expanded directory has a separate 16 MiB ceiling, including
@@ -150,6 +158,7 @@ these required bits. No other extensions are valid on a packed segment.
 | --- | --- |
 | `PACKED_FORMAT` (`0x04000000`) | Packed directory, including the rectangular variant. |
 | `SPLIT_FORMAT` (`0x10000000`) | Rectangular core and separate tag stripes. Requires `PACKED_FORMAT`. |
+| `MAPPED_TABLE_FORMAT` (`0x20000000`) | Directly readable rectangular core. Requires `SPLIT_FORMAT` and `PACKED_FORMAT`. |
 | `RECORD_FORMAT` (`0x200`) | At least one stored-record block, independent of tag compression. |
 
 `CURRENT` must cover each packed segment's guards and can also carry
@@ -166,14 +175,15 @@ blocks enabled. Verify with the target reader before resuming writes.
 
 ### Directory and tag stripes
 
-After the 12-byte frame prefix come the generation (u64), expanded core
-length (u32) and gzip core. Fixed-width integers are little-endian.
+In the gzip layouts, the 12-byte frame prefix precedes the generation
+(u64), expanded core length (u32) and gzip core. Fixed-width integers
+are little-endian.
 Publication patches the outer generation. Open checks the gzip size
 trailer, exact expanded length (32 bytes to 16 MiB) and zero generation
 placeholder before restoring the outer generation. A packed row directory
 ends here and uses the ordinary row and term decoder.
 
-The rectangular core starts with a 32-byte header: generation, postings
+The gzip rectangular core starts with a 32-byte header: generation, postings
 end, FST length and CRC32, row count, term count and layout marker `1`
 (u64 then six u32s). It groups ID and record lengths, flags, CRCs and ID
 bytes, then text lengths by field and numeric values by column. Each
@@ -182,7 +192,8 @@ constant pages need no delta bytes. Terms are grouped by field, with
 lengths, document frequencies, CRCs and concatenated vocabulary. The
 reader retains compact tables and builds owned fields on demand.
 
-A one-byte tag count follows the gzip core. Each [tag stripe](../tallyho/tag_storage.blood)
+In both rectangular layouts a one-byte tag count follows the core.
+Each [tag stripe](../tallyho/tag_storage.blood)
 starts with a length-prefixed name and a one-byte dictionary count.
 A final u32 gives the offset of the tag count from the directory start.
 
@@ -202,6 +213,47 @@ Other layouts already decode row tags at open. When a projection omits
 tags, the reader retains the originals for recovery and legacy record
 validation. Only rectangular storage can skip tag block inflation.
 
+### Mapped rectangular core
+
+The [mapped layout](../tallyho/mapped_table.blood) keeps the record
+addresses, field lengths and numeric pages in the same order as the
+gzip rectangular layout. A fresh reader can use the mapped ID bytes
+and term dictionary directly. Byte offsets below start immediately
+after the 12-byte frame prefix.
+
+| Byte | Field |
+| ---: | --- |
+| 0 | Segment generation, u64 |
+| 8 | Core length plus the shared prefix length times row count, u32. This counts against the expanded budget. |
+| 12, 16 | FST length and CRC32, two u32s |
+| 20, 24 | Row and term counts, two u32s |
+| 28 | Layout marker `2`, u32 |
+| 32 | End of postings relative to the data region, u32 |
+| 36 | Shared ID prefix length in bytes, u8, then that many UTF-8 bytes |
+
+Each record address gives the length of its ID suffix. The writer
+shares up to 255 bytes and leaves at least one complete scalar in
+each suffix. Open validates the prefix, concatenated suffix bytes
+and every scalar boundary. Lookups can compare bytes without copying
+the entire ID column. Record checksums still bind the **full** ID.
+
+The field names and term counts follow the columns. Next comes a table
+with one checkpoint per group of 16 terms, plus a final checkpoint even
+for an empty vocabulary. Each contains three little-endian u32s: offset
+of the next triple in the core, cumulative posting bytes and cumulative
+term spelling bytes. Each term then contributes three canonical unsigned
+varints: spelling length, posting length and document frequency. An
+array of posting CRC32s and the concatenated spellings finish the core.
+The final checkpoint locates the start of the CRC array.
+
+Open checks checkpoint bounds and coverage. Looking up an ordinal
+decodes the whole group and checks its end against the next checkpoint.
+Reading a spelling checks its UTF-8. Before returning a term or using
+it as a regex match, suggestion or preview token, the reader checks that
+the FST maps it to the same ordinal in that field. Full verification
+replays every triple, including the groups no query visited, and checks
+spelling order within each field and agreement with the FST.
+
 ### Stored records and integrity
 
 Both packed layouts try [record blocks](../tallyho/record_blocks.blood)
@@ -213,14 +265,16 @@ least 512 bytes. A point read can inflate a whole block. Traversals can
 reuse one block; the snapshot keeps no record plaintext cache.
 
 The frame CRC32 covers the prefix and stored directory, including stripes.
-Open checks directory structure, UTF-8 boundaries, term ordering, physical
-spans and the FST checksum. Posting lists and records have separate CRCs;
+Open checks directory structure, ID boundaries, physical spans and the
+FST checksum. Gzip layouts also check the whole vocabulary at open.
+Posting lists and records have separate CRCs;
 record blocks check compressed bytes and each member's ID-bound CRC.
 Run `verify(index)?` to check all postings, records, the canonical FST and
 even skipped tag blocks. A damaged gzip payload behind a valid frame CRC
 can otherwise surface only when a complete header needs that group.
 
 See the [packed](../tallyho/packed_tests.blood),
-[rectangular](../tallyho/column_directory_tests.blood) and
+[rectangular](../tallyho/column_directory_tests.blood),
+[mapped](../tallyho/mapped_table_tests.blood) and
 [projection](../tallyho/tag_storage_tests.blood) tests for mixed layouts,
 reader parity, reloads and corruption cases.

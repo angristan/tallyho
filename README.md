@@ -10,13 +10,20 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 See the [native Tantivy comparison](docs/benchmarks/scale.md) for
 index sizes, latency, memory and ranking checks on up to two million documents.
-The [0.6 measurements](docs/benchmarks/portable.md) cover static Linux
-builds, recent results and the cost of refreshing an open index and graph.
+The [0.7 measurements](docs/benchmarks/performance-07.md) compare reader
+startup, index size, filtering and fuzzy search with 0.6. For the cost of
+refreshing an open reader and graph, see the [0.6 study](docs/benchmarks/portable.md).
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
 An ordinary commit or compaction can select an [ordered](docs/flat.md)
 or [packed multi-field](docs/packed.md) layout that older builds reject.
+In 0.7, eligible segments of at least 1,024 rows can use a
+[memory-mapped directory](docs/packed.md#mapped-rectangular-core).
+Upgrade all readers and writers before writing to a shared index.
+For [grouped tags and numeric exclusions](docs/query.md#global-filters),
+use a 0.7 query client even on older files. The 0.6 CLI ignores
+`tag_filters` and treats an excluded numeric range as an inclusion.
 
 ## Try it
 
@@ -58,7 +65,7 @@ JSON
 # Filter, sort and page using a JSON Query.
 "$th" search "$idx" <<'JSON'
 {"clauses":[{"text":"database","boost":2}],
- "tags":[{"name":"team","value":"infra"}],
+ "tag_filters":[{"name":"team","include":["infra","storage"],"exclude":["draft"]}],
  "ranges":[{"name":"priority","low":5,"high":10}],
  "sort":"priority","offset":0,"limit":10}
 JSON
@@ -75,7 +82,10 @@ against a prefix, including the transposition in `migart`. The default
 analyzer splits on non-alphanumeric characters and lowercases words.
 
 `search` returns the generation, exact `total` and `hits`. The JSON request
-above matches only `a`. A zero limit keeps the total and returns no hits.
+above matches only `a`. The [tag filter](docs/query.md#global-filters)
+accepts either team and vetoes a document carrying the `draft` tag.
+Use a 0.7 or newer CLI: 0.6 ignores `tag_filters`.
+A zero limit keeps the total and returns no hits.
 Numeric sorting defaults to descending with missing values last, then score
 and ascending ID. `th top` returns just the hits. See the [CLI guide](docs/cli.md)
 for request shapes and streaming commands.

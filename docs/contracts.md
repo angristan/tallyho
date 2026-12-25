@@ -152,8 +152,8 @@ analysis. `parse_index(index, text, tallyho.ParseOptions {})?` returns a
 `Query`. Enable [extended operators](parse-operators.md) for `FAST_RANGE`
 and `FAST_EXISTS`, or build clauses directly with helpers such as
 [`typed_fast_range`](typed-intervals.md#fast-ranges). Flat `must`, `should` and `not`
-clauses support required, optional and prohibited matches. Tag and inclusive
-numeric range filters always apply. An empty query selects all live rows.
+clauses support required, optional and prohibited matches. [Global filters](query.md#global-filters)
+always apply. An empty query selects all live rows.
 
 | Need | Call |
 | --- | --- |
@@ -182,7 +182,7 @@ preserve repeated keyword and facet values. See the
 | Checkpoint | 512 KiB before JSON escaping; the whole manifest must still fit |
 | Buffered writer | 100,000 distinct IDs and 64 MiB of accounted changes |
 | `parse` input | 65,536 bytes; up to 256 clauses and top-level ranges combined |
-| Direct `Query` | 256 clauses; 1,024 nodes; 1,024 tag and range filters combined |
+| Direct `Query` | 256 clauses; 1,024 nodes; 1,024 `tags`, `tag_filters` and `ranges` combined; 1,024 entries per `TagFilter` across both lists |
 | `Aggregation.levels` | Up to 8 levels; `max_buckets` cannot exceed 100,000 |
 
 Other limits apply to [analysis](field-analysis.md), [query expansion](query.md),

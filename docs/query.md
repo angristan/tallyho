@@ -177,8 +177,7 @@ defaults to `kind: "term"`, `occur: "should"`, boost 1 and all text fields.
   there are `should` clauses and no `must`, at least one `should` must
   match. Matching several fields satisfies a clause once.
 - `allowed_ids` defaults to unrestricted. An explicit empty list accepts
-  no rows. Every exact tag and inclusive numeric range filter must pass.
-  A field with several values passes a range if any value is in bounds.
+  no rows. Every [global filter](#global-filters) must also pass.
 - With `nodes`, every clause must be a `should` referenced by at least
   one leaf. Each non-root node must have exactly one parent and precede
   it. Leaves can reuse a clause. `and` and `or` sum matching scores;
@@ -209,9 +208,44 @@ defaults to `kind: "term"`, `occur: "should"`, boost 1 and all text fields.
   transpositions even when a `FuzzyField` disables them for plain terms.
 
 Direct `Query` construction allows 256 clauses, 1,024 nodes and 1,024
-tags and ranges combined. Each clause allows 65,536 bytes of `text` and
+entries across `tags`, `tag_filters` and `ranges` combined. Each `TagFilter`
+allows 1,024 entries across `include` and `exclude` combined.
+Each clause allows 65,536 bytes of `text` and
 up to 1,024 `terms` totaling 65,536 bytes. Regex phrases have a lower
 [slot limit](phrases.md). The parser has its own limits above.
+
+## Global filters
+
+Use Tallyho 0.7 or newer for `tag_filters` and `Range.exclude`.
+The [0.6 CLI](compatibility.md) drops `tag_filters` and treats an
+excluded numeric range as an inclusion, even on a compatible index.
+
+`tags`, `tag_filters` and `ranges` apply to the whole query and add no score.
+Each `tags` entry requires an exact name and value. To accept alternatives
+or rule out values, add a `TagFilter`:
+
+```json
+{
+  "tag_filters": [{"name":"label","include":["red","blue"],"exclude":["draft"]}],
+  "ranges": [{"name":"price","low":0,"high":10,"exclude":true}]
+}
+```
+
+This accepts `red` or `blue`. A row with both `red` and `draft` fails.
+A missing price passes, but prices `[5, 20]` fail because 5 is in range.
+
+- A nonempty `include` requires at least one match. Any `exclude` match
+  rejects the row. Both lists default to empty. A missing tag passes
+  only when `include` is empty. Separate filters on the same field can
+  match different values.
+- `TagFilter` compares raw tags on untyped indexes. Every typed schema
+  requires an indexed `Keyword` field for `TagFilter`. Matching is
+  case-sensitive and exact by default. Set `substring: true` for literal
+  containment in both lists.
+- `Range` takes inclusive `i64` index keys with `low <= high`. By default
+  at least one value must fall inside the interval. Set `exclude: true`
+  (`.Some(true)` in Blood) to reject any such row. Both forms use the
+  same indexed numeric field rules.
 
 ## Execution and pagination
 

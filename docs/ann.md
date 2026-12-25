@@ -74,8 +74,9 @@ traversal. It can remove vector evidence from a hybrid hit while
 leaving its lexical contribution intact.
 
 The graph can visit documents outside the filters. Before ranking, the
-adapter resolves each returned ID in the pinned snapshot and applies tags,
-inclusive ranges and `allowed_ids`. `AnnPage.candidates` counts eligible
+adapter resolves each returned ID in the pinned snapshot and applies
+`tags`, `tag_filters`, `ranges` and `allowed_ids` just as [exact kNN](hybrid.md#ranking-and-filters)
+does. `AnnPage.candidates` counts eligible
 candidates meeting the minimum before trimming to `k`. Selective filters
 can leave fewer than `k` hits even when more matches exist. Increase
 `ef` for recall or use

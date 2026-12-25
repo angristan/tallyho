@@ -172,8 +172,9 @@ writing compact frames.
 
 ## Ranking and filters
 
-`KnnQuery` takes `embedding`, `k` (default 10), and optional `tags`, `ranges`
-and `allowed_ids` using `Query` semantics. For example, `"tags":[{"name":"lang",
+`KnnQuery` takes `embedding`, `k` (default 10), and optional `tags`, `tag_filters`,
+`ranges` and `allowed_ids` using [Query semantics](query.md#global-filters).
+For example, `"tags":[{"name":"lang",
 "value":"en"}],"ranges":[{"name":"year","low":2020,"high":2025}]` requires
 both an indexed language tag and a year in the inclusive range. An empty
 `allowed_ids` admits no rows. Filtering and live-row checks precede decoding.
@@ -199,7 +200,7 @@ calibrate any decision to return an answer on representative queries
 including cases with no answer.
 
 `HybridQuery` takes `embedding` and a `lexical` query. Put shared `tags`,
-`ranges` and `allowed_ids` **inside `lexical`**. Both branches apply them
+`tag_filters`, `ranges` and `allowed_ids` **inside `lexical`**. Both branches apply them
 before selecting winners. Clauses and nodes restrict only the lexical branch;
 do not rely on a lexical clause to enforce access restrictions. An empty
 lexical query has normal match-all semantics. Hybrid replaces `lexical.limit`

@@ -17,20 +17,29 @@ scoring. `search` still evaluates membership. For totals alone, see
 
 When [opening a snapshot](../tallyho/index.blood), the reader resolves
 mapped segments newest first. Tombstones and newer versions hide older
-rows with the same stable ID. The reader records a live mask per segment
-and whether physical IDs increase strictly within each mapped segment.
-In-memory builders supply their own masks.
+rows with the same stable ID. A compact segment with every row visible
+can omit the live mask. In-memory builders supply their own masks.
 
-One freshly mapped segment with strictly increasing IDs and no tombstones
-can resolve IDs directly from the sorted rows. At 1,024 rows or more, the
-reader spends `8 × rows + 12` bytes on a table of row numbers. It checks up
-to four slots starting at the ID's CRC-32 modulo twice the row count. The
-reader verifies every proposed ID by full equality. An empty slot proves a
-miss because insertion always takes the first empty slot and the table
-never changes. A full window with no match falls back to binary search,
-which is also the only lookup for smaller ordered segments. All other
-snapshots build a map of live IDs to addresses. Duplicate IDs within a
-mapped segment still fail validation, even when a newer row hides them.
+Freshly mapped segments with strictly increasing IDs, disjoint ID ranges
+and no tombstones can resolve IDs directly. The reader orders the ranges
+by their first ID, then searches within the selected range:
+
+- [Numbered IDs](flat.md#reading-and-writing) give the row by subtraction
+  after checking the prefix, digits and bounds.
+- [Mapped rectangular IDs](packed.md#mapped-rectangular-core) share a
+  prefix. After checking it, binary search compares the suffix bytes.
+- Ordinary row directories with at least 1,024 rows can use a table of
+  row numbers (`8 × rows + 12` bytes). The reader checks up to four slots
+  starting at the ID's CRC-32 modulo twice the row count. It verifies
+  each candidate by full equality. An empty slot proves a miss because
+  insertion takes the first empty slot and the table never changes.
+  A full window with no match falls back to binary search. Smaller
+  ordered directories use binary search directly.
+
+When updates overlap older ranges, the reader can still keep an initial
+run of ordered compact segments and [mask the replaced rows](flat.md#reading-and-writing).
+It maps the remaining live IDs to their row addresses. Duplicate IDs
+within a segment still fail validation, even when a newer row hides them.
 
 The snapshot caches field totals and flags for segments with any or all
 rows live. A mapped v2 or v3 segment also gets a contiguous `u32` token

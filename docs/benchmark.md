@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [static builds, reader refresh and recent pages](benchmarks/portable.md),
+See [0.7 reader, filter and fuzzy search measurements](benchmarks/performance-07.md),
+[static builds, reader refresh and recent pages](benchmarks/portable.md),
 [native results through two million documents](benchmarks/scale.md),
 the [earlier ordered index](benchmarks/ordered.md) and the
 [0.1.0 candidate measurements](benchmarks/0.1.0.md).
@@ -187,7 +188,7 @@ limited to 1 MiB and 1–100,000 repetitions.
 
 ### Replay the two-million-document workload
 
-The [0.6 comparison](benchmarks/portable.md#two-million-documents) uses
+The [0.7 comparison](benchmarks/performance-07.md#two-million-documents) uses
 the corpus and query definitions in [tests/tantivy.py](../tests/tantivy.py).
 These steps run just Tallyho. Use a private working directory on a
 filesystem with space for the 329 MB input and two 246 MB indexes.
@@ -223,6 +224,75 @@ done
 Each result file contains one reader run. The comparison also uses
 `child` from the driver to time each process and record its peak RSS.
 Use a different output filename for each trial or revision.
+
+### Replay the rectangular workload
+
+This workload separates opening a fresh reader from computing a page.
+It writes ten batches of 10,000 rows, each with a unique ticket term,
+two tags and a timestamp. The [0.7 measurements](benchmarks/performance-07.md)
+compare a new writer, a 0.6 writer and a 0.7 reader on the 0.6 index.
+
+Run from the root of a 0.7 checkout. The `filtered` request needs the
+new reader: [0.6 drops the tag filters and inverts the range exclusion](compatibility.md).
+
+```sh
+(
+set -eu
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+out=$(nix-build --no-out-link bench.nix)
+bench="$out/bin/bench-static"
+python3 -ISB - "$work" <<'PY'
+import json, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+
+def doc(i):
+    group = ("db", "api", "web", "db-test")[i % 4]
+    word = "quartztrail" if i % 10 == 0 else "cedarbridge"
+    return dict(id=f"archive:{i:08d}",
+                text=[dict(name="title", value="Review change"),
+                      dict(name="body", value=f"{word} deployment ticket{i}")],
+                tags=[dict(name="dir", value="/repo/" + group),
+                      dict(name="owner", value="a" if i % 3 else "b")],
+                numbers=[dict(name="stamp", value=i)])
+
+with (root / "stream").open("w") as stream:
+    for first in range(0, 100000, 10000):
+        print(json.dumps(dict(documents=[doc(i) for i in range(first, first+10000)])), file=stream)
+recent = dict(limit=20, tie_break="stamp")
+common = [recent, dict(recent, clauses=[dict(field="body", text="quartztrail")]),
+          dict(recent, ranges=[dict(name="stamp", low=50000, high=99999)])]
+filters = [dict(name="dir", substring=True, include=["db", "api"], exclude=["test"]),
+           dict(name="owner", exclude=["b"])]
+window = [dict(name="stamp", low=51000, high=70999, exclude=True)]
+extra = [dict(recent, tag_filters=filters), dict(recent, tag_filters=filters, ranges=window),
+         dict(common[1], tag_filters=filters, ranges=window)]
+for name, cases in [("common", common), ("filtered", extra)]:
+    (root / name).write_text(json.dumps(dict(queries=cases, repeats=21)))
+PY
+mkdir "$work/index"
+"$bench" --stream "$work/index" < "$work/stream"
+echo '{"queries":[],"repeats":1}' | "$bench" --json "$work/index"
+"$bench" --json "$work/index" < "$work/common"
+"$bench" --json "$work/index" < "$work/filtered"
+)
+```
+
+The empty request gives `open_ns` without a search. The common queries
+match 100,000, 10,000 and 50,000 documents. The directory filter keeps
+`db` or `api` and vetoes `db-test`; excluding owner `b` leaves 33,333
+rows. Excluding timestamps 51,000 through 70,999 leaves 26,666.
+Adding the text term leaves 2,667. The IDs in each top 20 should be the
+newest qualifying rows in descending timestamp order.
+
+To compare versions, build `bench.nix` again with
+`--arg src /absolute/path/to/0.6` and repeat in a fresh directory.
+Run the old reader only on old data, with the empty and common requests.
+Open the same files with 0.7 and run all three requests. Reopening an
+older index leaves its encoding intact.
 
 ### Other workloads
 

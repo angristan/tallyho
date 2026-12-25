@@ -24,8 +24,11 @@ Compaction can change the order. Use [search](query.md) for ranked results.
   count after planning. With just one exact tag filter, it counts matching
   ordinals and checks visibility where needed. On an all-live segment
   with one distinct value, the dictionary and ordinal count suffice.
-  Other filter combinations and `visit_ids` scan rows and check visibility,
-  allowed IDs, tags and numeric ranges.
+  With [grouped tags or numeric ranges](query.md#global-filters), at most
+  one exact `tags` entry and no `allowed_ids`, `count` can intersect
+  [column masks](../tallyho/filters.blood) with visibility and count set
+  bits. Other filter combinations and `visit_ids` check matching rows
+  individually.
 - A single required or optional clause without nodes can scan directly
   when it plans as `term` with one word. This includes raw terms and
   one-token phrases. A segment with no matching list contributes nothing.

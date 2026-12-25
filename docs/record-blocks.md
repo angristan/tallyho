@@ -81,6 +81,9 @@ four rows. It fills runs in order up to the segment's limit without splitting
 records. Larger records stand alone. It tries gzip for runs with at least
 two records and 512 raw bytes, reserving 11 bytes for the descriptor
 (12 at exactly 16 KiB). It accounts for potential savings from individual
-gzip and shorter length words. If the run cannot beat standalone storage, it
+gzip and shorter length words. Each standalone gzip member needs at
+least 20 bytes and its length word can shrink by at most two bytes.
+Once the block wins even under those best-case savings, the writer
+skips the remaining individual trials. If the run cannot beat standalone storage, it
 falls back to individual records. Standalone records of at least 512 bytes
 use gzip only if it shrinks them.

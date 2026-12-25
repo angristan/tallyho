@@ -1,7 +1,7 @@
 # Building a segment
 
-`build_configured_segment` validates IDs and field multiplicity before
-building postings. The [typed projection](../tallyho/schema.blood) puts
+The [builder](../tallyho/builder.blood) validates IDs and field multiplicity
+before building postings. The [typed projection](../tallyho/schema.blood) puts
 indexed text in `text`, whole fast strings and literal keys in `tags`, and
 sortable keys in `numbers`. Indexed and fast text share the string in
 the row's tags. For the 16 MiB document limit, [`projected_size`](../tallyho/builder.blood)
@@ -28,6 +28,13 @@ tokens. Extent is the last emitted position plus its position length, or
 zero if none survive. A row with repeats also records field ordinals in
 input order.
 
+For simple analysis without synonyms or a custom tokenizer, the
+[default collector](../tallyho/lexicon.blood) can write positions straight
+to the word map. It borrows words already in lowercase and reuses a
+buffer when a word needs case conversion. The [collection tests](../tallyho/token_collection_tests.blood)
+compare the positions with ordinary analysis across rows and Unicode
+boundaries.
+
 The dictionary sorts field names, then words within each field. All hits for
 one row and word are adjacent because the builder finishes every value in
 a row before starting the next. Both encoders write directly from the packed
@@ -43,6 +50,13 @@ including `basic`. One unit is eight bytes; a list has 33,554,432 units.
   from the vector length. It writes row gaps for both modes and one count
   per matching row for `freq`. `basic` gives each matching row an implicit
   frequency of one. Field lengths still include every token.
+
+The builder keeps field lengths in row order while it encodes the
+dictionary. Once the position lists are gone, it copies the IDs, tags
+and numbers into row metadata. A disk writer only builds the tag
+dictionaries needed for [packed columns](packed.md). An in-memory
+segment, including one used to evaluate a pending delete, keeps the full
+query columns and live-row information.
 
 The row-based `builder_field` and `builder_dictionary` helpers remain available.
 [Builder tests](../tallyho/build_performance_tests.blood) compare their dictionary

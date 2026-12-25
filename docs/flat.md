@@ -116,6 +116,13 @@ Top-k can skip windows with a losing upper bound. Highly skewed list sizes
 fall back to the existing [MaxScore collector](execution.md). Exact counts
 still include losing rows.
 
+For a constant-score union such as a fuzzy prefix, the
+[bitmap collector](../tallyho/term_union.blood) can mark rows directly
+from paged postings. It handles full frames of 128 single occurrences
+with gap widths below eight bits and one-byte positions. It checks row
+and position bounds, the canonical width and padding. Other frames use
+the general decoder. Filters and deletions still apply to the union.
+
 For one frequent term on all-live ordered ranges, a page ending at
 rank 32 or earlier may only need the [shortest rows per frequency](impact.md).
 The collector computes exact BM25 for the requested statistics, verifies

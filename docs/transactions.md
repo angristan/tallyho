@@ -6,13 +6,38 @@ generation is the last segment ID. For example, a three-segment commit after
 generation 7 returns 10. Readers see generation 7 or 10. Generations 8 and 9
 identify files within the new snapshot.
 
-`commit_with_payload`, `commit_typed_with_payload` and
+`commit_with_payload`, `commit_rebuild`, `commit_typed_with_payload` and
 `commit_json_with_payload` replace the checkpoint.
 An empty string clears it. Plain commits and merges retain it. Read
 `payload(index)` on the same snapshot as the documents it describes.
 The checkpoint can contain up to 512 KiB of UTF-8. JSON escaping, the
 schema, analyzer, segment IDs and framing all count toward the separate
 1 MiB manifest limit. For example, 512 KiB of double quotes exceeds it.
+
+## Rebuild from a source scan
+
+Use [`commit_rebuild(root, batch, checkpoint)`](../tallyho/rebuild.blood)
+for an untyped rescan that can replace most or all of an index. **Omitted
+IDs survive.** List confirmed removals in `batch.deletes`. For example,
+given live IDs `a` and `b`:
+
+| Batch | Result |
+| --- | --- |
+| Upsert `a` and `c` | Append a segment. Keep `b` and the older files. |
+| Upsert `a` and `c`, delete `b` | Publish only the new segments. The delete no longer needs a tombstone. |
+| Delete `a` and `b` | Publish an empty segment with the new checkpoint. |
+
+Tallyho checks the live IDs against the same set it builds to reject
+duplicates. If another writer publishes during staging, it discards
+that attempt and checks the new snapshot before retrying. An unrelated
+new ID prevents a full replacement. As with ordinary commits, a later
+upsert or delete wins for the same ID. Coordinate concurrent scans if
+the order of their checkpoints matters.
+
+The check costs an extra projected open and up to one pass over the
+live IDs. Use `commit_with_payload` for incremental edits. To remove
+all prior rows unconditionally within a buffered transaction, use
+[`delete_all`](writer.md#buffer-rules).
 
 ## Building segments
 
@@ -26,6 +51,12 @@ commits use that setting. Smaller targets can increase the generation
 advance and the space needed for segment IDs in the manifest. All chunks
 still publish in one transaction. Batch appends and compaction keep their
 own default target.
+
+For a batch append, Tallyho validates IDs across all documents and deletes
+before splitting. Each chunk borrows its document slice and the
+corresponding sizes. A split or retry reuses the analyzer plan. For an
+untyped batch the initial size check adds the JSON envelope, separators
+and escaped delete IDs to the measured document sizes.
 
 Indexed fast text counts once per occurrence, including in writer buffering.
 The initial batch check can count both copies and send a batch to staging
@@ -79,8 +110,19 @@ replaces `CURRENT` for the whole batch. Only after durable publication can
 it unlink superseded segments. Readers that already mapped those files
 can continue using them.
 
-A crash or failure can leave staging directories or unreferenced segment
-files. Readers follow only `CURRENT`. If publication returns `Uncertain`,
+For [segment frames](format-v3.md#framing) larger than 64 KiB, the
+[writer](../tallyho/storage.blood) sends the prefix, directory, data and
+checksum directly to the same temporary file. This avoids allocating a
+second buffer the size of the segment. The checksum still covers the
+prefix and directory. A failed write aborts the temporary file. The
+[boundary tests](../tallyho/writer_boundary_tests.blood) inject a failure at
+each write and at file sync, then compare the retry with the single-buffer
+encoding.
+
+A successful replacement retires the old files from `CURRENT`. Physical
+removal is best effort. A crash or I/O error can leave staging directories
+or [unreferenced segment files](garbage-collection.md). Readers follow
+only `CURRENT`. If publication returns `Uncertain`,
 reopen the index and check the generation and checkpoint before retrying.
 
 ## Exercise the hard limits

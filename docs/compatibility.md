@@ -1,11 +1,17 @@
 # Compatibility and upgrades
 
 **Upgrade all readers and writers before the first write or compaction.**
-With the same schema and analysis, the writer can now choose a
-[compact directory](flat.md) or [packed multi-field storage](packed.md)
-automatically. A reader that understands only the original flat directory
-can reject a new manifest. A reader already holding a snapshot can finish
-using it.
+Tallyho 0.7 reads 0.6 indexes. When writing at least 1,024 rows with
+matching fields, it can select a [mapped rectangular directory](packed.md#mapped-rectangular-core)
+automatically. The new guard makes 0.6 reject that manifest, including
+on append. An already open reader can finish using its older snapshot.
+
+Use a 0.7 or newer client for [grouped tags and range exclusions](query.md#global-filters),
+even on an older index. **The 0.6 CLI silently drops `tag_filters`
+and treats an excluded numeric range as an inclusion.** In a two-row
+test it returned both teams when asked for one, and returned the row
+inside the excluded range. The disk format guard cannot protect a
+query against an older client on a compatible index.
 
 This contract covers the local development line after the
 [0.1.0 candidate](release-0.1.0.md), commit
@@ -18,6 +24,7 @@ indexing configuration and any embedding model so you can rebuild.
 | --- | --- |
 | Reading an existing Tallyho index | Readers accept valid, supported [manifest and segment versions](format-v3.md) through base 11, including the legacy 1 and 2 encodings. Opening and verification do not migrate files. Unsupported versions and required extension bits fail with `Unsupported`. |
 | Appending | Compatible commits preserve older segments and publish a new `CURRENT` atomically. Schema and analyzer compatibility is checked on write. Reindex to change a field's kind, capabilities or JSON projection rules. |
+| Rebuilding | An untyped [scan with `commit_rebuild`](transactions.md#rebuild-from-a-source-scan) can retire all prior segments if every live ID is replaced or deleted. Omitted live IDs survive. |
 | Visibility | Within one index, a later upsert replaces the entire document for that ID. A delete hides it. An open snapshot keeps its documents, generation and checkpoint across changes. Generations are local to the directory. |
 | Compaction | The live documents and checkpoint survive. The generation, physical row addresses, segment boundaries, dictionary entries and serialized bytes can change. Scores that depend on physical statistics or segment-local wildcard simplification can change too. |
 | Blood callers | The public functions from the candidate remain available. Recompile callers with the matching [pinned compiler and standard library](../pkgs.nix). Update exhaustive matches on `FieldKind` for `.IpMapped`; its values still use `TypedValue.Ip`. There is no stable binary ABI. |
@@ -90,11 +97,12 @@ documents when moving from another engine such as Tantivy.
    changes since the backup's checkpoint. Close readers before replacing
    their root. Never clear a guard bit by hand.
 
-The previous flat writer (`419480d`) supports `0x01000000` for ordered
+The 0.2 writer (`419480d`) supports `0x01000000` for ordered
 single-field segments, `0x10000` for `IpMapped` and `0x20000` for JSON
-projection options, including explicit `false`. This version adds
+projection options, including explicit `false`. By 0.6, the writer also used
 `0x02000000` for paged directories, `0x04000000` for packed directories,
 `0x08000000` for impacts and `0x10000000` for rectangular directories.
+Version 0.7 adds `0x20000000` for their mapped variant.
 Appends and partial merges preserve guards for retained segments.
 A full rewrite can remove a storage guard when no output segment uses
 that layout. It cannot change field declarations or guarantee a downgrade.
@@ -133,7 +141,7 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [measured sizes and platform checks](benchmarks/portable.md#build-targets).
+See the [measured sizes and platform checks](benchmarks/performance-07.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
@@ -184,8 +192,8 @@ The tested host is Linux x86-64. The same index and model fixtures also
 ran through a Linux AArch64 executable under QEMU user-mode emulation.
 The [cross-platform driver](../tests/cross_platform.py) swaps reader and
 writer roles. It checks UTF-8 retrieval, ordered and gapped IDs, paged
-postings, impacts, packed columns, updates, compaction, typed queries,
-model reuse, cosine and fused rankings, grouped passage citations,
+postings, impacts, packed columns, mapped IDs, filtered pages, updates,
+compaction, typed queries, model reuse, cosine and fused rankings, grouped passage citations,
 reuse after editing an exchange, ANN sidecar synchronization and
 rejection of damaged input. This covers two little-endian Linux targets.
 It gives no native ARM timing, big-endian, Windows or macOS guarantee.
@@ -200,6 +208,8 @@ QEMU_CPU=cortex-a53 python3 -ISB tests/cross_platform.py \
 ```
 
 A wrapper can be passed as the second executable without `--emulator`.
+Add `--previous /path/to/0.6/bin/th` to create a mixed gzip and mapped
+index and verify that the older binary refuses to read or append to it.
 The static binaries need no target sysroot for these tests.
 
 ## Operational limits
