@@ -123,12 +123,13 @@ test "compaction restores a coded row on a field-only or ID-width mismatch and d
         let out = Chunks { path: root.clone(), base: Manifest { segments: [] }, last: 0,
                            budget: CHUNK_BYTES, batch: Batch {} }
         for field_only in [true, false] {
-            let first = competitive_doc("abc", "")
+            compact_field(mut words, "body")
+            let first = Document { id: "abc" }
             compact_add(first, true, mut words, mut lists, mut out)?
             out.batch.documents.push(move first)
             assert lists.hits.len() == 2 && !lists.fallback
-            let other = competitive_doc(if field_only { "def" } else { "defg" }, "")
-            if field_only { other.text[0].name = "title" }
+            let other = Document { id: if field_only { "def" } else { "defg" } }
+            if field_only { compact_field(mut words, "title") }
             compact_add(other, true, mut words, mut lists, mut out)?
             out.batch.documents.push(move other)
             assert lists.fallback && lists.hits.len() == 0 && lists.rows.is_empty() && lists.slots.is_empty()
@@ -138,7 +139,7 @@ test "compaction restores a coded row on a field-only or ID-width mismatch and d
             out.batch.documents.push(move last)
             assert lists.hits.len() == 0
             let reference = out.batch.clone()
-            reference.documents[1].text[0].value = "orange lime"
+            reference.documents[1].text = [Field { name: words.field.clone(), value: "orange lime" }]
             compact_flush(mut lists, mut out)?
             let id = out.last
             let _ = write_chunk(expected, reference, id, .None)?
@@ -184,12 +185,13 @@ test "compaction restores code-only rows when the fast segment reaches its const
         std.sys.Fs.make_dir_all(root)?
         std.sys.Fs.make_dir_all(expected)?
         let words = CompactWords { dictionary: [CompactWord { text: "berry" }], codes: [0, 0], size: 11 }
+        compact_field(mut words, "body")
         let lists = CompactLists {}
         let out = Chunks { path: root.clone(), base: Manifest { segments: [] }, last: 0,
                            budget: CHUNK_BYTES, batch: Batch {} }
         let reference = Batch {}
         for i in 10000u64..14096 {
-            let doc = competitive_doc("id$i", "")
+            let doc = Document { id: "id$i" }
             compact_add(doc, true, mut words, mut lists, mut out)?
             out.batch.documents.push(move doc)
             reference.documents.push(competitive_doc("id$i", "berry berry"))
@@ -263,7 +265,9 @@ test "compaction falls back to plain text when codes grow after a dictionary mer
         defer close(move old)
         let first = old.segments[0]
         let words = CompactWords { dictionary: Vec.filled(first.flat.words, CompactWord {}) }
-        assert compact_record(first, 0, mut words)?.is_some() && words.codes.len() == 5
+        let .Some(coded) = compact_record(first, 0, mut words)? else { fail Error.Corrupt }
+        assert coded.text.is_empty() && words.codes.len() == 5
+        assert builder_json_size(coded) + words.field_size + words.size == builder_json_size(a.documents[0])
         let _ = commit(root, b)?
         for doc in move b.documents { a.documents.push(move doc) }
         let id = compact(root)?
