@@ -118,7 +118,8 @@ priv fn sign_test_append(root: str, move reader: Ann, batch: TypedBatch, compact
     if compact {
         assert reader.cache.signs.slots == 0 && reader.cache.signs.blocks.is_empty()
     } else {
-        assert reader.cache.signs.slots == old.slots && reader.cache.signs.blocks == old.blocks
+        assert reader.cache.signs.slots == old.slots
+        if reader.changes.upserts == 0 { assert reader.cache.signs.blocks == old.blocks }
     }
     sign_test_enable(mut reader)
     let fresh = AnnSigns {}
@@ -173,7 +174,7 @@ test "sign routing agrees on owned, mapped and refreshed graphs, excluding retir
         sign_test_enable(mut prior)
         let after = sign_test_append(root, move prior, edit, false)?
         defer close_ann(move after)
-        assert !ann_mapped(after) && after.cache.signs.slots == 387 && ann_count(after) == 385
+        assert !ann_mapped(after) && after.cache.signs.slots == 385 && ann_count(after) == 385
         query.embedding = sign_vector(97)
         query.ranges = [Range { name: "year", low: 96, high: 385 }]
         query.min_cosine = .Some(0.999)
@@ -181,7 +182,7 @@ test "sign routing agrees on owned, mapped and refreshed graphs, excluding retir
         assert page.exact_fallback && page.hits.len() == 2
         query.k = 2
         let tied = ann_knn(after, query, AnnSearch {})?
-        assert tied.sign_seeds == .Some(387)
+        assert tied.sign_seeds == .Some(385)
         assert !tied.exact_fallback && tied.hits[0].id == "s-384" && tied.hits[1].id == "s-385"
         assert std.json.encode(tied.hits) == std.json.encode(knn(ann_index(after), query)?.hits)
         query.ranges = [Range { name: "year", low: 370, high: 385 }]

@@ -1,0 +1,55 @@
+namespace tallyho
+
+// Retired IDs can appear more than once in THG v1, but a live version
+// must be its ID's last physical occurrence. Reuse that occurrence for
+// a replacement. For a new ID, take the earliest vacancy: if it was the
+// last occurrence of its old ID, no earlier retired copy can remain.
+// The bitset is at most 125,000 bytes and is rebuilt on decode.
+priv fn note_vacancy(mut g: Hnsw, slot: u64) {
+    let word = slot >> 6
+    if g.count == g.nodes.len() || word < g.first_vacant { g.first_vacant = word }
+    while g.vacancies.len() <= word { g.vacancies.push(0) }
+    g.vacancies[word] |= 1u64 << (slot & 63)
+}
+
+priv fn vacant_slot(mut g: Hnsw, id: str) -> u64 {
+    if g.latest.lookup(id) is .Some(slot) { return slot }
+    for i in g.first_vacant..g.vacancies.len() {
+        let word = g.vacancies[i]
+        if word != 0 {
+            g.first_vacant = i
+            return i * 64 + word.trailing_zeros()
+        }
+    }
+    g.nodes.len()
+}
+
+priv fn node_links(node: HnswNode) -> u64 {
+    if node.layers.is_empty() { return node.links.to_u64() }
+    let links: u64 = 0
+    for layer in node.layers { links += layer.len() }
+    links
+}
+
+priv fn reuse_node(mut g: Hnsw, slot: u64, height: u64, move node: HnswNode) {
+    node.recycled = true
+    let previous = std.mem.replace(mut g.nodes[slot], move node)
+    g.vacancies[slot >> 6] &= ~(1u64 << (slot & 63))
+    g.charge -= hnsw_node_cost(g.options, previous.id, height) + node_links(previous) * 16
+    if previous.id != g.nodes[slot].id && g.latest.lookup(previous.id) == .Some(slot) {
+        let _ = g.latest.remove(previous.id)
+    }
+}
+
+// Like an append, a recycled slot receives fresh links at its deterministic
+// height. Existing incoming links can still route to it. Recompute their
+// weights before any eviction, and avoid adding the same backlink twice.
+priv fn refresh_backlink(mut links: Vec<HnswEdge>, edge: HnswEdge) -> bool {
+    for old in mut links {
+        if old.slot == edge.slot {
+            old.score = edge.score
+            return true
+        }
+    }
+    false
+}

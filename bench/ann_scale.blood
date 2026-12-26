@@ -24,10 +24,10 @@ priv struct LargeState {
 }
 
 // No more than 10% deleted, 10% replaced, or one million physical
-// slots. Both the retirement threshold and the slot cap cause rebuilds.
+// slots. A replacement can reuse its own slot, even at capacity.
 priv fn large_fits(n: u64, rounds: u64) -> bool {
     n >= 1500 && n <= LARGE_LIMIT && rounds <= 100 &&
-    rounds * LARGE_EDITS * 10 <= n && n + rounds * LARGE_EDITS <= LARGE_LIMIT
+    rounds * LARGE_EDITS * 10 <= n
 }
 
 @derive(std.Json)
@@ -322,8 +322,7 @@ priv fn large_search(reader: tallyho.Ann, dir: str, mut report: LargeReport)
     }
 }
 
-// One commit and one incremental refresh per step. Replacements retire
-// slots, so count physical insertions even though live count decreases.
+// One commit and one incremental refresh per step.
 priv fn large_commit(root: str, state: LargeState, grow: u64) needs { std.sys.Fs } fails { tallyho.Error } {
     let n = state.original
     if grow != 0 { large_ingest(root, n, grow, state.uniform)?; return }

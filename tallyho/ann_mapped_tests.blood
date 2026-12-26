@@ -103,6 +103,10 @@ test "mapped ANN retains unchanged coordinates and copies only edited links" {
         let changed: u64 = 0
         for i in 0..300 {
             let node = now.cache.graph.nodes[i]
+            if node.id == "vec-δ-7" || node.id == "new" {
+                assert node.position == 0 && node.recycled
+                continue
+            }
             assert node.position != 0 && node.vector.codes.is_empty()
             if !node.layers.is_empty() { changed += 1 }
         }
@@ -112,7 +116,7 @@ test "mapped ANN retains unchanged coordinates and copies only edited links" {
         save_ann(path, now)?
         let reloaded = open_ann(root, path)?
         defer close_ann(move reloaded)
-        assert ann_mapped(reloaded) && reloaded.cache.graph.nodes.len() > ann_count(reloaded)
+        assert ann_mapped(reloaded) && reloaded.cache.graph.nodes.len() == ann_count(reloaded)
         check_mapped_pages(reloaded, now)?
     }
 }
@@ -308,7 +312,8 @@ test "repeated refresh and full synchronization keep edits on a partly mapped gr
             defer close_ann(move same)
             assert same.backing.len() != 0 && !ann_mapped(same)
             assert ann_reused(same) == 319 && ann_changes(same).unchanged == 319
-            assert same.cache.graph.nodes[0].position != 0 && same.cache.graph.nodes[320].position == 0
+            assert same.cache.graph.nodes[0].position != 0 && same.cache.graph.nodes[47].position == 0
+            assert same.cache.graph.nodes.len() == 320 && same.cache.graph.nodes[47].id == "vec-δ-47"
             assert ann_count(initial) == 320 && ann_mapped(initial)
             // A no-op refresh must never make the untouched-file shortcut
             // eligible again. The old inode may be unlinked before saving.

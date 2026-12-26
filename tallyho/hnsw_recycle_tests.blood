@@ -1,0 +1,77 @@
+namespace tallyho
+
+// THG v1 also permits older retired copies of one ID. Construct the
+// physical layout used by append-only writers before 0.11.
+priv fn legacy_vacancies() -> Hnsw fails { Error } {
+    let g = hnsw_fixture(true)?
+    for i in 0..203 { hnsw_upsert(mut g, "row$i", sample_embedding(1.0, i.to_f64()))? }
+    for i in [3u64, 70, 193] {
+        g.nodes[i].id = "row194"
+        g.nodes[i].live = false
+    }
+    decode_hnsw(encode_hnsw(g)?.view_of())?
+}
+
+test "THG vacancies prefer the last matching retired ID and otherwise advance in physical order" {
+    let g = legacy_vacancies()?
+    assert g.count == 200 && g.nodes.len() == 203
+    let q = sample_embedding(0.0, -1.0)
+    hnsw_upsert(mut g, "row194", q)?
+    assert g.latest.lookup("row194") == .Some(194)
+    assert hnsw_search(g, q, 1, 200)?[0].id == "row194"
+    for i in [3u64, 70, 193] {
+        hnsw_upsert(mut g, "new$i", q)?
+        assert g.latest.lookup("new$i") == .Some(i)
+        assert g.latest.lookup("row194") == .Some(194)
+        check_hnsw_charge(g)?
+    }
+    assert g.count == g.nodes.len() && g.nodes.len() == 203
+    assert hnsw_delete(mut g, "row194")
+    hnsw_upsert(mut g, "other", q)?
+    assert g.latest.lookup("row194").is_none() && g.latest.lookup("other") == .Some(194)
+    hnsw_upsert(mut g, "row194", q)?
+    assert g.latest.lookup("row194") == .Some(203)
+    check_hnsw_charge(g)?
+    let removed = legacy_vacancies()?
+    assert hnsw_delete(mut removed, "row194")
+    let again = decode_hnsw(encode_hnsw(removed)?.view_of())?
+    for i in [3u64, 70, 193, 194] {
+        hnsw_upsert(mut again, "new$i", q)?
+        assert again.latest.lookup("new$i") == .Some(i)
+        check_hnsw_charge(again)?
+    }
+    assert again.latest.lookup("row194").is_none() && again.latest.len() == 203
+}
+
+test "recycled entry points, weights and repeated updates survive reload and an explicit rebuild" {
+    for mode in [true, false] {
+        let g = hnsw_wide(mode)?
+        g.options.neighbors = 4
+        for i in 0..384 { hnsw_upsert(mut g, "row$i", hnsw_generated(i))? }
+        let entry = g.entry
+        let loaded = decode_hnsw(encode_hnsw(g)?.view_of())?
+        for round in 0..5 {
+            for j in 0..73 {
+                let i = if j == 0 { entry } else { (j * 103 + round * 79) % 384 }
+                let v = hnsw_generated(1000 + j + 200 * round)
+                hnsw_upsert(mut g, "row$i", v)?
+                hnsw_upsert(mut loaded, "row$i", v)?
+                assert g.nodes.len() == 384 && g.count == 384 && g.entry == entry
+            }
+            let bytes = encode_hnsw(g)?
+            assert std.bytes.eq(bytes.view_of(), encode_hnsw(loaded)?.view_of())
+            loaded = decode_hnsw(bytes.view_of())?
+            assert loaded.charge == g.charge
+            for i in [0u64, 9, 17, 72] {
+                let q = hnsw_generated(1000 + i + 200 * round)
+                let hits = hnsw_search(g, q, 5, 384)?
+                assert std.json.encode(hits) == std.json.encode(hnsw_search(loaded, q, 5, 384)?)
+                if i == 72 { assert hits[0].score > 0.999 }
+            }
+        }
+        compact_hnsw(mut g)
+        assert g.count == 384 && g.entry == entry && g.vacancies.is_empty()
+        for node in g.nodes { assert !node.recycled }
+        check_hnsw_charge(g)?
+    }
+}

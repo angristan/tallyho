@@ -31,6 +31,9 @@ priv struct HnswNode {
     vector: HnswVector
     layers: Vec<Vec<HnswEdge>> = []
     live: bool = true
+    // Incoming weights may predate the current coordinates. Weights
+    // are never persisted, so a reload starts with this flag clear.
+    recycled: bool = false
     // Nonzero only inside a mapped ANN reader. Absolute byte offset
     // of the validated vector, followed by its adjacency lists.
     end: u32 = 0
@@ -42,6 +45,8 @@ pub struct Hnsw {
     options: HnswOptions
     nodes: Vec<HnswNode> = []
     latest: Map<str, u64> = Map.new()
+    vacancies: Vec<u64> = []
+    first_vacant: u64 = 0
     entry: u64 = 0
     count: u64 = 0
     // Same physical nodes, IDs and links charged by the THG reader.
@@ -77,9 +82,7 @@ priv fn hnsw_height(graph: Hnsw) -> u64 {
 
 pub fn hnsw_stats(graph: Hnsw) -> HnswStats {
     let links: u64 = 0
-    for node in graph.nodes {
-        for layer in node.layers { links += layer.len() }
-    }
+    for node in graph.nodes { links += node_links(node) }
     let width: u64 = if graph.options.quantized { 1 } else { 8 }
     HnswStats { live: graph.count, retired: graph.nodes.len() - graph.count, layers: hnsw_height(graph),
                 links, coordinate_bytes: graph.nodes.len() * graph.options.dimensions * width }
@@ -351,6 +354,7 @@ priv fn hnsw_choose(g: Hnsw, bytes: [u8], candidates: Vec<HnswEdge>) -> Vec<Hnsw
 
 priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: HnswEdge) {
     if g.nodes[slot].layers.is_empty() { own_links(mut g, bytes, slot) }
+    if g.nodes[edge.slot].recycled && refresh_backlink(mut g.nodes[slot].layers[level], edge) { return }
     let limit = hnsw_degree(g.options, level)
     if g.nodes[slot].layers[level].len() < limit {
         g.nodes[slot].layers[level].push(edge)
@@ -365,8 +369,8 @@ priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: Hns
             return
         }
         // Link weights are needed only to evict a neighbor on insertion.
-        // Frames store the targets alone. Recover each missing weight once.
-        if old.score == UNSCORED_LINK {
+        // Never evict using a score from a previous occupant of a slot.
+        if old.score == UNSCORED_LINK || g.nodes[old.slot].recycled {
             let score = hnsw_pair(g, bytes, slot, old.slot)
             g.nodes[slot].layers[level][i].score = score
         }
@@ -377,13 +381,15 @@ priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: Hns
     }
 }
 
-priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVector) {
-    let slot = g.nodes.len()
+// The ID is new or has already been retired. The old occupant remains
+// available for routing but cannot be selected as its own neighbor.
+priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVector) -> u64 {
+    let slot = if g.count == g.nodes.len() { g.count } else { vacant_slot(mut g, id) }
     let height = hnsw_levels(slot, g.options.neighbors)
     let old = hnsw_height(g)
     let layers: Vec<Vec<HnswEdge>> = []
     for _ in 0..height { layers.push([]) }
-    if old > 0 {
+    if g.count > 0 {
         let start = hnsw_descend(g, bytes, vector, height)
         let level = std.num.min(old, height)
         while level > 0 {
@@ -394,8 +400,10 @@ priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVec
         }
     }
     g.charge += hnsw_node_cost(g.options, id, height)
-    g.latest.insert(id.clone(), slot)
-    g.nodes.push(HnswNode { id: move id, vector: move vector, layers: move layers })
+    let node = HnswNode { id: move id, vector: move vector, layers: move layers }
+    if slot == g.nodes.len() { g.nodes.push(move node) }
+    else { reuse_node(mut g, slot, height, move node) }
+    g.latest.insert_str_view(g.nodes[slot].id, slot)
     g.count += 1
     if height > old { g.entry = slot }
     for level in 0..height {
@@ -406,24 +414,27 @@ priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVec
             hnsw_backlink(mut g, bytes, edge.slot, level, HnswEdge { slot, score: edge.score })
         }
     }
+    slot
 }
 
-/// Rebuild from the stored representation, preserving live insertion order.
+/// Rebuild from the stored representation in live physical slot order.
 pub fn compact_hnsw(mut graph: Hnsw) {
-    if graph.count == graph.nodes.len() { return }
     let old = std.mem.replace(mut graph.nodes, [])
     graph.latest = Map.new()
+    graph.vacancies = []
+    graph.first_vacant = 0
     graph.count = 0
     graph.charge = 0
     graph.entry = 0
     for node in move old {
-        if node.live { hnsw_insert(mut graph, [], move node.id, move node.vector) }
+        if node.live { let _ = hnsw_insert(mut graph, [], move node.id, move node.vector) }
     }
 }
 
 priv fn hnsw_retire(mut graph: Hnsw, id: str) -> bool {
     let .Some(slot) = graph.latest.get_cloned(id) else { return false }
     if !graph.nodes[slot].live { return false }
+    note_vacancy(mut graph, slot)
     graph.nodes[slot].live = false
     graph.count -= 1
     true
@@ -443,7 +454,6 @@ pub fn hnsw_upsert(mut graph: Hnsw, id: str, embedding: Embedding) fails { Error
         let .Some(slot) = graph.latest.get_cloned(id) else { fail .Limit }
         if !graph.nodes[slot].live { fail .Limit }
     }
-    let _ = hnsw_delete(mut graph, id)
-    if graph.nodes.len() == HNSW_SLOTS { compact_hnsw(mut graph) }
-    hnsw_insert(mut graph, [], id.clone(), move v)
+    let _ = hnsw_retire(mut graph, id)
+    let _ = hnsw_insert(mut graph, [], id.clone(), move v)
 }

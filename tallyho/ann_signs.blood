@@ -64,6 +64,17 @@ priv fn ann_prepare_signs(g: Hnsw, bytes: [u8], mut signs: AnnSigns, minimum: u6
     }
 }
 
+// The sign table follows physical slots. Replace one existing row in
+// place; ann_prepare_signs still handles ordinary growth and admission.
+priv fn ann_replace_signs(mut signs: AnnSigns, slot: u64, codes: [u8]) {
+    if slot >= signs.slots { return }
+    let width = (codes.len + 63) / 64
+    let at = (slot % SIGN_BLOCK) * width
+    for j in 0..width {
+        signs.blocks[slot / SIGN_BLOCK][at + j] = ann_sign_word(codes, j * 64)
+    }
+}
+
 // Weight a sign disagreement three times as much when the query's
 // coordinate is at least half the peak magnitude. This approximates the
 // query side of a dot product without storing magnitudes in the table.

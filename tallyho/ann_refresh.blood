@@ -94,7 +94,10 @@ priv fn ann_insert(mut cache: AnnCache, bytes: [u8], id: str, item: DecodedEmbed
     if cache.slots.ensure_str(id, slot) != slot { fail .Corrupt }
     cache.digests.push_bytes(ann_digest(item, mut scratch))
     let vector = hnsw_vector(cache.graph.options, item.value, cache.graph.options.quantized)?
-    hnsw_insert(mut cache.graph, bytes, id.clone(), move vector)
+    let target = hnsw_insert(mut cache.graph, bytes, id.clone(), move vector)
+    if target < cache.signs.slots {
+        ann_replace_signs(mut cache.signs, target, cache.graph.nodes[target].vector.codes.view_of())
+    }
 }
 
 priv fn ann_apply(index: Index, schema: Schema, projection: ProjectionPlan, column: bool,
@@ -102,8 +105,8 @@ priv fn ann_apply(index: Index, schema: Schema, projection: ProjectionPlan, colu
                   mut backing: std.ReadMap, mut scratch: Vec<u8>) fails { Error } {
     if changes.upserts != 0 || changes.deletes != 0 { cache.modified = true }
     // Retire the entire batch before inserting, including at capacity.
-    if !cache.graph.nodes.is_empty() && (cache.graph.count * 4 <= cache.graph.nodes.len() * 3 ||
-                                        cache.graph.nodes.len() + pending.len() > HNSW_SLOTS) {
+    // Count net deletions: each pending vector can fill one vacancy.
+    if !cache.graph.nodes.is_empty() && (cache.graph.count + pending.len()) * 4 <= cache.graph.nodes.len() * 3 {
         thaw_graph(mut cache.graph, backing.view_of())
         unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
         cache.signs = AnnSigns {}
