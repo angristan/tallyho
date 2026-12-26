@@ -61,11 +61,14 @@ priv fn branch_vote(method: FusionMethod, constant: u64, weight: f64, rank: u64,
         delta = score * 0.5 - low * 0.5
     }
     let relative = delta / span
-    // A subnormal ratio can round to zero even when its weighted vote
-    // is representable. Scale first, keeping the intermediate finite.
-    if relative < std.f64.MIN_POSITIVE && delta > 0.0 && weight > 1.0 {
-        if span >= 1.0 { return (weight / span) * delta }
-        return (weight * delta) / span
+    // Keep a tiny ratio's significant bits until the final multiply.
+    // Even weight * delta can round prematurely for a subnormal delta.
+    if relative < std.f64.MIN_POSITIVE && delta > 0.0 {
+        let scale = (1u64 << 60).to_f64()
+        let scaled = (delta * scale) / span
+        if scaled >= std.f64.MIN_POSITIVE { return scaled * (weight / scale) }
+        // Even the smallest positive delta now requires span > 1.
+        return (weight / span) * delta
     }
     weight * relative
 }
