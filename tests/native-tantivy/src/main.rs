@@ -1,5 +1,6 @@
 mod multifield;
 mod ranking;
+mod updates;
 
 use std::io::{self, BufRead, Read};
 use std::time::Instant;
@@ -21,27 +22,58 @@ struct Batch<R> {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Row {
     id: String,
     text: [Body; 1],
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Body {
     name: String,
     value: String,
 }
 
-fn build(root: &str, publish_batches: bool) -> Result<Json> {
+trait FixtureRow: serde::de::DeserializeOwned {
+    type Fields;
+    fn id(&self) -> &str;
+    fn validate(&self) -> Result<()>;
+    fn document(self, fields: &Self::Fields) -> TantivyDocument;
+}
+
+impl FixtureRow for Row {
+    type Fields = (Field, Field);
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.text[0].name != "body" {
+            return Err("expected one body field".into());
+        }
+        Ok(())
+    }
+
+    fn document(self, &(id, body): &Self::Fields) -> TantivyDocument {
+        let [field] = self.text;
+        doc!(id => self.id, body => field.value)
+    }
+}
+
+fn body_schema() -> (Schema, Field, Field) {
     let mut schema = Schema::builder();
     let body = schema.add_text_field("body", TEXT | STORED);
     let id = schema.add_text_field("id", STRING | STORED);
-    ingest(root, publish_batches, schema.build(), |row: Row| {
-        let [field] = row.text;
-        if field.name != "body" {
-            return Err("expected one body field".into());
-        }
-        Ok(doc!(id => row.id, body => field.value))
+    (schema.build(), id, body)
+}
+
+fn build(root: &str, publish_batches: bool) -> Result<Json> {
+    let (schema, id, body) = body_schema();
+    ingest(root, publish_batches, schema, |row: Row| {
+        row.validate()?;
+        Ok(row.document(&(id, body)))
     })
 }
 
@@ -111,6 +143,32 @@ fn clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
 
 fn text_clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
     let text = input["text"].as_str().ok_or("expected query text")?;
+    if text.len() > 65_536 {
+        return Err("query text exceeds 65536 bytes".into());
+    }
+    // The synthetic fixtures pass pre-tokenized text to Tantivy. Reject
+    // input that Tallyho would lowercase or split into different terms.
+    // Tantivy's default RemoveLongFilter uses a strict 40-byte limit.
+    let token = |word: &str| {
+        (1..40).contains(&word.len())
+            && word
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    };
+    let valid = if input["kind"] == "phrase" {
+        if text.split(' ').nth(1024).is_some() {
+            return Err("phrase exceeds 1024 tokens".into());
+        }
+        text.split(' ').all(token)
+    } else {
+        token(text)
+    };
+    if !valid {
+        return Err(
+            "expected lowercase ASCII fixture tokens of 1–39 bytes separated by single spaces"
+                .into(),
+        );
+    }
     let term = |word: &str| Term::from_field_text(body, word);
     match input["kind"].as_str() {
         Some("term") => Ok(Box::new(TermQuery::new(
@@ -119,7 +177,7 @@ fn text_clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
         ))),
         Some("fuzzy_prefix") => Ok(Box::new(FuzzyTermQuery::new_prefix(term(text), 1, true))),
         Some("phrase") => {
-            let terms: Vec<_> = text.split_whitespace().map(term).collect();
+            let terms: Vec<_> = text.split(' ').map(term).collect();
             if terms.len() < 2 {
                 return Err("a phrase needs at least two terms".into());
             }
@@ -129,9 +187,49 @@ fn text_clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
     }
 }
 
-fn query(body: Field, input: &Json) -> Result<Box<dyn Query>> {
+#[test]
+fn fixture_queries_require_canonical_tokens() {
+    let field = body_schema().0.get_field("body").unwrap();
+    let clause = |kind, text: &str| text_clause(field, &json!({"kind":kind,"text":text}));
+    assert!(clause("term", "w0").is_ok());
+    assert!(clause("term", &"a".repeat(39)).is_ok());
+    assert!(clause("phrase", "database migration").is_ok());
+    assert!(clause("phrase", "a ".repeat(1024).trim_end()).is_ok());
+    assert!(clause("phrase", "a ".repeat(1025).trim_end()).is_err());
+    assert!(clause("fuzzy_prefix", "migart").is_ok());
+    for text in [
+        "",
+        "Deploy",
+        "two words",
+        "a-b",
+        "a_b",
+        "é",
+        &"a".repeat(40),
+    ] {
+        assert!(clause("term", text).is_err());
+        assert!(clause("fuzzy_prefix", text).is_err());
+    }
+    for text in ["one", "Deploy now", "one  two", "one two!", "one two "] {
+        assert!(clause("phrase", text).is_err());
+    }
+}
+
+// Match Tallyho's check_query_shape before allocating Boolean queries.
+fn checked_clauses(input: &Json) -> Result<&[Json]> {
     let clauses = input["clauses"].as_array().ok_or("expected clauses")?;
-    match clauses.as_slice() {
+    let filters = ["tags", "ranges", "tag_filters"]
+        .iter()
+        .filter_map(|key| input[*key].as_array())
+        .map(Vec::len)
+        .sum::<usize>();
+    if clauses.len() > 256 || filters > 1024 {
+        return Err("too many clauses or filters".into());
+    }
+    Ok(clauses)
+}
+
+fn query(body: Field, input: &Json) -> Result<Box<dyn Query>> {
+    match checked_clauses(input)? {
         [] => Err("empty query".into()),
         [one] => clause(body, one),
         many => {
@@ -207,7 +305,7 @@ fn read(root: &str, multi: bool) -> Result<Json> {
     let mut top_k = Vec::new();
     for input in queries {
         let q = if multi {
-            multifield::query(&schema, input)?
+            multifield::read_query(&schema, input)?
         } else {
             query(body, input)?
         };
@@ -339,6 +437,7 @@ fn main() -> Result<()> {
         [cmd, root] if cmd == "build" => build(root, false)?,
         [cmd, root] if cmd == "stream" => build(root, true)?,
         [cmd, root] if cmd == "read" => read(root, false)?,
+        [cmd, root] if cmd == "updates" => updates::run(root)?,
         [cmd, root] if cmd == "multi-stream" => multifield::stream(root)?,
         [cmd, root] if cmd == "multi-read" => read(root, true)?,
         [cmd, root] if cmd == "score" => score(root)?,
@@ -346,7 +445,7 @@ fn main() -> Result<()> {
         [cmd, root, count, seed] if cmd == "get" => get(root, count.parse()?, seed.parse()?)?,
         _ => {
             return Err(
-                "usage: native-tantivy {build|stream|read|score|multi-stream|multi-read} ROOT, audit ROOT SCORES or get ROOT COUNT SEED"
+                "usage: native-tantivy {build|stream|read|score|updates|multi-stream|multi-read} ROOT, audit ROOT SCORES or get ROOT COUNT SEED"
                     .into(),
             )
         }

@@ -1,0 +1,164 @@
+namespace measure
+
+// Match native-tantivy/src/updates.rs, including open and compact.
+priv const MAX_HITS: u64 = 16_384
+priv const MAX_ID_BYTES: u64 = 64
+
+// Compile as the only source with bench/package.blood. The same driver
+// can exercise both revisions without changing either engine.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Request {
+    queries: Vec<tallyho.Query>
+    batches: Vec<tallyho.Batch>
+    compact: bool = false
+}
+
+@derive(std.Json)
+priv struct Sample {
+    counted_ns: u64
+    top_ns: u64
+    total: u64
+    hits: Vec<tallyho.Hit>
+}
+
+@derive(std.Json)
+priv struct Step {
+    phase: str
+    documents: u64
+    segments: u64
+    write_ns: u64
+    reload_ns: u64
+    samples: Vec<Sample> = []
+}
+
+priv fn probe(index: tallyho.Index, request: Request, phase: str, write_ns: u64, reload_ns: u64)
+    -> Step fails { tallyho.Error } {
+    let stats = tallyho.stats(index)
+    let step = Step { phase: phase.clone(), documents: stats.documents, segments: stats.segments,
+                      write_ns, reload_ns }
+    for q in request.queries {
+        let start = std.perf.now_ns()
+        let page = tallyho.search(index, q)?
+        let counted_ns = std.perf.now_ns() - start
+        let again = std.perf.now_ns()
+        let top = tallyho.top_k(index, q)?
+        let top_ns = std.perf.now_ns() - again
+        if top.len() != std.num.min(page.total, q.limit) || top.len() != page.hits.len() { fail .Corrupt }
+        for i in 0..top.len() {
+            if top[i].id.len() > MAX_ID_BYTES { fail .Limit }
+            if top[i].id != page.hits[i].id || top[i].score != page.hits[i].score { fail .Corrupt }
+        }
+        step.samples.push(Sample { counted_ns, top_ns, total: page.total, hits: move top })
+    }
+    move step
+}
+
+// The untyped engine accepts arbitrary field names. Match the fixed
+// schemas of the two comparison indexes before changing either one.
+priv fn fixture_row(doc: tallyho.Document, tickets: bool) -> bool {
+    if !doc.stored.is_empty() { return false }
+    if !tickets {
+        return doc.text.len() == 1 && doc.text[0].name == "body" &&
+               doc.tags.is_empty() && doc.numbers.is_empty()
+    }
+    doc.text.len() == 2 && doc.text[0].name == "title" && doc.text[1].name == "body" &&
+    doc.tags.len() == 2 && doc.tags[0].name == "repo" && doc.tags[1].name == "owner" &&
+    doc.numbers.len() == 1 && doc.numbers[0].name == "stamp"
+}
+
+priv fn validate(index: tallyho.Index, request: Request) fails { tallyho.Error } {
+    if request.queries.is_empty() || request.queries.len() > 16 || request.batches.len() > 1000 { fail .Invalid }
+    let per_step: u64 = 0
+    for q in request.queries {
+        if q.offset != 0 || q.limit == 0 || q.limit > 100 { fail .Invalid }
+        per_step += q.limit
+    }
+    let steps = request.batches.len() + (if request.compact { 2 } else { 1 })
+    if steps * per_step > MAX_HITS { fail .Limit }
+    let rows = tallyho.stats(index).documents
+    let titles = tallyho.field_stats(index, "title")?.documents
+    if rows == 0 || tallyho.field_stats(index, "body")?.documents != rows ||
+       (titles != 0 && titles != rows) { fail .Invalid }
+    let analyzer = std.json.encode(tallyho.index_analyzer(index))
+    for batch in request.batches {
+        if std.json.encode(batch.analyzer) != analyzer { fail .Invalid }
+        if batch.documents.is_empty() && batch.deletes.is_empty() { fail .Invalid }
+        for doc in batch.documents {
+            if doc.id.len() > MAX_ID_BYTES { fail .Limit }
+            if !fixture_row(doc, titles != 0) { fail .Invalid }
+        }
+        for id in batch.deletes {
+            if id.len() > MAX_ID_BYTES { fail .Limit }
+        }
+        // Use the engine's own batch validation before any timed writes.
+        let scratch = tallyho.in_memory(batch)?
+        tallyho.close(move scratch)
+    }
+}
+
+priv fn run(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+    let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch { _ => fail .Io }
+    let request = std.json.decode_bytes<Request>(bytes.view_of()) catch { _ => fail .Invalid }
+    let begin = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let open_ns = std.perf.now_ns() - begin
+    validate(index, request)?
+    let results: Vec<Step> = [probe(index, request, "open", 0, open_ns)?]
+    for i in 0..=request.batches.len() {
+        let compact = i == request.batches.len()
+        if compact && !request.compact { break }
+        let start = std.perf.now_ns()
+        let generation = if compact { tallyho.compact(root)? } else { tallyho.commit(root, request.batches[i])? }
+        let write_ns = std.perf.now_ns() - start
+        let committed = std.perf.now_ns()
+        if !tallyho.reload_if_changed(root, mut index)? { fail .Corrupt }
+        let reload_ns = std.perf.now_ns() - committed
+        if tallyho.stats(index).generation != generation { fail .Corrupt }
+        let phase = if compact { "compact" } else { "commit" }
+        results.push(probe(index, request, phase, write_ns, reload_ns)?)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(results)}\n") catch { _ => fail .Io }
+}
+
+test "a malformed later replacement fails before replay" {
+    let doc = tallyho.Document { id: "a", text: [
+        tallyho.Field { name: "title", value: "deploy" }, tallyho.Field { name: "body", value: "timeout" }
+    ], tags: [tallyho.Field { name: "repo", value: "db" }, tallyho.Field { name: "owner", value: "b" }],
+    numbers: [tallyho.Number { name: "stamp", value: 1 }] }
+    let batch = tallyho.Batch { documents: [doc.clone()] }
+    let index = tallyho.in_memory(batch)?
+    defer tallyho.close(move index)
+    let request = Request { queries: [tallyho.Query { limit: 20 }], batches: [batch.clone(), batch.clone()] }
+    validate(index, request)?
+    request.batches[1].documents[0].text[0].name = "titel"
+    assert (try validate(index, request)) is .Err(.Invalid)
+    assert !fixture_row(doc, false)
+    doc.tags[1].name = "repo"
+    assert !fixture_row(doc, true)
+    let body = tallyho.Document { id: "b", text: [doc.text[1].clone()] }
+    assert fixture_row(body, false) && !fixture_row(body, true)
+    body.stored = "extra"
+    assert !fixture_row(body, false)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        run(args[0]) catch {
+            e => {
+                let reason = match e {
+                    .Invalid => "invalid fixture",
+                    .Limit => "over budget",
+                    .Corrupt => "corrupt index, generation or page mismatch",
+                    _ => "index or file error",
+                }
+                std.sys.Stdio.eprintln("updates: $reason")
+                return 1
+            }
+        }
+        0
+    }
+}

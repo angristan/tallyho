@@ -1,0 +1,111 @@
+namespace measure
+
+// Optional companion to ranked.blood. Read clean masks in fixture query
+// order; write the final masks and live IDs separately from the JSON batches.
+@derive(std.Json)
+priv struct Row {
+    id: str
+    text: Vec<tallyho.Field>
+    @std.Json(omit_empty: true) tags: Vec<tallyho.Field> = []
+    @std.Json(omit_empty: true) numbers: Vec<tallyho.Number> = []
+}
+
+@derive(std.Json)
+priv struct Change {
+    documents: Vec<Row> = []
+    deletes: Vec<str> = []
+}
+
+priv fn ordinal(n: u64, pos: u64) -> u64 { (pos * 104729 + 50001) % n }
+
+priv fn field(name: str, value: str) -> tallyho.Field {
+    tallyho.Field { name: name.clone(), value: value.clone() }
+}
+
+priv fn replacement(id: str, i: u64, pos: u64, multi: bool) -> Row {
+    let j = pos % 10
+    let body = ""
+    if multi {
+        let title = if j % 2 == 0 { "review issue deploy" } else { "review issue" }
+        for _ in 0..(4 + pos % 8) { body.push("worker retry cache ") }
+        for _ in 0..(j % 3) { body.push("timeout ") }
+        if j % 4 == 0 { body.push("database migration ") }
+        body.push("edited$i")
+        let repo = if j % 2 == 0 { "db" } else { "api" }
+        let owner = if j % 3 == 0 { "b" } else { "a" }
+        return Row {
+            id: id.clone(), text: [field("title", title), field("body", body)],
+            tags: [field("repo", repo), field("owner", owner)],
+            numbers: [tallyho.Number { name: "stamp", value: ((i + 12345) % 100000).to_i64() }]
+        }
+    }
+    for k in (4 + j)..(24 + j) { body.push("w$k ") }
+    body.push(if j % 2 == 0 { "w0 w1 " } else { "w2 " })
+    for _ in 0..(j % 3) { body.push("w0 ") }
+    let markers = ["quasar", "nebula", "pulsar", "orbit"]
+    body.push(markers[j % 4])
+    Row { id: id.clone(), text: [field("body", body)] }
+}
+
+// Independent membership oracle for the fixed cases in multifield.py and tantivy.py.
+priv fn member(multi: bool, q: u64, i: u64, j: u64) -> bool {
+    if j >= 8 { return false }
+    let even = j % 2 == 0
+    let timeout = j % 3 != 0
+    if multi {
+        let tags = even && timeout
+        let stamp = (i + 12345) % 100000 >= 50000
+        return [even, timeout, j % 4 == 0, even || timeout, tags, stamp, tags && stamp][q]
+    }
+    [j % 4 == 0, even || timeout, j % 4 != 3, true, false, false, even, false][q]
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let n = std.num.parse_u64(args[0]) ?? 0
+        let multi = n == 100000
+        if !multi && n != 2000000 && n != 10000000 { return 2 }
+        let queries: u64 = if multi { 7 } else { 8 }
+        if args.len() != queries + 2 { return 2 }
+        // Check even the bytes that the batches will overwrite.
+        let masks: Vec<Vec<u8>> = []
+        for q in 0..queries {
+            let bytes = std.sys.Fs.read_regular_bounded(args[q + 2], n)?
+            if bytes.len() != n { return 2 }
+            for byte in bytes.view_of() {
+                if byte > 1 { return 2 }
+            }
+            masks.push(std.bytes.Bytes.into_vec(move bytes))
+        }
+        let live = Vec.filled<u8>(n, 1)
+        let batches: Vec<Change> = []
+        for r in 0..100 {
+            let batch = Change {}
+            for j in 0..10 {
+                let pos = r * 10 + j
+                let i = ordinal(n, pos)
+                let digits = "${100000000 + i}"
+                let id = "d${digits[1..9]}"
+                if j >= 8 {
+                    live[i] = 0
+                    batch.deletes.push(move id)
+                } else {
+                    batch.documents.push(replacement(id, i, pos, multi))
+                }
+            }
+            batches.push(move batch)
+        }
+        for q in 0..queries {
+            for pos in 0..1000 {
+                let i = ordinal(n, pos)
+                masks[q][i] = if member(multi, q, i, pos % 10) { 1 } else { 0 }
+            }
+            std.sys.Fs.write("${args[1]}/mask-0$q", masks[q])?
+        }
+        std.sys.Fs.write("${args[1]}/live", live)?
+        std.sys.Stdio.write_out(std.json.encode(batches))?
+        0
+    }
+}

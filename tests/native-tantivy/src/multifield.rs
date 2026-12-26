@@ -1,11 +1,12 @@
-use super::{Body, Json, Result};
+use super::{Body, FixtureRow, Json, Result};
 use serde::Deserialize;
 use std::ops::Bound::Included;
 use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, RangeQuery, TermQuery};
-use tantivy::schema::{IndexRecordOption, Schema, FAST, STORED, STRING, TEXT};
-use tantivy::{doc, Term};
+use tantivy::schema::{Field, IndexRecordOption, Schema, FAST, STORED, STRING, TEXT};
+use tantivy::{doc, TantivyDocument, Term};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Stamp {
     name: String,
     value: i64,
@@ -13,14 +14,23 @@ struct Stamp {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ticket {
+pub(super) struct Ticket {
     id: String,
     text: [Body; 2],
     tags: [Body; 2],
     numbers: [Stamp; 1],
 }
 
-pub fn stream(root: &str) -> Result<Json> {
+pub(super) struct Fields {
+    id: Field,
+    title: Field,
+    body: Field,
+    repo: Field,
+    owner: Field,
+    stamp: Field,
+}
+
+pub(super) fn schema() -> (Schema, Fields) {
     let mut schema = Schema::builder();
     let id = schema.add_text_field("id", STRING | STORED);
     let title = schema.add_text_field("title", TEXT | STORED);
@@ -28,10 +38,30 @@ pub fn stream(root: &str) -> Result<Json> {
     let repo = schema.add_text_field("repo", STRING | STORED);
     let owner = schema.add_text_field("owner", STRING | STORED);
     let stamp = schema.add_i64_field("stamp", FAST | STORED);
-    super::ingest(root, true, schema.build(), |row: Ticket| {
-        let [t, b] = row.text;
-        let [r, o] = row.tags;
-        let [s] = row.numbers;
+    (
+        schema.build(),
+        Fields {
+            id,
+            title,
+            body,
+            repo,
+            owner,
+            stamp,
+        },
+    )
+}
+
+impl FixtureRow for Ticket {
+    type Fields = Fields;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn validate(&self) -> Result<()> {
+        let [t, b] = &self.text;
+        let [r, o] = &self.tags;
+        let [s] = &self.numbers;
         if t.name != "title"
             || b.name != "body"
             || r.name != "repo"
@@ -40,8 +70,23 @@ pub fn stream(root: &str) -> Result<Json> {
         {
             return Err("expected title/body, repo/owner and stamp in fixture order".into());
         }
-        Ok(doc!(id => row.id, title => t.value, body => b.value,
-                repo => r.value, owner => o.value, stamp => s.value))
+        Ok(())
+    }
+
+    fn document(self, fields: &Fields) -> TantivyDocument {
+        let [t, b] = self.text;
+        let [r, o] = self.tags;
+        let [s] = self.numbers;
+        doc!(fields.id => self.id, fields.title => t.value, fields.body => b.value,
+             fields.repo => r.value, fields.owner => o.value, fields.stamp => s.value)
+    }
+}
+
+pub fn stream(root: &str) -> Result<Json> {
+    let (schema, fields) = schema();
+    super::ingest(root, true, schema, |row: Ticket| {
+        row.validate()?;
+        Ok(row.document(&fields))
     })
 }
 
@@ -54,11 +99,17 @@ struct Window {
 }
 
 #[derive(Deserialize)]
+struct Tag {
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     clauses: Vec<Json>,
     #[serde(default)]
-    tags: Vec<Body>,
+    tags: Vec<Tag>,
     #[serde(default)]
     ranges: Vec<Window>,
     #[serde(rename = "limit")]
@@ -68,7 +119,27 @@ struct Request {
 }
 
 pub fn query(schema: &Schema, input: &Json) -> Result<Box<dyn Query>> {
-    let request: Request = serde_json::from_value(input.clone())?;
+    // Audit and update requests can tell Tallyho to use physical statistics.
+    // Tantivy already does so. Keep multi-read's input contract unchanged.
+    super::checked_clauses(input)?;
+    let mut input = input.clone();
+    if let Some(stats) = input
+        .as_object_mut()
+        .and_then(|o| o.remove("tantivy_stats"))
+    {
+        if !stats.is_boolean() {
+            return Err("expected boolean tantivy_stats".into());
+        }
+    }
+    compile(schema, serde_json::from_value(input)?)
+}
+
+pub(super) fn read_query(schema: &Schema, input: &Json) -> Result<Box<dyn Query>> {
+    super::checked_clauses(input)?;
+    compile(schema, serde_json::from_value(input.clone())?)
+}
+
+fn compile(schema: &Schema, request: Request) -> Result<Box<dyn Query>> {
     let mut terms = Vec::new();
     for clause in request.clauses {
         let name = match clause["field"].as_str() {

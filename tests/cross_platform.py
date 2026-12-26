@@ -114,6 +114,10 @@ def flat(writer, reader, index):
         assert writer("get", index, changed)["text"][0]["value"] == "plum"
         assert ids(page(writer, reader, "search", index, **rare)) == [
             key for key in special if key not in (removed, changed)]
+        counted = page(writer, reader, "search", index, clauses=clauses, limit=20)
+        assert counted["total"] == total - 2
+        assert not {removed, changed}.intersection(ids(counted))
+        compare(counted["hits"], page(writer, reader, "top", index, clauses=clauses, limit=20))
         if generation == 3:
             reader("compact", index)
 
@@ -354,6 +358,25 @@ def vectors(writer, reader, index):
     compare(page(writer, reader, "ann-knn", index, graph, query=cutoff)["hits"], nearest["hits"])
 
 
+def wide_vectors(writer, reader, index):
+    # Exercise complete SIMD blocks and a tail in quantized construction.
+    def vector(i):
+        return dict(field="dense", model="codes/v1",
+                    values=[((i + 3) * (j + 5) + j * j) % 255 - 127 for j in range(129)])
+
+    docs = [dict(document(f"v{i}"), embeddings=[vector(i)]) for i in range(96)]
+    writer("commit-vectors", index, schema=SCHEMA, storage="I8", documents=docs)
+    options = dict(field="dense", model="codes/v1", dimensions=129, neighbors=5, quantized=True)
+    a, b = index.with_suffix(".a.ann"), index.with_suffix(".b.ann")
+    writer("build-ann", index, a, **options)
+    reader("build-ann", index, b, **options)
+    assert a.read_bytes() == b.read_bytes()
+    query = dict(embedding=vector(47), k=10)
+    exact = page(writer, reader, "knn", index, **query)
+    assert ids(exact)[0] == "v47"
+    compare(page(writer, reader, "ann-knn", index, a, query=query)["hits"], exact["hits"])
+
+
 def passages(writer, reader, index):
     def batch(text):
         return dict(scope="chat", model="v1", dimensions=2, storage="I8", options=dict(max_bytes=7),
@@ -406,7 +429,7 @@ def main():
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
     for writer, reader in [(host, target), (target, host)]:
         with TemporaryDirectory(prefix="th-cross-") as root:
-            for check in (flat, columns, typed, extensions, learned, vectors, passages):
+            for check in (flat, columns, typed, extensions, learned, vectors, wide_vectors, passages):
                 check(writer, reader, Path(root) / check.__name__)
             mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
             if args.previous_07:

@@ -18,7 +18,7 @@ slop, explicit positions, repeated terms and boundaries between values.
 
 ## Benchmark commands
 
-Each command prints one JSON object. Use a fresh directory for each index.
+The commands below print one JSON object each. Use a fresh directory for each index.
 
 ```sh
 printf '%s\n' \
@@ -41,8 +41,11 @@ Wall time includes JSON decoding. A failed build can leave an index directory.
 
 `read` accepts the comparison driver's subset of `bench-th --json`. Supply
 1–100,000 repeats and a positive limit per query. Clauses use `body` and
-pre-tokenized lowercase terms. Multiple clauses are ORed. `term` matches one token,
-`phrase` splits on whitespace and requires at least two tokens, and
+canonical tokens: 1–39 lowercase ASCII letters or digits per token, with
+exactly one ASCII space between phrase tokens. The native comparator accepts
+up to 256 clauses per query and up to 1,024 filters (tags and ranges combined).
+Multiple clauses are ORed. `term` matches one token,
+`phrase` requires 2–1,024 tokens, and
 `fuzzy_prefix` permits one edit, counting a transposition as one edit.
 Tantivy always uses its own field norms. Other Tallyho options are ignored.
 
@@ -98,9 +101,8 @@ and uses an i64 fast field for stamp. Automatic merges can leave different
 segment counts despite equal publication counts.
 
 `multi-read ROOT` takes the `queries` and `repeats` request used by
-`bench-th --json`. Supply already-tokenized lowercase terms for text
-clauses. The native reader splits phrases on whitespace and looks up
-tokens as supplied. The output of the Python driver includes each request
+`bench-th --json`. Use the same canonical text tokens as `read` for all native
+commands, including `updates` and `audit`. The output of the Python driver includes each request
 under `cases`. The seven cases cover title and body terms, an exact body
 phrase, a cross-field OR, two exact tags together, an inclusive stamp
 range and the OR intersected with both tags and the range. Filters
@@ -141,86 +143,180 @@ ID, checks both collectors and compares the two complete rankings.
 Run it outside the timing loop. It reads every stored ID and sorts each
 result set twice.
 
-This check is specific to the two generated workloads: 1 to 2,000,000
-documents with contiguous `d` plus eight-digit IDs, no deletes, positive
+This check is specific to the two generated workloads: 1 to 10,000,000
+live documents, positive
 text scores, zero filter scores, no offset and a limit of 1–10,000.
+Original IDs run from `d00000000` in order. With deletes, supply both
+`original_documents` (live count through 10,000,000) and `live_ids`
+(a path from the working directory or absolute). Each mask has one binary
+0/1 byte per original ID. Replacements stay live; deleted IDs have zero
+in every mask and −1 in each score block. The native audit separately
+caps physical slots across segments at 20,000,000, including old versions.
+
 The counted Tantivy collector must match the scorer exactly. Its top-only
 collector can round a score differently. The check allows up to four
 steps between positive `f32` values, reports the number of differing
 scores and largest absolute difference in `tv_top_k_deltas`, and always
 rejects an omitted hit above the cutoff.
 
-With `native-tantivy` on `PATH`, run the following in Bash from the
-repository root. The default is the 511-ticket check. For the larger
-runs, set `fixture=multi` and `size=100000`, or `fixture=ordered` and
-`size=2000000`. Set `checkout` to a separate 0.7 checkout to check that
-version with the same generator and compiler. Keep the fixture files
-private and allow a few GiB of scratch space.
+With `native-tantivy` on `PATH`, run the Bash block below from the
+repository root. The default checks 511 tickets. To replay 100 edits,
+set `replay=1 fixture=multi size=100000` before the block. The ordered
+workloads use `fixture=ordered` and `size=2000000` or `size=10000000`.
+Set `checkout` to the absolute path of another compatible source tree
+to change the engine while keeping the same [drivers](../../bench.nix)
+and compiler. Use a private scratch filesystem with room for two indexes,
+the input stream and scores (640 MB per 10M audit).
+
+The block prints one JSON array per audit. During a replay it also prints
+each pair of timing reports as a JSON object with `th` and `tv` keys.
+Redirect the block's stdout to retain the results. It removes the indexes
+and score files on exit.
 
 ```bash
 (
 set -eu
 umask 077
 work=$(mktemp -d)
-trap 'find "$work" -type d -exec chmod u+w {} +; rm -rf -- "$work"' EXIT
+trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
-src=${checkout:-$PWD}
 fixture=${fixture:-multi}
 size=${size:-511}
-out=$(nix-build --no-out-link bench.nix --arg src "$src")
-compiler=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood')
-lib=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood.source')
-mkdir -p "$work/project"/{bench,pkg} "$work/th"
-cp -r "$src"/{tallyho,cli,workspace.blood} "$work/project/"
-cp "$src/bench/package.blood" tests/ranked.blood "$work/project/bench/"
-cp -r "$lib"/pkg/{regex,verify} "$work/project/pkg/"
-(
-  cd "$work/project"
-  export BLOOD_CACHE_DIR="$work/cache" BLOOD_TOOLCHAIN=local BLOOD_DAEMON=0
-  export BLOOD_OFFLINE=1 BLOOD_LTO=off BLOOD_CPU=generic BLOOD_DIRECT_LD=0 BLOOD_CALLS=off
-  "$compiler/bin/blood" build --release --opt 3 measure.main -o "$work/ranked" >&2
-)
+replay=${replay:-0}
+build() { nix-build --no-out-link bench.nix --arg src "${checkout:-$PWD}" "$@"; }
+bench=$(build)
+ranked=$(build --argstr driver ranked)/bin/ranked-static
+if [ "$replay" = 1 ]; then
+  case "$fixture:$size" in
+    multi:100000|ordered:2000000|ordered:10000000) ;;
+    *) echo "Unsupported replay fixture" >&2; exit 2 ;;
+  esac
+  changes=$(build --argstr driver changes)/bin/changes-static
+  updates=$(build --argstr driver updates)/bin/updates-static
+fi
 python3 -ISB - "$work" "$fixture" "$size" <<'PY'
 import json, runpy, sys
 from pathlib import Path
 w, mode, n = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-if not 1 <= n <= 2_000_000:
+if not 1 <= n <= 10_000_000:
     raise ValueError("invalid fixture size")
 if mode == "multi":
     m = runpy.run_path("tests/multifield.py")
     cases = m["workload"](n, 20)
     expected = m["generate"](w/"stream", n, 120 if n == 511 else 10000, cases)
-    repeats = 21
 elif mode == "ordered":
     d = runpy.run_path("tests/tantivy.py")
     expected, _ = d["corpus"](w/"stream", n, 24, 50000)
     cases = {name: dict(limit=20, tantivy_norms=True, clauses=[
         dict(field="body", kind=kind, text=t) for t in terms
     ]) for name, (kind, terms) in d["CASES"].items()}
-    repeats = 11
 else:
     raise ValueError("use multi or ordered")
 for i, name in enumerate(cases):
     (w/f"mask-{i:02}").write_bytes(expected[name].bits)
-request = dict(queries=list(cases.values()), repeats=repeats)
+request = dict(queries=list(cases.values()), repeats=3)
 (w/"queries").write_text(json.dumps(request, separators=(",", ":")))
 PY
 prefix=
 if [ "$fixture" = multi ]; then prefix=multi-; fi
-"$out/bin/bench-th" --stream "$work/th" < "$work/stream" >&2
+mkdir "$work/th"
+"$bench/bin/bench-static" --stream "$work/th" < "$work/stream" >&2
 native-tantivy "${prefix}stream" "$work/tv" < "$work/stream" >&2
-"$work/ranked" "$work/th" "$work/queries" "$work"/mask-* > "$work/scores"
-sha256sum "$work/scores" >&2
-native-tantivy audit "$work/tv" "$work/scores" < "$work/queries"
+audit() {
+  "$ranked" "$work/th" "$1" "$2"/mask-* > "$3"
+  sha256sum "$3" >&2
+  native-tantivy audit "$work/tv" "$3" < "$1"
+}
+audit "$work/queries" "$work" "$work/scores"
+[ "$replay" = 1 ] || exit 0
+mkdir "$work/changed"
+"$changes" "$size" "$work/changed" "$work"/mask-* > "$work/batches"
+python3 -ISB - "$work" "$size" <<'PY'
+import json, sys
+from pathlib import Path
+w, n = Path(sys.argv[1]), int(sys.argv[2])
+queries = json.loads((w/"queries").read_bytes())["queries"]
+batches = json.loads((w/"batches").read_bytes())
+def save(name, **request):
+    (w/name).write_text(json.dumps(request, separators=(",", ":")))
+for phase in ("mixed", "compact"):
+    save(phase, queries=queries if n == 100000 else queries[:4],
+         batches=batches if phase == "mixed" else [], compact=phase == "compact")
+for mode in ("live", "physical"):
+    qs = queries if mode == "live" else [dict(q, tantivy_stats=True) for q in queries]
+    save(mode, queries=qs, repeats=3, original_documents=n, live_ids=str(w/"changed/live"))
+PY
+for phase in mixed compact; do
+  "$updates" "$work/th" < "$work/$phase" > "$work/th.json"
+  native-tantivy updates "$work/tv" < "$work/$phase" > "$work/tv.json"
+  python3 -ISB - "$work" "$size" "$phase" <<'PY'
+import json, sys
+from pathlib import Path
+w, n, phase = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+reports = {key: json.loads((w/f"{key}.json").read_bytes()) for key in ("th", "tv")}
+batches = json.loads((w/"batches").read_bytes())
+edits = [[int(key[1:]) for key in b["deletes"] + [d["id"] for d in b["documents"]]] for b in batches]
+assert len(edits) == 100 and len({i for step in edits for i in step}) == 1000
+expected = [[] for _ in range(101)]
+for j in range(7 if n == 100000 else 4):
+    name = f"mask-{j:02}"
+    before, after = (root/name for root in (w, w/"changed"))
+    old, new = before.read_bytes(), after.read_bytes()
+    total = old.count(b"\x01")
+    expected[0].append(total)
+    for i, step in enumerate(edits, 1):
+        total += sum(new[k] - old[k] for k in step)
+        expected[i].append(total)
+    assert total == new.count(b"\x01")
+labels = ["open"] + (["commit"] * 100 if phase == "mixed" else ["compact"])
+for rows in reports.values():
+    assert [row["phase"] for row in rows] == labels
+    for i, row in enumerate(rows):
+        step = i if phase == "mixed" else 100
+        assert row["documents"] == n - 2 * step
+        assert [s["total"] for s in row["samples"]] == expected[step]
+print(json.dumps(reports, separators=(",", ":")))
+PY
+  for mode in live physical; do
+    scores="$work/$phase-$mode.bin"
+    audit "$work/$mode" "$work/changed" "$scores"
+    if [ "$mode" = physical ]; then rm "$scores"; fi
+  done
+done
+cmp "$work/mixed-live.bin" "$work/compact-live.bin"
 )
 ```
 
 For each query the binary stream contains the hit count as a little-endian
-`u64`, then one little-endian `f64` per document in ID order, with −1 for
-a nonmatch. Compare the stream hashes across Tallyho versions. The audit
+`u64`, then one little-endian `f64` per original ID, with −1 for a
+nonmatch. Compare the stream hashes across Tallyho versions. The audit
 returns one object per query. `strict_pairs` excludes pairs tied in either
 engine. `reversed` counts strict pairs in opposite order. `witness`, when
 present, gives the pair with the largest inverted Tantivy score gap as
 two `[Tallyho score, Tantivy score, numeric ID]` triples. `tallyho_page`
 and `tantivy_page` apply the same ascending-ID tie-break to both rankings.
 The actual Tantivy collectors may choose different IDs tied at the cutoff.
+
+## Replay replacements and deletes
+
+Set `replay=1` in the [full score check](#check-every-matching-score).
+[Changes](../changes.blood) expects clean masks in the exact query order
+above. Each mask must be a regular file with one byte per original ID,
+either 0 or 1. The generator checks every mask before writing any output.
+Each of 100 commits replaces eight IDs and deletes two, all distinct.
+This allows the script to compute each intermediate count from the
+initial and final masks. It checks both engines after opening, every
+commit and compaction. Timed probes use all seven ticket queries or
+the first four ordered queries. The full ordered audits use all eight.
+
+[Updates](../updates.blood) and `native-tantivy updates` validate the
+replacement fields against the fixture layout before the first write.
+Use only these generated requests on disposable indexes. The two
+processes commit independently. If either fails, discard both copies.
+They time writes, reader reloads, counted searches and top-only searches
+separately. Tantivy disables automatic merges during updates and explicitly
+merges searchable segments at compaction. Its search timer excludes stored
+ID lookups. Tied pages can differ. `tantivy_stats` switches Tallyho from
+live to physical scoring statistics; Tantivy uses its own statistics
+throughout. Obsolete versions can affect physical scores until a merge.
+The `cmp` checks that compaction preserved every Tallyho live score.
