@@ -23,7 +23,7 @@ priv fn use_evidence(plan: EvidencePlan) -> bool {
 }
 
 priv fn code_separator(b: u8) -> bool {
-    b == '-' || b == '_' || b == '.' || b == ':' || b == '/'
+    b == '-' || b == '_' || b == '.' || b == ':' || b == '/' || b == '+'
 }
 
 // Consume whole alphanumeric runs, including punctuation that connects two
@@ -40,7 +40,9 @@ priv fn next_code(text: str, mut at: u64) -> view str from { text } {
         while at < text.len() {
             let item = std.text.decode_char(text, at)
             let b = text.byte(at)
-            if !std.text.is_alphanumeric(item.c) {
+            // A plus can also end a model name. Consume the entire suffix
+            // so that a query for NX/17 never promotes NX/17+ or NX/17++.
+            if b != '+' && !std.text.is_alphanumeric(item.c) {
                 if !code_separator(b) || at + 1 == text.len() ||
                    !std.text.is_alphanumeric(std.text.decode_char(text, at + 1).c) { break }
             }

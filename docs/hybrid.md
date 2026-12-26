@@ -261,8 +261,9 @@ An application that sorts the page again by score loses this preference.
 
 - `Literal` looks for one distinct ASCII identifier, 3–64 bytes, starting
   with a letter and containing a digit. The separators `-`, `_`, `.`, `/`
-  and `:` can join alphanumeric runs. `AB-23` matches `AB-23.` but
-  misses `ab-23`, `AB-230` and `AB-23/R`. The first eight eligible IDs
+  and `:` can join alphanumeric runs. A `+` can join runs or end the
+  code. `AB-23` matches `AB-23.` but misses `ab-23`, `AB-230`,
+  `AB-23/R` and `AB-23+`. The first eight eligible IDs
   in **each** branch can supply a literal match. Multiple distinct codes
   in the question disable this part of the rule.
 - `Current` prefers confirmed or corrected wording; `Earlier` prefers

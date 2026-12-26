@@ -218,12 +218,14 @@ def identifiers(text, cut_left=False, cut_right=False):
     ['AB-2', 'AB-2/X', 'AB2']
     >>> identifiers("a.HE1Z AB_2 C3:/", True, True)
     {'AB_2'}
+    >>> sorted(identifiers("NX/17+ NX/17++ C++20 NX/17+é NX/17+/B."))
+    ['C++20', 'NX/17+', 'NX/17++', 'NX/17+/B']
     """
     if cut_left:
-        text = re.sub(r"^[\w.:/-]+", "", text)
+        text = re.sub(r"^[\w.:/+-]+", "", text)
     if cut_right:
-        text = re.sub(r"[\w.:/-]+\Z", "", text)
-    runs = re.findall(r"[^\W_]+(?:[._:/-][^\W_]+)*", text)
+        text = re.sub(r"[\w.:/+-]+\Z", "", text)
+    runs = re.findall(r"[^\W_](?:[^\W_]|\+|[._:/-](?=[^\W_]))*", text)
     return {s for s in runs if s.isascii() and 3 <= len(s) <= 64
             and s[0].isalpha() and any(c.isdigit() for c in s)}
 

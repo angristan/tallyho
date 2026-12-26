@@ -1,10 +1,10 @@
 namespace tallyho
 
 test "evidence recognizes only a single complete case-sensitive code" {
-    for s in ["AB-42", "R2/25.C", "TK:34", "MC_999", "A002", "B4Z"] {
+    for s in ["AB-42", "R2/25.C", "TK:34", "MC_999", "A002", "B4Z", "C++20", "NX/17+", "NX/17++"] {
         assert single_code("«$s» : $s.") == s
         assert mentions_code("«$s»", s)
-        for text in ["${s}x", "${s}_1", "${s}/FR", "前$s", "AB-$s", "${s}é"] {
+        for text in ["${s}x", "${s}_1", "${s}/FR", "前$s", "AB-$s", "${s}é", "$s+", "$s+2"] {
             assert !mentions_code(text, s)
         }
     }
@@ -14,6 +14,17 @@ test "evidence recognizes only a single complete case-sensitive code" {
     }
     assert single_code("élément : AB/13?") == "AB/13"
     assert single_code("R${std.text.repeat("1", 64)}").is_empty()
+}
+
+test "plus suffixes stay attached at punctuation and partial passage boundaries" {
+    assert single_code("NX/17 vs NX/17+").is_empty()
+    assert single_code("NX/17+?") == "NX/17+"
+    assert !mentions_code("NX/17+.", "NX/17")
+    assert !mentions_code("NX/17+/2.", "NX/17+")
+    assert !mentions_code("NX/17+é", "NX/17+")
+    assert !mentions_code(complete_words("See NX/17+", false, true), "NX/17+")
+    assert !mentions_code(complete_words("+NX/17.", true, false), "NX/17")
+    assert mentions_code(complete_words("NX/17+ is here", false, true), "NX/17+")
 }
 
 test "a literal can promote a lower ranked document without changing the branch evidence" {
