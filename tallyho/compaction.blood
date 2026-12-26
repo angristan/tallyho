@@ -40,29 +40,13 @@ priv fn compact_word(seg: Segment, ordinal: u64, mut word: CompactWord) -> bool 
     !word.text.is_empty()
 }
 
-// Match flat_document's bounds and CRC checks. Escapes, plain and gzip
-// records, and nonidentity spellings go through the ordinary decoder.
+// Escapes, plain and gzip records, and nonidentity spellings go through
+// the ordinary decoder.
 priv fn compact_record(seg: Segment, row: u64, mut words: CompactWords) -> Option<Document> fails { Error } {
     words.codes.clear()
-    if row >= seg.flat.count { fail .Corrupt }
-    let header = seg.map.view_of()
-    let stride = if seg.meta.paged { 8u64 } else { 12u64 }
-    let slot = seg.flat.records + row * stride
-    if seg.meta.paged {
-        check_pages(seg, if row == 0 { slot } else { slot - stride }, slot + stride)?
-    }
-    let flags = std.bytes.load_u32_le(header, slot)
-    let crc = std.bytes.load_u32_le(header, slot + 4)
-    let start = if row == 0 { seg.flat.start } else { (std.bytes.load_u32_le(header, slot - stride) >> 1).to_u64() }
-    let stop = (flags >> 1).to_u64()
-    let data = segment_bytes(seg)
-    let end = if seg.meta.paged { seg.flat.records - seg.start } else { data.len - seg.meta.fst_length }
-    if start < seg.flat.start || stop <= start || stop > end || stop - start > BUILDER_DOCUMENT_LIMIT ||
-       (row + 1 == seg.flat.count && stop != end) { fail .Corrupt }
-    let bytes = data[start..stop]
-    if (flags & 1) != 0 || bytes[0] != 3 { return .None }
-    let id = row_id(seg, row)
-    if record_crc(id, bytes) != crc { fail .Corrupt }
+    let (id, start, stop, compressed) = checked_flat_record(seg, row)?
+    let bytes = segment_bytes(seg)[start..stop]
+    if compressed || bytes[0] != 3 { return .None }
     let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
     let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
     if size < 8 || size < cached_length(seg, row) { fail .Corrupt }
@@ -110,10 +94,11 @@ priv fn compact_add(doc: Document, coded: bool, mut words: CompactWords, mut lis
     // envelope still accounts for escaped IDs, field names and payloads.
     let bytes = if coded { words.size } else { 0u64 }
     let size = builder_json_size(doc) + bytes
-    if size > BUILDER_DOCUMENT_LIMIT { fail .Limit }
     if needs_chunk_flush(out.used, size, out.budget) { compact_flush(mut lists, mut out)? }
     out.used += size
-    if !lists.fallback && !compact_compatible(doc, coded, lists.rows) {
+    // Let the normal builder report oversized rows at flush. This keeps
+    // the same error order when the following stored record is corrupt.
+    if !lists.fallback && (size > BUILDER_DOCUMENT_LIMIT || !compact_compatible(doc, coded, lists.rows)) {
         let prior = std.mem.replace(mut lists, CompactLists { fallback: true })
         compact_fallback(mut out.batch, move prior)
     }

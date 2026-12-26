@@ -202,3 +202,104 @@ test "compaction restores code-only rows when the fast segment reaches its const
         assert std.sys.Fs.read("$root/seg-1.th")? == std.sys.Fs.read("$expected/seg-1.th")?
     }
 }
+
+test "compaction and ordinary reads reject malformed codes with valid record checksums" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-code-checks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        batch.documents[0] = competitive_doc("id10000", "blue green blue green")
+        let _ = commit(root, batch)?
+        let initial = open_index(root)?
+        let directory = initial.segments[0].flat.records
+        let header = initial.segments[0].start
+        let begin = header + initial.segments[0].flat.start
+        close(move initial)
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let end = header + (std.bytes.load_u32_le(raw.view_of(), directory) >> 1).to_u64()
+        assert raw[begin] == 3 && raw[begin + 1] == 21 && end == begin + 7
+        for mode in 0..4 {
+            let bad = raw.clone()
+            if mode == 0 { bad[begin + 1] = 24; bad[end - 1] = 128 }
+            if mode == 1 { bad[begin + 2] = 255; bad[begin + 3] = 255 }
+            if mode == 2 { bad[begin + 1] = 20 }
+            if mode == 3 { bad[begin + 1] = 10; bad[begin + 4] = 0 }
+            let crc = record_crc("id10000", bad.view_of()[begin..end])
+            bad.put_u32_le(directory + 4, crc)
+            let frame = std.hash.crc32(bad.view_of()[0..header])
+            bad.put_u32_le(bad.len() - 4, frame)
+            publish(path, bad.view_of(), false)?
+            let index = open_index(root)?
+            defer close(move index)
+            let seg = index.segments[0]
+            let words = CompactWords { dictionary: Vec.filled(seg.flat.words, CompactWord {}) }
+            let _ = checked_flat_record(seg, 0)?
+            assert (try flat_document(seg, 0)) is .Err(.Corrupt)
+            assert (try compact_record(seg, 0, mut words)) is .Err(.Corrupt)
+            assert (try compact(root)) is .Err(.Corrupt)
+            assert committed_generation(root)? == 1
+        }
+    }
+}
+
+test "compaction falls back to plain text when codes grow after a dictionary merge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-code-growth")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let expected = std.r#test.TempDir.join(temp, "expected")?
+        std.sys.Fs.make_dir_all(expected)?
+        let a = Batch {}
+        let b = Batch {}
+        for i in 0..4096u64 {
+            let text = if i == 0 { "a b c d e" } else { "green orange" }
+            a.documents.push(competitive_doc("id${10000 + i}", text))
+            b.documents.push(competitive_doc("id${20000 + i}", "common token${i % 127}"))
+        }
+        let _ = commit(root, a)?
+        let old = open_index(root)?
+        defer close(move old)
+        let first = old.segments[0]
+        let words = CompactWords { dictionary: Vec.filled(first.flat.words, CompactWord {}) }
+        assert compact_record(first, 0, mut words)?.is_some() && words.codes.len() == 5
+        let _ = commit(root, b)?
+        for doc in move b.documents { a.documents.push(move doc) }
+        let id = compact(root)?
+        let _ = write_chunk(expected, a, id, .None)?
+        assert std.sys.Fs.read("$root/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
+        let current = open_index(root)?
+        defer close(move current)
+        assert compact_record(current.segments[0], 0, mut words)?.is_none()
+        assert get(current, "id10000")?.text[0].value == "a b c d e"
+        verify(current)?
+    }
+}
+
+test "compaction reports a corrupt following record before the pending chunk size error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-code-errors")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        let _ = commit(root, batch)?
+        // Construct a readable historical row whose JSON escaping exceeds
+        // the current builder limit. The regular writer rejects this input.
+        let sizes = builder_validate(batch, .None)?
+        batch.documents[0].stored = std.text.repeat("\u{0001}", BUILDER_DOCUMENT_LIMIT / 6 + 1)
+        assert (try builder_validate(batch, .None)) is .Err(.Limit)
+        let plans = compile_analysis(batch.analyzer, [])?
+        let seg = build_validated_segment(batch.analyzer, batch.documents.view_of(), [], sizes.view_of(),
+                                          plans, 1, .None, .Some(CHUNK_BYTES), true)?
+        defer close_segment(move seg)
+        assert seg.meta.flat
+        write_segment(root, 1, mut seg)?
+        assert (try compact(root)) is .Err(.Limit)
+        let offset = seg.meta.rows[1].offset
+        seg.data[offset] ^= 1
+        write_segment(root, 1, mut seg)?
+        assert (try compact(root)) is .Err(.Corrupt)
+        assert committed_generation(root)? == 1 && !std.sys.Fs.exists("$root/.txn-0")?
+    }
+}

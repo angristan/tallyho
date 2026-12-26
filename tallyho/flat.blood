@@ -363,13 +363,14 @@ priv fn check_flat_order(ids: [u8], width: u64) fails { Error } {
     }
 }
 
-priv fn flat_document(seg: Segment, row: u64) -> Document fails { Error } {
+// Both ordinary reads and ordered compaction must validate the original
+// row boundary, ID and record checksum before interpreting its contents.
+priv fn checked_flat_record(seg: Segment, row: u64) -> (str, u64, u64, bool) fails { Error } {
     if row >= seg.flat.count { fail .Corrupt }
     let header = seg.map.view_of()
     let stride = if seg.meta.paged { 8u64 } else { 12u64 }
     let slot = seg.flat.records + row * stride
     if seg.meta.paged {
-        normal_read_ahead(seg)
         check_pages(seg, if row == 0 { slot } else { slot - stride }, slot + stride)?
     }
     let flags = std.bytes.load_u32_le(header, slot)
@@ -383,8 +384,15 @@ priv fn flat_document(seg: Segment, row: u64) -> Document fails { Error } {
     let bytes = data[start..stop]
     let id = row_id(seg, row)
     if record_crc(id, bytes) != crc { fail .Corrupt }
-    if (flags & 1) == 0 && bytes[0] == 3 { return decode_words(seg, row, bytes, move id)? }
-    let info = Row { id: move id, tags: [], numbers: [], offset: start, length: stop - start, compressed: (flags & 1) != 0,
+    (move id, start, stop, (flags & 1) != 0)
+}
+
+priv fn flat_document(seg: Segment, row: u64) -> Document fails { Error } {
+    if seg.meta.paged { normal_read_ahead(seg) }
+    let (id, start, stop, compressed) = checked_flat_record(seg, row)?
+    let bytes = segment_bytes(seg)[start..stop]
+    if !compressed && bytes[0] == 3 { return decode_words(seg, row, bytes, move id)? }
+    let info = Row { id: move id, tags: [], numbers: [], offset: start, length: stop - start, compressed,
                      lengths: [Number { name: seg.flat.field.clone(), value: cached_length(seg, row).to_i64() }] }
     if !info.compressed { return decode_record(bytes, info)? }
     let plain = std.compress.gzip.decompress(bytes, BUILDER_DOCUMENT_LIMIT) catch { _ => fail .Corrupt }
