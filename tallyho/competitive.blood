@@ -242,7 +242,8 @@ priv fn score_windows(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query,
 
 priv fn competitive_execution(index: Index, query: Query, exact: bool,
                               stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Execution> fails { Error } {
-    if stop.is_set() || !same_analysis(index.analyzer, Analyzer {}) ||
+    // These competitive bounds and precomputed impact tables use f64.
+    if stop.is_set() || query.tantivy_f32 is .Some(true) || !same_analysis(index.analyzer, Analyzer {}) ||
        query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
        !query.tie_break.is_empty() || query.allowed_ids.is_some() ||
        query.weight_by_field.is_some() || !query.decay.field.is_empty() || query.decay.now != 0 ||

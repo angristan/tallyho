@@ -1,0 +1,102 @@
+namespace tallyho
+
+// Tantivy 0.26.2 term and phrase scores. Sum the individual native
+// term results in input order: the native buffered union can swap
+// scorers when one runs out, even with no deletions.
+priv fn compare_precision(index: Index, clauses: Vec<Clause>, expected: Vec<u32>) fails { Error } {
+    let q = Query { clauses: clauses.clone(), tantivy_norms: true, tantivy_stats: true, tantivy_f32: .Some(true) }
+    let page = search(index, q)?
+    let top = top_k(index, q)?
+    assert std.json.encode(page.hits) == std.json.encode(top)
+    let count: u64 = 0
+    for i in 0..expected.len() {
+        let explanation = explain(index, q, "$i")?
+        assert explanation.matched == (expected[i] != 0)
+        if explanation.matched {
+            assert explanation.score == std.f32.from_bits(expected[i]).to_f64()
+            count += 1
+        }
+    }
+    assert page.total == count && page.hits.len() == count
+    for hit in page.hits {
+        let row = std.num.parse_u64(hit.id) catch { _ => fail Error.Corrupt }
+        assert hit.score == std.f32.from_bits(expected[row]).to_f64()
+    }
+    let visited = visit_ranked(index, q) { id, score =>
+        let row = std.num.parse_u64(id) catch { _ => fail Error.Corrupt }
+        assert score == std.f32.from_bits(expected[row]).to_f64()
+        true
+    }?
+    assert visited == count
+}
+
+test "single precision BM25 matches native term, phrase and ordered sums" {
+    let long = "w0 w1 w2 w3"
+    for _i in 0..40 { long.push(" w4") }
+    let words = ["w0 w1 w2 w3 w0", "w3 w1 w0 w0 w1", "w1 w3 w3 w3 w1 w0", "w0 w2 w3",
+                 move long, "w0 w1", "w2 w3", "w1", "w4 w3", "w3 w0 w2 w3"]
+    let batch = Batch {}
+    for i in 0..words.len() { batch.documents.push(competitive_doc("$i", words[i])) }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let a = Clause { field: "body", text: "w0" }
+    let b = Clause { field: "body", text: "w1" }
+    let c = Clause { field: "body", text: "w2" }
+    let d = Clause { field: "body", text: "w3" }
+    compare_precision(index, [a.clone()], [1058297920, 1058297920, 1054116533, 1057066898, 1040300032,
+                                          1057736058, 0, 0, 0, 1056013089])?
+    compare_precision(index, [Clause { field: "body", kind: "phrase", text: "w0 w1" }],
+                      [1065757147, 1065757147, 0, 0, 1050276839, 1067835944, 0, 0, 0, 0])?
+    let sums: Vec<u32> = [1074926694, 1070996457, 1070398393, 1071751578, 1058897909,
+                          1067835944, 1068336897, 1062235071, 1052520433, 1071496660]
+    compare_precision(index, [a.clone(), b.clone(), c.clone(), d.clone()], sums)?
+    sums[1] += 1
+    sums[3] += 1
+    sums[4] += 1
+    compare_precision(index, [d.clone(), c.clone(), b.clone(), a.clone()], sums)?
+    compare_precision(index, [a.clone(), a.clone(), d.clone()],
+                      [1069180213, 1069180213, 1067471516, 1068313528, 1051550146,
+                       1066124666, 1052520433, 0, 1052520433, 1068292668])?
+}
+
+test "f32 scoring uses global shard statistics and rounds every required contribution" {
+    let a = Batch { documents: [competitive_doc("a", "red red"), competitive_doc("b", "red blue green")] }
+    let b = Batch { documents: [competitive_doc("c", "green red blue"), competitive_doc("d", "green")] }
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory(a)?)
+    shards.push_linear(in_memory(b)?)
+    for doc in b.documents { a.documents.push(doc.clone()) }
+    let all = in_memory(a)?
+    defer close(move all)
+    let q = Query { clauses: [Clause { field: "body", text: "red", occur: "must" },
+                              Clause { field: "body", text: "blue", occur: "must" },
+                              Clause { field: "body", text: "green", occur: "must" }] }
+    let plain = search(all, q)?
+    assert !std.json.encode(q).contains("tantivy_f32")
+    q.tantivy_f32 = .Some(false)
+    assert std.json.encode(search(all, q)?) == std.json.encode(plain)
+    q.tantivy_f32 = .Some(true)
+    assert exact_intersection(all, q)?.is_none()
+    for physical in [true, false] {
+        q.tantivy_stats = physical
+        check_combined(shards, all, q)?
+    }
+    let first = search(all, q)?.hits[0]
+    assert first.score == first.score.to_f32().to_f64() && first.score != plain.hits[0].score
+}
+
+test "single precision rejects unsupported scoring shapes even without results" {
+    let index = in_memory(Batch {})?
+    defer close(move index)
+    for q in [Query { clauses: [Clause { text: "go", boost: 2.0 }] },
+              Query { clauses: [Clause { kind: "prefix", text: "go" }] },
+              Query { nodes: [Node { kind: "all" }] },
+              Query { weight_by_field: .Some("size") }, Query { decay: Decay { field: "stamp" } }] {
+        let invalid = q.clone()
+        invalid.tantivy_f32 = .Some(true)
+        invalid.limit = 0
+        assert (try search(index, invalid)) is .Err(.Invalid)
+        assert (try top_k(index, invalid)) is .Err(.Invalid)
+    }
+}

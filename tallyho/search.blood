@@ -50,6 +50,7 @@ priv struct SearchPlan {
     needs_exact_stats: bool = false
     tantivy_norms: bool = false
     tantivy_stats: bool = false
+    tantivy_f32: bool = false
     score_nodes: Vec<bool> = []
     k: u64 = 0
 }
@@ -76,6 +77,16 @@ priv fn plan_configured(query: Query, count: u64, analyzer: Analyzer, schema: Op
 priv fn check_query_shape(query: Query) fails { Error } {
     let filters = query.tags.len() + query.ranges.len() + query.tag_filters.len()
     if query.clauses.len() > 256 || filters > 1024 { fail .Limit }
+    if query.tantivy_f32 is .Some(true) {
+        if !query.nodes.is_empty() || query.weight_by_field.is_some() || !query.decay.field.is_empty() { fail .Invalid }
+        for clause in query.clauses {
+            if clause.boost != 1.0 { fail .Invalid }
+            match clause.kind {
+                "term" | "raw_term" | "phrase" | "raw_phrase" => (),
+                _ => fail .Invalid,
+            }
+        }
+    }
     for filter in query.tag_filters {
         if !valid_name(filter.name) { fail .Invalid }
         if filter.include.len() + filter.exclude.len() > 1024 { fail .Limit }
@@ -130,7 +141,8 @@ priv fn plan_bounded(query: Query, count: u64, analyzer: Analyzer, schema: Optio
                      mut budget: VariantBudget) -> SearchPlan fails { Error } {
     check_query_shape(query)?
     if schema is .Some(s) { check_query_access(s, query)? }
-    let plan = SearchPlan { allowed: Set.new(), tantivy_norms: query.tantivy_norms, tantivy_stats: query.tantivy_stats }
+    let plan = SearchPlan { allowed: Set.new(), tantivy_norms: query.tantivy_norms, tantivy_stats: query.tantivy_stats,
+                            tantivy_f32: query.tantivy_f32 is .Some(true) }
     if query.weight_by_field is .Some(name) { plan.weight_kind = weight_kind(schema, name)? }
     if query.allowed_ids is .Some(ids) {
         for id in ids { let _ = plan.allowed.insert_str_view(id) }
@@ -297,7 +309,11 @@ priv fn record_match(mut state: RowMatch, seg: Segment, row: u64, clause: Search
         else if !clause.lexical { 1.0 }
         else if clause.json.is_some() { bm25_length(weight, 1, count)? }
         else { bm25(weight, seg, row, field, count)? }
-    state.score += score * clause.boost
+    // Keep input order. Even the two native collectors can add OR
+    // contributions in different orders, depending on segment layout.
+    if weight.tantivy_f32 {
+        state.score = (state.score.to_f32() + score.to_f32()).to_f64()
+    } else { state.score += score * clause.boost }
 }
 
 priv fn apply_clause(seg: Segment, clause: SearchClause, ordinal: u64,

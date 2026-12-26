@@ -2,6 +2,7 @@ namespace tallyho
 
 priv struct FieldStats {
     no_norms: bool = false
+    tantivy_f32: bool = false
     documents: u64 = 0
     tantivy_norms: bool = false
     length: u64 = 0
@@ -79,6 +80,7 @@ priv fn add_population(mut stats: FieldStats, info: FieldTotals, rows: u64, plan
     stats.documents += n
     stats.length += length
     stats.tantivy_norms = plan.tantivy_norms
+    stats.tantivy_f32 = plan.tantivy_f32
     stats.no_norms = stats.no_norms || info.no_norms
 }
 
@@ -126,6 +128,7 @@ priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str
 priv struct Weight {
     no_norms: bool = false
     basic: bool = false
+    tantivy_f32: bool = false
     idf: f64 = 0.0
     average: f64 = 0.0
     tantivy_norms: bool = false
@@ -138,6 +141,18 @@ priv fn field_weight(fields: Map<str, FieldStats>, field: str, words: [str]) -> 
 }
 
 priv fn stats_weight(stats: FieldStats, words: [str]) -> Weight fails { Error } {
+    if stats.tantivy_f32 {
+        let sum: f32 = 0.0
+        for word in words {
+            let df = stats.frequency.lookup(word) ?? 0
+            if df > stats.documents { fail .Corrupt }
+            let x = ((stats.documents - df).to_f32() + 0.5f32) / (df.to_f32() + 0.5f32)
+            sum += std.f32.ln(1.0f32 + x)
+        }
+        let average = stats.length.to_f32() / stats.documents.to_f32()
+        return Weight { idf: sum.to_f64(), average: average.to_f64(), tantivy_f32: true,
+                        no_norms: stats.no_norms, tantivy_norms: stats.tantivy_norms }
+    }
     let idf: f64 = 0.0
     for word in words {
         let df = stats.frequency.lookup(word) ?? 0
@@ -176,6 +191,11 @@ priv fn bm25_length(weight: Weight, length: u64, frequency: u64) -> f64 fails { 
     if weight.average <= 0.0 { fail .Corrupt }
     let tf = score_tf(weight, frequency)
     let dl = score_length(weight, length)
+    if weight.tantivy_f32 {
+        let norm = 1.2f32 * (0.25f32 + 0.75f32 * dl.to_f32() / weight.average.to_f32())
+        let factor = tf.to_f32() / (tf.to_f32() + norm)
+        return (weight.idf.to_f32() * 2.2f32 * factor).to_f64()
+    }
     let norm = 1.2 * (0.25 + 0.75 * dl.to_f64() / weight.average)
     weight.idf * (tf * 2.2 / (tf + norm))
 }

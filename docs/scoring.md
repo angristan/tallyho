@@ -30,8 +30,8 @@ Other JSON predicates contribute the clause boost once per matching row.
 
 ## Tantivy comparisons
 
-Two independent `Query` flags control corpus statistics and length normalization.
-Both default to `false`:
+Three independent `Query` flags control corpus statistics, length
+normalization and arithmetic. All are off by default:
 
 - `tantivy_stats: true` uses every physical row in each segment with at
   least one live row. Missing fields add to `N` with zero tokens. Deleted
@@ -42,6 +42,22 @@ Both default to `false`:
 - `tantivy_norms: true` uses `tantivy_norm(tokens)` for `dl` only.
   `avgdl` always uses unrounded totals. In `tests/tantivy.py` the switch
   is `--tantivy-norms`. `tests/conformance.py` enables both flags.
+- `tantivy_f32: true` computes BM25 in single precision for flat,
+  unboosted `term`, `raw_term`, `phrase` and `raw_phrase` queries.
+  Tags, ranges and ID masks still apply. Other clause types, query
+  trees, field weighting and decay return `Invalid`. Tallyho skips
+  competitive pruning and specialized intersections in this mode.
+  It widens each final score to `f64` for the usual hit API.
+
+Single precision changes more than the final rounding. Tallyho converts
+token and document counts before division, sums `ln(1 + x)` values in
+phrase order, computes `(idf * 2.2) * (tf / (tf + norm))`, and rounds
+each addition in query order. `std.f32.ln` rounds a double-precision
+logarithm and can differ from a platform's `logf`. An IDF can round to
+zero on a very common term. Membership still includes that term's hits.
+Tantivy's buffered union can reorder terms as scorers finish. Its
+top-only collector can also accumulate in a different order from its
+counted collector. Tallyho keeps stable-ID tie breaking in every mode.
 
 Tantivy stores a one-byte fieldnorm. Its 256 decoded lengths start at zero
 and advance by one through 40. The step then doubles every eight entries.
@@ -58,7 +74,7 @@ the documents included in field statistics also matter.
 
 After a merge involving deletions, Tantivy 0.26.2 can estimate token
 totals from the surviving rows' rounded field norms. Tallyho keeps
-unrounded totals even with both flags enabled. In the [ticket comparison](benchmarks/performance-09.md#why-a-native-merge-changes-ticket-rankings),
+unrounded totals even with all three flags enabled. In the [ticket comparison](benchmarks/performance-09.md#why-a-native-merge-changes-ticket-rankings),
 the compacted indexes agreed on the top 20 after breaking ties by ID,
 but the difference in average field length changed deeper rankings.
 
