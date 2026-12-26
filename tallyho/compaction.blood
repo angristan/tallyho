@@ -1,0 +1,289 @@
+namespace tallyho
+
+// Word codes represent exact surface forms. When each spelling is a
+// normalized token, the codes are also the position stream. Cache each
+// checked spelling for one input segment and its hit slot for one output
+// chunk. Rebuild from source even if old inverted lists are damaged.
+priv struct CompactWord {
+    text: str = ""
+    slot: u64 = std.u64.MAX
+    generation: u64 = 0
+}
+
+priv struct CompactWords {
+    dictionary: Vec<CompactWord> = []
+    size: u64 = 0
+    codes: Vec<u16> = []
+}
+
+priv struct CompactLists {
+    hits: Map<str, Vec<u64>> = Map.new()
+    rows: Vec<Row> = []
+    slots: Vec<u32> = []
+    transcode: bool = true
+    fallback: bool = false
+    // At most one base row was decoded before fallback disabled the fast reader.
+    pending: Option<(u64, str)> = .None
+}
+
+priv fn compact_word(seg: Segment, ordinal: u64, mut word: CompactWord) -> bool fails { Error } {
+    if !word.text.is_empty() { return true }
+    let text = term_word(seg, ordinal)?
+    // Even malformed overlapping dictionary ranges cannot inflate this
+    // cache: at most 32768 inline strings are retained at a time.
+    if text.len() > 23 { return false }
+    for c: u32 in text.chars() {
+        let ch = std.text.Char(c)
+        if !std.text.is_alphanumeric(ch) || std.text.lower_char(ch) != ch { return false }
+    }
+    word.text = move text
+    !word.text.is_empty()
+}
+
+// Match flat_document's bounds and CRC checks. Escapes, plain and gzip
+// records, and nonidentity spellings go through the ordinary decoder.
+priv fn compact_record(seg: Segment, row: u64, mut words: CompactWords) -> Option<Document> fails { Error } {
+    words.codes.clear()
+    if row >= seg.flat.count { fail .Corrupt }
+    let header = seg.map.view_of()
+    let stride = if seg.meta.paged { 8u64 } else { 12u64 }
+    let slot = seg.flat.records + row * stride
+    if seg.meta.paged {
+        check_pages(seg, if row == 0 { slot } else { slot - stride }, slot + stride)?
+    }
+    let flags = std.bytes.load_u32_le(header, slot)
+    let crc = std.bytes.load_u32_le(header, slot + 4)
+    let start = if row == 0 { seg.flat.start } else { (std.bytes.load_u32_le(header, slot - stride) >> 1).to_u64() }
+    let stop = (flags >> 1).to_u64()
+    let data = segment_bytes(seg)
+    let end = if seg.meta.paged { seg.flat.records - seg.start } else { data.len - seg.meta.fst_length }
+    if start < seg.flat.start || stop <= start || stop > end || stop - start > BUILDER_DOCUMENT_LIMIT ||
+       (row + 1 == seg.flat.count && stop != end) { fail .Corrupt }
+    let bytes = data[start..stop]
+    if (flags & 1) != 0 || bytes[0] != 3 { return .None }
+    let id = row_id(seg, row)
+    if record_crc(id, bytes) != crc { fail .Corrupt }
+    let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
+    let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+    if size < 8 || size < cached_length(seg, row) { fail .Corrupt }
+    let length: u64 = 0
+    while length < size {
+        if r.at >= bytes.len { fail .Corrupt }
+        if !words.codes.is_empty() { length += 1 }
+        let code = bytes[r.at]
+        r.at += 1
+        if code == 127 { return .None }
+        let ordinal = if code < 127 {
+            if code.to_u64() >= seg.flat.common.len() { fail .Corrupt }
+            seg.flat.common[code.to_u64()].to_u64()
+        } else {
+            if r.at >= bytes.len { fail .Corrupt }
+            r.at += 1
+            (code.to_u64() - 128) * 256 + bytes[r.at - 1].to_u64()
+        }
+        if ordinal >= words.dictionary.len() { fail .Corrupt }
+        if !compact_word(seg, ordinal, mut words.dictionary[ordinal])? { return .None }
+        words.codes.push(ordinal.to_u16())
+        let word = words.dictionary[ordinal].text
+        if word.len() > size - length { fail .Corrupt }
+        length += word.len()
+    }
+    let stored: str = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
+    if r.at != bytes.len || stored.len() > BUILDER_DOCUMENT_LIMIT - size { fail .Corrupt }
+    words.size = size
+    .Some(Document { id: move id, text: [Field { name: seg.flat.field.clone(), value: "" }],
+                     stored: move stored })
+}
+
+// The source flat directory already proved the per-row constraints for
+// coded rows. Edits and ordinary rows can independently rule out flat output.
+priv fn compact_compatible(doc: Document, coded: bool, rows: Vec<Row>) -> bool {
+    if !coded && (doc.text.len() != 1 || !doc.tags.is_empty() || !doc.numbers.is_empty() ||
+                  doc.text[0].name.len() > 23 || doc.id.is_empty() || doc.id.len() > 256 ||
+                  !std.text.is_ascii(doc.id)) { return false }
+    rows.is_empty() || (rows[0].id.len() == doc.id.len() && rows[0].lengths[0].name == doc.text[0].name)
+}
+
+priv fn compact_add(doc: Document, coded: bool, mut words: CompactWords, mut lists: CompactLists,
+                    mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+    // Alphanumeric scalars and spaces need no JSON escaping. The document
+    // envelope still accounts for escaped IDs, field names and payloads.
+    let bytes = if coded { words.size } else { 0u64 }
+    let size = builder_json_size(doc) + bytes
+    if size > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+    if needs_chunk_flush(out.used, size, out.budget) { compact_flush(mut lists, mut out)? }
+    out.used += size
+    if !lists.fallback && !compact_compatible(doc, coded, lists.rows) {
+        let prior = std.mem.replace(mut lists, CompactLists { fallback: true })
+        compact_fallback(mut out.batch, move prior)
+    }
+    if lists.fallback {
+        // The caller appends this row after compact_add returns. It may
+        // already be coded when an intervening edit forced fallback.
+        if coded {
+            if lists.pending.is_some() { fail .Corrupt }
+            let text = ""
+            for code in words.codes {
+                if !text.is_empty() { text.push(" ") }
+                text.push(words.dictionary[code.to_u64()].text)
+            }
+            lists.pending = .Some((out.batch.documents.len(), move text))
+        }
+        return
+    }
+    let field = doc.text[0]
+    let base = lists.rows.len() << 32
+    // Small coded records can be rewritten without splitting and hashing
+    // their text again. Larger ones retain store_flat's gzip comparison.
+    if bytes + field.value.len() + doc.stored.len() + 10 >= RECORD_GZIP_MIN { lists.transcode = false }
+    lists.slots.push(bytes.to_u32())
+    let count = if coded {
+        lists.slots.push(words.codes.len().to_u32())
+        for i in 0..words.codes.len() {
+            let ordinal = words.codes[i].to_u64()
+            if words.dictionary[ordinal].generation != out.last || words.dictionary[ordinal].slot == std.u64.MAX {
+                let slot = lists.hits.ensure_str(words.dictionary[ordinal].text, [])
+                words.dictionary[ordinal].slot = slot
+                words.dictionary[ordinal].generation = out.last
+            }
+            let slot = words.dictionary[ordinal].slot
+            lists.hits.push_at(slot, base | i)
+            lists.slots.push(slot.to_u32())
+        }
+        words.codes.len()
+    } else { collect_default_tokens(field.value, base, mut lists.hits) }
+    lists.rows.push(Row { id: doc.id.clone(), lengths: [Number { name: field.name.clone(), value: count.to_i64() }],
+                          tags: [], numbers: [], offset: 0, length: 0, compressed: false })
+}
+
+// A nonzero size introduces one token count and that many insertion
+// slots. Recreate complete documents only when ordinary storage, chunk
+// bisection or a mixed-layout fallback needs the verbatim source.
+priv fn compact_text(keys: [str], slots: [u32]) -> str {
+    let text = ""
+    for slot in slots {
+        if !text.is_empty() { text.push(" ") }
+        text.push(keys[slot.to_u64()])
+    }
+    move text
+}
+
+priv fn compact_restore(mut batch: Batch, keys: [str], slots: Vec<u32>) {
+    let at: u64 = 0
+    for doc in mut batch.documents {
+        let size = slots[at]
+        at += 1
+        if size == 0 { continue }
+        let count = slots[at].to_u64()
+        at += 1
+        doc.text[0].value = compact_text(keys, slots.view_of()[at..at + count])
+        at += count
+    }
+}
+
+// The merged dictionary can assign different one- and two-byte codes.
+// Translate insertion slots once, then emit the same bytes as encode_words.
+priv fn compact_store(mut docs: Vec<Document>, slots: Vec<u32>, keys: Vec<str>, terms: Vec<Term>,
+                      mut common: Vec<u16>, mut rows: Vec<Row>, mut data: Vec<u8>) fails { Error } {
+    let codes = word_codes(terms, mut common)
+    let table = Vec.with_capacity<u16>(keys.len())
+    for key in keys {
+        let .Some(code) = codes.lookup_str(key) else { fail .Corrupt }
+        table.push(code)
+    }
+    let scratch: Vec<u8> = []
+    let at: u64 = 0
+    for i in 0..rows.len() {
+        let size = slots[at].to_u64()
+        at += 1
+        if size == 0 {
+            let doc = docs[i]
+            if !encode_words(doc, codes, mut scratch) { encode_record(doc, mut scratch) }
+        } else {
+            let n = slots[at].to_u64()
+            at += 1
+            scratch.clear()
+            scratch.push(3)
+            bind.Pack.pack(size, mut scratch.items)
+            for j in at..at + n {
+                let code = table[slots[j].to_u64()]
+                if code < 127 { scratch.push(code.to_u8()) } else { scratch.push_u16_be(code) }
+            }
+            if scratch.len() >= size {
+                docs[i].text[0].value = compact_text(keys.view_of(), slots.view_of()[at..at + n])
+                encode_record(docs[i], mut scratch)
+            } else { bind.Pack.pack(docs[i].stored, mut scratch.items) }
+            at += n
+        }
+        standalone_record(scratch.view_of(), mut rows[i], mut data)?
+    }
+}
+
+priv fn compact_segment(mut batch: Batch, move rows: Vec<Row>, move hits: Map<str, Vec<u64>>,
+                        slots: Vec<u32>, keys: Vec<str>, capacity: u64) -> Segment fails { Error } {
+    let fields = Map.new<str, Map<str, Vec<u64>>>()
+    fields.insert(rows[0].lengths[0].name.clone(), move hits)
+    let data: Vec<u8> = []
+    let patterns = false
+    let terms = builder_packed_dictionary(move fields, Map.new(), false, mut patterns, mut data)?
+    let paged = paged_candidate(rows)
+    if paged { cluster_postings(rows.len(), mut terms, mut data) }
+    let common: Vec<u16> = []
+    if keys.is_empty() { store_flat(batch.documents.view_of(), terms, mut common, mut rows, mut data)? }
+    else { compact_store(mut batch.documents, slots, keys, terms, mut common, mut rows, mut data)? }
+    let fst: Vec<u8> = if terms.is_empty() { [] } else { encode_fst(terms)? }
+    if data.len() > capacity || fst.len() > capacity - data.len() { fail .Limit }
+    let meta = Metadata { generation: 0, analyzer: batch.analyzer.clone(), flat: true, paged,
+                          rows: move rows, terms: move terms, deletes: [],
+                          fst_length: fst.len(), fst_crc: std.hash.crc32(fst.view_of()) }
+    let directory = encode_flat(meta, capacity - data.len() - fst.len(), common, mut data)?
+    builder_append(mut data, fst.view_of())?
+    meta.impacts = append_impacts(meta, common, data.view_of(), capacity - data.len(), mut directory)?
+    Segment { version: storage_version(meta), directory: move directory, start: 0, size: data.len(),
+              map: std.ReadMap.empty(), columns: empty_columns(), meta: move meta, data: move data, live: [] }
+}
+
+// Drop the provisional postings before the general builder runs.
+priv fn compact_fallback(mut batch: Batch, move chunk: CompactLists) {
+    compact_restore(mut batch, chunk.hits.keys_view(), chunk.slots)
+}
+
+priv fn compact_flush(mut lists: CompactLists, mut out: Chunks, capacity: u64 = BUILDER_SEGMENT_LIMIT)
+    needs { std.sys.Fs } fails { Error } {
+    let chunk = std.mem.replace(mut lists, CompactLists {})
+    // Strict ID order proves uniqueness. Fall back for small tails, mixed
+    // edits and construction limits that may need stage_range bisection.
+    if chunk.fallback {
+        if move chunk.pending is .Some(entry) {
+            let (row, text) = move entry
+            out.batch.documents[row].text[0].value = move text
+        }
+        flush_chunk(mut out)?
+        return
+    }
+    if !flat_candidate(out.batch.analyzer, chunk.rows) {
+        compact_fallback(mut out.batch, move chunk)
+        flush_chunk(mut out)?
+        return
+    }
+    if out.last == std.u64.MAX { fail .Limit }
+    let CompactLists { rows, hits, slots, transcode, .. } = move chunk
+    let keys: Vec<str> = []
+    if transcode && hits.len() <= 32768 {
+        for key in hits.keys_view() { keys.push(key.clone()) }
+    } else { compact_restore(mut out.batch, hits.keys_view(), slots) }
+    let seg = compact_segment(mut out.batch, move rows, move hits, slots, keys, capacity) catch {
+        e => {
+            if !(e is .Limit) { fail e }
+            if !keys.is_empty() { compact_restore(mut out.batch, keys.view_of(), slots) }
+            flush_chunk(mut out)?
+            return
+        }
+    }
+    defer close_segment(move seg)
+    write_segment(out.path, out.last + 1, mut seg)?
+    out.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
+    out.last += 1
+    out.batch.documents.clear()
+    out.used = 0
+}

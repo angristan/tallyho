@@ -1,0 +1,204 @@
+namespace tallyho
+
+// Compare the entire staged image (including posting positions, norms,
+// stored records, FST, impact lists and checksums) to a fresh analysis.
+test "compaction remaps dictionary codes across input segments and exact chunk boundaries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-codes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let expected = std.r#test.TempDir.join(temp, "expected")?
+        std.sys.Fs.make_dir_all(expected)?
+        let a = paged_fixture(10000)
+        let b = paged_fixture(30000)
+        for i in 0..b.documents.len() {
+            if i % 4 == 0 { b.documents[i].text[0].value = "été monde monde jour${i % 233}" }
+        }
+        b.documents[39].stored = "line\n\"quoted\""
+        a.documents[41].text[0].value = "one  two THREE  "
+        a.documents[42].text[0].value = "word longerthantheinlinecapacity word"
+        b.documents[5000].stored = std.text.repeat("large", 500)
+        let _ = commit(root, a)?
+        let _ = commit(root, b)?
+        let replacement = competitive_doc("id10012", "été new new word")
+        let _ = commit_with_payload(root, Batch { documents: [replacement.clone()], deletes: ["id10083"] }, "offset")?
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let first = Batch {}
+        let second = Batch {}
+        let budget: u64 = 0
+        for doc in a.documents {
+            if doc.id == "id10083" { continue }
+            first.documents.push(if doc.id == replacement.id { replacement.clone() } else { doc.clone() })
+        }
+        for i in 0..b.documents.len() {
+            if i < 2048 { first.documents.push(b.documents[i].clone()) }
+            else { second.documents.push(b.documents[i].clone()) }
+        }
+        for doc in first.documents { budget += builder_json_size(doc) }
+        let next = pinned.generation + 1
+        let _ = write_chunk(expected, first, next, .None)?
+        let _ = write_chunk(expected, second, next + 1, .None)?
+        assert merge_budget(root, pinned, pinned.segments.len(), budget)? == .Some(next + 1)
+        for id in next..=next + 1 {
+            assert std.sys.Fs.read("$root/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
+        }
+        let current = open_index(root)?
+        defer close(move current)
+        assert current.direct_ids && current.count == pinned.count && payload(current) == "offset"
+        verify(current)?
+        assert get(pinned, "id30039")?.stored == b.documents[39].stored
+    }
+}
+
+test "compaction matches fresh analysis for a field-only mismatch or an intervening tagged edit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for tagged in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("tallyho-mixed-codes")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.join(temp, "idx")?
+            let expected = std.r#test.TempDir.join(temp, "expected")?
+            std.sys.Fs.make_dir_all(expected)?
+            let a = flat_fixture()
+            let b = flat_fixture()
+            b.documents[0].text[0].value = "blue green blue green"
+            for i in 0..b.documents.len() {
+                b.documents[i].id = "id${30000 + i}"
+                if !tagged { b.documents[i].text[0].name = "title" }
+            }
+            let _ = commit(root, a)?
+            let _ = commit(root, b)?
+            if tagged {
+                // The first row in b has already been decoded into codes
+                // when the merge loop handles this earlier edit.
+                let patch = competitive_doc("id14095", "keep this edit")
+                patch.tags.push(Field { name: "color", value: "red" })
+                let _ = commit(root, Batch { documents: [patch.clone()] })?
+                a.documents[4095] = move patch
+            }
+            for doc in move b.documents { a.documents.push(move doc) }
+            let id = compact(root)?
+            let _ = write_chunk(expected, a, id, .None)?
+            assert std.sys.Fs.read("$root/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
+            let current = open_index(root)?
+            defer close(move current)
+            verify(current)?
+        }
+    }
+}
+
+test "compaction rejects damaged stored records and checked spelling pages before publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-bad-codes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, paged_fixture(10000))?
+        let index = open_index(root)?
+        let flat = index.segments[0].flat.clone()
+        close(move index)
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        for offset in [flat.records - 1, flat.records, flat.dictionary + 16 * flat.words] {
+            let damaged = original.clone()
+            damaged[offset] ^= 1
+            publish(path, damaged.view_of(), false)?
+            assert (try compact(root)) is .Err(.Corrupt)
+            assert committed_generation(root)? == 1
+            assert !std.sys.Fs.exists("$root/.txn-0")?
+        }
+    }
+}
+
+test "compaction restores a coded row on a field-only or ID-width mismatch and drops stale slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-code-layout")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let expected = std.r#test.TempDir.join(temp, "expected")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(expected)?
+        let words = CompactWords { dictionary: [CompactWord { text: "orange" }, CompactWord { text: "lime" }],
+                                   codes: [0, 1], size: 11 }
+        let lists = CompactLists {}
+        let out = Chunks { path: root.clone(), base: Manifest { segments: [] }, last: 0,
+                           budget: CHUNK_BYTES, batch: Batch {} }
+        for field_only in [true, false] {
+            let first = competitive_doc("abc", "")
+            compact_add(first, true, mut words, mut lists, mut out)?
+            out.batch.documents.push(move first)
+            assert lists.hits.len() == 2 && !lists.fallback
+            let other = competitive_doc(if field_only { "def" } else { "defg" }, "")
+            if field_only { other.text[0].name = "title" }
+            compact_add(other, true, mut words, mut lists, mut out)?
+            out.batch.documents.push(move other)
+            assert lists.fallback && lists.hits.len() == 0 && lists.rows.is_empty() && lists.slots.is_empty()
+            assert out.batch.documents[0].text[0].value == "orange lime"
+            let last = competitive_doc("ghi", "ordinary text")
+            compact_add(last, false, mut words, mut lists, mut out)?
+            out.batch.documents.push(move last)
+            assert lists.hits.len() == 0
+            let reference = out.batch.clone()
+            reference.documents[1].text[0].value = "orange lime"
+            compact_flush(mut lists, mut out)?
+            let id = out.last
+            let _ = write_chunk(expected, reference, id, .None)?
+            assert std.sys.Fs.read("$root/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
+            assert !lists.fallback && lists.pending.is_none()
+        }
+    }
+}
+
+test "compaction re-encodes source when the merged vocabulary exceeds two-byte codes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-code-vocabulary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let expected = std.r#test.TempDir.join(temp, "expected")?
+        std.sys.Fs.make_dir_all(expected)?
+        let reference = Batch {}
+        for start in [10000u64, 20000] {
+            let batch = Batch {}
+            for i in start..start + 4096 {
+                let doc = competitive_doc("id$i", "shared amber$i blue$i cyan$i denim$i")
+                reference.documents.push(doc.clone())
+                batch.documents.push(move doc)
+            }
+            let _ = commit(root, batch)?
+        }
+        let id = compact(root)?
+        let _ = write_chunk(expected, reference, id, .None)?
+        assert std.sys.Fs.read("$root/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
+        let current = open_index(root)?
+        defer close(move current)
+        assert current.segments.len() == 1 && current.segments[0].flat.words == 32769
+        verify(current)?
+    }
+}
+
+test "compaction restores code-only rows when the fast segment reaches its construction limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-code-limit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let expected = std.r#test.TempDir.join(temp, "expected")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(expected)?
+        let words = CompactWords { dictionary: [CompactWord { text: "berry" }], codes: [0, 0], size: 11 }
+        let lists = CompactLists {}
+        let out = Chunks { path: root.clone(), base: Manifest { segments: [] }, last: 0,
+                           budget: CHUNK_BYTES, batch: Batch {} }
+        let reference = Batch {}
+        for i in 10000u64..14096 {
+            let doc = competitive_doc("id$i", "")
+            compact_add(doc, true, mut words, mut lists, mut out)?
+            out.batch.documents.push(move doc)
+            reference.documents.push(competitive_doc("id$i", "berry berry"))
+        }
+        assert flat_candidate(out.batch.analyzer, lists.rows) && lists.transcode
+        // Lower only the provisional segment's capacity. The ordinary
+        // stage_range retry still uses the real on-disk limits.
+        compact_flush(mut lists, mut out, 1024)?
+        let _ = write_chunk(expected, reference, 1, .None)?
+        assert std.sys.Fs.read("$root/seg-1.th")? == std.sys.Fs.read("$expected/seg-1.th")?
+    }
+}
