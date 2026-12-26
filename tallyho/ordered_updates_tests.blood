@@ -1,0 +1,710 @@
+namespace tallyho
+
+// Use the full scan for scores, totals and ties. Exercise both read
+// paths explicitly: falling back to the full scan would also be correct.
+priv fn compare_ordered(index: Index, q: Query) fails { Error } {
+    let plan = plan_index(index, q, index.count)?
+    let filtered = !q.tags.is_empty() || !q.ranges.is_empty() || !q.tag_filters.is_empty()
+    let expected = search_exhaustive(index, q)?
+    for exact in [true, false] {
+        let run = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
+        assert ordered_query(index, plan, q, filtered, exact, mut run, std.sync.WaitFlag.new())?
+        if exact { assert run.page.total == expected.total }
+        assert std.json.encode(run.page.hits) == std.json.encode(expected.hits)
+    }
+    assert std.json.encode(search(index, q)?) == std.json.encode(expected)
+    assert std.json.encode(top_k(index, q)?) == std.json.encode(expected.hits)
+}
+
+priv fn check_updated_table(index: Index) fails { Error } {
+    assert !index.direct_ids && index.base_order.len() == 2
+    for physical in [false, true] {
+        let q = Query { limit: 17, offset: 3, tantivy_stats: physical, tantivy_norms: !physical,
+                        clauses: [Clause { field: "title", text: "deploy", boost: 1.7 }] }
+        compare_ordered(index, q)?
+        q.clauses.push(Clause { field: "content", text: "tea", boost: 0.25 })
+        q.clauses.push(Clause { field: "title", text: "deploy", boost: 1.7 })
+        q.clauses.push(Clause { field: "title", text: "retired" })
+        q.clauses.push(Clause { field: "title", text: "absent" })
+        q.clauses.push(Clause { field: "content", text: "fresh" })
+        compare_ordered(index, q)?
+        q.tags = [Field { name: "topic", value: "group0" }]
+        q.ranges = [Range { name: "price", low: -150, high: 1000 }]
+        q.tag_filters = [TagFilter { name: "id_tag", include: ["1", "3"], exclude: ["13"], substring: true }]
+        compare_ordered(index, q)?
+        q.offset = 127
+        q.limit = 2000
+        compare_ordered(index, q)?
+        q.clauses = []
+        assert std.json.encode(search(index, q)?) == std.json.encode(search_exhaustive(index, q)?)
+        q.limit = 0
+        assert search(index, q)?.total == search_exhaustive(index, q)?.total
+    }
+}
+
+test "ordered table merges replacements, out-of-order ties, tombstones and resurrections before pagination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-updated-table")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1153)
+        for i in 0..batch.documents.len() {
+            batch.documents[i].text[0].value = if i == 64 { "retired" } else { "deploy" }
+        }
+        let _ = commit(root, batch)?
+        let edit = Batch {}
+        for i in [1024u64, 2, 60, 128] { edit.documents.push(batch.documents[i].clone()) }
+        edit.documents[0].text[2].value = "fresh tea tea"
+        edit.documents[2].text[0].value = "hold"
+        for i in [0u64, 63, 64, 1152] { edit.deletes.push(batch.documents[i].id.clone()) }
+        for i in 0..batch.documents.len() {
+            batch.documents[i].id = "record:海:${20000 + i}"
+            batch.documents[i].text[0].value = "deploy"
+        }
+        let _ = commit(root, batch)?
+        edit.deletes.push(batch.documents[1000].id.clone())
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.direct_ids
+        let _ = commit(root, edit)?
+        assert reload_if_changed(root, mut reader)?
+        check_updated_table(reader)?
+        let changes = Batch { documents: [batch.documents[1000].clone(), batch.documents[100].clone()],
+                              deletes: [edit.documents[1].id.clone(), edit.documents[0].id.clone()] }
+        let _ = commit(root, changes)?
+        assert reload_if_changed(root, mut reader)?
+        check_updated_table(reader)?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        check_updated_table(fresh)?
+        let none = Query { clauses: [Clause { field: "title", text: "retired" }], limit: 5 }
+        compare_ordered(fresh, none)?
+        assert search(fresh, none)?.total == 0
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert search_cancellable(reader, none, stop)?.is_none()
+    }
+}
+
+test "ordered paged scoring masks gaps, sparse and dense windows and truncated impact groups" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-paged-edits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8449u64 {
+            let text = if i % 2 == 0 { "red" } else { "blue" }
+            text.push(" common")
+            if i % 31 == 0 { text.push(" north") }
+            if i % 37 == 0 { text.push(" south") }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.direct_ids && reader.segments[0].flat.norms != 0
+        let q = Query { limit: 20, clauses: [Clause { field: "body", text: "common" }] }
+        assert check_competitive(reader, q, true)?.skipped_blocks > 0
+        let edit = Batch { documents: [competitive_doc("id14096", "blue common"),
+                                       competitive_doc("id10001", "red common"),
+                                       competitive_doc("id10000a", "red common")] }
+        for i in [0u64, 63, 64, 127, 4095, 8191, 8192, 8448] {
+            edit.deletes.push(batch.documents[i].id.clone())
+        }
+        let _ = commit(root, edit)?
+        assert reload_if_changed(root, mut reader)?
+        assert reader.base_order == [1] && !reader.segments[1].hidden.is_empty()
+        compare_ordered(reader, q)?
+        assert check_competitive(reader, q, true)?.skipped_blocks > 0
+        q.offset = 12
+        compare_ordered(reader, q)?
+        // A retained shortest row was hidden. At k=32 an omitted ID can now win.
+        assert check_competitive(reader, q, true)?.decoded_blocks >= 67
+        q.offset = 0
+        for physical in [true, false] {
+            q.tantivy_stats = physical
+            q.tantivy_norms = physical
+            q.clauses = [Clause { field: "body", text: "absent" },
+                         Clause { field: "body", text: "north" }, Clause { field: "body", text: "south" }]
+            compare_ordered(reader, q)?
+            q.clauses = [Clause { field: "body", text: "red" }, Clause { field: "body", text: "blue" },
+                         Clause { field: "body", text: "common" }]
+            compare_ordered(reader, q)?
+            q.offset = 8120
+            for clause in mut q.clauses { clause.boost = std.f64.from_bits(1) }
+            compare_ordered(reader, q)?
+            q.offset = 0
+        }
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        compare_ordered(fresh, q)?
+        assert reader.segments[1].hidden == fresh.segments[1].hidden
+        let _ = commit(root, Batch { deletes: ["id10002", "id10128"] })?
+        let _ = commit(root, Batch { documents: [competitive_doc("id10002", "red common")],
+                                    deletes: ["id10065", "id18190"] })?
+        assert reload_if_changed(root, mut reader)?
+        let reopened = open_index(root)?
+        defer close(move reopened)
+        assert reader.segments[3].hidden == reopened.segments[3].hidden
+        assert reader.segments[3].hidden[0] == (7 | (1u64 << 63))
+        assert reader.segments[3].hidden[1] == (3 | (1u64 << 63))
+        assert reader.segments[3].hidden[2] == 1
+        assert mapped_segment_bytes(reader) == mapped_segment_bytes(reopened)
+        compare_ordered(reader, q)?
+        assert std.json.encode(search(reader, q)?) == std.json.encode(search(reopened, q)?)
+    }
+}
+
+test "rare term filters probe only matching rows in a table and its edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-sparse-filter")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(32768)
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: [batch.documents[0].id.clone()] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "content", text: "token65" }],
+                        tag_filters: [TagFilter { name: "id_tag", include: Vec.filled<str>(1024, "absent") }], limit: 3 }
+        let plan = plan_index(index, q, index.count)?
+        let stop = std.sync.WaitFlag.new()
+        let term = resolve_ordered(index.segments[1], plan.clauses[0], true, stop)?
+        assert term.candidates == 1 && sparse_filter(index.segments[1], [term], q) is .Rows
+        q.tag_filters.push(q.tag_filters[0].clone())
+        assert sparse_filter(index.segments[1], [term], q) is .Candidates
+        assert search(index, q)?.total == 0
+        q.tag_filters[0].include[1023] = "individual 65"
+        assert search(index, q)?.total == 0
+        q.tag_filters[1].include[1023] = "individual 65"
+        assert search(index, q)?.total == 1 && top_k(index, q)?[0].id == batch.documents[65].id
+        let changes = Batch {}
+        for i in 1..=64u64 { changes.documents.push(batch.documents[i].clone()) }
+        changes.documents[0].text[2].value = "token65"
+        let _ = commit(root, changes)?
+        assert reload_if_changed(root, mut index)?
+        let delta = resolve_ordered(index.segments[0], plan.clauses[0], true, stop)?
+        assert delta.candidates == 1 && sparse_filter(index.segments[0], [delta], q) is .Candidates
+        assert search(index, q)?.total == 1
+        for f in mut q.tag_filters { f.include[1022] = "individual 1" }
+        assert search(index, q)?.total == 2
+        let _ = q.tag_filters.pop() catch { _ => fail Error.Invalid }
+        q.tag_filters[0].include = ["individual 1", "individual 65"]
+        q.ranges = [Range { name: "price", low: -85, high: std.i64.MAX }]
+        compare_ordered(index, q)?
+        assert search(index, q)?.total == 2
+        q.tag_filters[0].exclude = ["al 1"]
+        q.tag_filters[0].substring = true
+        compare_ordered(index, q)?
+        assert search(index, q)?.total == 1
+    }
+}
+
+test "edited tables prune skewed unions and classify low-cardinality filters once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-skewed-table")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(32768)
+        for i in 0..2048u64 { batch.documents[i].text[2].value.push(" narrow") }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: [batch.documents[32767].id.clone()] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "content", text: "tea" },
+                                   Clause { field: "content", text: "token0" }],
+                        limit: 1, tantivy_stats: true }
+        let ranked = check_competitive(index, q, false)?
+        assert ranked.scored_rows == 1 && ranked.skipped_blocks >= 255
+        let counted = check_competitive(index, q, true)?
+        assert counted.page.total == 32767 && counted.scored_rows == 1
+        q.tag_filters = [TagFilter { name: "present", include: Vec.filled<str>(1024, "absent") }]
+        q.tag_filters[0].include[1023] = ""
+        q.clauses = [Clause { field: "content", text: "narrow" }]
+        let plan = plan_index(index, q, index.count)?
+        let stop = std.sync.WaitFlag.new()
+        let seg = index.segments[1]
+        let term = resolve_ordered(seg, plan.clauses[0], true, stop)?
+        assert term.candidates == 2048 && sparse_filter(seg, [term], q) is .Columns
+        assert search(index, q)?.total == 2048
+        let filter = q.tag_filters[0].clone()
+        for _ in 0..31 { q.tag_filters.push(filter.clone()) }
+        assert search(index, q)?.total == 2048 && top_k(index, q)?[0].id == batch.documents[0].id
+        stop.notify_all()
+        assert search_cancellable(index, q, stop)?.is_none()
+        q.clauses.push(Clause { field: "content", text: "token0" })
+        q.tag_filters = [TagFilter { name: "topic", exclude: ["group0"] }]
+        compare_ordered(index, q)?
+        assert search(index, q)?.total == 1536
+    }
+}
+
+test "overlapping mapped ID prefixes compare as bytes through edits and pagination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-prefix-overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        let _ = commit(root, batch)?
+        for i in 0..batch.documents.len() {
+            batch.documents[i].id = "record:海:105${10000 + i}"
+        }
+        let _ = commit(root, batch)?
+        let edit = Batch {}
+        for key in ["record:海:105", "record:海:10510000", "record:海:1", "record:海", "record:湖", "record:海:105é"] {
+            let doc = batch.documents[0].clone()
+            doc.id = key.clone()
+            edit.documents.push(move doc)
+        }
+        let _ = commit(root, edit)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.base_order.len() == 1
+        assert index.segments[1].table.prefix == "record:海:1051" && index.segments[2].table.prefix == "record:海:1"
+        let keys: Vec<str> = []
+        for seg in index.segments {
+            for row in 0..row_count(seg) { if row_live(seg, row) { keys.push(row_id(seg, row)) } }
+        }
+        keys.sort()
+        let q = Query { clauses: [Clause { field: "content", text: "tea" }], limit: 41 }
+        for offset in [0u64, 490, 1019, 1504, 2016, 2054] {
+            q.offset = offset
+            compare_ordered(index, q)?
+            let ids = sorted_ids(index, q, [SortKey { field: "", kind: "id", ascending: true }])?
+            assert ids == keys.slice(offset, std.num.min(offset + q.limit, keys.len()))
+        }
+        q.offset = keys.len()
+        assert search(index, q)?.hits.is_empty() && top_k(index, q)?.is_empty()
+    }
+}
+
+test "a losing base ID stays borrowed when a matching edit wins by score or ID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-long-base")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        batch.documents[1024].id.push(std.text.repeat("x", 262144))
+        let _ = commit(root, batch)?
+        let edit = batch.documents[0].clone()
+        edit.id = "record:海:11024"
+        for text in ["token1024 token1024", "green tea token1024"] {
+            edit.text[2].value = text.clone()
+            let _ = commit(root, Batch { documents: [edit.clone()], deletes: [batch.documents[500].id.clone()] })?
+            let index = open_index(root)?
+            defer close(move index)
+            assert index.base_order.len() == 1
+            let q = Query { clauses: [Clause { field: "content", text: "token1024" }], limit: 1 }
+            let expected = search_exhaustive(index, q)?
+            assert expected.total == 2 && expected.hits[0].id == edit.id
+            for exact in [true, false] {
+                let bytes = std.perf.heap_bytes()
+                let .Some(run) = competitive_execution(index, q, exact)? else { fail Error.Invalid }
+                assert std.perf.heap_bytes() - bytes < 65536
+                assert std.json.encode(run.page.hits) == std.json.encode(expected.hits)
+                if exact { assert run.page.total == 2 }
+            }
+        }
+    }
+}
+
+test "deep skewed pages defer long IDs and rare terms stream through deletions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-streaming-table")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(32768)
+        for doc in mut batch.documents { doc.id = "long-identifier-prefix:${doc.id}" }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "content", text: "tea" },
+                                   Clause { field: "content", text: "token0" }], offset: 30000, limit: 1 }
+        for edited in [false, true] {
+            if edited {
+                let _ = commit(root, Batch { deletes: [batch.documents[0].id.clone()] })?
+                assert reload_if_changed(root, mut index)?
+                q.offset = 0
+                q.clauses = [Clause { field: "content", text: "token65" }]
+            }
+            for filtered in [false, true] {
+                if filtered && !edited { continue }
+                q.tags = if filtered { [Field { name: "topic", value: "group1" }] } else { [] }
+                for physical in [false, true] {
+                    q.tantivy_stats = physical
+                    let expected = search_exhaustive(index, q)?
+                    for exact in [true, false] {
+                        let before = std.perf.heap_allocs()
+                        let bytes = std.perf.heap_bytes()
+                        let .Some(run) = competitive_execution(index, q, exact)? else { fail Error.Invalid }
+                        // Copying a long ID per heap entry costs 30,001 allocations.
+                        // A table-sized score vector alone costs 256 KiB.
+                        assert std.perf.heap_allocs() - before < 256
+                        if edited { assert std.perf.heap_bytes() - bytes < 65536 }
+                        assert run.page.hits.len() == 1
+                        if exact { assert run.page.total == expected.total }
+                        assert std.json.encode(run.page.hits) == std.json.encode(expected.hits)
+                    }
+                }
+            }
+            q.tags = []
+        }
+        // A physical union with only one present term must still exclude
+        // the deleted posting, even when it is the entire list.
+        q.clauses.push(Clause { field: "content", text: "absent" })
+        for word in ["token0", "tea"] {
+            q.clauses[0].text = word.clone()
+            let run = check_competitive(index, q, true)?
+            assert run.page.total == run.scored_rows
+        }
+    }
+}
+
+test "deep pages keep ordered IDs through tombstones and unrelated edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-deep-page")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..65536u64 { batch.documents.push(competitive_doc("id${10000 + i}", "common")) }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10000"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 1, offset: 60000, clauses: [Clause { field: "body", text: "common" }] }
+        for word in ["unrelated", "common"] {
+            let .Some(run) = competitive_execution(index, q, true)? else { fail Error.Invalid }
+            assert run.page.total == 65535 && run.page.hits[0].id == "id70001"
+            assert run.merged_rows == 0
+            let _ = commit(root, Batch { documents: [competitive_doc("id10000", word)] })?
+            assert reload_if_changed(root, mut index)?
+        }
+        let .Some(run) = competitive_execution(index, q, true)? else { fail Error.Invalid }
+        assert run.merged_rows == 60001 && run.page.total == 65536 && run.page.hits[0].id == "id70000"
+    }
+}
+
+test "deep table pages skip filtered edits and hidden physical unions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-deep-filter")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(4096)
+        let _ = commit(root, batch)?
+        let changes = Batch {}
+        for i in 0..130u64 { changes.documents.push(batch.documents[i].clone()) }
+        changes.documents[129].text[2].value = "unrelated"
+        let _ = commit(root, changes)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 1, offset: 3000, tantivy_stats: true,
+                        clauses: [Clause { field: "content", text: "tea" },
+                                  Clause { field: "content", text: "absent" }],
+                        ranges: [Range { name: "price", low: 0, high: 5000 }] }
+        for exact in [true, false] {
+            assert check_competitive(index, q, exact)?.merged_rows == 0
+        }
+        q.ranges = []
+        assert check_competitive(index, q, true)?.merged_rows == 3001
+        let remove = Batch {}
+        for i in 0..129u64 { remove.deletes.push(batch.documents[i].id.clone()) }
+        let _ = commit(root, remove)?
+        assert reload_if_changed(root, mut index)?
+        assert index.segments[1].has_live && !index.segments[1].all_live
+        for exact in [true, false] {
+            assert check_competitive(index, q, exact)?.merged_rows == 0
+        }
+    }
+}
+
+test "sparse filtered top-k validates positions in a losing table block" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-sparse-positions")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, mapped_fixture(1025))?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "content", text: "token0", boost: 100.0 },
+                                  Clause { field: "content", text: "token256" }],
+                        tags: [Field { name: "topic", value: "group0" }], limit: 1 }
+        let run = check_competitive(index, q, false)?
+        assert run.page.hits[0].id == "record:海:10000" && run.pruned_windows == 1
+        let .Some(col) = index.segments[0].table.norms.index_of_str_opt("content") else { fail Error.Invalid }
+        {
+            let fields = index.segments[0].table.norms.values_view_mut()
+            fields[col].values[256] = 2
+        }
+        assert (try search(index, q)) is .Err(.Corrupt)
+        assert (try top_k(index, q)) is .Err(.Corrupt)
+    }
+}
+
+test "ordered edits validate hidden postings even with a filter that excludes every row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-hidden-posting")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1100)
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: [batch.documents[65].id.clone()] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "content", text: "token65" }],
+                        tags: [Field { name: "absent", value: "a" }], limit: 3 }
+        compare_ordered(index, q)?
+        let seg = index.segments[1]
+        let term = lookup_terms(seg, "content", "token65", "term")?[0]
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(seg.map.view_of())
+        bytes[seg.start + term_info(seg, term)?.offset] ^= 1
+        publish("$root/seg-1.th", bytes.view_of(), false)?
+        let broken = open_index(root)?
+        defer close(move broken)
+        assert (try search(broken, q)) is .Err(.Corrupt)
+        assert (try top_k(broken, q)) is .Err(.Corrupt)
+        compare_ordered(index, q)?
+    }
+}
+
+test "edits preserve primary posting checks on an untouched segment with impacts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-edited")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for start in [10000u64, 20000] {
+            let batch = Batch {}
+            for i in 0..4096u64 {
+                batch.documents.push(competitive_doc("id${start + i}", "pad common"))
+            }
+            let _ = commit(root, batch)?
+        }
+        let _ = commit(root, Batch { deletes: ["id20080"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "body", text: "common" }], limit: 10 }
+        assert check_competitive(index, q, true)?.skipped_blocks == 64
+        let seg = index.segments[2]
+        assert seg.all_live && !index.direct_ids && !seg.flat.impacts.is_empty()
+        let term = lookup_terms(seg, "body", "common", "term")?[0]
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(seg.map.view_of())
+        bytes[seg.start + term_info(seg, term)?.offset] ^= 1
+        publish("$root/seg-1.th", bytes.view_of(), false)?
+        let broken = open_index(root)?
+        defer close(move broken)
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            assert (try search(broken, q)) is .Err(.Corrupt)
+            assert (try top_k(broken, q)) is .Err(.Corrupt)
+            compare_ordered(index, q)?
+        }
+    }
+}
+
+test "impacts on a live range check omitted positions after an edit to another range" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-other-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for start in [10000u64, 20000] {
+            let batch = Batch {}
+            for i in 0..8192u64 { batch.documents.push(competitive_doc("id${start + i}", "pad common")) }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        let _ = commit(root, Batch { deletes: ["id20080"] })?
+        assert reload_if_changed(root, mut index)?
+        let seg = index.segments[2]
+        assert seg.all_live && seg.flat.norms != 0 && !seg.flat.impacts.is_empty()
+        let ordinal = lookup_terms(seg, "body", "common", "term")?[0]
+        assert !checked_postings(seg, ordinal)
+        let q = Query { clauses: [Clause { field: "body", text: "common" }], limit: 10 }
+        assert check_competitive(index, q, true)?.skipped_blocks == 128
+        assert checked_postings(seg, ordinal)
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[seg.flat.norms + 256] = 1
+        let crc = std.hash.crc32(bytes.view_of()[0..seg.start])
+        bytes.put_u32_le(bytes.len() - 4, crc)
+        publish(path, bytes.view_of(), false)?
+        let bad = open_index(root)?
+        defer close(move bad)
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            assert (try search(bad, q)) is .Err(.Corrupt)
+            assert (try top_k(bad, q)) is .Err(.Corrupt)
+            assert search(index, q)?.total == 16383
+        }
+    }
+}
+
+test "live postings decoded for hidden frequency still check lengths before using impacts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..4096u64 {
+            batch.documents.push(competitive_doc("id${10000 + i}", "pad common"))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10080"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "body", text: "common" }], limit: 10 }
+        assert check_competitive(index, q, true)?.skipped_blocks == 32
+        let ord = lookup_terms(index.segments[1], "body", "common", "term")?[0]
+        let bad = term_info(index.segments[1], ord)?
+        bad.crc ^= 1
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert ordered_frequency(index.segments[1], ord, bad, stop)? == 0
+        assert (try ordered_frequency(index.segments[1], ord, bad, std.sync.WaitFlag.new())) is .Err(.Corrupt)
+        q.limit = 33
+        assert check_competitive(index, q, true)?.scored_rows == 4095
+        q.limit = 10
+        for row in [64u64, 80, 256] {
+            index.segments[1].lengths[row] = 1
+            assert (try search(index, q)) is .Err(.Corrupt)
+            assert (try top_k(index, q)) is .Err(.Corrupt)
+            index.segments[1].lengths[row] = 2
+        }
+    }
+}
+
+test "edited paged impacts validate unaffected, live and hidden positions before block skips" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-paged-hidden")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            batch.documents.push(competitive_doc("id${10000 + i}", "pad common"))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10080"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[1]
+        assert seg.flat.norms != 0 && !seg.flat.impacts.is_empty()
+        let ordinal = lookup_terms(seg, "body", "common", "term")?[0]
+        assert !checked_postings(seg, ordinal)
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert ordered_frequency(seg, ordinal, term_info(seg, ordinal)?, stop)? == 0
+        assert !checked_postings(seg, ordinal)
+        let q = Query { clauses: [Clause { field: "body", text: "common" }], limit: 10 }
+        assert check_competitive(index, q, true)?.skipped_blocks == 64
+        assert checked_postings(seg, ordinal)
+        let bad_crc = term_info(seg, ordinal)?
+        bad_crc.crc ^= 1
+        assert (try ordered_frequency(seg, ordinal, bad_crc, std.sync.WaitFlag.new())) is .Err(.Corrupt)
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        for row in [64u64, 80, 256] {
+            let bytes = original.clone()
+            bytes[seg.flat.norms + row] = 1
+            let crc = std.hash.crc32(bytes.view_of()[0..seg.start])
+            bytes.put_u32_le(bytes.len() - 4, crc)
+            publish(path, bytes.view_of(), false)?
+            let bad = open_index(root)?
+            defer close(move bad)
+            assert (try search(bad, q)) is .Err(.Corrupt)
+            assert (try top_k(bad, q)) is .Err(.Corrupt)
+            assert !checked_postings(bad.segments[1], ordinal)
+        }
+        assert search(index, q)?.total == 8191
+    }
+}
+
+test "packed frequency decoding bounds every row before probing visibility" {
+    let rows: Vec<Posting> = []
+    for i in 0..128u64 { rows.push(Posting { row: i * 2, positions: [1] }) }
+    let bytes = encode_blocks(rows)?
+    let t = open_blocks(bytes.view_of(), 255)?
+    let frame = block_frame(bytes.view_of(), t, 0)?
+    let width = ordered_width(bytes.view_of(), frame)?
+    assert width == 1
+    let live = Vec.filled<bool>(255, true)
+    live[128] = false
+    let lengths = Vec.filled<u8>(255, 2)
+    assert ordered_hidden(bytes.view_of(), frame, width, lengths.view_of(), live.view_of())? == 1
+    for row in [126u64, 128] {
+        lengths[row] = 1
+        assert (try ordered_hidden(bytes.view_of(), frame, width, lengths.view_of(), live.view_of())) is .Err(.Corrupt)
+        lengths[row] = 2
+    }
+    // The same gaps from a later start now put the last row past the norms.
+    let damaged = frame
+    damaged.bound.first += 1
+    assert (try ordered_hidden(bytes.view_of(), damaged, width, lengths.view_of(), live.view_of())) is .Err(.Corrupt)
+}
+
+priv fn mixed_ordered_pages(index: Index) fails { Error } {
+    for physical in [false, true] {
+        let q = Query { limit: 29, offset: 13, tantivy_stats: physical, tantivy_norms: physical,
+                        clauses: [Clause { field: "body", text: "common" }] }
+        compare_ordered(index, q)?
+        q.clauses.push(Clause { field: "body", text: "common", boost: 1.1 })
+        q.clauses.push(Clause { field: "title", text: "deploy", boost: 0.25 })
+        compare_ordered(index, q)?
+        q.tag_filters = [TagFilter { name: "topic", exclude: ["group1"] }]
+        q.ranges = [Range { name: "price", low: 0, high: 900, exclude: .Some(true) }]
+        compare_ordered(index, q)?
+        q.offset = 0
+        q.limit = 100
+        q.clauses = []
+        assert std.json.encode(search(index, q)?) == std.json.encode(search_exhaustive(index, q)?)
+    }
+}
+
+test "flat, rectangular and ordinary segments share one ranking across complete base retirement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mixed-ordered")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let flat = Batch {}
+        let retire = Batch {}
+        for i in 0..4096u64 {
+            let id = "a${10000 + i}"
+            flat.documents.push(competitive_doc(id, "common"))
+            retire.deletes.push(move id)
+        }
+        let _ = commit(root, flat)?
+        let table = mapped_fixture(1025)
+        for doc in mut table.documents {
+            doc.text[0].value = "deploy"
+            doc.text[2] = Field { name: "body", value: "common" }
+        }
+        let _ = commit(root, table)?
+        let small = Batch {}
+        for i in 0..100u64 { small.documents.push(competitive_doc("z${10000 + i}", "common")) }
+        let _ = commit(root, small)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.direct_ids && reader.segments[2].flat.count == 4096
+        assert !reader.segments[1].table.records.is_empty() && reader.segments[0].meta.rows.len() == 100
+        mixed_ordered_pages(reader)?
+        let edit = Batch { deletes: ["z10002", "record:海:10000"] }
+        for i in 0..100u64 {
+            edit.documents.push(competitive_doc("a${10099 - i}x", "common"))
+        }
+        let _ = commit(root, edit)?
+        assert reload_if_changed(root, mut reader)?
+        mixed_ordered_pages(reader)?
+        let _ = commit(root, retire)?
+        assert reload_if_changed(root, mut reader)?
+        assert !reader.segments[4].has_live && reader.physical_rows == 1225
+        mixed_ordered_pages(reader)?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert !fresh.segments[4].has_live && fresh.physical_rows == reader.physical_rows
+        mixed_ordered_pages(fresh)?
+        let _ = compact(root)?
+        assert reload_if_changed(root, mut reader)?
+        let q = Query { limit: 48, offset: 53, clauses: [Clause { field: "body", text: "common" }] }
+        assert std.json.encode(search(reader, q)?.hits) == std.json.encode(search_exhaustive(fresh, q)?.hits)
+    }
+}

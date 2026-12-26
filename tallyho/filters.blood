@@ -27,6 +27,37 @@ priv fn full_mask(n: u64) -> Vec<u64> {
     move words
 }
 
+priv fn mask_count(words: Vec<u64>, stop: std.sync.WaitFlag) -> u64 {
+    let count: u64 = 0
+    for p in 0..words.len() {
+        if p % 32 == 0 && stop.is_set() { return 0 }
+        count += words[p].popcount()
+    }
+    count
+}
+
+// A single-valued column bounds each probe to one filter's 1024 choices.
+priv fn probe_tags(col: TagColumn, filter: TagFilter, mut words: Vec<u64>, stop: std.sync.WaitFlag) {
+    let keys = col.dictionary.keys_view()
+    for p in 0..words.len() {
+        if p % 32 == 0 && stop.is_set() { return }
+        let bits = words[p]
+        while bits != 0 {
+            if stop.is_set() { return }
+            let bit = bits.trailing_zeros()
+            bits &= bits - 1
+            let ords = tag_ordinals(col, p * 64 + bit)
+            let pass = filter.include.is_empty()
+            if ords.len != 0 {
+                let key = keys[ords[0].to_u64()]
+                pass = !tag_choice(key, filter.exclude, filter.substring) &&
+                       (pass || tag_choice(key, filter.include, filter.substring))
+            }
+            if !pass { words[p] ^= 1u64 << bit }
+        }
+    }
+}
+
 priv fn filter_tags(seg: Segment, filter: TagFilter, mut words: Vec<u64>, stop: std.sync.WaitFlag) {
     let n = row_count(seg)
     let optional = filter.include.is_empty()
@@ -84,6 +115,22 @@ priv fn range_bits(col: NumericColumn, block: NumericBlock, r: Range, candidates
     if block.base >= r.low && (r.high == std.i64.MAX ||
         r.high.to_u64().wrapping_sub(block.base.to_u64()) >= std.u64.mask_below(block.width.to_u64() * 8)) {
         return bits
+    }
+    // A dense single-valued byte page stores exactly 64 consecutive
+    // deltas in row order. Compare in that domain, even across zero.
+    if block.width == 1 && !block.multiple && block.present == std.u64.MAX {
+        let low: u8 = if r.low <= block.base { 0 }
+                      else { r.low.to_u64().wrapping_sub(block.base.to_u64()).to_u8() }
+        let high = std.num.min(255, r.high.to_u64().wrapping_sub(block.base.to_u64())).to_u8()
+        let lower = std.simd.u8x16.splat(low)
+        let upper = std.simd.u8x16.splat(high)
+        let outside: u64 = 0
+        for i in 0..4u64 {
+            let values = std.simd.u8x16.load(col.data.view_of(), block.offset + i * 16)
+            let mask = (values < lower).bitmask() | (values > upper).bitmask()
+            outside |= mask.to_u64() << (16 * i)
+        }
+        return bits & ~outside
     }
     let hits: u64 = 0
     while bits != 0 {
@@ -177,7 +224,8 @@ pub fn visit_number_range(index: Index, name: str, low: i64, high: i64, stop: st
 // Empty clauses and plain ranking leave just one key: ascending ID.
 // Direct snapshots already prove a disjoint ID order, so skip whole
 // words before the offset and only materialize the requested hits.
-// With overlapping segments retain the ordinary heap and ID comparison.
+// With edits, the first k visible base matches still dominate all later
+// base matches. Compare their actual IDs against the newer rows.
 priv fn filter_search(index: Index, query: Query, plan: SearchPlan,
                       stop: std.sync.WaitFlag) -> Option<Page> fails { Error } {
     if !query.clauses.is_empty() || !query.nodes.is_empty() || !plain_rank(query) { return .None }
@@ -200,15 +248,17 @@ priv fn filter_search(index: Index, query: Query, plan: SearchPlan,
         if stop.is_set() { return .None }
         return .Some(Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) })
     }
+    let extra = index.segments.len() - ordered_size(index)
+    let base_seen: u64 = 0
     for s in 0..index.segments.len() {
         if stop.is_set() { return .None }
-        let slot = if index.id_order.is_empty() { s } else { index.id_order[s] }
+        let slot = if s < extra { s } else { ordered_slot(index, s - extra) }
         let seg = index.segments[slot]
         if !seg.has_live { continue }
         let masks = filter_masks(seg, query, stop)
         if stop.is_set() { return .None }
         let n = row_count(seg)
-        let seen: u64 = 0
+        let seen = if s < extra { 0u64 } else { base_seen }
         for p in 0..((n + 63) / 64) {
             if p % 32 == 0 && stop.is_set() { return .None }
             let bits = if masks.is_empty() { std.u64.mask_below(std.num.min(64u64, n - p * 64)) } else { masks[p] }
@@ -229,7 +279,7 @@ priv fn filter_search(index: Index, query: Query, plan: SearchPlan,
             } else {
                 // In one ordered segment only its first k matches can
                 // compete, even when other segments overlap its ID range.
-                while bits != 0 && (!seg.ordered_ids || seen < plan.k) {
+                while bits != 0 && ((!seg.ordered_ids && s < extra) || seen < plan.k) {
                     let row = p * 64 + bits.trailing_zeros()
                     bits &= bits - 1
                     retain_row(mut heap, plan.k, seg, row, .None, .None, 0.0)?
@@ -237,6 +287,7 @@ priv fn filter_search(index: Index, query: Query, plan: SearchPlan,
                 }
             }
         }
+        if s >= extra { base_seen = seen }
     }
     if stop.is_set() { return .None }
     if !index.direct_ids { hits = page_hits(move heap, query.offset) }

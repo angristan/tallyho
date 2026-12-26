@@ -18,19 +18,31 @@ priv fn table_score(s: TableScorer, length: u64, count: u64) -> f64 fails { Erro
     bm25_length(s.weight, length, count)? * s.boost
 }
 
+// Check visibility after validating the posting. Physical-statistics
+// unions can resolve to one list whose DF still includes hidden rows.
+@inline(always)
+priv fn table_offer(seg: Segment, row: u64, score: f64, range: u64, k: u64,
+                    mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, mut run: Execution) fails { Error } {
+    if !seg.all_live {
+        if !seg.live[row] { return }
+        run.scored_rows += 1
+    }
+    if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+}
+
 // A nonzero k means the segment has one unfiltered list, already in
 // ID order. Otherwise collect the lexical union and apply its filters
 // before offering any row.
 @overflow(wrap)
-priv fn table_matches(seg: Segment, info: TermInfo, field: str, scorer: TableScorer,
+priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: TableScorer,
                       range: u64, k: u64, mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64,
                       mut words: Vec<u64>, mut scores: Vec<f64>, mut run: Execution,
                       stop: std.sync.WaitFlag) fails { Error } {
     let .Some(col) = seg.table.norms.get_view(field) else { fail .Corrupt }
     let lengths = col.values.view_of()
-    let data = list_bytes(seg, info)?
+    let data = ordered_bytes(seg, term)?
     let table = open_blocks(data, row_count(seg))?
-    if table.df != info.df || lengths.len != table.rows { fail .Corrupt }
+    if table.df != term.info.df || lengths.len != table.rows { fail .Corrupt }
     let block = DenseBlock {}
     for b in 0..table.blocks {
         if stop.is_set() { return }
@@ -45,7 +57,7 @@ priv fn table_matches(seg: Segment, info: TermInfo, field: str, scorer: TableSco
                 let score = if length < 128 { scorer.values[(count - 1) * 128 + length] }
                             else { bm25_length(scorer.weight, length, count)? * scorer.boost }
                 if k != 0 {
-                    if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+                    table_offer(seg, row, score, range, k, mut heap, mut floor, mut run)?
                 } else {
                     words[row / 64] |= 1u64 << (row % 64)
                     scores[row] += score
@@ -58,7 +70,7 @@ priv fn table_matches(seg: Segment, info: TermInfo, field: str, scorer: TableSco
                 let score = if length < 128 { scorer.values[length] }
                             else { bm25_length(scorer.weight, length, 1)? * scorer.boost }
                 if k != 0 {
-                    if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+                    table_offer(seg, row, score, range, k, mut heap, mut floor, mut run)?
                 } else {
                     words[row / 64] |= 1u64 << (row % 64)
                     scores[row] += score
@@ -73,7 +85,7 @@ priv fn table_matches(seg: Segment, info: TermInfo, field: str, scorer: TableSco
             if item.last >= length { fail .Corrupt }
             let score = table_score(scorer, length, item.count)?
             if k != 0 {
-                if score > floor { ordered_offer(mut heap, k, range, item.row, score, mut floor)? }
+                table_offer(seg, item.row, score, range, k, mut heap, mut floor, mut run)?
             } else {
                 words[item.row / 64] |= 1u64 << (item.row % 64)
                 scores[item.row] += score
@@ -112,58 +124,24 @@ priv fn table_filters(seg: Segment, query: Query, mut words: Vec<u64>, stop: std
         }
     }
     for filter in query.tag_filters {
-        if stop.is_set() { return }
+        let candidates = mask_count(words, stop)
+        if candidates == 0 { return }
+        if seg.columns.tags.get_view(filter.name) is .Some(col) {
+            if candidates <= col.dictionary.len() / 2 &&
+               (col.rows.is_empty() || col.rows.len() == col.ordinals.len()) {
+                probe_tags(col, filter, mut words, stop)
+                continue
+            }
+        }
         filter_tags(seg, filter, mut words, stop)
     }
 }
 
-priv fn ordered_table(index: Index, plan: SearchPlan, query: Query, filtered: bool, exact: bool,
-                      mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
-    if plan.k == 0 || plan.clauses.len() > 8 || index.schema.is_some() { return false }
-    for clause in plan.clauses {
-        // Preserve storage-order error precedence if a score can overflow.
-        // For u64 populations IDF < 46, TF factor <= 2.2, and at most
-        // eight contributions sum to less than 1024 times the largest boost.
-        if !(clause.boost * 1024.0).is_finite() { return false }
-        if clause.field.is_empty() || clause.boost == 0.0 || !clause.variants.is_empty() ||
-           !clause.lexical || clause.kind != "term" || clause.words.len() != 1 || clause.basic { return false }
-    }
-    for seg in index.segments {
-        if stop.is_set() || !seg.all_live || seg.table.records.is_empty() || seg.version >= POSITION_FORMAT {
-            return false
-        }
-    }
-    // Resolve the FST and validate each mapped dictionary group once.
-    // The global DF includes rows rejected by any later filter.
-    let terms = Vec.with_capacity<TermInfo>(index.segments.len() * plan.clauses.len())
-    let df: [u64; 8] = [0; 8]
-    for seg in index.segments {
-        if stop.is_set() { return false }
-        for j in 0..plan.clauses.len() {
-            let clause = plan.clauses[j]
-            let hits = lookup_terms(seg, clause.field, clause.words[0], "term")?
-            if hits.is_empty() {
-                terms.push(TermInfo { offset: 0, length: 0, df: 0, crc: 0 })
-                continue
-            }
-            if hits.len() != 1 { fail .Corrupt }
-            let info = term_info(seg, hits[0])?
-            if info.df == 0 || info.df > row_count(seg) { fail .Corrupt }
-            terms.push(info)
-            df[j] += info.df
-        }
-    }
+priv fn table_scorers(plan: SearchPlan, weights: [Weight; 8], df: [u64; 8]) -> Vec<TableScorer> fails { Error } {
     let scorers = Vec.with_capacity<TableScorer>(plan.clauses.len())
     for j in 0..plan.clauses.len() {
         let clause = plan.clauses[j]
-        let weight = Weight {}
-        if df[j] > 0 {
-            let .Some(info) = index.fields.get_view(clause.field) else { fail .Corrupt }
-            let stats = FieldStats { frequency: Map.new() }
-            add_population(mut stats, info, index.physical_rows, plan)?
-            stats.frequency.insert_str_view(clause.words[0], df[j])
-            weight = stats_weight(stats, clause.words.view_of())?
-        }
+        let weight = weights[j]
         let scorer = TableScorer { weight, boost: clause.boost, cached: df[j] >= 1024 }
         if scorer.cached {
             for count in 1..=4u64 {
@@ -174,58 +152,55 @@ priv fn ordered_table(index: Index, plan: SearchPlan, query: Query, filtered: bo
         }
         scorers.push(move scorer)
     }
-    let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
-    // Reuse the largest score buffer across segments. Reset every used
-    // row, including those filtered out of the preceding segment.
-    let scores: Vec<f64> = []
-    let floor: f64 = -1.0
-    for range in 0..index.segments.len() {
-        if stop.is_set() { return false }
-        let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
-        let seg = index.segments[s]
-        let lists: u64 = 0
-        for j in 0..plan.clauses.len() {
-            if terms[s * plan.clauses.len() + j].df != 0 { lists += 1 }
-        }
-        if lists == 0 { continue }
-        let direct = !filtered && lists == 1
-        // Rectangular tables are bounded by TABLE_ROWS (65536).
-        let n = if direct { 0u64 } else { row_count(seg) }
-        let words = Vec.filled<u64>((n + 63) / 64, 0)
-        if scores.len() < n {
-            scores = Vec.filled(n, 0.0)
-        } else {
-            for i in 0..n { scores[i] = 0.0 }
-        }
-        for j in 0..plan.clauses.len() {
-            let info = terms[s * plan.clauses.len() + j]
-            if info.df == 0 { continue }
-            table_matches(seg, info, plan.clauses[j].field, scorers[j], range,
-                          if direct { plan.k } else { 0 }, mut heap, mut floor,
-                          mut words, mut scores, mut run, stop)?
-            if stop.is_set() { return false }
-            if direct {
-                if exact { run.page.total += info.df }
-                run.scored_rows += info.df
-            }
-        }
-        if direct { continue }
-        if filtered { table_filters(seg, query, mut words, stop) }
-        for page in 0..words.len() {
-            if page % 32 == 0 && stop.is_set() { return false }
-            let bits = words[page]
-            let count = bits.popcount()
-            if exact { run.page.total += count }
-            run.scored_rows += count
-            while bits != 0 {
-                let row = page * 64 + bits.trailing_zeros()
-                bits &= bits - 1
-                let score = scores[row]
-                if score > floor { ordered_offer(mut heap, plan.k, range, row, score, mut floor)? }
-            }
+    move scorers
+}
+
+priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: Vec<TableScorer>,
+                      plan: SearchPlan, query: Query, filtered: bool, exact: bool,
+                      mut scores: Vec<f64>, mut heap: std.BinaryHeap<OrderedHit>,
+                      mut run: Execution, stop: std.sync.WaitFlag) fails { Error } {
+    let lists: u64 = 0
+    for term in terms { if term.candidates != 0 { lists += 1 } }
+    if lists == 0 { return }
+    let direct = !filtered && lists == 1
+    let before = run.scored_rows
+    // Reuse the largest score buffer across segments (at most TABLE_ROWS).
+    // Reset every used row, including those filtered out of the last segment.
+    let n = if direct { 0u64 } else { row_count(seg) }
+    let words = Vec.filled<u64>((n + 63) / 64, 0)
+    if scores.len() < n {
+        scores = Vec.filled(n, 0.0)
+    } else {
+        for i in 0..n { scores[i] = 0.0 }
+    }
+    let floor = ordered_floor(heap, plan.k)
+    for j in 0..plan.clauses.len() {
+        if terms[j].candidates == 0 { continue }
+        table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range,
+                      if direct { plan.k } else { 0 }, mut heap, mut floor,
+                      mut words, mut scores, mut run, stop)?
+        if stop.is_set() { return }
+        if direct {
+            if seg.all_live { run.scored_rows += terms[j].candidates }
+            if exact { run.page.total += run.scored_rows - before }
         }
     }
-    ordered_page(index, query.offset, move heap, mut run, stop)
+    if direct { return }
+    if filtered { table_filters(seg, query, mut words, stop) }
+    for page in 0..words.len() {
+        if page % 32 == 0 && stop.is_set() { return }
+        let bits = words[page]
+        if !seg.all_live { bits &= ~seg.hidden[page] }
+        let count = bits.popcount()
+        if exact { run.page.total += count }
+        run.scored_rows += count
+        while bits != 0 {
+            let row = page * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let score = scores[row]
+            if score > floor { ordered_offer(mut heap, plan.k, range, row, score, mut floor)? }
+        }
+    }
 }
 
 // A dictionary of single positions needs no delta stream. For up to

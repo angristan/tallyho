@@ -26,15 +26,21 @@ priv fn ordered_gaps(data: [u8], f: BlockFrame, width: u64, g: u64) -> u64 {
 @overflow(wrap)
 priv fn ordered_unit(data: [u8], f: BlockFrame, norms: [u8], width: u64,
                      c: ScoreCursor, factors: OrderedFactors, range: u64, k: u64,
-                     mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64) fails { Error } {
+                     mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, live: [bool]) -> u64 fails { Error } {
+    let scored: u64 = 0
     ordered_walk(data, f, width, 0) { _, row, _, last =>
         if row >= norms.len { fail .Corrupt }
         let length = norms[row].to_u64()
         if last >= length { fail .Corrupt }
+        if live.len != 0 && !live[row] { return }
+        scored += 1
         let score = if length < 64 { c.weight.idf * factors.values[length] * c.boost }
                     else { bm25_length(c.weight, length, 1)? * c.boost }
-        if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+        if score > floor {
+            ordered_offer(mut heap, k, range, row, score, mut floor)?
+        }
     }?
+    scored
 }
 
 // Validate eight little-endian (count, last) pairs per load. A sign

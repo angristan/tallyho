@@ -149,9 +149,20 @@ priv fn extend_reader(mut index: Index, move fresh: Index) fails { Error } {
             seg.live = std.mem.replace(mut masks[s], [])
             seg.all_live = false
             seg.has_live = seg.live.contains(true)
+            if !seg.has_live { seg.hidden = [] }
         }
         index.segments.push_linear(move seg)
         s += 1
+    }
+    // Immutable rows can only become hidden. Reuse earlier bits and
+    // touch only the words affected by this batch.
+    for at in hidden {
+        let slot = at.segment + added
+        if !index.segments[slot].has_live || !index.segments[slot].ordered_ids { continue }
+        if index.segments[slot].hidden.is_empty() {
+            prepare_hidden(mut index.segments[slot])
+        }
+        index.segments[slot].hidden[at.row / 64] |= 1u64 << (at.row % 64)
     }
     index.id_order = []
     if direct_ids && index.direct_ids && hidden.is_empty() && row_count(index.segments[0]) != 0 {

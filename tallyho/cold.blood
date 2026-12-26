@@ -1,0 +1,101 @@
+namespace tallyho
+
+// After checking the directory and FST, a paged lookup usually needs
+// only one short posting list. Linux mmap faults can read several MiB
+// around each list, once per segment. Leave small maps alone.
+priv fn sparse_read_ahead(backing: std.ReadMap, paged: bool) -> Option<Shared<std.sync.Atomic<u32>>> {
+    if std.os.linux() && paged && backing.len() >= 1024 * 1024 {
+        if (try backing.advise(.Random)).is_ok() { return .Some(Shared.new_atomic(1u32)) }
+    }
+    .None
+}
+
+// Only deduplicate a best-effort syscall. No data depends on the swap.
+priv fn claim_read_ahead_reset(flag: std.sync.Atomic<u32>) -> bool {
+    flag.load(.Relaxed) != 0 && flag.swap(0, .Relaxed) != 0
+}
+
+// Keep interior mutability behind a handle. Carrying the atomic in a
+// Vec inside Segment slows down ordinary row and word lookups.
+priv fn normal_read_ahead(seg: Segment) {
+    let .Some(hint) = seg.sparse_hint else { return }
+    if hint.with(claim_read_ahead_reset) {
+        let _ = (try seg.map.advise(.Normal)).ok()
+    }
+}
+
+// A broad expansion can read most of the postings in dictionary order
+// even when no individual list reaches the large-list threshold.
+priv fn expansion_read_ahead(seg: Segment, terms: u64) {
+    if terms >= 256 && seg.meta.paged && terms >= (seg.flat.words + 3) / 4 {
+        normal_read_ahead(seg)
+    }
+}
+
+// Estimate the insertion rank without touching the paged dictionary.
+// Each outgoing arc covers one contiguous interval of lexical ranks.
+// This also handles a bound between two words or after the last word.
+// A probe is optional. Bound work before the caller can poll for
+// cancellation again, including on high-fanout Unicode dictionaries.
+priv fn paged_rank(seg: Segment, word: str, exclusive: bool, max_arcs: u64 = 1024) -> u64 fails { Error } {
+    let budget = max_arcs
+    let bytes = fst_bytes(seg)
+    if bytes.len < 13 { fail .Corrupt }
+    let head = bytes.len - 12
+    let offset = std.bytes.load_u32_le(bytes, head + 4).to_u64()
+    if offset >= head || std.bytes.load_u32_le(bytes, head) != 0 ||
+       std.bytes.load_u32_le(bytes, head + 8) != 1 { fail .Corrupt }
+    let data = bytes[0..head]
+    let r = bind.reader_with_budget(offset, 0, 0)
+    let rank: u64 = 0
+    let end = seg.flat.words
+    let header = fst_uint(data, mut r, 2 * end + 1)?
+    if header / 2 != end { fail .Corrupt }
+    for code: u32 in word.chars() {
+        rank += header % 2
+        let arcs = fst_uint(data, mut r, end - rank)?
+        let matched = for i in 0..arcs {
+            if budget == 0 { fail .Limit }
+            budget -= 1
+            let label = fst_uint(data, mut r, 0x10ffff)?
+            if label > code.to_u64() { return rank }
+            let target = fst_uint(data, mut r, offset)?
+            if target >= offset { fail .Corrupt }
+            let next = r.at
+            r.at = target
+            header = fst_uint(data, mut r, 2 * (end - rank) + 1)?
+            let count = header / 2
+            if count == 0 || end - rank - count < arcs - i - 1 { fail .Corrupt }
+            if label == code.to_u64() {
+                offset = target
+                end = rank + count
+                break true
+            }
+            rank += count
+            r.at = next
+        } else { false }
+        if !matched { return rank }
+    }
+    if exclusive { rank += header % 2 }
+    rank
+}
+
+// Binary search probes offsets and spellings on scattered directory
+// pages. Restore normal advice first for broad intervals. The ordinary
+// dictionary lookup remains authoritative, even if a probe fails.
+priv fn range_read_ahead(seg: Segment, c: SearchClause) {
+    let .Some(hint) = seg.sparse_hint else { return }
+    if seg.flat.words < 256 || c.field != seg.flat.field ||
+       !hint.with({ flag => flag.load(.Relaxed) != 0 }) { return }
+    let start: u64 = 0
+    let end = seg.flat.words
+    if c.lower is .Some(lo) {
+        let .Ok(rank) = (try paged_rank(seg, lo, !c.include_lower)) else { return }
+        start = rank
+    }
+    if c.upper is .Some(hi) {
+        let .Ok(rank) = (try paged_rank(seg, hi, c.include_upper)) else { return }
+        end = rank
+    }
+    if end > start { expansion_read_ahead(seg, end - start) }
+}

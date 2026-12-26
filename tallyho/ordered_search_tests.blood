@@ -124,6 +124,23 @@ test "mapped disjunctions retain MaxScore for highly selective mixed frequencies
         assert counted.pruned_windows > 0 && counted.scored_rows == 1
         assert ranked.skipped_blocks >= 63 && ranked.decoded_blocks < counted.decoded_blocks
         assert ranked.scored_rows == 1
+        let edits = Batch {}
+        for i in 0..64u64 { edits.deletes.push(batch.documents[i * 128 + 127].id.clone()) }
+        let _ = commit(root, edits)?
+        assert reload_if_changed(root, mut index)?
+        query.tantivy_stats = true
+        let plan = plan_index(index, query, index.count)?
+        let first = resolve_ordered(index.segments[1], plan.clauses[0], false, std.sync.WaitFlag.new())?
+        assert !first.checked && first.candidates == 8192
+        for physical in [true, false] {
+            query.tantivy_stats = physical
+            let top = check_competitive(index, query, false)?
+            assert top.skipped_blocks >= 63 && top.decoded_blocks == 2 && top.scored_rows == 1
+            assert check_competitive(index, query, true)?.page.total == 8128
+        }
+        query.tantivy_stats = true
+        query.clauses[1].text = "missing"
+        assert check_competitive(index, query, true)?.page.total == 8128
     }
 }
 
@@ -160,7 +177,7 @@ test "ordered full blocks match exhaustive ranking across holes and window edges
         let floor: f64 = -1.0
         assert (try ordered_full(data, cursor.frame, lengths, width, 0, cursor, factors, mut scores)) is .Err(.Corrupt)
         assert (try ordered_unit(data, cursor.frame, lengths, width, cursor, factors,
-                                 0, 20, mut heap, mut floor)) is .Err(.Corrupt)
+                                 0, 20, mut heap, mut floor, [])) is .Err(.Corrupt)
         for norms in [false, true] {
             let q = Query { limit: 20, offset: 5, tantivy_norms: norms,
                             clauses: [Clause { field: "body", text: "rare" }] }

@@ -390,7 +390,9 @@ priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, r
     let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
     let version = segment_format(std.bytes.load_u32_le(backing.view_of(), 4))?
     let size = backing.len() - start - 4
-    Segment { start, size, version, map: move backing, columns: move columns, tag_source: move source, table: move table,
+    let hint = sparse_read_ahead(backing, meta.paged)
+    Segment { start, size, version, map: move backing, sparse_hint: move hint,
+              columns: move columns, tag_source: move source, table: move table,
               meta: move meta, data: [], live: [], flat: move flat, lengths: move lengths }
 }
 

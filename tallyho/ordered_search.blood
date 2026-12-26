@@ -84,6 +84,7 @@ priv fn ordered_score(c: ScoreCursor, factors: OrderedFactors, length: u64, coun
 priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: bool,
                        factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
                        stop: std.sync.WaitFlag) fails { Error } {
+    let before = run.scored_rows
     let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
@@ -97,14 +98,14 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
             continue
         }
         run.decoded_blocks += 1
-        run.scored_rows += frame.n
         // Preserve the decoder's error precedence if a boost can overflow
         // before the final gap check. BM25's TF factor is at most 2.2.
         if seg.flat.norms != 0 && frame.bound.max_tf == 1 && (c.weight.idf * 3.0 * c.boost).is_finite() {
             let width = ordered_width(data, frame)?
             if width <= 8 {
                 let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
-                ordered_unit(data, frame, norms, width, c, factors, range, k, mut heap, mut floor)?
+                run.scored_rows += ordered_unit(data, frame, norms, width, c, factors, range, k,
+                                                 mut heap, mut floor, seg.live.view_of())?
                 continue
             }
         }
@@ -113,11 +114,15 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
             let item = items[i]
             let length = cached_length(seg, item.row)
             if item.last >= length { fail .Corrupt }
+            if !row_live(seg, item.row) { continue }
+            run.scored_rows += 1
             let score = ordered_score(c, factors, length, item.count)?
             ordered_offer(mut heap, k, range, item.row, score, mut floor)?
         }
     }
-    if exact { run.page.total += c.table.df }
+    // An exact collector visits every live posting, including when a
+    // physical-statistics union resolved to one list on this segment.
+    if exact { run.page.total += run.scored_rows - before }
 }
 
 // A sparse frame can span many windows. Specialize unit-frequency
@@ -212,6 +217,9 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
             ordered_add(seg, mut cursors[j], mut blocks[j], start, end, factors, sparse,
                         mut seen, mut scores, mut next, mut run)?
         }
+        if !seg.all_live {
+            mask_window(seg.hidden.view_of(), start, end, sparse, mut seen, mut scores)
+        }
         let count: u64 = 0
         if sparse {
             for page in 0..64u64 {
@@ -257,87 +265,6 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
     }
 }
 
-priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
-                       exact: bool, mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
-    if !index.direct_ids || plan.k == 0 || plan.clauses.len() > 8 { return false }
-    let field = plan.clauses[0].field
-    if field.is_empty() { return false }
-    for clause in plan.clauses {
-        if clause.field != field || clause.boost == 0.0 || !clause.variants.is_empty() ||
-           !clause.lexical || clause.kind != "term" || clause.words.len() != 1 || clause.basic { return false }
-    }
-    for seg in index.segments {
-        if stop.is_set() { return false }
-        if !cached_lengths(seg) || !seg.all_live || seg.version >= POSITION_FORMAT { return false }
-    }
-    // Each named leaf resolves to at most one list per segment. Retain the
-    // ordinals from the statistics pass so ranking needn't walk the FST again.
-    let terms: Vec<u64> = Vec.with_capacity(index.segments.len() * plan.clauses.len())
-    let df: [u64; 8] = [0; 8]
-    let largest: u64 = 0
-    for seg in index.segments {
-        if stop.is_set() { return false }
-        for j in 0..plan.clauses.len() {
-            let hits = lookup_terms(seg, field, plan.clauses[j].words[0], "term")?
-            if hits.is_empty() {
-                terms.push(std.u64.MAX)
-                continue
-            }
-            if hits.len() != 1 { fail .Corrupt }
-            let n = term_info(seg, hits[0])?.df
-            if n == 0 || n > row_count(seg) { fail .Corrupt }
-            df[j] += n
-            largest = std.num.max(largest, df[j])
-            terms.push(hits[0])
-        }
-    }
-    if largest == 0 { return true }
-    // A very rare scorer paired with a frequent list can make most
-    // candidates noncompetitive. Keep MaxScore's essential-list pruning
-    // in that case, even when an exact union count is requested.
-    for j in 0..plan.clauses.len() {
-        if df[j] != 0 && df[j] * 16 < largest { return false }
-    }
-    let .Some(info) = index.fields.get_view(field) else { fail .Corrupt }
-    let stats = FieldStats { frequency: Map.new() }
-    add_population(mut stats, info, index.physical_rows, plan)?
-    let weights: [Weight; 8] = [Weight {}; 8]
-    for j in 0..plan.clauses.len() {
-        let clause = plan.clauses[j]
-        stats.frequency.insert_str_view(clause.words[0], df[j])
-        weights[j] = stats_weight(stats, clause.words.view_of())?
-    }
-    let factors = OrderedFactors {}
-    ordered_factors(weights[0], largest, mut factors)?
-    if plan.clauses.len() > 1 && largest >= 16384 && largest * 8 >= index.count {
-        ordered_dense_factors(weights[0], mut factors)?
-    }
-    let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
-    for range in 0..index.segments.len() {
-        if stop.is_set() { return false }
-        let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
-        let seg = index.segments[s]
-        if plan.clauses.len() == 1 && terms[s] != std.u64.MAX &&
-           impact_search(seg, terms[s], weights[0], plan.clauses[0].boost, range, plan.k, exact, mut heap, mut run)? {
-            continue
-        }
-        let cursors: Vec<ScoreCursor> = Vec.with_capacity(plan.clauses.len())
-        for j in 0..plan.clauses.len() {
-            let term = terms[s * plan.clauses.len() + j]
-            if term != std.u64.MAX {
-                if stop.is_set() { return false }
-                cursors.push(score_cursor(seg, term, weights[j], plan.clauses[j].boost)?)
-            }
-        }
-        if cursors.len() == 1 {
-            ordered_single(seg, cursors[0], range, plan.k, exact, factors, mut heap, mut run, stop)?
-        } else if !cursors.is_empty() {
-            ordered_union(seg, mut cursors, range, plan.k, exact, factors, mut heap, mut run, stop)?
-        }
-    }
-    ordered_page(index, offset, move heap, mut run, stop)
-}
-
 priv fn ordered_page(index: Index, offset: u64, move heap: std.BinaryHeap<OrderedHit>,
                      mut run: Execution, stop: std.sync.WaitFlag) -> bool {
     if stop.is_set() { return false }
@@ -346,7 +273,7 @@ priv fn ordered_page(index: Index, offset: u64, move heap: std.BinaryHeap<Ordere
     for i in offset..sorted.len() {
         if i % 1024 == 0 && stop.is_set() { return false }
         let item = sorted[i]
-        let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[item.range] }
+        let s = ordered_slot(index, item.range)
         run.page.hits.push(Hit { id: row_id(index.segments[s], item.row), score: item.score })
     }
     true

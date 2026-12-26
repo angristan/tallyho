@@ -308,6 +308,7 @@ priv linear struct Segment {
     flat: FlatDirectory = FlatDirectory {}
     directory: Vec<u8> = []
     map: std.ReadMap
+    sparse_hint: Option<Shared<std.sync.Atomic<u32>>> = .None
     start: u64
     size: u64
     version: u32
@@ -317,6 +318,12 @@ priv linear struct Segment {
     live: Vec<bool>
     all_live: bool = true
     has_live: bool = true
+    // One bit per physical row in a partially visible ordered segment.
+    // Empty for the common all-live case and for unordered segments.
+    hidden: Vec<u64> = []
+    // One bit per fully checked posting list on the pinned base map.
+    // Independent of the live mask, which can change on each reload.
+    validated: Option<Shared<Vec<std.sync.Atomic<u64>>>> = .None
     // Dense lengths for a single-field, mapped v2/v3 dictionary. Zero
     // means the row has no tokens for that field.
     lengths: Vec<u32> = []

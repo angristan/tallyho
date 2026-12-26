@@ -1,0 +1,150 @@
+namespace tallyho
+
+priv fn sparse_advised(seg: Segment) -> bool {
+    let .Some(hint) = seg.sparse_hint else { return false }
+    hint.with { flag => flag.load(.Relaxed) != 0 }
+}
+
+test "only one reader claims the read-ahead reset" {
+    provide { std.tasks.PoolTasks } {
+        let flag = std.sync.Atomic.new(1u32)
+        let (first, second) = scope {
+            let other = fork { claim_read_ahead_reset(flag) }
+            let here = claim_read_ahead_reset(flag)
+            (other.join_ok(), here)
+        }
+        assert first != second && !claim_read_ahead_reset(flag)
+    }
+}
+
+test "sparse paged reads check postings before and after stored document reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cold")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = paged_fixture(10000)
+        for doc in mut batch.documents { doc.stored = std.text.repeat("x", 128) }
+        let _ = commit(root, batch)?
+        let q = Query { clauses: [Clause { field: "body", text: "key1" }], limit: 10 }
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[0]
+        assert seg.meta.paged && seg.map.len() > 1024 * 1024
+        let ordinals = lookup_terms(seg, "body", "key1", "term")?
+        let offset = seg.start + term_info(seg, ordinals[0])?.offset
+        let page = search(index, q)?
+        assert page.total == 1 && page.hits[0].id == "id10001"
+        let advised = sparse_advised(seg)
+        assert (try paged_rank(seg, "key1", false, 1)) is .Err(.Limit)
+        let range = Clause { kind: "text_range", field: "body", lower: .Some("key1"), upper: .Some("key1") }
+        assert count(index, Query { clauses: [range] })? == 1
+        assert sparse_advised(seg) == advised
+        let scan = open_index(root)?
+        defer close(move scan)
+        let bounds = SearchClause { field: "body", kind: "text_range", words: [], occur: .Required, boost: 1.0, lexical: false, slop: 0,
+                                    lower: .Some("key1"), upper: .Some("key8") }
+        range_read_ahead(scan.segments[0], bounds)
+        assert !sparse_advised(scan.segments[0])
+        let gap = open_index(root)?
+        defer close(move gap)
+        bounds.lower = .Some("key1z")
+        bounds.upper = .Some("key8z")
+        range_read_ahead(gap.segments[0], bounds)
+        assert !sparse_advised(gap.segments[0])
+        for word in ["", "0", "00", "128", "a", "key", "key1", "key1z", "key8z", "note", "planète", "planètes", "Ω", "夜"] {
+            for exclusive in [true, false] {
+                assert paged_rank(seg, word, exclusive)? == term_bound(seg, "body", word, exclusive)?
+            }
+        }
+        if std.os.linux() && !advised { assert (try seg.map.advise(.Random)).is_err() }
+        assert get(index, "id10001")?.stored == batch.documents[1].stored
+        assert !sparse_advised(seg)
+        assert std.json.encode(search(index, q)?) == std.json.encode(page)
+
+        for clause in [Clause { kind: "prefix", field: "body", text: "key" },
+                       Clause { kind: "text_range", field: "body", lower: .Some("key"), upper: .Some("keyz") }] {
+            let scan = open_index(root)?
+            defer close(move scan)
+            assert sparse_advised(scan.segments[0]) == advised
+            let broad = Query { clauses: [clause.clone()], limit: 1 }
+            let all = search(scan, broad)?
+            assert all.total > 6000 && all.hits[0].id == "id10001"
+            assert !sparse_advised(scan.segments[0])
+            // Each path must reset a fresh mapping before the first posting.
+            for mode in ["count", "ids", "ranked", "leaf", "tree", "multi"] {
+                let reader = open_index(root)?
+                defer close(move reader)
+                assert sparse_advised(reader.segments[0]) == advised
+                let total = match mode {
+                    "count" => count(reader, broad)?,
+                    "ids" => visit_ids(reader, broad) { _id => true }?,
+                    "ranked" => visit_ranked(reader, broad) { _id, _score => true }?,
+                    "leaf" => {
+                        let nested = broad.clone()
+                        nested.nodes = [Node { kind: "leaf" }]
+                        search(reader, nested)?.total
+                    },
+                    "tree" => {
+                        let nested = q.clone()
+                        nested.clauses.push(clause.clone())
+                        nested.nodes = [Node { kind: "leaf" }, Node { kind: "leaf", clause: 1 },
+                                        Node { kind: "dismax", children: [0, 1] }]
+                        search(reader, nested)?.total
+                    },
+                    _ => {
+                        let mixed = broad.clone()
+                        mixed.clauses.push(Clause { field: "body", text: "key1" })
+                        search(reader, mixed)?.total
+                    },
+                }
+                assert total == all.total && !sparse_advised(reader.segments[0])
+                assert std.json.encode(search(reader, q)?) == std.json.encode(page)
+            }
+        }
+
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[offset] ^= 1
+        publish(path, bytes.view_of(), false)?
+        let bad = open_index(root)?
+        defer close(move bad)
+        assert (try search(bad, q)) is .Err(.Corrupt)
+        assert get(bad, "id10001")?.stored == batch.documents[1].stored
+        assert (try search(bad, q)) is .Err(.Corrupt)
+    }
+}
+
+test "a speculative read-ahead probe cannot make a range depend on prior reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cold-hint")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = paged_fixture(10000)
+        for doc in mut batch.documents { doc.stored = std.text.repeat("x", 128) }
+        let _ = commit(root, batch)?
+        let source = open_index(root)?
+        defer close(move source)
+        let seg = source.segments[0]
+        let path = "$root/seg-1.th"
+        let raw = std.sys.Fs.read(path)?
+        let end = raw.len() - 4
+        // A bad FST root with valid routing and frame CRCs. The range
+        // itself uses only the independently protected dictionary.
+        raw.put_u32_le(end - 8, std.u32.MAX)
+        let crc = std.hash.crc32(raw.view_of()[end - seg.meta.fst_length..end])
+        let routing = routing_crc(seg.flat, raw.view_of(), crc)
+        raw.put_u32_le(28, routing)
+        let header = std.hash.crc32(raw.view_of()[0..seg.start])
+        raw.put_u32_le(end, header)
+        publish(path, raw.view_of(), false)?
+        let bad = open_index(root)?
+        defer close(move bad)
+        let q = Query { clauses: [Clause { kind: "text_range", field: "body",
+            lower: .Some("key1"), upper: .Some("key1") }], limit: 1 }
+        assert (try lookup_terms(bad.segments[0], "body", "key1", "term")) is .Err(.Corrupt)
+        assert count(bad, q)? == 1
+        normal_read_ahead(bad.segments[0])
+        assert count(bad, q)? == 1
+        assert (try verify(bad)) is .Err(.Corrupt)
+    }
+}

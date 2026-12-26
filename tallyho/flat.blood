@@ -368,7 +368,10 @@ priv fn flat_document(seg: Segment, row: u64) -> Document fails { Error } {
     let header = seg.map.view_of()
     let stride = if seg.meta.paged { 8u64 } else { 12u64 }
     let slot = seg.flat.records + row * stride
-    if seg.meta.paged { check_pages(seg, if row == 0 { slot } else { slot - stride }, slot + stride)? }
+    if seg.meta.paged {
+        normal_read_ahead(seg)
+        check_pages(seg, if row == 0 { slot } else { slot - stride }, slot + stride)?
+    }
     let flags = std.bytes.load_u32_le(header, slot)
     let crc = std.bytes.load_u32_le(header, slot + 4)
     let start = if row == 0 { seg.flat.start } else { (std.bytes.load_u32_le(header, slot - stride) >> 1).to_u64() }

@@ -128,7 +128,7 @@ priv fn verify_impacts(seg: Segment) fails { Error } {
 // arithmetic. A cutoff tie may cross either length boundary: an omitted
 // row of the cutoff length can precede a shorter retained row by ID.
 // Prove both strict drops before touching the heap.
-priv fn impact_search(seg: Segment, term: u64, weight: Weight, boost: f64, range: u64,
+priv fn impact_search(seg: Segment, term: u64, live_df: u64, weight: Weight, boost: f64, range: u64,
                       k: u64, exact: bool, mut heap: std.BinaryHeap<OrderedHit>,
                       mut run: Execution) -> bool fails { Error } {
     if k > IMPACT_K { return false }
@@ -151,6 +151,17 @@ priv fn impact_search(seg: Segment, term: u64, weight: Weight, boost: f64, range
             prev = tf
             groups += 1
             if n > IMPACT_K {
+                // In a truncated group k retained, still-visible rows
+                // must precede every omission. Decide before offering.
+                if !seg.all_live {
+                    let kept: u64 = 0
+                    for j in 0..IMPACT_K {
+                        let row = std.bytes.load_u32_le(bytes, at - 8 * (j + 1)).to_u64()
+                        if row >= row_count(seg) { fail .Corrupt }
+                        if row_live(seg, row) { kept += 1 }
+                    }
+                    if kept < k { return false }
+                }
                 let length = std.bytes.load_u64_le(bytes, at - 8) >> 32
                 let first = std.bytes.load_u64_le(bytes, at - 8 * IMPACT_K) >> 32
                 if length < tf || first > length { fail .Corrupt }
@@ -186,6 +197,7 @@ priv fn impact_search(seg: Segment, term: u64, weight: Weight, boost: f64, range
                     } else if !high.insert(row) { fail .Corrupt }
                 }
                 last = key
+                if !row_live(seg, row) { continue }
                 let score = bm25_length(weight, length, tf)? * boost
                 run.scored_rows += 1
                 if score < floor { continue }
@@ -198,7 +210,7 @@ priv fn impact_search(seg: Segment, term: u64, weight: Weight, boost: f64, range
                 floor = ordered_floor(heap, k)
             }
         }
-        if exact { run.page.total += df }
+        if exact { run.page.total += live_df }
         run.skipped_blocks += (df + 127) / 128
         run.pruned_windows += 1
         return true

@@ -1,0 +1,137 @@
+namespace tallyho
+
+// Cap the proof table at 4 KiB per map; other terms take the complete
+// validation pass each time. Reuse it if a later edit hides a row.
+priv fn prepare_validation(mut seg: Segment) {
+    if seg.validated.is_some() || seg.start == 0 || (seg.flat.norms == 0 && seg.table.records.is_empty()) { return }
+    let n = std.num.min(512, (term_count(seg) + 63) / 64)
+    if n == 0 { return }
+    let previous = std.mem.replace(mut seg.validated, .Some(Shared.new(Vec.zeroed_atomic_u64(n))))
+    if move previous is .Some(old) { Shared.release(move old) }
+}
+
+priv fn prepare_hidden(mut seg: Segment) {
+    seg.hidden = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
+    prepare_validation(mut seg)
+}
+
+priv fn checked_postings(seg: Segment, ordinal: u64) -> bool {
+    let .Some(bits) = seg.validated else { return false }
+    bits.with { words =>
+        let view_bits = words.view_of()
+        ordinal / 64 < view_bits.len && view_bits[ordinal / 64].load(.Relaxed) & (1u64 << (ordinal % 64)) != 0
+    }
+}
+
+// An atomic bit records an invariant of immutable bytes, not a result
+// buffer. Concurrent first readers can safely repeat the same validation.
+priv fn mark_postings_checked(seg: Segment, ordinal: u64) {
+    let .Some(bits) = seg.validated else { return }
+    bits.with { words =>
+        let view_bits = words.view_of()
+        if ordinal / 64 < view_bits.len {
+            let _ = view_bits[ordinal / 64].fetch_or(1u64 << (ordinal % 64), .Relaxed)
+        }
+    }
+}
+
+// Keep the row mask for point lookups. A word at a time is cheaper for
+// range filters and lets a scorer skip unchanged portions of a segment.
+priv fn cache_hidden(mut seg: Segment) {
+    seg.hidden = []
+    // Impacts can skip primary positions on an untouched segment even
+    // when an edit elsewhere makes their validation mandatory.
+    if seg.all_live && !seg.flat.impacts.is_empty() { prepare_validation(mut seg) }
+    if seg.all_live || !seg.has_live || !seg.ordered_ids { return }
+    prepare_hidden(mut seg)
+    for i in 0..seg.live.len() {
+        if !seg.live[i] { seg.hidden[i / 64] |= 1u64 << (i % 64) }
+    }
+}
+
+// Dense windows can start at any row after a block skip. Clear hidden
+// scores *before* checking the heap floor and restore the untouched value
+// for reuse in the next window, even for an underflowing contribution.
+priv fn mask_window(hidden: [u64], start: u64, end: u64, sparse: bool,
+                    mut seen: [u64; 64], mut scores: [f64; 4096]) {
+    for p in (start / 64)..((end + 63) / 64) {
+        let bits = hidden[p]
+        while bits != 0 {
+            let row = p * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            if row < start || row >= end { continue }
+            let slot = row - start
+            if sparse {
+                seen[slot / 64] &= ~(1u64 << (slot % 64))
+                scores[slot] = 0.0
+            } else {
+                scores[slot] = -0.0
+            }
+        }
+    }
+}
+
+// Like ordered_buffer, this consumes one 128-row packed block. A bad
+// gap can take a row past the segment before ordered_walk checks the end.
+@overflow(wrap)
+priv fn ordered_hidden(data: [u8], f: BlockFrame, width: u64, norms: [u8], live: [bool])
+    -> u64 fails { Error } {
+    let hidden: u64 = 0
+    ordered_walk(data, f, width, 0) { _, row, _, last =>
+        if row >= norms.len || last >= norms[row].to_u64() { fail .Corrupt }
+        if live.len != 0 && !live[row] { hidden += 1 }
+    }?
+    hidden
+}
+
+// The dictionary DF counts physical rows. Subtract the hidden matches
+// using the checked block bounds. Check all positions on first use,
+// including blocks with no hidden rows. Always recheck the posting CRC.
+priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.sync.WaitFlag)
+    -> u64 fails { Error } {
+    if stop.is_set() { return 0 }
+    let data = list_bytes(seg, info)?
+    let checked = checked_postings(seg, ordinal)
+    if checked && seg.all_live { return info.df }
+    let t = open_blocks(data, row_count(seg))?
+    if t.df != info.df { fail .Corrupt }
+    let field = term_field(seg, ordinal)
+    let df = t.df
+    let cached = cached_lengths(seg)
+    let column = seg.table.norms.get_view(field)
+    let items = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    let p: u64 = 0
+    for b in 0..t.blocks {
+        if stop.is_set() { return 0 }
+        let f = block_frame(data, t, b)?
+        // A sparse frame can span the whole segment. Never scan more
+        // visibility words than there are postings to decode.
+        if checked && f.bound.last / 64 - f.bound.first / 64 < f.n {
+            p = std.num.max(p, f.bound.first / 64)
+            while p <= f.bound.last / 64 && seg.hidden[p] == 0 {
+                p += 1
+            }
+            if p > f.bound.last / 64 { continue }
+        }
+        if seg.flat.norms != 0 {
+            let width = ordered_width(data, f)?
+            if width <= 8 {
+                let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
+                df -= ordered_hidden(data, f, width, norms, seg.live.view_of())?
+                continue
+            }
+        }
+        frame_counts(data, f, mut items)?
+        for i in 0..f.n {
+            let hit = items[i]
+            if cached {
+                if hit.last >= cached_length(seg, hit.row) { fail .Corrupt }
+            } else if column is .Some(col) {
+                if hit.row >= col.values.len() || hit.last >= col.values[hit.row].to_u64() { fail .Corrupt }
+            } else { check_last(seg, hit.row, field, hit.last, hit.count)? }
+            if !row_live(seg, hit.row) { df -= 1 }
+        }
+    }
+    if !checked { mark_postings_checked(seg, ordinal) }
+    df
+}

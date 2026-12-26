@@ -52,6 +52,13 @@ priv fn recent_masks(seg: Segment, tags: Vec<Field>, stop: std.sync.WaitFlag) ->
     }
     if !seg.all_live {
         if masks.is_empty() { masks = full_mask(n) }
+        if !seg.hidden.is_empty() {
+            for p in 0..masks.len() {
+                if p % 32 == 0 && stop.is_set() { return [] }
+                masks[p] &= ~seg.hidden[p]
+            }
+            return move masks
+        }
         for p in 0..masks.len() {
             if p % 32 == 0 && stop.is_set() { return [] }
             let bits = masks[p]

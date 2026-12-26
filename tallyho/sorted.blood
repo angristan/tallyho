@@ -80,13 +80,39 @@ priv fn sort_number(columns: Columns, row: u64, key: SortKey) -> Option<i64> {
     column_sort_number(columns, row, key.field, minimum)
 }
 
+// Compare prefix + tail to a contiguous byte string. Work in bytes:
+// the comparison can end inside a UTF-8 character of the other ID.
+priv fn compare_split_id(prefix: [u8], tail: [u8], other: [u8]) -> Ordering {
+    let n = std.num.min(prefix.len, other.len)
+    let order = std.bytes.cmp(prefix[0..n], other[0..n])
+    if !(order is .Equal) { return order }
+    if n < prefix.len { return .Greater }
+    std.bytes.cmp(tail, other[n..other.len])
+}
+
+priv fn compare_mapped_id(left: Segment, a: u64, right: Segment, b: u64) -> Ordering {
+    let x = mapped_suffix(left, a)
+    if right.table.id_start == 0 {
+        if right.flat.digits != 0 { return compare_split_id(left.table.prefix, x, numbered_id(right.flat, b)) }
+        return compare_split_id(left.table.prefix, x, stored_id(right, b))
+    }
+    let y = mapped_suffix(right, b)
+    let p: [u8] = left.table.prefix
+    let q: [u8] = right.table.prefix
+    let n = std.num.min(p.len, q.len)
+    let order = std.bytes.cmp(p[0..n], q[0..n])
+    if !(order is .Equal) { return order }
+    if p.len == q.len { return std.bytes.cmp(x, y) }
+    if n < p.len { return compare_split_id(p[n..p.len], x, y) }
+    compare_split_id(q[n..q.len], y, x).reverse()
+}
+
 priv fn compare_row_ids(index: Index, a: SortRow, b: SortRow) -> Ordering {
     let left = index.segments[a.segment]
     let right = index.segments[b.segment]
     if a.segment == b.segment && left.ordered_ids { return a.row.cmp(b.row) }
-    if left.table.id_start != 0 && right.table.id_start != 0 && left.table.prefix == right.table.prefix {
-        return std.bytes.cmp(mapped_suffix(left, a.row), mapped_suffix(right, b.row))
-    }
+    if left.table.id_start != 0 { return compare_mapped_id(left, a.row, right, b.row) }
+    if right.table.id_start != 0 { return compare_mapped_id(right, b.row, left, a.row).reverse() }
     if !generated_ids(left) && !generated_ids(right) {
         return stored_id(left, a.row).cmp(stored_id(right, b.row))
     }
@@ -131,21 +157,25 @@ priv fn compare_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortVal
     compare_row_ids(index, a, b)
 }
 
-// The worst retained row sits at the root. Keep addresses so comparisons
-// can borrow long keywords across segment dictionaries.
-priv fn sift_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortValue>, mut heap: Vec<SortRow>, root: u64) {
+// The worst retained row sits at the root. Compare borrowed keys and IDs
+// through the snapshot, both for composite sorts and for overlapping edits.
+priv fn sift_rows<T: Copy>(mut heap: Vec<T>, root: u64, compare: (T, T) -> Ordering) {
     let at = root
-    let item = heap[at]
+    let item = heap[at].clone()
     while at < heap.len() / 2 {
         let child = 2 * at + 1
-        if child + 1 < heap.len() && compare_sorted(index, keys, values, heap[child], heap[child + 1]) is .Less {
+        if child + 1 < heap.len() && compare(heap[child], heap[child + 1]) is .Less {
             child += 1
         }
-        if !(compare_sorted(index, keys, values, item, heap[child]) is .Less) { break }
-        heap[at] = heap[child]
+        if !(compare(item, heap[child]) is .Less) { break }
+        heap[at] = heap[child].clone()
         at = child
     }
     heap[at] = item
+}
+
+priv fn sift_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortValue>, mut heap: Vec<SortRow>, root: u64) {
+    sift_rows(mut heap, root) { a, b => compare_sorted(index, keys, values, a, b) }
 }
 
 /// Compare one to eight keys in order, then stable ID ascending.

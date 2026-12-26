@@ -1,0 +1,281 @@
+namespace tallyho
+
+// The candidate count is exact for live BM25 and single-list impacts.
+// Physical unions count live rows during scoring, so the dictionary
+// frequency is a sufficient upper bound, even after deletions.
+@derive(Copy)
+priv struct OrderedTerm {
+    ordinal: u64 = 0
+    info: TermInfo = TermInfo { offset: 0, length: 0, df: 0, crc: 0 }
+    candidates: u64 = 0
+    checked: bool = false
+}
+
+// The frequency pass already checked the bounds and CRC of this slice
+// in this immutable snapshot. The flag never outlives the query.
+priv fn ordered_bytes(seg: Segment, term: OrderedTerm) -> [u8] fails { Error } {
+    let t = term.info
+    if !term.checked { return list_bytes(seg, t)? }
+    segment_bytes(seg)[t.offset..t.offset + t.length]
+}
+
+@inline
+priv fn ordered_size(index: Index) -> u64 {
+    if index.direct_ids { index.segments.len() } else { index.base_order.len() }
+}
+
+@inline
+priv fn ordered_slot(index: Index, range: u64) -> u64 {
+    if !index.direct_ids { return index.base_order[range] }
+    if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
+}
+
+priv fn resolve_ordered(seg: Segment, clause: SearchClause, need_live: bool, stop: std.sync.WaitFlag)
+    -> OrderedTerm fails { Error } {
+    let hits = lookup_terms(seg, clause.field, clause.words[0], "term")?
+    if hits.is_empty() { return OrderedTerm {} }
+    if hits.len() != 1 { fail .Corrupt }
+    let ordinal = hits[0]
+    let info = term_info(seg, ordinal)?
+    if info.df == 0 || info.df > row_count(seg) { fail .Corrupt }
+    let checked = need_live && seg.has_live && !seg.all_live
+    let candidates = if !seg.has_live { 0u64 }
+                     else if !checked { info.df }
+                     else if !seg.hidden.is_empty() { ordered_frequency(seg, ordinal, info, stop)? }
+                     else { live_frequency(seg, ordinal, false, stop)? }
+    OrderedTerm { ordinal, info, candidates, checked }
+}
+
+@derive(Copy)
+priv enum OrderedFilter { Rows, Candidates, Columns }
+
+// Sum frequencies to bound probes even for repeated clauses. Row probes
+// poll between rows, so cap their combined choices at one filter's limit.
+// For mixed or larger filters, a candidate bitmap lets us choose per
+// column and poll between individual filters on each surviving row.
+priv fn sparse_filter(seg: Segment, lists: [OrderedTerm], query: Query) -> OrderedFilter {
+    let candidates: u64 = 0
+    for t in lists { candidates += t.candidates }
+    if candidates > row_count(seg) / 16 { return .Columns }
+    let choices: u64 = 0
+    let direct = true
+    let selective = false
+    for filter in query.tag_filters {
+        choices += filter.include.len() + filter.exclude.len()
+        if seg.columns.tags.get_view(filter.name) is .Some(col) {
+            if !col.rows.is_empty() && col.rows.len() != col.ordinals.len() {
+                direct = false
+                continue
+            }
+            if candidates > col.dictionary.len() { direct = false }
+            if candidates <= col.dictionary.len() / 2 { selective = true }
+        }
+    }
+    if direct && choices <= 1024 { return .Rows }
+    if selective { .Candidates } else { .Columns }
+}
+
+// Validate the physical lists before discarding a masked edit. Keep a
+// single-block list decoded for score_windows, the usual small edit.
+priv fn edit_candidates(seg: Segment, mut cursors: Vec<ScoreCursor>, mut run: Execution,
+                        stop: std.sync.WaitFlag) -> Vec<u64> fails { Error } {
+    let words = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
+    for c in mut cursors {
+        let t = c.info
+        let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+        let first = c.frame
+        for b in 0..c.table.blocks {
+            if stop.is_set() { return [] }
+            if b != 0 { c.frame = block_frame(data, c.table, b)? }
+            load_score_block(seg, mut c, mut run)?
+            for item in c.items {
+                if row_live(seg, item.row) { words[item.row / 64] |= 1u64 << (item.row % 64) }
+            }
+            if c.table.blocks > 1 { c.items.clear() }
+        }
+        c.frame = first
+    }
+    move words
+}
+
+// Only disjoint ranges can break ties by (range,row). Finish all such
+// ranges first, then compare by ID when scoring overlapping or ordinary
+// lists. Both phases share one top-k budget.
+priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bool, exact: bool,
+                      mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
+    let ranges = ordered_size(index)
+    let width = plan.clauses.len()
+    if ranges == 0 || plan.k == 0 || width == 0 || width > 8 || index.schema.is_some() { return false }
+    let same_field = !filtered
+    for clause in plan.clauses {
+        // Preserve storage-order error precedence if a score can overflow.
+        // For u64 populations IDF < 46, TF <= 2.2, at most eight clauses.
+        if !(clause.boost * 1024.0).is_finite() { return false }
+        if clause.field.is_empty() || clause.boost == 0.0 || !clause.variants.is_empty() ||
+           !clause.lexical || clause.kind != "term" || clause.words.len() != 1 || clause.basic { return false }
+        if clause.field != plan.clauses[0].field { same_field = false }
+    }
+    let flat = false
+    let table = false
+    // Only the original disjoint, fully live flat path can rely on the
+    // secondary list alone. Mixed and edited snapshots also check primary
+    // postings, even when an impact summary can supply the entire page.
+    let impact_only = index.direct_ids
+    let extra = index.segments.len() - ranges
+    for s in 0..index.segments.len() {
+        if stop.is_set() || index.segments[s].version >= POSITION_FORMAT { return false }
+        if !index.segments[s].all_live || !cached_lengths(index.segments[s]) { impact_only = false }
+        if s < extra || !index.segments[s].has_live { continue }
+        if !index.segments[s].table.records.is_empty() { table = true }
+        else if same_field && cached_lengths(index.segments[s]) { flat = true }
+    }
+    if !table && !flat { return false }
+
+    let terms = Vec.with_capacity<OrderedTerm>(index.segments.len() * width)
+    let source: [u64; 8] = [0; 8]
+    for j in 0..width {
+        source[j] = j
+        for i in 0..j {
+            if plan.clauses[i].field == plan.clauses[j].field && plan.clauses[i].words[0] == plan.clauses[j].words[0] {
+                source[j] = i
+                break
+            }
+        }
+    }
+    let df: [u64; 8] = [0; 8]
+    let largest: u64 = 0
+    let need_live = !plan.tantivy_stats || width == 1
+    for seg in index.segments {
+        let first = terms.len()
+        for j in 0..width {
+            if stop.is_set() { return false }
+            let term = if source[j] == j { resolve_ordered(seg, plan.clauses[j], need_live, stop)? }
+                       else { terms[first + source[j]] }
+            if seg.has_live {
+                df[j] += if plan.tantivy_stats { term.info.df } else { term.candidates }
+                largest = std.num.max(largest, df[j])
+            }
+            terms.push(term)
+        }
+    }
+    if stop.is_set() { return false }
+    let weights: [Weight; 8] = [Weight {}; 8]
+    let skewed = false
+    for j in 0..width {
+        if df[j] == 0 { continue }
+        if !filtered && df[j] * 16 < largest { skewed = true }
+        let clause = plan.clauses[j]
+        let .Some(info) = index.fields.get_view(clause.field) else { fail .Corrupt }
+        let stats = FieldStats { frequency: Map.new() }
+        add_population(mut stats, info, index.physical_rows, plan)?
+        stats.frequency.insert_str_view(clause.words[0], df[j])
+        weights[j] = stats_weight(stats, clause.words.view_of())?
+    }
+    let factors = OrderedFactors {}
+    if flat && !skewed && largest > 0 {
+        // The first leaf can be absent, even on a matching segment.
+        let j: u64 = 0
+        while df[j] == 0 { j += 1 }
+        ordered_factors(weights[j], largest, mut factors)?
+        if width > 1 && largest >= 16384 && largest * 8 >= index.count {
+            ordered_dense_factors(weights[j], mut factors)?
+        }
+    }
+    let scorers: Vec<TableScorer> = []
+    if table && !skewed { scorers = table_scorers(plan, weights, df)? }
+    let scores: Vec<f64> = []
+    let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+    let remaining: Vec<u64> = []
+    for range in 0..ranges {
+        if stop.is_set() { return false }
+        let s = ordered_slot(index, range)
+        let seg = index.segments[s]
+        let lists = terms.view_of()[s * width..(s + 1) * width]
+        if !seg.has_live || (!seg.all_live && seg.hidden.is_empty()) {
+            remaining.push(s)
+            continue
+        }
+        // Visit sparse filtered rows directly. A full table-sized score
+        // buffer is unnecessary even for a sparse disjunction.
+        let probe = filtered && !seg.table.records.is_empty() && sparse_filter(seg, lists, query) is .Rows
+        if skewed || probe {
+            let cursors = ordered_cursors(seg, lists, plan, weights, stop)?
+            let floor = ordered_floor(heap, plan.k)
+            score_windows(seg, mut cursors, query, plan.k, exact, mut run, stop, [], probe, true, floor) { row, score =>
+                ordered_offer(mut heap, plan.k, range, row, score, mut floor)?
+                floor
+            }?
+            continue
+        }
+        if !seg.table.records.is_empty() {
+            ordered_table(seg, range, lists, scorers, plan, query, filtered, exact,
+                          mut scores, mut heap, mut run, stop)?
+            continue
+        }
+        if !same_field || !cached_lengths(seg) {
+            remaining.push(s)
+            continue
+        }
+        if width == 1 && lists[0].candidates != 0 &&
+           impact_search(seg, lists[0].ordinal, lists[0].candidates, weights[0], plan.clauses[0].boost,
+                         range, plan.k, exact, mut heap, mut run)? {
+            if !impact_only && !lists[0].checked {
+                let _ = ordered_frequency(seg, lists[0].ordinal, lists[0].info, stop)?
+            }
+            continue
+        }
+        let cursors = ordered_cursors(seg, lists, plan, weights, stop)?
+        if cursors.len() == 1 {
+            ordered_single(seg, cursors[0], range, plan.k, exact, factors, mut heap, mut run, stop)?
+        } else if !cursors.is_empty() {
+            ordered_union(seg, mut cursors, range, plan.k, exact, factors, mut heap, mut run, stop)?
+        }
+    }
+    for s in 0..extra { remaining.push(s) }
+    if remaining.is_empty() { return ordered_page(index, query.offset, move heap, mut run, stop) }
+    let merged: Vec<OrderedHit> = []
+    let floor = ordered_floor(heap, plan.k)
+    let base_count = heap.len()
+    for s in remaining {
+        if stop.is_set() { return false }
+        let seg = index.segments[s]
+        let lists = terms.view_of()[s * width..(s + 1) * width]
+        let cursors = ordered_cursors(seg, lists, plan, weights, stop)?
+        if cursors.is_empty() { continue }
+        let mode = if filtered && seg.has_live { sparse_filter(seg, lists, query) } else { OrderedFilter.Columns }
+        let probe = mode is .Rows
+        let masks: Vec<u64> = []
+        if mode is .Candidates {
+            masks = edit_candidates(seg, mut cursors, mut run, stop)?
+            if stop.is_set() { return false }
+            table_filters(seg, query, mut masks, stop)
+            if mask_count(masks, stop) == 0 { continue }
+        } else if filtered && !probe && seg.has_live {
+            masks = filter_masks(seg, query, stop)
+        }
+        if stop.is_set() { return false }
+        score_windows(seg, mut cursors, query, plan.k, exact, mut run, stop,
+                      masks.view_of(), probe, false, floor) { row, score =>
+            let item = OrderedHit { range: ranges + s, row, score }
+            floor = merged_offer(index, mut heap, mut merged, plan.k, item, stop)?
+            floor
+        }?
+    }
+    if stop.is_set() { return false }
+    if merged.is_empty() { return ordered_page(index, query.offset, move heap, mut run, stop) }
+    run.merged_rows = base_count
+    merged_page(index, query.offset, mut merged, mut run, stop)?
+}
+
+priv fn ordered_cursors(seg: Segment, lists: [OrderedTerm], plan: SearchPlan, weights: [Weight; 8],
+                        stop: std.sync.WaitFlag) -> Vec<ScoreCursor> fails { Error } {
+    let cursors: Vec<ScoreCursor> = []
+    for j in 0..lists.len {
+        let t = lists[j]
+        if t.info.df == 0 || (seg.has_live && t.candidates == 0) { continue }
+        if stop.is_set() { return [] }
+        if cursors.is_empty() { cursors.reserve(lists.len) }
+        cursors.push(list_cursor(seg, t.ordinal, t.info, weights[j], plan.clauses[j].boost, ordered_bytes(seg, t)?)?)
+    }
+    move cursors
+}

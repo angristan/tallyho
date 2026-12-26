@@ -68,6 +68,33 @@ test "filter pages skip offsets in ID order across disjoint ranges then respect 
     }
 }
 
+test "dense byte range masks preserve signed bounds, lane order and earlier predicates" {
+    for base in [std.i64.MIN, -97, 0, std.i64.MAX - 255] {
+        let values: Vec<(u64, i64)> = [(0, 0), (1, 1)]
+        for i in 0..64u64 {
+            let delta = if i == 63 { 255 } else { (i * 43) % 256 }
+            values.push((64 + i, base + delta.to_i64()))
+        }
+        let col = pack_numbers(values)
+        let block = col.blocks[1]
+        assert block.width == 1 && block.offset == 2 && block.present == std.u64.MAX
+        for low in [std.i64.MIN, base, base + 1, base + 127, base + 128, base + 255, std.i64.MAX] {
+            for high in [low, base + 63, base + 128, base + 254, std.i64.MAX] {
+                if high < low { continue }
+                let expected: u64 = 0
+                for i in 0..64u64 {
+                    let value = values[i + 2].1
+                    if low <= value && value <= high { expected |= 1u64 << i }
+                }
+                let r = Range { name: "byte", low, high }
+                for mask in [0u64, 0xaaa5_1112_001f_0f01, std.u64.MAX] {
+                    assert range_bits(col, block, r, mask) == (expected & mask)
+                }
+            }
+        }
+    }
+}
+
 test "filter masks intersect repeated tags, missing rows, signed ranges and vetoes" {
     let batch = TypedBatch { schema: Schema { fields: [
         SchemaField { name: "tag", kind: .Keyword, multiple: true },

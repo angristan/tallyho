@@ -11,7 +11,9 @@ priv fn valid_name(name: str) -> bool {
 }
 
 priv fn close_segment(move seg: Segment) {
-    let Segment { map, .. } = move seg
+    let Segment { map, sparse_hint, validated, .. } = move seg
+    if move sparse_hint is .Some(hint) { Shared.release_atomic(move hint) }
+    if move validated is .Some(bits) { Shared.release(move bits) }
     let _ = (try std.ReadMap.close(move map)).ok()
 }
 
@@ -35,6 +37,7 @@ priv fn term_bytes(seg: Segment, ordinal: u64) -> [u8] fails { Error } {
 priv fn list_bytes(seg: Segment, t: TermInfo) -> [u8] fails { Error } {
     let data = segment_bytes(seg)
     if t.offset > data.len() || t.length > data.len() - t.offset { fail .Corrupt }
+    if t.length >= 65536 && seg.meta.paged { normal_read_ahead(seg) }
     let bytes = data[t.offset..t.offset + t.length]
     if seg.version >= 2 && seg.start != 0 && std.hash.crc32(bytes) != t.crc { fail .Corrupt }
     if seg.version >= 2 && !seg.meta.patterns && pattern_list(bytes) { fail .Corrupt }
@@ -284,6 +287,15 @@ pub fn stats(index: Index) -> Stats {
         generation: index.generation, segments: index.segments.len(),
         documents: index.count, bytes: index.bytes,
     }
+}
+
+/// Total length of the segment files pinned by this snapshot, including
+/// their headers and checksums. Excludes CURRENT and any uncommitted
+/// files. An in-memory index has no mapped files.
+pub fn mapped_segment_bytes(index: Index) -> u64 {
+    let bytes: u64 = 0
+    for stamp in index.stamps { bytes += stamp.len }
+    bytes
 }
 
 /// Read from the same snapshot used for scoring, even after compaction.
@@ -756,6 +768,7 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
         index.physical_rows += row_count(index.segments[s])
         let all_live = add_lengths(mut index.segments[s], mut fields)?
         index.segments[s].all_live = all_live
+        cache_hidden(mut index.segments[s])
         if index.segments[s].version >= JSON_FORMAT && json_totals.len() != 0 {
             add_json_lengths(index.segments[s], mut json_totals)?
             let lists = build_json_postings(index.segments[s], json_totals, mut json_budget)

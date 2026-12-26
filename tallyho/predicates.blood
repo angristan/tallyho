@@ -32,10 +32,12 @@ priv fn text_bound(bound: Option<str>, analyzer: Analyzer, mut work: u64) -> Opt
 // Bound both ends directly in the ordered (field, term) dictionary. An
 // open range still excludes records where the analyzer emitted no terms.
 priv fn text_interval(seg: Segment, c: SearchClause) -> (u64, u64) fails { Error } {
+    range_read_ahead(seg, c)
     let start = if c.lower is .Some(lo) { term_bound(seg, c.field, lo, !c.include_lower)? }
                 else { term_bound(seg, c.field, "", false)? }
     let end = if c.upper is .Some(hi) { term_bound(seg, c.field, hi, c.include_upper)? }
               else { field_end(seg, start, c.field) }
+    if end > start { expansion_read_ahead(seg, end - start) }
     (start, std.num.max(start, end))
 }
 
@@ -258,8 +260,12 @@ priv fn matches_tag(c: SearchClause, key: str) -> bool {
 
 priv fn clause_terms(seg: Segment, c: SearchClause) -> Vec<u64> fails { Error } {
     if c.kind == "phrase_prefix" { return lookup_terms(seg, c.field, c.words[0], "term")? }
-    if fuzzy_kind(c.kind) && (c.distance != 1 || !c.transpose) {
-        return distance_expand(seg, c.field, c.words[0], c.kind == "fuzzy_prefix", c.distance, c.transpose, c.max_expansions)?
+    let terms = if fuzzy_kind(c.kind) && (c.distance != 1 || !c.transpose) {
+        distance_expand(seg, c.field, c.words[0], c.kind == "fuzzy_prefix", c.distance, c.transpose, c.max_expansions)?
+    } else {
+        bounded_lookup(seg, c.field, c.words[0], c.kind, c.max_expansions)?
     }
-    bounded_lookup(seg, c.field, c.words[0], c.kind, c.max_expansions)?
+    // Both sparse and dense nested evaluation can reuse this expansion.
+    expansion_read_ahead(seg, terms.len())
+    move terms
 }
