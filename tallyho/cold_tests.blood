@@ -5,6 +5,23 @@ priv fn sparse_advised(seg: Segment) -> bool {
     hint.with { flag => flag.load(.Relaxed) != 0 }
 }
 
+test "directory prefetch requests at most 25 MiB across the newest 256 paged segments" {
+    let paged = FLAT_FORMAT | PAGED_FORMAT | IMPACT_FORMAT
+    let total: u64 = 0
+    for remaining in 1..=256u64 {
+        let head = prefetch_head(paged, remaining)
+        assert head == 96 * 1024
+        total += head + PREFETCH_TAIL
+    }
+    assert total == 25 * 1024 * 1024
+    assert prefetch_head(paged, 257) == 0 && prefetch_head(paged, std.u64.MAX) == 0
+    assert prefetch_head(FLAT_FORMAT, 64) == 96 * 1024 && prefetch_head(FLAT_FORMAT, 65) == 0
+    assert prefetch_head(0, 65) == 0
+    let table = MAPPED_TABLE_FORMAT | SPLIT_FORMAT | PACKED_FORMAT
+    assert prefetch_head(table, 16) == 768 * 1024 && prefetch_head(table, 17) == 0
+    assert prefetch_head(table | paged, 256) == 96 * 1024
+}
+
 test "only one reader claims the read-ahead reset" {
     provide { std.tasks.PoolTasks } {
         let flag = std.sync.Atomic.new(1u32)

@@ -285,21 +285,30 @@ priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails 
     if meta.fst_length != size - at { fail .Corrupt }
 }
 
-// Snapshot consumes the newest maps first. Overlap their directory and
-// checksum/FST reads without faulting under the lease or retaining FDs.
-// Guards are only a size hint: mapped tables include a larger column core.
-// Bound both the number of requests and the bytes even for a huge manifest.
-priv fn hint_segment(fd: std.os.Fd, size: u64, guards: u32, remaining: u64) needs { std.sys.Fs } {
+priv const PREFETCH_TAIL: u64 = 4096
+
+// Snapshot consumes the newest maps first. With large filesystem read-ahead,
+// an initial fault can fetch several MiB before we know a segment is paged.
+// For a paged manifest, request at most 25 MiB (256 × (96 + 4) KiB).
+// Guards describe the whole snapshot; they only guide the advice here.
+priv fn prefetch_head(guards: u32, remaining: u64) -> u64 {
     let table = (guards & (MAPPED_TABLE_FORMAT | FLAT_FORMAT)) == MAPPED_TABLE_FORMAT
-    if remaining > (if table { 16u64 } else { 64u64 }) { return }
-    let head = if table { 768u64 * 1024 } else { 96u64 * 1024 }
-    let tail: u64 = 4096
-    if size <= head + tail {
+    let limit = if table { 16u64 } else if (guards & PAGED_FORMAT) != 0 { 256u64 } else { 64u64 }
+    if remaining > limit { return 0 }
+    if table { 768 * 1024 } else { 96 * 1024 }
+}
+
+// Overlap directory and checksum/FST reads without touching the mapping
+// under the shared lease or retaining a descriptor after mmap.
+priv fn hint_segment(fd: std.os.Fd, size: u64, guards: u32, remaining: u64) needs { std.sys.Fs } {
+    let head = prefetch_head(guards, remaining)
+    if head == 0 { return }
+    if size <= head + PREFETCH_TAIL {
         let _ = (try std.sys.advise_file(fd.borrow(), 0, size, .WillNeed)).ok()
         return
     }
     let _ = (try std.sys.advise_file(fd.borrow(), 0, head, .WillNeed)).ok()
-    let _ = (try std.sys.advise_file(fd.borrow(), size - tail, tail, .WillNeed)).ok()
+    let _ = (try std.sys.advise_file(fd.borrow(), size - PREFETCH_TAIL, PREFETCH_TAIL, .WillNeed)).ok()
 }
 
 priv fn map_file(root: str, list: Manifest, i: u64, mut stamps: Vec<std.sys.Stat>) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
