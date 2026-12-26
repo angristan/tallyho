@@ -83,7 +83,10 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.
         let values = Vec.filled(n, -1.0f64)
         let text = !q.clauses.is_empty()
         let count = tallyho.visit_ranked(index, q) { id, score =>
-            if !score.is_finite() || score < 0.0 || (score > 0.0) != text { fail tallyho.Error.Corrupt }
+            // A common term's f32 IDF can round to zero. The independent
+            // mask still requires every matching ID, including zero scores.
+            if !score.is_finite() || score < 0.0 || (!text && score != 0.0) ||
+               (text && score == 0.0 && !(q.tantivy_f32 ?? false)) { fail tallyho.Error.Corrupt }
             let row = ordinal(id)?
             if row >= n || expected[row] != 1 { fail tallyho.Error.Corrupt }
             expected[row] = 0

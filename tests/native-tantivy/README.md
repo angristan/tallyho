@@ -144,8 +144,10 @@ Run it outside the timing loop. It reads every stored ID and sorts each
 result set twice.
 
 This check is specific to the two generated workloads: 1 to 10,000,000
-live documents, positive
-text scores, zero filter scores, no offset and a limit of 1–10,000.
+live documents, zero filter scores, no offset and a limit of 1–10,000.
+Text scores must be positive in Tallyho's default precision. A very
+common term's IDF can round to zero in Tantivy or with `tantivy_f32`.
+The membership mask and the −1 sentinel distinguish a zero from a miss.
 Original IDs run from `d00000000` in order. With deletes, supply both
 `original_documents` (live count through 10,000,000) and `live_ids`
 (a path from the working directory or absolute). Each mask has one binary

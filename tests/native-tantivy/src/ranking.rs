@@ -414,6 +414,7 @@ fn compare(
         let limit = limit as usize;
         let clauses = input["clauses"].as_array().ok_or("missing clauses")?;
         let text = !clauses.is_empty();
+        let single = input["tantivy_f32"] == true;
         let stats = Stats {
             searcher,
             docs: searcher.total_num_docs()?,
@@ -451,11 +452,13 @@ fn compare(
                 let id = id as usize;
                 let tv = scorer.score();
                 let th = std::mem::replace(&mut scores[id], -1.0);
+                // Membership comes from the traversal and the -1 sentinel.
+                // A very common term's single-precision IDF can be zero.
                 if th < 0.0
                     || !tv.is_finite()
                     || tv < 0.0
-                    || (th > 0.0) != text
-                    || (tv > 0.0) != text
+                    || (!text && (th != 0.0 || tv != 0.0))
+                    || (text && th == 0.0 && !single)
                 {
                     return Err("unexpected match or invalid score".into());
                 }
@@ -691,6 +694,16 @@ fn audit_overrides_only_requested_bm25_fields() -> Result<()> {
     scores.extend(2f64.to_le_bytes());
     let run = |req: &Json| compare(&searcher, req, None, scores.as_slice());
     let native = run(&request)?;
+    let mut zero = scores.clone();
+    zero[8..16].copy_from_slice(&0f64.to_le_bytes());
+    assert!(compare(&searcher, &request, None, zero.as_slice()).is_err());
+    let mut single = request.clone();
+    single["queries"][0]["tantivy_f32"] = json!(true);
+    let report = compare(&searcher, &single, None, zero.as_slice())?;
+    assert_eq!(report[0]["count"], 2);
+    assert_eq!(report[0]["tallyho_page"][1]["score"], 0.0);
+    zero[8..16].copy_from_slice(&(-1f64).to_le_bytes());
+    assert!(compare(&searcher, &single, None, zero.as_slice()).is_err());
     request["token_totals"] = json!({"body":50});
     let changed = run(&request)?;
     assert_ne!(native[0]["tantivy_page"], changed[0]["tantivy_page"]);
