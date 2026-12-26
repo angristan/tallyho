@@ -221,6 +221,21 @@ test "ordered table visits irregular dictionary rows in frame order" {
     }
 }
 
+test "ordered table exact tags intersect sparse and dense candidates through a missing suffix" {
+    let batch = mapped_fixture(145)
+    for i in 139..145 { batch.documents[i].tags = [] }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let seg = index.segments[0]
+    let .Some(col) = seg.columns.tags.get_view("topic") else { fail Error.Missing }
+    assert col.rows.is_empty() && col.ordinals.len() == 139
+    let query = Query { tags: [Field { name: "topic", value: "group1" }] }
+    // Seven probes, eight probes missing a matching row, then a short final page.
+    let words: Vec<u64> = [0x7f, 0x1fd, 0x1ffff]
+    table_filters(seg, query, mut words, std.sync.WaitFlag.new())
+    assert words[0] == 0x22 && words[1] == 0x20 && words[2] == 0x222
+}
+
 test "table unions reset scores across shorter, direct, empty and larger segments" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-score-reuse")?

@@ -18,25 +18,34 @@ priv fn table_score(s: TableScorer, length: u64, count: u64) -> f64 fails { Erro
     bm25_length(s.weight, length, count)? * s.boost
 }
 
+@derive(Copy)
+priv enum TableMode { Direct, Masked, Union }
+
 // Check visibility after validating the posting. Physical-statistics
 // unions can resolve to one list whose DF still includes hidden rows.
 @inline(always)
-priv fn table_offer(seg: Segment, row: u64, score: f64, range: u64, k: u64,
-                    mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, mut run: Execution) fails { Error } {
-    if !seg.all_live {
+priv fn table_offer(seg: Segment, mode: TableMode, row: u64, score: f64, range: u64, k: u64,
+                    mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, mut words: [u64],
+                    mut scores: [f64], mut run: Execution) fails { Error } {
+    if mode is .Union {
+        words[row / 64] |= 1u64 << (row % 64)
+        scores[row] += score
+        return
+    }
+    if mode is .Masked {
         if !seg.live[row] { return }
         run.scored_rows += 1
     }
     if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
 }
 
-// A nonzero k means the segment has one unfiltered list, already in
-// ID order. Otherwise collect the lexical union and apply its filters
-// before offering any row.
+// Inline at each call site so the mode is constant throughout the loop.
+// Direct lists rank in ID order; unions mask visibility and filters later.
+@inline(always)
 @overflow(wrap)
 priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: TableScorer,
-                      range: u64, k: u64, mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64,
-                      mut words: Vec<u64>, mut scores: Vec<f64>, mut run: Execution,
+                      range: u64, k: u64, mode: TableMode, mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64,
+                      mut words: [u64], mut scores: [f64], mut run: Execution,
                       stop: std.sync.WaitFlag) fails { Error } {
     let .Some(col) = seg.table.norms.get_view(field) else { fail .Corrupt }
     let lengths = col.values.view_of()
@@ -56,12 +65,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
                 if last >= length { fail .Corrupt }
                 let score = if length < 128 { scorer.values[(count - 1) * 128 + length] }
                             else { bm25_length(scorer.weight, length, count)? * scorer.boost }
-                if k != 0 {
-                    table_offer(seg, row, score, range, k, mut heap, mut floor, mut run)?
-                } else {
-                    words[row / 64] |= 1u64 << (row % 64)
-                    scores[row] += score
-                }
+                table_offer(seg, mode, row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
             }?
             continue
         }
@@ -69,12 +73,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
             let done = table_positions(data, f, lengths) { row, length =>
                 let score = if length < 128 { scorer.values[length] }
                             else { bm25_length(scorer.weight, length, 1)? * scorer.boost }
-                if k != 0 {
-                    table_offer(seg, row, score, range, k, mut heap, mut floor, mut run)?
-                } else {
-                    words[row / 64] |= 1u64 << (row % 64)
-                    scores[row] += score
-                }
+                table_offer(seg, mode, row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
             }?
             if done { continue }
         }
@@ -84,12 +83,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
             let length = lengths[item.row].to_u64()
             if item.last >= length { fail .Corrupt }
             let score = table_score(scorer, length, item.count)?
-            if k != 0 {
-                table_offer(seg, item.row, score, range, k, mut heap, mut floor, mut run)?
-            } else {
-                words[item.row / 64] |= 1u64 << (item.row % 64)
-                scores[item.row] += score
-            }
+            table_offer(seg, mode, item.row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
         }
     }
 }
@@ -108,6 +102,12 @@ priv fn table_filters(seg: Segment, query: Query, mut words: Vec<u64>, stop: std
         for page in 0..words.len() {
             if page % 32 == 0 && stop.is_set() { return }
             let bits = words[page]
+            // Scan a dense page in eight SIMD groups once there are
+            // at least as many row probes. Keep sparse probes scalar.
+            if col.rows.is_empty() && bits.popcount() >= 8 {
+                words[page] &= dense_tag_bits(col.ordinals.view_of(), page * 64, code.to_u32())
+                continue
+            }
             while bits != 0 {
                 let bit = bits.trailing_zeros()
                 bits &= bits - 1
@@ -171,14 +171,23 @@ priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: V
     if scores.len() < n {
         scores = Vec.filled(n, 0.0)
     } else {
-        for i in 0..n { scores[i] = 0.0 }
+        std.slice.fill(mut scores.items.slice_mut(0, n), 0.0)
     }
+    let mask = words.items.slice_mut(0, words.len())
+    let values = scores.items.slice_mut(0, n)
     let floor = ordered_floor(heap, plan.k)
     for j in 0..plan.clauses.len() {
         if terms[j].candidates == 0 { continue }
-        table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range,
-                      if direct { plan.k } else { 0 }, mut heap, mut floor,
-                      mut words, mut scores, mut run, stop)?
+        if direct && seg.all_live {
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Direct,
+                          mut heap, mut floor, mut mask, mut values, mut run, stop)?
+        } else if direct {
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Masked,
+                          mut heap, mut floor, mut mask, mut values, mut run, stop)?
+        } else {
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Union,
+                          mut heap, mut floor, mut mask, mut values, mut run, stop)?
+        }
         if stop.is_set() { return }
         if direct {
             if seg.all_live { run.scored_rows += terms[j].candidates }
