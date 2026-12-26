@@ -243,6 +243,8 @@ QEMU_CPU=cortex-a53 python3 -ISB tests/cross_platform.py \
 A wrapper can be passed as the second executable without `--emulator`.
 Add `--previous /path/to/0.6/bin/th` to create a mixed gzip and mapped
 index and verify that the older binary refuses to read or append to it.
+Add `--previous-09 /path/to/0.9/bin/th` to edit, compact and reopen
+a version 1 passage catalog and check refusal of version 2 by 0.9.
 The static binaries need no target sysroot for these tests.
 
 ## Operational limits
@@ -285,10 +287,11 @@ v2=$(build_old v2 archive/format-2)
 previous=$(build_old previous 7124eac16ca268ffd680fa86da44e7d3b03d2310)
 ordered=$(build_old ordered 419480d716037253065133b2c2348d3d4c06f6f2)
 v07=$(build_old v07 5941c50e62c11a654d7ed8784cc47e24a078e61c)
+v09=$(build_old v09 b7e2892890eaa3eea6bd3f674647a31c454d1408)
 current=$(nix-build --no-out-link)
 python3 -ISB tests/migration.py "$v1/bin/th" "$v2/bin/th" "$current/bin/th" \
   --previous "$previous/bin/th" --ordered "$ordered/bin/th"
 python3 -ISB tests/cross_platform.py "$current/bin/th" "$current/bin/th" \
-  --previous-07 "$v07/bin/th"
+  --previous-07 "$v07/bin/th" --previous-09 "$v09/bin/th"
 )
 ```

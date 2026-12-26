@@ -447,6 +447,35 @@ def passages(writer, reader, index):
     assert not page(writer, reader, "search-passages", index, **dict(request, scope="other"))["hits"]
 
 
+def passage_catalog(writer, reader, index, old):
+    """Keep 0.9 catalogs writable and reject a downgrade before altering v2."""
+    def replace(run, path, text):
+        batch = dict(scope="shop", options=dict(max_bytes=8),
+                     sources=[dict(id="a", messages=[dict(id="m", role="user", text=text)])])
+        run("commit-passages", path, batch=batch)
+        return batch
+
+    q = dict(scope="shop", lexical=dict(clauses=[dict(field="body", text="café")]))
+    replace(old, index, "AX-23!!!café")
+    page(old, reader, "search-passages", index, **q)
+    replace(writer, index, "AX-24!!!café")
+    reader("compact", index)
+    hit, = page(old, reader, "search-passages", index, **q)["hits"]
+    assert "continues" not in hit["before"][0]["parts"][0]
+    replace(old, index, "AX-25!!!café")
+    page(old, writer, "search-passages", index, **q)
+
+    fresh = index.with_suffix(".v2")
+    batch = replace(writer, fresh, "AX-25!!!café")
+    hit, = page(writer, reader, "search-passages", fresh, **q)["hits"]
+    assert hit["before"][0]["parts"][0]["continues"] is True
+    before = (fresh / "CURRENT").read_bytes()
+    batch["sources"][0]["messages"][0]["text"] = "changed"
+    assert "unsupported" in old("search-passages", fresh, reject=True, **q)
+    assert "unsupported" in old("commit-passages", fresh, batch=batch, reject=True)
+    assert (fresh / "CURRENT").read_bytes() == before
+
+
 def main():
     if not __debug__:
         raise SystemExit("Run without -O to enable assertions")
@@ -456,6 +485,7 @@ def main():
     parser.add_argument("--emulator")
     parser.add_argument("--previous", help="optional native 0.6 CLI for mixed generations and downgrade checks")
     parser.add_argument("--previous-07", help="optional native 0.7 CLI for position dictionary upgrade and downgrade checks")
+    parser.add_argument("--previous-09", help="optional native 0.9 CLI for passage catalog interoperability")
     args = parser.parse_args()
     host = cli(args.host)
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
@@ -466,6 +496,8 @@ def main():
             mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
             if args.previous_07:
                 position_patterns(writer, reader, Path(root) / "patterns", cli(args.previous_07))
+            if args.previous_09:
+                passage_catalog(writer, reader, Path(root) / "catalog", cli(args.previous_09))
     print("Cross-platform CLI checks passed in both directions")
 
 
