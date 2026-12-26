@@ -119,16 +119,15 @@ struct Request {
 }
 
 pub fn query(schema: &Schema, input: &Json) -> Result<Box<dyn Query>> {
-    // Audit and update requests can tell Tallyho to use physical statistics.
-    // Tantivy already does so. Keep multi-read's input contract unchanged.
+    // Tantivy always uses physical statistics and single precision.
+    // Keep multi-read's input contract unchanged.
     super::checked_clauses(input)?;
     let mut input = input.clone();
-    if let Some(stats) = input
-        .as_object_mut()
-        .and_then(|o| o.remove("tantivy_stats"))
-    {
-        if !stats.is_boolean() {
-            return Err("expected boolean tantivy_stats".into());
+    for key in ["tantivy_stats", "tantivy_f32"] {
+        if let Some(flag) = input.as_object_mut().and_then(|o| o.remove(key)) {
+            if !flag.is_boolean() {
+                return Err(format!("expected boolean {key}").into());
+            }
         }
     }
     compile(schema, serde_json::from_value(input)?)

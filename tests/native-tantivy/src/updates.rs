@@ -279,6 +279,12 @@ mod tests {
         let mut q = json!({"limit":1,"tantivy_norms":true,"clauses":vec![clause.clone();256]});
         query(body, &q)?;
         multifield::read_query(&schema, &q)?;
+        q["tantivy_f32"] = json!(true);
+        multifield::query(&schema, &q)?;
+        assert!(multifield::read_query(&schema, &q).is_err());
+        q["tantivy_f32"] = json!("true");
+        assert!(multifield::query(&schema, &q).is_err());
+        q.as_object_mut().unwrap().remove("tantivy_f32");
         q["clauses"].as_array_mut().unwrap().push(clause);
         assert!(query(body, &q).is_err());
         assert!(multifield::read_query(&schema, &q).is_err());
