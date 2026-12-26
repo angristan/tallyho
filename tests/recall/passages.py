@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ir import require
+from recall.report import identifiers
 
 MODES = ("lexical", "lexical_evidence", "vector", "hybrid", "weighted", "relative", "rrf6", "evidence")
 BASE = {"lexical_evidence": "lexical", "evidence": "rrf6"}
@@ -18,11 +19,13 @@ BASE = {"lexical_evidence": "lexical", "evidence": "rrf6"}
 def citations(data):
     """Align exported text with original messages without predicting split points."""
     docs = iter(data["documents"])
-    chunks, replies = {}, set()
+    chunks, replies, codes = {}, set(), {}
     for i, source in enumerate(data["sources"]):
         doc = next(docs)
         text = "\n".join(m["text"] for m in source["messages"])
         require(doc["id"] == f"whole:{i}" and doc["body"] == text, "whole document mismatch")
+        # The whole-document control stores one unlabelled message.
+        codes[source["id"], "whole"] = identifiers(text)
     for i, source in enumerate(data["sources"]):
         key, messages = source["id"], source["messages"]
         require(key not in chunks and messages and len({m["id"] for m in messages}) == len(messages),
@@ -34,10 +37,13 @@ def citations(data):
             body = doc["body"]
             require(doc["id"] == f"passage:{i}:{len(chunks[key])}" and body, "passage order")
             ids = []
+            found = codes[key, len(chunks[key])] = set()
             while body:
                 m = messages[j]
                 text = m["text"][offset:]
                 ids.append(m["id"])
+                if m.get("role", "") in ("", "user", "assistant"):
+                    found.update(identifiers(text[:len(body)], offset > 0, len(body) < len(text)))
                 if len(body) < len(text):
                     require(text.startswith(body), "fragment mismatch")
                     offset += len(body)
@@ -51,7 +57,7 @@ def citations(data):
     queries = data["queries"]
     require(next(docs, None) is None and queries and len({q["id"] for q in queries}) == len(queries)
             and all((q["source"], q["message"]) in replies for q in queries), "invalid export or judgments")
-    return chunks
+    return chunks, codes
 
 
 def check_hits(hits, chunks, mode, context):
@@ -80,7 +86,7 @@ def check_hits(hits, chunks, mode, context):
     require(tail == sorted(tail, key=lambda h: (-h["score"], h["source"])), context + ": order")
 
 
-def preference(hits, base, context):
+def preference(hits, base, context, query, codes, whole):
     """A literal may enter from beyond the visible five. Other sources keep their order."""
     original = {h["source"]: h for h in base}
     order = list(original)
@@ -89,8 +95,15 @@ def preference(hits, base, context):
         order = [key] + [k for k in order if k != key]
     require([h["source"] for h in hits] == order[:5], context + ": promotion order")
     for h in hits:
+        if h.get("promoted") == "Literal":
+            wanted = identifiers(query["text"])
+            found = codes[h["source"], "whole" if whole else h["ordinal"]]
+            require(len(wanted) == 1 and wanted <= found, context + ": missing code in citation")
         old = original.get(h["source"])
         if old is None:
+            require(len(base) == 5 and h is hits[0] and h.get("promoted") == "Literal"
+                    and (-h["score"], h["source"]) > (-base[-1]["score"], base[-1]["source"]),
+                    context + ": invalid additional source")
             continue
         require(h["score"] == old["score"], context + ": changed source score")
         if h["ordinal"] == old["ordinal"]:
@@ -120,22 +133,24 @@ def quality(samples, whole):
     return {k: dict(hit1=counts[k].count(0), hit5=len(counts[k])) for k in keys}
 
 
-def verify(data, chunks, report):
+def verify(data, chunks, codes, report):
     run = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted")}
     dim = run["dimensions"]
     if dim and not run["fitted"]:
         require(run["model"] == f"{data['model']}/d{dim}" and dim <= data["dimensions"], "model mismatch")
     fingerprint = hashlib.sha256()
     missing = {}
+    names = tuple(m["method"] for m in report["whole"]["methods"])
+    modes = MODES if dim else MODES[:2]
+    legacy = ("lexical", "vector", "hybrid", "weighted") if dim else ("lexical",)
+    require(names in (modes, legacy), "method order")
     for layout in ("whole", "passage"):
         whole = layout == "whole"
         parts = {k: [["whole"]] for k in chunks} if whole else chunks
         study = report[layout]
         require(study["documents"] == sum(map(len, parts.values())), "document count")
         methods = {m["method"]: m for m in study["methods"]}
-        modes = MODES if dim else MODES[:2]
-        legacy = ("lexical", "vector", "hybrid", "weighted") if dim else ("lexical",)
-        require(tuple(m["method"] for m in study["methods"]) in (modes, legacy), "method order")
+        require(tuple(m["method"] for m in study["methods"]) == names, "inconsistent report layouts")
         run[layout] = {}
         for mode, method in methods.items():
             samples, groups = [], collections.defaultdict(list)
@@ -154,8 +169,8 @@ def verify(data, chunks, report):
                 check_hits(hits, parts, mode, context)
                 if mode in BASE:
                     base = methods[BASE[mode]]["queries"][i]
-                    if not (run["ef"] and row["exact_fallback"] != base["exact_fallback"]):
-                        preference(hits, base["hits"], context)
+                    require(row["exact_fallback"] == base["exact_fallback"], context + ": changed fallback")
+                    preference(hits, base["hits"], context, q, codes, whole)
                 samples.append((q, hits))
                 groups[q["group"]].append((q, hits))
                 fingerprint.update(json.dumps([layout, mode, q["id"], hits], sort_keys=True,
@@ -170,7 +185,7 @@ def verify(data, chunks, report):
 def summarize(path, reports):
     raw = path.read_bytes()
     data = json.loads(raw)
-    chunks = citations(data)
+    chunks, codes = citations(data)
     digest = hashlib.sha256(raw).hexdigest()
     runs = []
     for path in reports:
@@ -178,7 +193,7 @@ def summarize(path, reports):
         current = any(m["method"] in BASE for m in report["whole"]["methods"])
         if current or "input_sha256" in report:
             require(report.get("input_sha256") == digest, f"{path}: mismatched input bytes")
-        runs.append(verify(data, chunks, report))
+        runs.append(verify(data, chunks, codes, report))
     return dict(input_sha256=digest, queries=len(data["queries"]), runs=runs)
 
 

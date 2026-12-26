@@ -211,6 +211,23 @@ def check_row(row, query, docs, app, modes):
     return query, truth, orders, row["vector"]
 
 
+def identifiers(text, cut_left=False, cut_right=False):
+    """Keep complete ASCII codes, including punctuation connecting two runs.
+
+    >>> sorted(identifiers("éAB-2 AB-2 AB-2/X AB2. AB2é 33a"))
+    ['AB-2', 'AB-2/X', 'AB2']
+    >>> identifiers("a.HE1Z AB_2 C3:/", True, True)
+    {'AB_2'}
+    """
+    if cut_left:
+        text = re.sub(r"^[\w.:/-]+", "", text)
+    if cut_right:
+        text = re.sub(r"[\w.:/-]+\Z", "", text)
+    runs = re.findall(r"[^\W_]+(?:[._:/-][^\W_]+)*", text)
+    return {s for s in runs if s.isascii() and 3 <= len(s) <= 64
+            and s[0].isalpha() and any(c.isdigit() for c in s)}
+
+
 def check_fusion(row, orders, query, docs, app, context):
     scores = collections.Counter()
     for hits, weight in ((row.get("by_id", row["lexical"]), 1), (row["vector"], 4)):
@@ -239,10 +256,8 @@ def check_fusion(row, orders, query, docs, app, context):
         key = orders["evidence"][0]
         if row["promoted"] == "Literal":
             # Independently check the entire connected token in both strings.
-            runs = re.compile(r"[^\W_]+(?:[._:/-][^\W_]+)*")
-            codes = {s for s in runs.findall(query["text"]) if s.isascii() and 3 <= len(s) <= 64
-                     and s[0].isalpha() and any(c.isdigit() for c in s)}
-            require(len(codes) == 1 and not codes.isdisjoint(runs.findall(field(key))), context + ": code")
+            codes = identifiers(query["text"])
+            require(len(codes) == 1 and not codes.isdisjoint(identifiers(field(key))), context + ": code")
         else:
             pool = base[1:2]
         require(key in pool and key != base[0], context + ": promotion candidate")
