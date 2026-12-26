@@ -6,7 +6,8 @@ messages that supplied the text and optional context on either side.
 A long thread gets one place in the results. Use
 [`best_passage`](passages.md) for a lexical excerpt from a document you
 already found.
-See [measured accuracy and costs](benchmarks/passages.md) and the
+See [first and second answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
+[measured costs](benchmarks/passages.md) and the
 [replay instructions](passage-benchmark.md).
 
 ## Try it with the CLI

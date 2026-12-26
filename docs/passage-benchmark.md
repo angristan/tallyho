@@ -4,7 +4,8 @@ The [passage search API](conversations.md) returns a conversation and
 the exchange that matched. The first benchmark asks how often each is
 correct. The second measures the cost and recall of grouped search as
 the index grows. Both use a native Blood executable and disposable
-indexes. See the [answer quality study](benchmarks/passages.md) and
+indexes. See [0.10 answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
+the [earlier passage study](benchmarks/passages.md) and
 [retained graph measurements](benchmarks/portable.md#refreshing-one-exchange).
 
 ## Replay questions with known answers
@@ -177,6 +178,39 @@ Use `k: 5`, `window: 100` and `context: 0`. Accept the primary hit only
 if `candidates == 1` and its text contains the original case-sensitive
 string. Otherwise use the 512 I8 cosine result. One candidate means one
 conversation; it can still have multiple matching passages.
+
+### Check the source scores
+
+For the [0.10 study](benchmarks/retrieval-010.md), we checked the
+exhaustive F32 runs against a separate `th` built from 0.9 (`b7e2892`).
+Set `reference` to the path of that trusted executable. Use Python
+3.12+ in the same shell as the pretrained replay. Run the command
+from the checkout containing the checker (`d69581f` or later).
+The benchmark revisions `4cc5c0c` and `77fd193` predate `--reference-th`.
+
+```bash
+for name in {passages,passages-heldout,conversations-blind}{,-long}; do
+  python3 -ISB tests/recall/passages.py --reference-th "$reference" \
+    "$work/$name-encoded.json" "$work/$name-768-F32.json" \
+    > "$work/$name-checked.json"
+done
+```
+
+The [optional checker](../tests/recall/passage_scores.py) builds two
+temporary lexical indexes with the reference CLI. It asks for the first
+12 sources using one `raw_term` clause per analyzed question token.
+It computes all cosines from the exported binary32 coordinates, keeps
+each source's best two exchanges and ranks sources by their maximum.
+It then combines the two windows using the fixed rules. Equal votes
+select the vector branch for citations.
+
+`runs[0].oracle` counts source hits checked across both layouts and
+all five ranks. The six base methods must agree on source order,
+primary ordinal and runner-up. Absolute score errors must be below
+`1e-12`. For preference runs it checks scores, eligible code matches
+and citation changes, including retention of the original winner.
+It does not predict which language cues should trigger a promotion.
+The check requires the full input width, F32 storage and exact search.
 
 ## Measure grouped search at scale
 

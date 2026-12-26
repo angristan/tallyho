@@ -9,8 +9,8 @@ To learn a projection from local examples, see [Train a local text encoder](lsa.
 For approximate retrieval on the same typed index, see
 [HNSW with optional exact reranking](ann.md) and the
 [recall and memory comparison](ann-benchmark.md).
-For measured quality and storage costs, see the
-[pretrained retrieval study](benchmarks/recall.md).
+See [ranking comparisons on held-out questions](benchmarks/retrieval-010.md)
+and [pretrained retrieval and storage costs](benchmarks/recall.md).
 For [conversation search](conversations.md), Tallyho can index one
 vector per exchange, group the results by source and return citations.
 

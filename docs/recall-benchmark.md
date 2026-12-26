@@ -4,7 +4,8 @@
 it, runs the queries and writes one JSON report. Search, fusion and
 metrics run in Blood. Start with lexical search and a locally trained
 encoder. Pretrained runs also need document and query vectors.
-See the [measured results](benchmarks/recall.md) and
+See the [0.10 ranking comparisons](benchmarks/retrieval-010.md),
+[earlier measurements](benchmarks/recall.md) and
 [coordinate formats](hybrid.md#coordinate-precision).
 Use the [passage benchmark](passage-benchmark.md) to compare a single
 vector per conversation with one per exchange.
@@ -200,9 +201,69 @@ Normal indexing, query and LSA training limits still apply. Exit code
   `python3 -ISB -m doctest tests/recall/report.py`.
 - Timing starts immediately before each search on a reused reader.
   It excludes parsing, projection, JSON, ANN construction and result
-  serialization. Order is lexical, vector, standard RRF, weighted RRF.
+  serialization. The timed methods run in order: lexical, vector,
+  default RRF, weighted RRF, relative, `rrf6`, then `evidence`.
   The verifier counts timed samples, includes measured zeros and
   reports skipped LSA projections separately. Percentiles use nearest
   rank across queries. The bridge records warm query inference
   separately. Use repeated, interleaved runs on an idle host before
   drawing conclusions from small timing differences.
+
+## Compare inputs across runs
+
+The [0.10 data](benchmarks/retrieval-010.json) identify the exact replay
+bytes with `input_sha256`. A fresh run of the encoder changes that
+digest because the JSON includes timings. For a comparison independent
+of those times, hash the **unencoded** fixture and the **ordered vectors**
+separately. For the latter, keep just `id` and `vector` on each row,
+documents first and then questions. Run this with the original `input`
+and its encoded copy. For a [passage replay](passage-benchmark.md),
+set `name` to the fixture name (for example `conversations-blind-long`)
+and use the two paths shown in the comment instead.
+
+```bash
+encoded="$work/encoded.json"
+# For conversations: input="$work/$name.json"; encoded="$work/$name-encoded.json"
+python3 -ISB - "$input" "$encoded" <<'PY'
+import hashlib, json, pathlib, sys
+fixture, encoded = (json.loads(pathlib.Path(p).read_bytes()) for p in sys.argv[1:])
+def digest(value):
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+print("fixture_sha256", digest(fixture))
+print("ordered_vector_sha256", digest([
+    {"id": row["id"], "vector": row["vector"]}
+    for kind in ("documents", "queries") for row in encoded[kind]
+]))
+PY
+```
+
+Look under `fixture_sha256` and `input_check.ordered_vector_sha256`
+on the five evaluation inputs or NFCorpus development (`dev-split`).
+Continue using the **same encoded file** for every report in one replay.
+
+## Replay the transferred cutoffs
+
+The [0.10 notes](../tests/recall/notes-blind.json) have no development
+split. For this fixture `report.py` does not fit thresholds. To reproduce
+the [abstention results](benchmarks/retrieval-010.md#bilingual-notes-and-unanswered-questions),
+use the exact F32 report for these notes and the two earlier thresholds.
+This `jq` command counts each rule separately and reports how many
+negative questions both accepted. A positive with the wrong first source and
+an unanswered question are separate errors.
+
+```bash
+jq --slurpfile input "$work/encoded.json" '
+  [ .queries | to_entries[] | .value as $r | $input[0].queries[.key] as $q
+    | if $q.id != $r.id then error("question order") else $r.vector end
+    | {score: (length > 0 and .[0].score > 0.86742982268012),
+       gap: (length > 1 and (.[0].score - .[1].score) > 0.11822813605538607),
+       outcome: (.[0].id as $id
+         | if ($q.judgments | length) == 0 then $q.group
+           elif any($q.judgments[]; .id == $id and .grade > 0) then "correct"
+           else "wrong" end)} ]
+  | def counts: group_by(.outcome) | map({key: .[0].outcome, value: length}) | from_entries;
+    {score: (map(select(.score)) | counts), gap: (map(select(.gap)) | counts),
+     both: (map(select(.score and .gap)) | counts)}
+' "$work/run-768-F32.json"
+```
