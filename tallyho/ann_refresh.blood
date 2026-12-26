@@ -19,6 +19,7 @@ pub fn refresh_ann(root: str, move reader: Ann) -> Ann needs { std.sys.Fs } fail
     errdefer close_ann(move reader)
     ann_append(reader.index, added, mut reader.cache, mut reader.backing,
                mut reader.longest_id, mut reader.changes, mut reader.reused)?
+    ann_prepare_signs(reader.cache.graph, reader.backing.view_of(), mut reader.cache.signs)
     move reader
 }
 
@@ -69,7 +70,7 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: s
                 if cache.slots.lookup(id) is .Some(slot) {
                     let digest = ann_digest(item, mut scratch)
                     if std.bytes.eq(digest, cache.digests.view_of()[slot * 32..slot * 32 + 32]) {
-                        ann_check_vector(cache.graph, backing.view_of(), id, item)?
+                        ann_check_vector(cache.graph, backing.view_of(), id, item.value.values.view_of(), item.scale)?
                         checked += 1
                         continue
                     }
@@ -85,22 +86,33 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: s
     reused = changes.unchanged - checked
     changes.upserts = pending.len()
     if changes.unchanged + pending.len() > HNSW_SLOTS { fail .Limit }
+    ann_apply(index, schema, projection, column, pending, changes, mut cache, mut backing, mut scratch)?
+}
+
+priv fn ann_insert(mut cache: AnnCache, id: str, item: DecodedEmbedding, mut scratch: Vec<u8>) fails { Error } {
+    let slot = cache.slots.len()
+    if cache.slots.ensure_str(id, slot) != slot { fail .Corrupt }
+    cache.digests.push_bytes(ann_digest(item, mut scratch))
+    hnsw_upsert(mut cache.graph, id, item.value)?
+}
+
+priv fn ann_apply(index: Index, schema: Schema, projection: ProjectionPlan, column: bool,
+                  pending: Vec<Address>, changes: AnnChanges, mut cache: AnnCache,
+                  mut backing: std.ReadMap, mut scratch: Vec<u8>) fails { Error } {
     if backing.len() != 0 && (changes.upserts != 0 || changes.deletes != 0) {
         thaw_graph(mut cache.graph, backing.view_of())
         unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
     }
     // Retire the entire batch before inserting, including at capacity.
     if cache.graph.count * 4 <= cache.graph.nodes.len() * 3 || cache.graph.nodes.len() + pending.len() > HNSW_SLOTS {
+        cache.signs = AnnSigns {}
         compact_hnsw(mut cache.graph)
     }
     for at in pending {
         let seg = index.segments[at.segment]
         let id = seg.meta.rows[at.row].id
-        let .Some(item) = row_embedding(seg, at.row, schema, projection, options.field, column)? else { fail .Corrupt }
-        let slot = cache.slots.len()
-        if cache.slots.ensure_str(id, slot) != slot { fail .Corrupt }
-        cache.digests.push_bytes(ann_digest(item, mut scratch))
-        hnsw_upsert(mut cache.graph, id, item.value)?
+        let .Some(item) = row_embedding(seg, at.row, schema, projection, cache.graph.options.field, column)? else { fail .Corrupt }
+        ann_insert(mut cache, id, item, mut scratch)?
     }
     if cache.graph.count != cache.slots.len() || cache.digests.len() != cache.slots.len() * 32 { fail .Corrupt }
 }

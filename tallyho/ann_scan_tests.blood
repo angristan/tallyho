@@ -1,0 +1,156 @@
+namespace tallyho
+
+test "ANN projected sync validates the last F64 payload even after spotting a replacement" {
+    let source = TypedBatch { schema: vector_schema(true, false) }
+    for i in 0..32 { source.documents.push(vector_doc("doc-$i", "note", 1.0, i.to_f64())?) }
+    let cache = detach_ann(build_ann(in_memory_typed(source)?, ann_example())?)
+    let changed = source.clone()
+    changed.documents[0] = vector_doc("doc-0", "new", -1.0, 0.0)?
+    let .Bytes(frame) = source.documents[31].fields[3].value else { fail Error.Invalid }
+    for bits in [0u64, 0x7ff0000000000000, 0x7ff8000000000001] {
+        let bytes = frame.slice(0, frame.len() - 16)
+        bytes.push_u64_le(0)
+        bytes.push_u64_le(bits)
+        changed.documents[31].fields[3].value = .Bytes(move bytes)
+        assert (try ann_sync_count(changed, cache.clone())) is .Err(.Corrupt)
+    }
+    let unsupported = frame.clone()
+    unsupported[3] = 4
+    changed.documents[31].fields[3].value = .Bytes(move unsupported)
+    assert (try ann_sync_count(changed, cache.clone())) is .Err(.Unsupported)
+    let short = sample_embedding(1.0, 0.0)
+    short.values = [1.0]
+    changed.documents[31].fields[3] = embedding_field(short)?
+    assert (try ann_sync_count(changed, cache.clone())) is .Err(.Invalid)
+}
+
+test "ANN saved slots survive mixed rows and equal generation replacements with identical directions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "one")?
+        let other = std.r#test.TempDir.join(temp, "two")?
+        let path = std.r#test.TempDir.join(temp, "sidecar")?
+        let source = mapped_ann_docs(48)?
+        source.documents[0] = vector_doc("vec-δ-0", "zero", 1.0, -0.0)?
+        let next = source.clone()
+        next.documents[0] = vector_doc("vec-δ-0", "zero", 1.0, 0.0)?
+        next.documents[3] = vector_doc("vec-δ-3", "scaled", -16.0, 8.0)?
+        next.documents[4] = vector_doc("vec-δ-4", "missing", 0.0, 0.0)?
+        let foreign = sample_embedding(1.0, 0.0)
+        foreign.model = "another/v1"
+        next.documents[7].fields[3] = embedding_field(foreign)?
+        next.documents.push(vector_doc("a much longer lexical-only identifier", "missing", 0.0, 0.0)?)
+        next.documents.push(vector_doc("new", "added", 0.0, 1.0)?)
+        let _ = commit_typed(root, source)?
+        let _ = commit_typed(other, next)?
+        for quantized in [true, false] {
+            let options = ann_example()
+            options.quantized = quantized
+            mapped_ann_write(root, path, options)?
+            // A change early in the scan must not hide a later substituted
+            // coordinate whose digest still matches the snapshot.
+            let bad = load_ann(path)?
+            let .Some(last) = bad.graph.latest.lookup("vec-δ-45") else { fail Error.Invalid }
+            bad.graph.nodes[last].vector = hnsw_vector(options, sample_embedding(0.0, -1.0), quantized)?
+            let resealed = encode_ann(bad)?
+            assert (try ann_sync_count(next, decode_ann(resealed.view_of())?)) is .Err(.Corrupt)
+            let damaged = std.r#test.TempDir.join(temp, "resealed")?
+            publish(damaged, resealed.view_of(), true)?
+            inspect_ann_map(damaged)?
+            assert (try inspect_mapped_pair(other, damaged)) is .Err(.Corrupt)
+            let mapped = open_ann(other, path)?
+            defer close_ann(move mapped)
+            assert !ann_mapped(mapped) && mapped.longest_id == "a much longer lexical-only identifier".len()
+            let delta = ann_changes(mapped)
+            assert delta.upserts == 3 && delta.deletes == 2 && delta.unchanged == 44
+            let owned = sync_ann(open_index(other)?, load_ann(path)?)?
+            defer close_ann(move owned)
+            assert std.bytes.eq(encode_ann(mapped.cache)?.view_of(), encode_ann(owned.cache)?.view_of())
+            save_ann(path, mapped)?
+            let same = open_ann(other, path)?
+            defer close_ann(move same)
+            assert ann_mapped(same) && ann_changes(same).unchanged == 47 && ann_reused(same) == 0
+            check_mapped_pages(same, owned)?
+        }
+    }
+}
+
+test "ANN projected I8 agrees with ordinary decoding for every signed code and extreme scales" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-i8")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph")?
+        let source = TypedBatch { schema: vector_schema(true, false) }
+        let options = ann_example()
+        options.dimensions = 255
+        for scale in [1.7f64, std.f64.from_bits(0x7fef_ffff_ffff_ffff), std.f64.MIN_POSITIVE * 128.0,
+                      std.f64.MIN_POSITIVE, std.f64.from_bits(1)] {
+            let e = sample_embedding(0.0, 0.0)
+            e.values = []
+            for i in 0..255 { e.values.push((i.to_f64() - 127.0) / 127.0 * scale) }
+            let doc = TypedDocument { id: "v-${source.documents.len()}" }
+            add_embedding_as(source.schema, mut doc, e, .I8)?
+            source.documents.push(move doc)
+        }
+        let _ = commit_typed(root, source)?
+        mapped_ann_write(root, path, options)?
+        let mapped = open_ann(root, path)?
+        defer close_ann(move mapped)
+        assert ann_mapped(mapped) && ann_changes(mapped).unchanged == 5
+        let owned = sync_ann(in_memory_typed(source)?, load_ann(path)?)?
+        defer close_ann(move owned)
+        assert ann_changes(owned).unchanged == 5
+        let bad = load_ann(path)?
+        let .Some(slot) = bad.graph.latest.lookup("v-0") else { fail Error.Invalid }
+        bad.graph.nodes[slot].vector.inverse = 0.5
+        assert (try ann_sync_count(source, move bad)) is .Err(.Corrupt)
+        // Flip just one sign, leaving the norm and all stored digests intact.
+        let flipped = load_ann(path)?
+        assert flipped.graph.nodes[slot].vector.codes[0] == 0
+        flipped.graph.nodes[slot].vector.codes[0] = 254
+        let bytes = encode_ann(flipped)?
+        assert (try ann_sync_count(source, decode_ann(bytes.view_of())?)) is .Err(.Corrupt)
+        let damaged = std.r#test.TempDir.join(temp, "resealed")?
+        publish(damaged, bytes.view_of(), true)?
+        inspect_ann_map(damaged)?
+        assert (try inspect_mapped_pair(root, damaged)) is .Err(.Corrupt)
+    }
+}
+
+test "ANN projected I8 checks scale, peak, preimages and header before accepting a direction" {
+    let source = TypedBatch { schema: vector_schema(true, false) }
+    let doc = TypedDocument { id: "v" }
+    add_embedding_as(source.schema, mut doc, sample_embedding(-1.0, 0.5), .I8)?
+    source.documents.push(move doc)
+    let cache = detach_ann(build_ann(in_memory_typed(source)?, ann_example())?)
+    let changed = source.clone()
+    changed.documents[0].fields[0] = embedding_field_as(sample_embedding(-2.0, 1.0), .I8)?
+    let scaled = sync_ann(in_memory_typed(changed)?, cache.clone())?
+    defer close_ann(move scaled)
+    assert ann_changes(scaled).upserts == 1
+    let .Bytes(frame) = source.documents[0].fields[0].value else { fail Error.Invalid }
+    let offset = frame.len() - 10
+    for bits in [0u64, 1, 0xbff0_0000_0000_0000, 0x7ff0_0000_0000_0000, 0x7ff8_0000_0000_0000] {
+        let raw = frame.clone()
+        raw.put_u64_le(offset, bits)
+        changed.documents[0].fields[0].value = .Bytes(move raw)
+        assert (try ann_sync_count(changed, cache.clone())) is .Err(.Corrupt)
+    }
+    for i in [0u64, 5, offset - 1, offset + 8, offset + 9] {
+        let raw = frame.clone()
+        raw[i] = if i == offset + 9 { 128 } else { 0 }
+        changed.documents[0].fields[0].value = .Bytes(move raw)
+        assert (try ann_sync_count(changed, cache.clone())) is .Err(.Corrupt)
+    }
+    let e = sample_embedding(1.0, -0.5)
+    e.values = [1.0]
+    changed.documents[0].fields[0] = embedding_field_as(e, .I8)?
+    assert (try ann_sync_count(changed, cache.clone())) is .Err(.Invalid)
+    e.model = "another/v1"
+    changed.documents[0].fields[0] = embedding_field_as(e, .I8)?
+    let foreign = sync_ann(in_memory_typed(changed)?, move cache)?
+    defer close_ann(move foreign)
+    assert ann_changes(foreign).deletes == 1 && ann_count(foreign) == 0
+}

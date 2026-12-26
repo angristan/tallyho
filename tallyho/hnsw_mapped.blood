@@ -4,15 +4,17 @@ namespace tallyho
 // weight that has never been needed for backlink replacement.
 priv const UNSCORED_LINK: f64 = 2.0
 
-// Only queries run against mapped coordinates. Their query vector is
-// always full precision, including for a quantized graph.
+// Fixed and raw searches always have a full-precision query. Adaptive
+// searches can route with byte codes before exact reranking.
 priv fn mapped_similarity(o: HnswOptions, bytes: [u8], q: HnswVector, node: HnswNode) -> f64 {
     let x = q.values.view_of()
     let pos = node.position
     let dot = 0.0
     if o.quantized {
         let y = bytes[pos..pos + o.dimensions]
-        for i in 0..x.len { dot += x[i] * (y[i].to_f64() - 127.0) }
+        if q.codes.is_empty() {
+            for i in 0..x.len { dot += x[i] * (y[i].to_f64() - 127.0) }
+        } else { dot = hnsw_code_dot(q.codes.view_of(), y).to_f64() }
     } else {
         for i in 0..x.len { dot += x[i] * std.f64.from_bits(std.bytes.load_u64_le(bytes, pos + i * 8)) }
     }

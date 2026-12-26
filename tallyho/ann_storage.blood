@@ -105,16 +105,28 @@ pub fn map_ann(path: str) -> AnnMap needs { std.sys.Fs } fails { Error } {
     AnnMap { cache: move cache, backing: move backing }
 }
 
-/// Both inputs are consumed on success and on error. A stale sidecar
-/// automatically becomes an owned graph when the live vectors change.
-pub fn sync_mapped_ann(move index: Index, move file: AnnMap) -> Ann fails { Error } {
+/// Both inputs are consumed on success and on error. An optional trusted
+/// save receipt can avoid decoding vectors. Mismatches take the full path.
+pub fn sync_mapped_ann(move index: Index, move file: AnnMap, checkpoint: Option<AnnCheckpoint> = .None)
+    -> Ann fails { Error } {
     let AnnMap { cache, backing } = move file
+    if checkpoint is .Some(saved) && saved.generation == index.generation &&
+       saved.checksum.len() == 64 && (try check_hex(saved.checksum)).is_ok() &&
+       ann_binding(index, backing.view_of(), saved.longest_id) is .Some(current) &&
+       current.checksum == saved.checksum {
+        ann_prepare_signs(cache.graph, backing.view_of(), mut cache.signs)
+        let reused = cache.graph.count
+        return Ann { index: move index, cache: move cache, backing: move backing,
+                     changes: AnnChanges { unchanged: reused }, reused, longest_id: saved.longest_id }
+    }
     sync_graph(move index, move cache, move backing)?
 }
 
-/// Pin a disk snapshot and synchronize its separately stored graph.
-pub fn open_ann(root: str, path: str) -> Ann needs { std.sys.Fs } fails { Error } {
+/// Pin a disk snapshot and synchronize its separately stored graph. Only
+/// supply a checkpoint retained independently by the application.
+pub fn open_ann(root: str, path: str, checkpoint: Option<AnnCheckpoint> = .None)
+    -> Ann needs { std.sys.Fs } fails { Error } {
     let file = map_ann(path)?
     let index = open_index(root) catch { e => { close_ann_map(move file); fail e } }
-    sync_mapped_ann(move index, move file)?
+    sync_mapped_ann(move index, move file, checkpoint)?
 }

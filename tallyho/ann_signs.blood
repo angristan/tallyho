@@ -1,0 +1,147 @@
+namespace tallyho
+
+// Derived only from validated graph codes. Physical slots are stable
+// across retirements. Blocks let an append extend just the tail, without
+// moving the entire table. Graph compaction drops the old slot order.
+priv const SIGN_BLOCK: u64 = 4096
+priv const SIGN_BYTES: u64 = 64 * 1024 * 1024
+priv const SIGN_MIN: u64 = 32768
+
+priv struct AnnSigns {
+    blocks: Vec<Vec<u64>> = []
+    slots: u64 = 0
+}
+
+@inline(always)
+priv fn ann_sign_word(data: [u8], at: u64) -> u64 {
+    if data.len - at < 64 {
+        let bits: u64 = 0
+        for i in at..data.len {
+            if data[i] < 127 { bits |= 1u64 << (i - at) }
+        }
+        return bits
+    }
+    let half = std.simd.u8x16.splat(127)
+    let a = (std.simd.u8x16.load(data, at) < half).bitmask().to_u64()
+    let b = (std.simd.u8x16.load(data, at + 16) < half).bitmask().to_u64()
+    let c = (std.simd.u8x16.load(data, at + 32) < half).bitmask().to_u64()
+    let d = (std.simd.u8x16.load(data, at + 48) < half).bitmask().to_u64()
+    a | (b << 16) | (c << 32) | (d << 48)
+}
+
+// Charge whole blocks, rounding the word stride up to a power of two
+// for capacity growth. Include the outer vector, even for a short tail.
+// Admitting a table never changes whether the graph itself can be saved.
+priv fn ann_sign_charge(slots: u64, width: u64) -> u64 {
+    let stride: u64 = 1
+    while stride < width { stride *= 2 }
+    ((slots + SIGN_BLOCK - 1) / SIGN_BLOCK) * SIGN_BLOCK * stride * 8 + 16384
+}
+
+priv fn ann_prepare_signs(g: Hnsw, bytes: [u8], mut signs: AnnSigns, minimum: u64 = SIGN_MIN) {
+    let n = g.nodes.len()
+    let dim = g.options.dimensions
+    let width = (dim + 63) / 64
+    let charge = ann_sign_charge(n, width)
+    if !g.options.quantized || dim < 128 || n < minimum || charge > SIGN_BYTES ||
+       g.charge > HNSW_BUDGET - charge {
+        signs = AnnSigns {}
+        return
+    }
+    while signs.slots < n {
+        let start = signs.slots
+        let offset = start % SIGN_BLOCK
+        if offset == 0 { signs.blocks.push(Vec.with_capacity<u64>(width * SIGN_BLOCK)) }
+        let block = start / SIGN_BLOCK
+        let end = std.num.min(start - offset + SIGN_BLOCK, n)
+        for slot in start..end {
+            let node = g.nodes[slot]
+            let codes = if bytes.len != 0 { bytes[node.position..node.position + dim] }
+                        else { node.vector.codes.view_of() }
+            for j in 0..width { signs.blocks[block].push(ann_sign_word(codes, j * 64)) }
+        }
+        signs.slots = end
+    }
+}
+
+// Weight a sign disagreement three times as much when the query's
+// coordinate is at least half the peak magnitude. This approximates the
+// query side of a dot product without storing magnitudes in the table.
+priv fn ann_large_word(codes: [u8], at: u64) -> u64 {
+    let bits: u64 = 0
+    for i in at..std.num.min(at + 64, codes.len) {
+        if codes[i] <= 63 || codes[i] >= 191 { bits |= 1u64 << (i - at) }
+    }
+    bits
+}
+
+// One u16 per physical slot (at most 2 MB). Even with the widest legal
+// embedding, the weighted sum is at most 3 * 16384. Counts fit u32.
+@overflow(wrap)
+priv fn ann_sign_distances(signs: AnnSigns, masks: [u64], large: [u64], mut histogram: Vec<u32>) -> Vec<u16> {
+    let values = Vec.with_capacity<u16>(signs.slots)
+    let width = masks.len
+    for block in signs.blocks {
+        let words = block.view_of()
+        let at: u64 = 0
+        while at < words.len {
+            let distance: u64 = 0
+            for j in 0..width {
+                let miss = words[at + j] ^ masks[j]
+                distance += miss.popcount() + 2 * (miss & large[j]).popcount()
+            }
+            histogram[distance] += 1
+            values.push(distance.to_u16())
+            at += width
+        }
+    }
+    move values
+}
+
+// Keep greedy descent as an independent entry. The closest sign patterns
+// supply additional starting points, not scores. In particular a retired
+// vector may route a query but can never occupy a retained hit.
+priv fn ann_seeded_candidates(g: Hnsw, bytes: [u8], signs: AnnSigns, query: Embedding, ef: u64,
+                              filtered: bool = false)
+    -> (Vec<HnswEdge>, Option<u64>) fails { Error } {
+    let dim = g.options.dimensions
+    let q = hnsw_vector(g.options, query, true)?
+    let masks = Vec.with_capacity<u64>((dim + 63) / 64)
+    let large = Vec.with_capacity<u64>((dim + 63) / 64)
+    for j in 0..((dim + 63) / 64) {
+        masks.push(ann_sign_word(q.codes.view_of(), j * 64))
+        large.push(ann_large_word(q.codes.view_of(), j * 64))
+    }
+    let histogram = Vec.filled<u32>(3 * dim + 1, 0)
+    let distances = ann_sign_distances(signs, masks.view_of(), large.view_of(), mut histogram)
+    let n = g.nodes.len()
+    // Filtering can discard most of the closest vectors. Seed more
+    // widely without increasing the beam or the exact reranking budget.
+    let target = if filtered { 16 * ef } else { 4 * ef }
+    let seeds = std.num.min(n, std.num.min(target, 32768))
+    let room = seeds
+    let limit: u64 = 0
+    while limit < 3 * dim && histogram[limit].to_u64() < room {
+        room -= histogram[limit].to_u64()
+        limit += 1
+    }
+    // A flat histogram peak can select a large arbitrary prefix of
+    // indistinguishable slots. In that case use ordinary graph routing.
+    if histogram[limit].to_u64() > n / 2 {
+        return (graph_candidates(g, bytes, query, ef, ef)?, .None)
+    }
+    let beam = HnswBeam { seen: Vec.filled<u64>((n + 63) / 64, 0) }
+    beam.kept.reserve(ef)
+    beam.frontier.reserve(ef)
+    hnsw_visit(g, bytes, q, mut beam, hnsw_descend(g, bytes, q, 1), ef)
+    for slot in 0..n {
+        let d = distances[slot].to_u64()
+        if d > limit { continue }
+        if d == limit {
+            if room == 0 { continue }
+            room -= 1
+        }
+        hnsw_visit(g, bytes, q, mut beam, slot, ef)
+    }
+    (hnsw_expand(g, bytes, q, 0, ef, ef, move beam), .Some(seeds))
+}

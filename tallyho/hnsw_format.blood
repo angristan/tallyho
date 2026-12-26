@@ -48,22 +48,33 @@ pub fn encode_hnsw(graph: Hnsw) -> Vec<u8> fails { Error } {
     move out
 }
 
+// Graph codes are biased by 127. Even a reserved 255 contributes only
+// 128², so the sum over at most 16384 dimensions fits exactly in i32.
+// Its square also exceeds either valid peak, even in a mixed row.
+@overflow(wrap)
+priv fn hnsw_code_norm(codes: [u8]) -> f64 fails { Error } {
+    let peak: i32 = 0
+    let norm: i32 = 0
+    for code in codes {
+        let x = code.to_i32() - 127
+        let square = x * x
+        peak = std.num.max(peak, square)
+        norm += square
+    }
+    if peak != 127 * 127 { fail .Corrupt }
+    norm.to_f64()
+}
+
 priv fn hnsw_read_vector(bytes: [u8], mut r: bind.Reader, o: HnswOptions, owned: bool) -> HnswVector fails { Error } {
     if hnsw_width(o) > bytes.len - r.at { fail .Corrupt }
     let v = HnswVector {}
     let peak = 0.0
     let norm = 0.0
     if o.quantized {
-        if owned { v.codes.push_bytes(bytes[r.at..r.at + o.dimensions]) }
-        for _ in 0..o.dimensions {
-            let code = bytes[r.at]
-            r.at += 1
-            if code > 254 { fail .Corrupt }
-            let x = code.to_f64() - 127.0
-            peak = std.num.max(peak, x.abs())
-            norm += x * x
-        }
-        if peak != 127.0 { fail .Corrupt }
+        let codes = bytes[r.at..r.at + o.dimensions]
+        norm = hnsw_code_norm(codes)?
+        if owned { v.codes.push_bytes(codes) }
+        r.at += o.dimensions
     } else {
         if owned { v.values.reserve(o.dimensions) }
         for _ in 0..o.dimensions {
@@ -148,5 +159,6 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
         g.nodes.push(HnswNode { id: move id, live, vector: move vector, layers: move layers, position })
     }
     if r.at != data.len || (n > 0 && g.count * 4 <= n * 3) { fail .Corrupt }
+    g.charge = HNSW_BUDGET - budget
     move g
 }

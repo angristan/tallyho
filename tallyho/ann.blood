@@ -22,6 +22,7 @@ pub struct AnnCache {
     priv graph: Hnsw
     priv slots: Map<str, u64> = Map.new()
     priv digests: Vec<u8> = []
+    priv signs: AnnSigns = AnnSigns {}
 }
 
 pub fn ann_index(reader: Ann) -> view Index { reader.index }
@@ -30,7 +31,7 @@ pub fn ann_count(reader: Ann) -> u64 { hnsw_count(reader.cache.graph) }
 pub fn ann_mapped(reader: Ann) -> bool { reader.backing.len() != 0 }
 pub fn ann_changes(reader: Ann) -> AnnChanges { reader.changes }
 
-/// Unchanged vectors retained without decoding during the last refresh (zero for sync_ann).
+/// Unchanged vectors retained without decoding by refresh or a matching save receipt.
 pub fn ann_reused(reader: Ann) -> u64 { reader.reused }
 
 pub fn close_ann(move reader: Ann) {
@@ -60,17 +61,22 @@ pub fn build_ann(move index: Index, options: HnswOptions) -> Ann fails { Error }
 
 // Validate a cache's vector as well as its digest. An intact table alone
 // cannot establish the graph's association between IDs and coordinates.
-priv fn ann_check_vector(graph: Hnsw, bytes: [u8], id: str, item: DecodedEmbedding) fails { Error } {
+priv fn ann_node(graph: Hnsw, id: str) -> view HnswNode from { graph } fails { Error } {
     let .Some(slot) = graph.latest.lookup(id) else { fail .Corrupt }
     if slot >= graph.nodes.len() { fail .Corrupt }
     let node = graph.nodes[slot]
     if !node.live || node.id != id { fail .Corrupt }
+    node
+}
+
+priv fn ann_check_vector(graph: Hnsw, bytes: [u8], id: str, values: [f64], scale: f64) fails { Error } {
+    let node = ann_node(graph, id)?
     let size = if bytes.len != 0 { graph.options.dimensions }
                else if graph.options.quantized { node.vector.codes.len() } else { node.vector.values.len() }
-    if size != item.value.values.len() { fail .Corrupt }
+    if size != values.len { fail .Corrupt }
     let norm = 0.0
     for i in 0..size {
-        let x = item.value.values[i] / item.scale
+        let x = values[i] / scale
         if graph.options.quantized {
             let code = if bytes.len == 0 { node.vector.codes[i] } else { bytes[node.position + i] }
             if code != hnsw_code(x) { fail .Corrupt }
@@ -101,68 +107,56 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
 priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.ReadMap) -> Ann fails { Error } {
     errdefer close(move index)
     errdefer unmap(move backing)
-    let AnnCache { graph, slots: previous, digests: fingerprints } = move cache
-    let options = hnsw_options(graph).to_owned()
+    let options = hnsw_options(cache.graph).to_owned()
     let .Some(schema) = index.schema else { fail .Invalid }
     let column = embedding_column(schema, options.field)?
     let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
-    let slots = Map.with_capacity<str, u64>(previous.len())
-    let digests: Vec<u8> = Vec.with_capacity(previous.len() * 32)
-    let scratch: Vec<u8> = []
+    let building = cache.slots.len() == 0 && backing.len() == 0
+    let scan = ann_sync_buffers(options, column && !building)
     let changes = AnnChanges {}
     let longest_id: u64 = 0
     let pending: Vec<Address> = []
+    // Keep the existing table in place. Each old slot can be matched by
+    // at most one live row. Missing and replaced slots retire after the scan.
+    let seen = Vec.filled<u8>(cache.slots.len(), 0)
     for s in 0..index.segments.len() {
         let seg = index.segments[s]
         for row in 0..seg.meta.rows.len() {
             if !row_live(seg, row) { continue }
-            // Documents without a vector can still enter the lexical window.
-            longest_id = std.num.max(longest_id, seg.meta.rows[row].id.len())
-            let .Some(item) = row_embedding(seg, row, schema, projection, options.field, column)? else { continue }
-            if item.value.model != options.model { continue }
-            if item.value.values.len() != options.dimensions { fail .Invalid }
             let id = seg.meta.rows[row].id
-            let slot = slots.len()
-            if slot >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
-            if slots.ensure_str(id, slot) != slot { fail .Corrupt }
-            let digest = ann_digest(item, mut scratch)
-            digests.push_bytes(digest)
-            if previous.lookup(id) is .Some(old) {
-                if std.bytes.eq(digest, fingerprints.view_of()[old * 32..old * 32 + 32]) {
-                    ann_check_vector(graph, backing.view_of(), id, item)?
-                    changes.unchanged += 1
-                    continue
-                }
-                if !hnsw_retire(mut graph, id) { fail .Corrupt }
+            // Documents without a vector can still enter the lexical window.
+            longest_id = std.num.max(longest_id, id.len())
+            if building {
+                let .Some(item) = row_embedding(seg, row, schema, projection, options.field, column)? else { continue }
+                if item.value.model != options.model { continue }
+                if item.value.values.len() != options.dimensions { fail .Invalid }
+                if cache.slots.len() >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
+                ann_insert(mut cache, id, item, mut scan.scratch)?
+                changes.upserts += 1
+                continue
             }
-            if previous.len() == 0 && backing.len() == 0 {
-                hnsw_upsert(mut graph, id, item.value)?
-            } else {
-                pending.push(Address { segment: s, row })
-            }
-            changes.upserts += 1
+            let count = changes.unchanged + pending.len()
+            let .Some(same) = ann_match_row(cache, backing.view_of(), seg, row, schema, projection,
+                                            column, count, mut scan, mut seen)? else { continue }
+            if same { changes.unchanged += 1 }
+            else { pending.push(Address { segment: s, row }) }
         }
     }
-    for id in previous.keys_view() {
-        if slots.lookup(id).is_some() { continue }
-        if !hnsw_retire(mut graph, id) { fail .Corrupt }
-        changes.deletes += 1
+    if !building {
+        // Removing backwards only moves an already checked survivor.
+        if changes.unchanged != seen.len() {
+            let i = seen.len()
+            while i > 0 {
+                i -= 1
+                if seen[i] == 1 { continue }
+                let id = cache.slots.keys_view()[i].clone()
+                if !ann_remove(mut cache, id)? { fail .Corrupt }
+                if seen[i] == 0 { changes.deletes += 1 }
+            }
+        }
+        changes.upserts = pending.len()
+        ann_apply(index, schema, projection, column, pending, changes, mut cache, mut backing, mut scan.scratch)?
     }
-    if backing.len() != 0 && (changes.upserts != 0 || changes.deletes != 0) {
-        thaw_graph(mut graph, backing.view_of())
-        unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
-    }
-    // At capacity even a single new ID can require a deletion first.
-    // Reclaim all retired nodes in one pass, then replay only changed rows.
-    if graph.count * 4 <= graph.nodes.len() * 3 || graph.nodes.len() + pending.len() > HNSW_SLOTS {
-        compact_hnsw(mut graph)
-    }
-    for at in pending {
-        let seg = index.segments[at.segment]
-        let .Some(item) = row_embedding(seg, at.row, schema, projection, options.field, column)? else { fail .Corrupt }
-        hnsw_upsert(mut graph, seg.meta.rows[at.row].id, item.value)?
-    }
-    if hnsw_count(graph) != slots.len() { fail .Corrupt }
-    let updated = AnnCache { graph: move graph, slots: move slots, digests: move digests }
-    Ann { index: move index, cache: move updated, backing: move backing, changes, reused: 0, longest_id }
+    ann_prepare_signs(cache.graph, backing.view_of(), mut cache.signs)
+    Ann { index: move index, cache: move cache, backing: move backing, changes, reused: 0, longest_id }
 }

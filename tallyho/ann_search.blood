@@ -18,6 +18,11 @@ pub struct AnnPage {
     pub breadth: u64
     /// An exact scan supplied these hits, possibly restricted to explicit IDs.
     pub exact_fallback: bool
+    /// Physical slots selected by sign screening, when used. This can
+    /// include retired routing nodes and the ordinary graph entry.
+    @std.Json(omit_empty: true) pub sign_seeds: Option<u64> = .None
+    /// Live graph slots scored directly after a selective column filter.
+    @std.Json(omit_empty: true) pub filtered_slots: Option<u64> = .None
     pub hits: Vec<Hit>
 }
 
@@ -68,7 +73,8 @@ priv fn ann_knn_with_budget(reader: Ann, request: KnnQuery, search: AnnSearch,
         scan.exact = true
     }
     AnnPage { generation: reader.index.generation, candidates: scan.candidates, breadth: scan.breadth,
-              exact_fallback: scan.exact, hits: page_hits(move heap, 0) }
+              exact_fallback: scan.exact, sign_seeds: scan.sign_seeds, filtered_slots: scan.filtered_slots,
+              hits: page_hits(move heap, 0) }
 }
 
 @derive(Copy)
@@ -77,9 +83,16 @@ priv struct AnnScan {
     breadth: u64 = 0
     complete: bool = false
     exact: bool = false
+    sign_seeds: Option<u64> = .None
+    filtered_slots: Option<u64> = .None
 }
 
-// Use a sublinear routing budget. Sample a bounded number of slots to
+priv fn ann_filtered(filter: Query) -> bool {
+    !filter.tags.is_empty() || !filter.tag_filters.is_empty() ||
+    !filter.ranges.is_empty() || filter.allowed_ids.is_some()
+}
+
+// Sample a bounded number of slots to
 // estimate rejection, independently of the query vector. Retired nodes
 // can still route a query, but never count as eligible. This estimate
 // affects work only: every selected row is checked against the snapshot.
@@ -87,8 +100,7 @@ priv fn ann_breadth(reader: Ann, search: AnnSearch, filter: Query, plan: SearchP
     let n = ann_count(reader)
     if !search.adaptive || !search.rerank || n <= search.ef { return std.num.min(search.ef, n) }
     let base = std.num.max(search.ef, std.u64.isqrt(n * 8))
-    if filter.tags.is_empty() && filter.tag_filters.is_empty() && filter.ranges.is_empty() &&
-       filter.allowed_ids.is_none() { return std.num.min(base, n) }
+    if !ann_filtered(filter) { return std.num.min(base, n) }
     let nodes = reader.cache.graph.nodes
     let samples = std.num.min(nodes.len(), 64)
     let rejected: u64 = 0
@@ -138,7 +150,21 @@ priv fn scan_ann(reader: Ann, embedding: Embedding, scoring: VectorScoring, sear
     let .Some(schema) = reader.index.schema else { fail .Invalid }
     let scan = AnnScan { breadth: ann_breadth(reader, search, filter, plan) }
     if scan.breadth == 0 { return AnnScan { complete: true } }
-    let found = graph_candidates(reader.cache.graph, reader.backing.view_of(), embedding, scan.breadth, scan.breadth)?
+    let found = if search.rerank && search.adaptive && !reader.cache.signs.blocks.is_empty() {
+        if ann_filter_masks(reader.index, filter, ann_count(reader)) is .Some(masks) {
+            let (hits, slots) = ann_filtered_edges(reader, embedding, masks, search.ef)?
+            scan.filtered_slots = .Some(slots)
+            scan.breadth = std.num.min(search.ef, slots)
+            move hits
+        } else {
+            let (hits, seeds) = ann_seeded_candidates(reader.cache.graph, reader.backing.view_of(), reader.cache.signs,
+                                                     embedding, scan.breadth, ann_filtered(filter))?
+            scan.sign_seeds = seeds
+            move hits
+        }
+    } else {
+        graph_candidates(reader.cache.graph, reader.backing.view_of(), embedding, scan.breadth, scan.breadth)?
+    }
     let scored: u64 = 0
     let examined: u64 = 0
     for hit in found {
@@ -157,7 +183,7 @@ priv fn scan_ann(reader: Ann, embedding: Embedding, scoring: VectorScoring, sear
         visit(seg.meta.rows[at.row], score)?
         scan.candidates += 1
     }
-    scan.complete = examined == ann_count(reader)
+    scan.complete = examined == (scan.filtered_slots ?? ann_count(reader))
     scan
 }
 

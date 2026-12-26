@@ -78,6 +78,7 @@ priv struct LargeReport {
     load_ns: u64 = 0
     sync_ns: u64 = 0
     reused: u64 = 0
+    @std.Json(omit_empty: true) checkpoint: Option<tallyho.AnnCheckpoint> = .None
     save_ns: u64 = 0
     changes: tallyho.AnnChanges = tallyho.AnnChanges {}
     steps: Vec<LargeStep> = []
@@ -143,7 +144,7 @@ priv fn large_snapshot(index: tallyho.Index, root: str, mut report: LargeReport)
     }
     if count < stats.segments { fail .Corrupt }
     report.orphan_segments = count - stats.segments
-    report.index_bytes = segment_size(root, stats.segments)? + file_size("$root/CURRENT")?
+    report.index_bytes = tallyho.mapped_segment_bytes(index) + file_size("$root/CURRENT")?
 }
 
 priv fn large_query(i: u64, percent: u64, uniform: bool = false) -> tallyho.KnnQuery {
@@ -285,6 +286,17 @@ priv fn large_search(reader: tallyho.Ann, dir: str, mut report: LargeReport)
                 large_page(mut pages, page.hits)?
                 let ids = recall_ids(page.hits)
                 large_check(ids, report.state, query)?
+                if page.sign_seeds is .Some(n) {
+                    if !search.adaptive || n == 0 || n > 32768 { fail .Corrupt }
+                    sign_queries += 1
+                    sign_seeds += n
+                }
+                if page.filtered_slots is .Some(n) {
+                    if !search.adaptive || page.sign_seeds.is_some() || percent == 100 ||
+                       n != large_population(report.state, query) { fail .Corrupt }
+                    filtered_queries += 1
+                    filtered_slots += n
+                }
                 if search.adaptive && ids.len() != ANN_K { fail .Corrupt }
                 if page.exact_fallback {
                     if ids != winners { fail .Corrupt }
@@ -348,7 +360,7 @@ priv fn large_refresh(root: str, move reader: tallyho.Ann, steps: u64, grow: u64
     large_refresh(root, move next, steps - 1, grow, mut report)?
 }
 
-priv fn large_reader(move index: tallyho.Index, path: str, mut report: LargeReport)
+priv fn large_reader(move index: tallyho.Index, path: str, receipt: Option<tallyho.AnnCheckpoint>, mut report: LargeReport)
     -> tallyho.Ann needs { std.sys.Fs } fails { tallyho.Error } {
     let begin = std.perf.now_ns()
     if report.phase == "build" {
@@ -366,7 +378,7 @@ priv fn large_reader(move index: tallyho.Index, path: str, mut report: LargeRepo
     }
     let cache = tallyho.map_ann(path) catch { e => { tallyho.close(move index); fail e } }
     let loaded = std.perf.now_ns()
-    let reader = tallyho.sync_mapped_ann(move index, move cache)?
+    let reader = tallyho.sync_mapped_ann(move index, move cache, receipt)?
     report.sync_ns = std.perf.now_ns() - loaded
     report.load_ns = loaded - begin
     move reader
@@ -401,14 +413,15 @@ priv fn large_sidecar(path: str, mut report: LargeReport) needs { std.sys.Fs } f
     report.sidecar_blake3 = std.enc.hex_str(trailer.view_of())
 }
 
-priv fn large_run(phase: str, dir: str, value: u64)
+priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnCheckpoint> = .None)
     -> LargeReport needs { std.sys.Fs } fails { tallyho.Error } {
+    if (phase == "reopen") != receipt.is_some() { fail .Invalid }
     let root = "$dir/index"
     let path = "$dir/graph.ann"
     let report = LargeReport { phase: phase.clone(), options: large_options(), state: LargeState { original: 0 } }
     let creating = phase == "index" || phase == "uniform"
     if creating { std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail .Io } }
-    let searching = phase == "search" || phase == "owned"
+    let searching = phase == "search" || phase == "owned" || phase == "reopen"
     let lease = large_lease(dir, searching)?
     defer std.sys.Fs.close_quiet(move lease)
     if creating {
@@ -432,14 +445,14 @@ priv fn large_run(phase: str, dir: str, value: u64)
         defer tallyho.close(move index)
         if phase == "exact" { large_exact(index, dir, value, mut report)? }
     } else {
-        let reader = large_reader(move index, path, mut report)?
+        let reader = large_reader(move index, path, receipt, mut report)?
         report.changes = tallyho.ann_changes(reader)
         report.reused = tallyho.ann_reused(reader)
         // A commit can reach disk before a grow/churn process saves the
         // sidecar. Only an explicit sync may publish those pending changes.
         let changed = report.changes.upserts != 0 || report.changes.deletes != 0
         let expected = if phase == "build" { report.documents } else { 0u64 }
-        let reused = 0u64
+        let reused = if phase == "reopen" { report.documents } else { 0u64 }
         if (phase != "sync" && (report.changes.upserts != expected || report.changes.deletes != 0)) ||
            report.changes.unchanged + report.changes.upserts != report.documents ||
            tallyho.ann_count(reader) != report.documents ||
@@ -459,7 +472,11 @@ priv fn large_run(phase: str, dir: str, value: u64)
         } else {
             if phase != "build" { large_snapshot(tallyho.ann_index(ready), root, mut report)? }
             let start = std.perf.now_ns()
-            tallyho.save_ann(path, ready)?
+            if phase == "checkpoint" {
+                report.checkpoint = .Some(tallyho.save_ann_checkpoint(path, ready)?)
+            } else {
+                tallyho.save_ann(path, ready)?
+            }
             report.save_ns = std.perf.now_ns() - start
         }
         large_sidecar(path, mut report)?
@@ -477,11 +494,16 @@ pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         "grow" => value >= 1501 && value <= LARGE_LIMIT,
         "churn" => value >= 1 && value <= 100,
         "exact" => value >= 1 && value <= 1000,
-        "build" | "search" | "owned" | "sync" => args.len() == 2,
+        "build" | "search" | "owned" | "checkpoint" | "reopen" | "sync" => args.len() == 2,
         _ => false,
     }
     if !valid { return 2 }
-    let report = large_run(phase, args[1], value) catch {
+    // Keep the receipt with the caller. Never pick up a file next to the graph.
+    let receipt: Option<tallyho.AnnCheckpoint> = if phase == "reopen" {
+        let bytes = std.sys.Stdio.read_all_bytes(4096) catch { std.sys.IoError { .. } => return 2 }
+        .Some(std.json.decode_bytes<tallyho.AnnCheckpoint>(bytes.view_of()) catch { std.json.Bad { .. } => return 2 })
+    } else { .None }
+    let report = large_run(phase, args[1], value, receipt) catch {
         e => { std.sys.Stdio.eprintln("ann-scale $phase: ${benchmark_error(e)}"); return 1 }
     }
     std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }

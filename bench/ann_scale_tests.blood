@@ -1,0 +1,204 @@
+namespace measure
+
+test "ann-scale rejects invalid phases, sizes and extra arguments" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert ann_scale([]) == 2
+        assert ann_scale(["unknown", "unused"]) == 2
+        assert ann_scale(["index", "", "2000"]) == 2
+        for n in ["1499", "1000001", "bad"] { assert ann_scale(["index", "unused", n.clone()]) == 2 }
+        assert ann_scale(["uniform", "unused", "1000001"]) == 2
+        assert ann_scale(["grow", "unused", "1000001"]) == 2
+        assert ann_scale(["churn", "unused", "101"]) == 2
+        assert ann_scale(["build", "unused", "1"]) == 2
+        assert ann_scale(["search", "unused", "1"]) == 2
+        assert ann_scale(["owned", "unused", "1"]) == 2
+        assert ann_scale(["checkpoint", "unused", "1"]) == 2
+        assert ann_scale(["reopen", "unused", "1"]) == 2
+        assert ann_scale(["sync", "unused", "1"]) == 2
+        for q in ["0", "1001", "bad"] { assert ann_scale(["exact", "unused", q.clone()]) == 2 }
+    }
+}
+
+test "ann-scale reserves physical slots for every replacement without compaction" {
+    assert large_fits(1_000_000, 0) && !large_fits(1_000_000, 1)
+    assert large_fits(999_000, 100) && !large_fits(999_001, 100)
+    assert large_fits(1500, 15) && !large_fits(1500, 16)
+}
+
+test "ann-scale checks bucket membership, uniqueness and deleted IDs" {
+    let state = LargeState { original: 1500, rounds: 1 }
+    let one = large_query(0, 1)
+    large_check([fixture_id(0), fixture_id(100)], state, one)?
+    assert (try large_check([fixture_id(2)], state, one)) is .Err(.Corrupt)
+    assert (try large_check([fixture_id(0), fixture_id(0)], state, one)) is .Err(.Corrupt)
+    assert (try large_check([fixture_id(1)], state, large_query(0, 100))) is .Err(.Corrupt)
+    assert (try large_check([fixture_id(1500)], state, one)) is .Err(.Corrupt)
+    assert (try large_check(["é1234567"], state, one)) is .Err(.Corrupt)
+}
+
+test "ann-scale recovers a lagging graph without repeating growth or churn" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-scale-repair")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "study")?
+        let initial = large_run("uniform", dir, 1500)?
+        assert initial.state.uniform
+        assert initial.index_bytes == file_size("$dir/index/seg-1.th")? + file_size("$dir/index/CURRENT")?
+        let _ = large_run("build", dir, 0)?
+        {
+            let lease = large_lease(dir, true)?
+            defer std.sys.Fs.close_quiet(move lease)
+            let another = large_lease(dir, true)?
+            defer std.sys.Fs.close_quiet(move another)
+            assert (try large_run("grow", dir, 1510)) is .Err(.Io)
+            assert (try large_run("churn", dir, 1)) is .Err(.Io)
+            assert (try large_run("exact", dir, 1)) is .Err(.Io)
+        }
+        {
+            let lease = large_lease(dir, false)?
+            defer std.sys.Fs.close_quiet(move lease)
+            assert (try large_run("sync", dir, 0)) is .Err(.Io)
+            assert (try large_run("search", dir, 0)) is .Err(.Io)
+        }
+        // Simulate interruption between the segment and manifest renames.
+        let current = std.sys.Fs.read("$dir/index/CURRENT")?
+        large_commit("$dir/index", initial.state, 1510)?
+        let grown = std.sys.Fs.read("$dir/index/CURRENT")?
+        std.sys.Fs.write("$dir/index/CURRENT", current)?
+        for name in ["seg-0.th", "seg-03.th", "seg-.th", "seg-x.th", "seg-18446744073709551616.th"] {
+            std.sys.write_text("$dir/index/$name", "")?
+        }
+        std.sys.Fs.create_dir_mode("$dir/index/seg-4.th", 448)?
+        std.sys.Fs.symlink("seg-1.th", "$dir/index/seg-5.th")?
+        std.sys.Fs.symlink("missing", "$dir/index/seg-6.th")?
+        let orphan = large_run("sync", dir, 0)?
+        assert orphan.orphan_segments == 1 && orphan.index_bytes == initial.index_bytes
+        assert orphan.documents == 1500 && orphan.segments == 1 && orphan.changes.unchanged == 1500
+        std.sys.Fs.write("$dir/index/CURRENT", grown)?
+        assert (try large_run("checkpoint", dir, 0)) is .Err(.Corrupt)
+        let growth = large_run("sync", dir, 0)?
+        assert growth.orphan_segments == 0 && growth.index_bytes > initial.index_bytes
+        assert growth.documents == 1510 && growth.changes.upserts == 10 && growth.changes.unchanged == 1500
+        large_commit("$dir/index", growth.state, 0)?
+        assert (try large_run("churn", dir, 1)) is .Err(.Corrupt)
+        let repaired = large_run("sync", dir, 0)?
+        assert repaired.state.uniform && repaired.state.rounds == 1 && repaired.documents == 1500
+        assert repaired.changes.deletes == 10 && repaired.changes.upserts == 10 && repaired.changes.unchanged == 1490
+        assert large_run("sync", dir, 0)?.changes.unchanged == 1500
+        std.sys.Fs.symlink("missing", "$dir/truth.json")?
+        let entries = std.sys.Fs.list(dir)?.len()
+        assert (try large_run("exact", dir, 1)) is .Err(.Io)
+        assert std.sys.Fs.list(dir)?.len() == entries && std.sys.Fs.read_link("$dir/truth.json")? == "missing"
+        std.sys.Fs.remove("$dir/truth.json")?
+        let _ = large_run("exact", dir, 1)?
+        assert large_run("search", dir, 0)?.queries == 1
+        let truth = std.json.decode<LargeTruth>(std.sys.Fs.read_text("$dir/truth.json")?)?
+        assert truth.state.uniform && truth.blake3.len() == 64
+        // Substitute a different live ID that still passes all page checks.
+        let original = truth.winners[0][0].clone()
+        for i in 0..=ANN_K {
+            let id = fixture_id(100 + i)
+            if !truth.winners[0].contains(id) { truth.winners[0][0] = move id; break }
+        }
+        assert truth.winners[0][0] != original
+        large_check(truth.winners[0], truth.state, large_query(0, 100, true))?
+        std.sys.write_text("$dir/truth.json", std.json.encode(truth))?
+        assert (try large_run("search", dir, 0)) is .Err(.Corrupt)
+        truth.winners[0][0] = move original
+        truth.state.uniform = false
+        truth.blake3 = ""
+        truth.blake3 = large_checksum(truth)
+        std.sys.write_text("$dir/truth.json", std.json.encode(truth))?
+        assert (try large_run("search", dir, 0)) is .Err(.Corrupt)
+        std.sys.Fs.write("$dir/truth.json", Vec.filled<u8>(LARGE_TRUTH_BYTES + 1, 32))?
+        assert (try large_run("search", dir, 0)) is .Err(.Io)
+    }
+}
+
+test "ann-scale checks filtered totals and distinguishes tied pages and score changes" {
+    let state = LargeState { original: 1507, rounds: 2 }
+    assert large_population(state, large_query(0, 100)) == 1487
+    assert large_population(state, large_query(0, 10)) == 152
+    assert large_population(state, large_query(0, 1)) == 16
+    assert large_population(state, large_query(1, 1)) == 14
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let hits: Vec<tallyho.Hit> = [tallyho.Hit { id: fixture_id(0), score: 0.125 },
+                                  tallyho.Hit { id: fixture_id(1), score: 0.125 }]
+    large_page(mut a, hits)?
+    hits[1].score = std.f64.from_bits(hits[1].score.to_bits() - 1)
+    large_page(mut b, hits)?
+    assert !std.bytes.eq(a.view_of(), b.view_of())
+    hits[1].score = 0.25
+    assert (try large_page(mut b, hits)) is .Err(.Corrupt)
+}
+
+test "ann-scale reuses one graph across growth, mixed commits and mapped replays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-scale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "study")?
+        let index = large_run("index", dir, 1500)?
+        assert index.documents == 1500 && index.index_bytes > 0
+        let build = large_run("build", dir, 0)?
+        assert build.changes.upserts == 1500 && build.options.dimensions == 384 && build.options.quantized
+        assert build.graph_bytes > 0 && build.sidecar_bytes == build.graph_bytes + ann_overhead(1500)
+        assert (try large_run("build", dir, 0)) is .Err(.Invalid)
+        let grown = large_run("grow", dir, 1600)?
+        assert grown.documents == 1600 && grown.steps.len() == 1
+        assert grown.steps[0].changes.upserts == 100 && grown.steps[0].reused == 1500
+        let exact = large_run("exact", dir, 2)?
+        assert exact.runs.len() == 3 && exact.runs[2].percent == 1
+        let before = large_run("search", dir, 0)?
+        assert before.queries == 2 && before.runs.len() == 9
+        assert (try large_run("reopen", dir, 0)) is .Err(.Invalid)
+        let saved = large_run("checkpoint", dir, 0)?
+        assert saved.reused == 0 && saved.changes.unchanged == 1600
+        let opened = large_run("reopen", dir, 0, saved.checkpoint)?
+        assert opened.reused == 1600 && opened.runs.len() == before.runs.len()
+        let owned = large_run("owned", dir, 0)?
+        assert saved.sidecar_blake3 == grown.sidecar_blake3 && before.sidecar_blake3 == grown.sidecar_blake3
+        assert opened.sidecar_blake3 == saved.sidecar_blake3 && owned.sidecar_blake3 == saved.sidecar_blake3
+        assert owned.reused == 0 && owned.runs.len() == before.runs.len()
+        for i in 0..opened.runs.len() {
+            assert opened.runs[i].pages_blake3 == before.runs[i].pages_blake3
+            assert owned.runs[i].pages_blake3 == before.runs[i].pages_blake3
+        }
+        assert (try large_run("churn", dir, 17)) is .Err(.Limit)
+        let prior = std.sys.Fs.read("$dir/graph.ann")?
+        assert grown.sidecar_blake3 == std.enc.hex_str(std.hash.blake3(prior.view_of()[0..prior.len() - 32]))
+        let edited = large_run("churn", dir, 3)?
+        assert edited.documents == 1570 && edited.steps.len() == 3
+        for i in 0..3 {
+            let step = edited.steps[i]
+            assert step.changes.upserts == 10 && step.changes.deletes == 10
+            assert step.reused == 1580 - i * 10
+        }
+        assert (try large_run("grow", dir, 1700)) is .Err(.Invalid)
+        assert (try large_run("search", dir, 0)) is .Err(.Corrupt)
+        let _ = large_run("exact", dir, 2)?
+        assert (try large_run("reopen", dir, 0, saved.checkpoint)) is .Err(.Corrupt)
+        let replay = large_run("search", dir, 0)?
+        assert replay.sidecar_blake3.len() == 64 && replay.sidecar_blake3 == edited.sidecar_blake3
+        assert replay.changes.unchanged == 1570 && replay.state.rounds == 3
+        assert replay.runs.len() == 9 && replay.runs[0].percent == 100
+        assert replay.runs[3].percent == 10 && replay.runs[6].percent == 1
+        for run in replay.runs {
+            assert run.pages_blake3.len() == 64
+            assert run.sign_queries == 0 && run.sign_seeds == 0
+            let t = run.timing
+            assert t.rerank && t.returned <= 20 && t.worst <= 10 && t.fallbacks <= 2
+            assert t.recall_at_k >= 0.0 && t.recall_at_k <= 1.0 && t.p50_ns <= t.p95_ns && t.p95_ns <= t.p99_ns
+            if t.adaptive { assert t.returned == 20 } else { assert t.mean_breadth == t.ef.to_f64() }
+        }
+
+        // Same three commits, but all missed by the sidecar. A single
+        // sync can insert replacements in a different order.
+        std.sys.Fs.write("$dir/graph.ann", prior)?
+        let repaired = large_run("sync", dir, 0)?
+        assert repaired.generation == edited.generation && repaired.state.rounds == 3
+        assert repaired.changes.upserts == 30 && repaired.changes.deletes == 30
+        assert repaired.sidecar_blake3 != edited.sidecar_blake3
+        assert large_run("search", dir, 0)?.sidecar_blake3 == repaired.sidecar_blake3
+    }
+}

@@ -1,0 +1,72 @@
+namespace tallyho
+
+// A selective filter can leave fewer rows than a wide graph traversal
+// would visit. Check the real population before scoring any coordinates.
+// Bound the temporary masks to two rows per live vector, plus one final
+// partial word per segment. An empty mask denotes the entire segment.
+priv fn ann_filter_masks(index: Index, filter: Query, n: u64) -> Option<Vec<Vec<u64>>> {
+    if !vector_masks(filter) || index.physical_rows > n * 2 { return .None }
+    let masks = Vec.with_capacity<Vec<u64>>(index.segments.len())
+    let stop = std.sync.WaitFlag.new()
+    let count: u64 = 0
+    for seg in index.segments {
+        if !seg.has_live || seg.meta.rows.is_empty() { masks.push([]); continue }
+        let words = filter_masks(seg, filter, stop)
+        count += if words.is_empty() { seg.meta.rows.len() } else { mask_count(words, stop) }
+        if count > n / 8 { return .None }
+        masks.push(move words)
+    }
+    .Some(move masks)
+}
+
+// Construction appends consecutive rows in segment order, but updates,
+// lexical-only documents and graph compaction can all break alignment.
+// Only a live node with exactly this ID can bypass the slot directory.
+priv fn ann_filter_slot(g: Hnsw, id: str, guess: u64) -> Option<u64> {
+    if guess < g.nodes.len() && g.nodes[guess].live && g.nodes[guess].id == id { return .Some(guess) }
+    // The latest slot can be retired while the document remains live,
+    // for example after removing its embedding or switching models.
+    let .Some(slot) = g.latest.lookup(id) else { return .None }
+    if g.nodes[slot].live { .Some(slot) } else { .None }
+}
+
+// Score the selected graph codes without following links. Bound the
+// heap by ef, then let the ordinary collector rerank from the index.
+priv fn ann_filtered_edges(reader: Ann, embedding: Embedding, masks: Vec<Vec<u64>>, ef: u64)
+    -> (Vec<HnswEdge>, u64) fails { Error } {
+    let g = reader.cache.graph
+    let bytes = reader.backing.view_of()
+    let q = hnsw_vector(g.options, embedding, true)?
+    let heap = Vec.with_capacity<HnswEdge>(ef)
+    let visited: u64 = 0
+    for s in 0..masks.len() {
+        let seg = reader.index.segments[s]
+        let n = seg.meta.rows.len()
+        if !seg.has_live || n == 0 { continue }
+        let words = masks[s].view_of()
+        let previous: u64 = 0
+        let hint = g.nodes.len()
+        for p in 0..((n + 63) / 64) {
+            let bits = if words.len == 0 { std.u64.mask_below(std.num.min(n - p * 64, 64)) } else { words[p] }
+            while bits != 0 {
+                let row = p * 64 + bits.trailing_zeros()
+                bits &= bits - 1
+                let id = seg.meta.rows[row].id
+                let .Some(slot) = ann_filter_slot(g, id, hint + (row - previous)) else { continue }
+                previous = row
+                hint = slot
+                visited += 1
+                let edge = hnsw_edge(g, bytes, q, slot)
+                if heap.len() == ef {
+                    if !hnsw_better(g, edge, heap[0]) { continue }
+                    let _ = hnsw_pop(g, mut heap, false)
+                }
+                hnsw_push(g, mut heap, edge, false)
+            }
+        }
+    }
+    let hits = Vec.with_capacity<HnswEdge>(heap.len())
+    while !heap.is_empty() { hits.push(hnsw_pop(g, mut heap, false)) }
+    hits.reverse()
+    (move hits, visited)
+}

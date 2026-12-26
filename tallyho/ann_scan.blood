@@ -1,0 +1,150 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct AnnCode {
+    fraction: f64
+    square: i32
+    graph: u8
+}
+
+priv struct AnnSync {
+    prefix: str = ""
+    compact: str = ""
+    coordinates: Vec<u8> = []
+    values: Vec<f64> = []
+    codes: Vec<u8> = []
+    table: Vec<AnnCode> = []
+    scratch: Vec<u8> = []
+}
+
+// Only specialize canonical headers for this validated graph. Other
+// layouts, models, dimensions and versions take the normal decoder.
+priv fn ann_sync_buffers(options: HnswOptions, projected: bool) -> AnnSync {
+    if !projected { return AnnSync {} }
+    let header: Vec<u8> = [84, 72, 86, 1]
+    bind.Pack.pack(options.field, mut header.items)
+    bind.Pack.pack(options.model, mut header.items)
+    bind.Pack.pack(options.dimensions, mut header.items)
+    let scan = AnnSync { prefix: std.enc.hex_str(header.view_of()), coordinates: Vec.filled<u8>(options.dimensions * 8, 0),
+                         values: Vec.filled<f64>(options.dimensions, 0.0) }
+    if options.quantized {
+        header[3] = 3
+        scan.compact = std.enc.hex_str(header.view_of())
+        scan.codes = Vec.filled<u8>(options.dimensions + 8, 0)
+        // Round the division before multiplying by each row's scale,
+        // exactly as embedding_values does. Index by the raw THV byte.
+        scan.table = Vec.with_capacity(256)
+        for i in 0..256 {
+            let biased = i.to_u8() ^ 128
+            let q = biased.to_i32() - 128
+            scan.table.push(AnnCode { fraction: q.to_f64() / 127.0, square: q * q,
+                                      graph: if biased == 0 { 255 } else { biased - 1 } })
+        }
+    }
+    move scan
+}
+
+@derive(Copy)
+priv enum AnnPayload { Floats(f64), Codes(f64) }
+
+// THV v3 stores two's-complement codes. With a normal decoded step the
+// round trip (q / 127 * scale) / scale * 127 stays within a tiny fraction
+// of half a unit of q. Let the ordinary decoder check subnormal preimages.
+// Only the scaled coordinates enter ann_digest.
+priv fn ann_codes(text: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Error } {
+    let size = scan.codes.len()
+    let out = scan.codes.items.slice_mut(0, size)
+    let _ = std.enc.hex_decode(text[scan.compact.len()..], mut out) catch { _ => fail .Corrupt }
+    let scale = std.f64.from_bits(std.bytes.load_u64_le(scan.codes.view_of(), 0))
+    if !scale.is_finite() || scale <= 0.0 { fail .Corrupt }
+    if scale < std.f64.MIN_POSITIVE * 128.0 { return .None }
+    // Even 16384 reserved codes sum to only 16384 * 128².
+    let peak: i32 = 0
+    let norm: i32 = 0
+    let table = scan.table.view_of()
+    let coords = scan.coordinates.items.slice_mut(0, scan.coordinates.len())
+    for i in 8..size {
+        let entry = table[scan.codes[i].to_u64()]
+        peak = std.num.max(peak, entry.square)
+        norm += entry.square
+        std.bytes.store_u64_le_slice(mut coords, (i - 8) * 8, (entry.fraction * scale).to_bits())
+        scan.codes[i] = entry.graph
+    }
+    // A reserved -128 outranks either valid peak, even in a mixed row.
+    if peak != 127 * 127 { fail .Corrupt }
+    .Some(.Codes(1.0 / std.f64.sqrt(norm.to_f64())))
+}
+
+priv fn ann_projected(seg: Segment, row: u64, field: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Error } {
+    for tag in seg.meta.rows[row].tags {
+        if tag.name != field { continue }
+        let text = tag_value(seg.columns, row, tag)
+        if !scan.codes.is_empty() && text.len() == scan.compact.len() + 2 * scan.codes.len() &&
+           text.starts_with(scan.compact) { return ann_codes(text, mut scan)? }
+        // The THV v1 payload is already the little-endian input to ann_digest.
+        let size = scan.coordinates.len()
+        if text.len() != scan.prefix.len() + 2 * size || !text.starts_with(scan.prefix) { return .None }
+        let out = scan.coordinates.items.slice_mut(0, size)
+        let _ = std.enc.hex_decode(text[scan.prefix.len()..], mut out) catch { _ => fail .Corrupt }
+        let scale = 0.0
+        let data = scan.coordinates.view_of()
+        for i in 0..scan.values.len() {
+            let x = std.f64.from_bits(std.bytes.load_u64_le(data, 8 * i))
+            if !x.is_finite() { fail .Corrupt }
+            scale = std.num.max(scale, x.abs())
+            scan.values[i] = x
+        }
+        if scale == 0.0 { fail .Corrupt }
+        return .Some(.Floats(scale))
+    }
+    .None
+}
+
+priv fn ann_match_row(cache: AnnCache, bytes: [u8], seg: Segment, row: u64, schema: Schema,
+                      projection: ProjectionPlan, column: bool, count: u64, mut scan: AnnSync,
+                      mut seen: Vec<u8>) -> Option<bool> fails { Error } {
+    let o = cache.graph.options
+    let id = seg.meta.rows[row].id
+    if column && ann_projected(seg, row, o.field, mut scan)? is .Some(payload) {
+        let .Some(slot) = ann_match_slot(cache, id, count)? else { return .Some(false) }
+        let digest = std.hash.blake3(scan.coordinates.view_of())
+        if !ann_match_digest(cache, slot, digest, mut seen)? { return .Some(false) }
+        match payload {
+            .Floats(scale) => ann_check_vector(cache.graph, bytes, id, scan.values.view_of(), scale)?,
+            .Codes(inverse) => {
+                let node = ann_node(cache.graph, id)?
+                let codes = if bytes.len == 0 { node.vector.codes.view_of() }
+                            else { bytes[node.position..node.position + o.dimensions] }
+                if inverse != node.vector.inverse || !std.bytes.eq(codes, scan.codes.view_of()[8..]) { fail .Corrupt }
+            },
+        }
+        return .Some(true)
+    }
+    let .Some(item) = row_embedding(seg, row, schema, projection, o.field, column)? else { return .None }
+    if item.value.model != o.model { return .None }
+    if item.value.values.len() != o.dimensions { fail .Invalid }
+    let .Some(slot) = ann_match_slot(cache, id, count)? else { return .Some(false) }
+    let digest = ann_digest(item, mut scan.scratch)
+    if !ann_match_digest(cache, slot, digest, mut seen)? { return .Some(false) }
+    ann_check_vector(cache.graph, bytes, id, item.value.values.view_of(), item.scale)?
+    .Some(true)
+}
+
+// A new ID has no digest to compare. Compute it only when inserting.
+priv fn ann_match_slot(cache: AnnCache, id: str, count: u64) -> Option<u64> fails { Error } {
+    if count >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
+    // A freshly saved table often has the scan order, but refresh and
+    // compaction may permute it. Always compare IDs before using a hint.
+    if count < cache.slots.len() && cache.slots.keys_view()[count] == id { return .Some(count) }
+    cache.slots.lookup(id)
+}
+
+priv fn ann_match_digest(cache: AnnCache, slot: u64, digest: [u8; 32], mut seen: Vec<u8>) -> bool fails { Error } {
+    if seen[slot] != 0 { fail .Corrupt }
+    if !std.bytes.eq(digest, cache.digests.view_of()[slot * 32..slot * 32 + 32]) {
+        seen[slot] = 2
+        return false
+    }
+    seen[slot] = 1
+    true
+}

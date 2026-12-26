@@ -1,0 +1,48 @@
+namespace tallyho
+
+/// Keep this receipt in trusted application state, separately from the
+/// cache. Only accept receipts from a successful save_ann_checkpoint.
+@derive(std.Json)
+pub struct AnnCheckpoint {
+    priv generation: u64
+    priv longest_id: u64
+    priv checksum: str
+}
+
+// Bind a *verified pair*. The THA trailer covers the whole graph and ID
+// table and was computed by encode_ann or checked by map_ann. Include
+// even the stored records: an embedding need not be a projected field.
+// The version covers interpretation as well as framing. Bump it if the
+// same bytes can acquire different vector or visibility semantics.
+priv fn ann_binding(index: Index, file: [u8], longest_id: u64) -> Option<AnnCheckpoint> {
+    if index.stamps.is_empty() || index.stamps.len() != index.segments.len() || index.schema.is_none() ||
+       index.selected_tags.is_some() || file.len < 32 { return .None }
+    let header: Vec<u8> = [84, 72, 65, 67, 1]
+    header.push_bytes(file[file.len - 32..])
+    header.push_u64_le(longest_id)
+    header.push_u64_le(index.generation)
+    header.push_u32_le(index.guards)
+    header.push_u64_le(index.segments.len())
+    bind.Pack.pack(std.json.encode(index.schema), mut header.items)
+    bind.Pack.pack(std.json.encode(index.analyzer), mut header.items)
+    bind.Pack.pack(index.payload, mut header.items)
+    let hash = std.hash.Blake3.new()
+    hash.update(header.view_of())
+    for seg in index.segments {
+        if seg.map.len() == 0 { return .None }
+        normal_read_ahead(seg)
+        hash.update(std.hash.blake3(seg.map.view_of()))
+    }
+    .Some(AnnCheckpoint { generation: index.generation, longest_id, checksum: std.enc.hex_str(hash.finish()) })
+}
+
+/// Save a verified graph and return a receipt for reopening this exact
+/// disk snapshot. The graph remains an ordinary THA v1 file.
+pub fn save_ann_checkpoint(path: str, reader: Ann) -> AnnCheckpoint needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() || reader.index.stamps.is_empty() { fail .Invalid }
+    let data: Vec<u8> = if ann_mapped(reader) { [] } else { encode_ann(reader.cache)? }
+    let file = if ann_mapped(reader) { reader.backing.view_of() } else { data.view_of() }
+    let .Some(receipt) = ann_binding(reader.index, file, reader.longest_id) else { fail .Invalid }
+    publish(path, file, true)?
+    move receipt
+}

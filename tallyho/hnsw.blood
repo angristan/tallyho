@@ -42,6 +42,8 @@ pub struct Hnsw {
     latest: Map<str, u64> = Map.new()
     entry: u64 = 0
     count: u64 = 0
+    // Same physical nodes, IDs and links charged by the THG reader.
+    charge: u64 = 0
 }
 
 @derive(Copy, std.Json)
@@ -115,8 +117,24 @@ priv fn hnsw_vector(options: HnswOptions, e: Embedding, quantize: bool) -> HnswV
 // Modular arithmetic yields the same signed result without per-lane traps.
 @overflow(wrap)
 priv fn hnsw_code_dot(x: [u8], y: [u8]) -> i32 {
-    let sum: i32 = 0
-    for i in 0..std.num.min(x.len, y.len) {
+    let width = std.num.min(x.len, y.len)
+    let lanes = std.simd.i32x4.splat(0)
+    // Split pairs of unsigned codes into two signed 16-bit lanes.
+    // Subtract the zero point before multiplying. The order of the
+    // two bytes in each word is immaterial if both loads agree.
+    let mask = std.simd.i16x8.splat(255)
+    let shift = std.simd.i16x8.splat(8)
+    let base = std.simd.i16x8.splat(127)
+    let at: u64 = 0
+    while at + 16 <= width {
+        let a = std.simd.i16x8.load(x, at)
+        let b = std.simd.i16x8.load(y, at)
+        lanes += std.simd.i16x8.madd((a & mask) - base, (b & mask) - base)
+        lanes += std.simd.i16x8.madd(((a >> shift) & mask) - base, ((b >> shift) & mask) - base)
+        at += 16
+    }
+    let sum = std.simd.i32x4.reduce_add(lanes)
+    for i in at..width {
         sum += (x[i].to_i32() - 127) * (y[i].to_i32() - 127)
     }
     sum
@@ -230,6 +248,11 @@ priv fn hnsw_layer(g: Hnsw, bytes: [u8], q: HnswVector, start: u64, level: u64, 
     beam.kept.reserve(width)
     beam.frontier.reserve(width)
     hnsw_visit(g, bytes, q, mut beam, start, ef)
+    hnsw_expand(g, bytes, q, level, ef, take, move beam)
+}
+
+priv fn hnsw_expand(g: Hnsw, bytes: [u8], q: HnswVector, level: u64, ef: u64, take: u64,
+                    move beam: HnswBeam) -> Vec<HnswEdge> {
     while !beam.frontier.is_empty() {
         let current = hnsw_pop(g, mut beam.frontier, true)
         if beam.kept.len() == ef && hnsw_better(g, beam.kept[0], current) { break }
@@ -328,6 +351,7 @@ priv fn hnsw_backlink(mut g: Hnsw, slot: u64, level: u64, edge: HnswEdge) {
     let limit = hnsw_degree(g.options, level)
     if g.nodes[slot].layers[level].len() < limit {
         g.nodes[slot].layers[level].push(edge)
+        g.charge += 16
         return
     }
     let worst: u64 = 0
@@ -366,12 +390,14 @@ priv fn hnsw_insert(mut g: Hnsw, move id: str, move vector: HnswVector) {
             layers[level] = hnsw_choose(g, candidates)
         }
     }
+    g.charge += hnsw_node_cost(g.options, id, height)
     g.latest.insert(id.clone(), slot)
     g.nodes.push(HnswNode { id: move id, vector: move vector, layers: move layers })
     g.count += 1
     if height > old { g.entry = slot }
     for level in 0..height {
         let n = g.nodes[slot].layers[level].len()
+        g.charge += n * 16
         for i in 0..n {
             let edge = g.nodes[slot].layers[level][i]
             hnsw_backlink(mut g, edge.slot, level, HnswEdge { slot, score: edge.score })
@@ -385,6 +411,7 @@ pub fn compact_hnsw(mut graph: Hnsw) {
     let old = std.mem.replace(mut graph.nodes, [])
     graph.latest = Map.new()
     graph.count = 0
+    graph.charge = 0
     graph.entry = 0
     for node in move old {
         if node.live { hnsw_insert(mut graph, move node.id, move node.vector) }

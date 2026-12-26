@@ -1,0 +1,126 @@
+namespace tallyho
+
+priv fn inspect_checkpoint(root: str, path: str, receipt: AnnCheckpoint) needs { std.sys.Fs } fails { Error } {
+    close_ann(open_ann(root, path, .Some(receipt.clone()))?)
+}
+
+test "verified ANN save receipts survive JSON and bind the complete disk snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let other = std.r#test.TempDir.join(temp, "other")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let source = mapped_ann_docs(48)?
+        source.documents.push(vector_doc("long lexical-only identifier", "note", 0.0, 0.0)?)
+        assert commit_typed(root, source)? == 1
+        let first = build_ann(open_index(root)?, ann_example())?
+        defer close_ann(move first)
+        let saved = save_ann_checkpoint(path, first)?
+        let receipt = std.json.decode<AnnCheckpoint>(std.json.encode(saved))?
+        let checked = open_ann(root, path, .Some(receipt))?
+        defer close_ann(move checked)
+        assert ann_mapped(checked) && ann_reused(checked) == 48 && ann_changes(checked).unchanged == 48
+        assert checked.longest_id == "long lexical-only identifier".len()
+        check_mapped_pages(checked, first)?
+        let copy = save_ann_checkpoint(path, checked)?
+        assert std.json.encode(copy) == std.json.encode(saved)
+        let plain = open_ann(root, path)?
+        defer close_ann(move plain)
+        assert ann_reused(plain) == 0 && ann_changes(plain).unchanged == 48
+        let invalid = saved.clone()
+        invalid.longest_id = 1
+        let fallback = open_ann(root, path, .Some(invalid))?
+        defer close_ann(move fallback)
+        assert ann_reused(fallback) == 0 && fallback.longest_id == first.longest_id
+        for checksum in ["", "${saved.checksum}00", "x${saved.checksum[1..]}"] {
+            let malformed = saved.clone()
+            malformed.checksum = checksum.clone()
+            let missed = open_ann(root, path, .Some(malformed))?
+            defer close_ann(move missed)
+            assert ann_reused(missed) == 0 && ann_changes(missed).unchanged == 48
+        }
+        source.documents[7] = vector_doc("vec-δ-7", "note", 7.0, -2.0)?
+        assert commit_typed(other, source)? == 1
+        let unrelated = open_ann(other, path, .Some(saved.clone()))?
+        defer close_ann(move unrelated)
+        assert ann_reused(unrelated) == 0 && ann_changes(unrelated).upserts == 1
+        assert !ann_mapped(unrelated)
+        let _ = commit_typed(root, TypedBatch { schema: source.schema.clone(), deletes: ["vec-δ-20"] })?
+        let stale = open_ann(root, path, .Some(saved))?
+        defer close_ann(move stale)
+        assert ann_reused(stale) == 0 && ann_changes(stale).deletes == 1 && ann_count(stale) == 47
+        let fresh = save_ann_checkpoint(path, stale)?
+        let updated = open_ann(root, path, .Some(fresh))?
+        defer close_ann(move updated)
+        assert ann_reused(updated) == 47
+        check_mapped_pages(updated, stale)?
+    }
+}
+
+test "ANN receipt covers a stored-only embedding in an older segment at equal generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-checkpoint-stored")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let schema = vector_schema(false, false)
+        for root in [a.clone(), b.clone()] {
+            let x = if root == a { -1.0 } else { 1.0 }
+            assert commit_typed(root, TypedBatch { schema: schema.clone(),
+                documents: [vector_doc("old", "same", x, 0.0)?] })? == 1
+            assert commit_typed(root, TypedBatch { schema: schema.clone(),
+                documents: [vector_doc("new", "same", 0.0, 1.0)?] })? == 2
+        }
+        let original = build_ann(open_index(a)?, ann_example())?
+        defer close_ann(move original)
+        let saved = save_ann_checkpoint(path, original)?
+        let copy = open_ann(a, path, .Some(saved.clone()))?
+        defer close_ann(move copy)
+        assert ann_reused(copy) == 2 && ann_mapped(copy)
+        let other = open_ann(b, path, .Some(saved))?
+        defer close_ann(move other)
+        assert ann_reused(other) == 0 && !ann_mapped(other)
+        assert ann_changes(other).upserts == 1 && ann_changes(other).unchanged == 1
+        let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 1 }
+        let search = AnnSearch { ef: 1, rerank: false }
+        assert ann_knn(copy, q, search)?.hits[0].id == "new"
+        let hits = ann_knn(other, q, search)?.hits
+        assert hits[0].id == "old" && hits[0].score == 1.0
+        assert std.json.encode(hits) == std.json.encode(knn(ann_index(other), q)?.hits)
+    }
+}
+
+test "ANN receipt mismatch still checks resealed coordinates and rejects damaged files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-receipt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let source = mapped_ann_docs(24)?
+        let _ = commit_typed(root, source)?
+        let reader = build_ann(open_index(root)?, ann_example())?
+        defer close_ann(move reader)
+        let saved = save_ann_checkpoint(path, reader)?
+        let transient = build_ann(in_memory_typed(source)?, ann_example())?
+        defer close_ann(move transient)
+        assert (try save_ann_checkpoint(path, transient)) is .Err(.Invalid)
+        let memory = open_typed_memory(Analyzer {}, source.schema)?
+        defer close_memory(move memory)
+        let empty_pair = build_ann(pin_memory(memory)?, ann_example())?
+        defer close_ann(move empty_pair)
+        assert (try save_ann_checkpoint(path, empty_pair)) is .Err(.Invalid)
+        let preserved = open_ann(root, path, .Some(saved.clone()))?
+        defer close_ann(move preserved)
+        assert ann_reused(preserved) == 24
+        let bad = load_ann(path)?
+        bad.graph.nodes[0].vector = hnsw_vector(ann_example(), sample_embedding(1.0, 0.0), true)?
+        let bytes = encode_ann(bad)?
+        publish(path, bytes.view_of(), true)?
+        inspect_ann_map(path)?
+        assert (try inspect_checkpoint(root, path, saved)) is .Err(.Corrupt)
+        publish(path, bytes.view_of()[0..bytes.len() - 1], true)?
+        assert (try inspect_checkpoint(root, path, saved)) is .Err(.Corrupt)
+    }
+}

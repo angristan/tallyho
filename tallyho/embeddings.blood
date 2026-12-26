@@ -188,6 +188,35 @@ pub fn knn(index: Index, request: KnnQuery) -> Page fails { Error } {
     Page { generation: index.generation, total, hits: page_hits(move heap, 0) }
 }
 
+// A few equality and interval predicates can be intersected one column
+// at a time. Leave explicit ID lists and grouped predicates to allowed.
+priv fn vector_masks(filter: Query) -> bool {
+    let columns = filter.tags.len() + filter.ranges.len()
+    columns != 0 && columns <= 4 && filter.tag_filters.is_empty() && filter.allowed_ids.is_none()
+}
+
+// Keep snapshot order for ties, grouped pruning and retained-ID budgets.
+priv fn vector_rows(seg: Segment, filter: Query, plan: SearchPlan, visit: u64 -> () fails E) fails E {
+    if !seg.has_live { return }
+    let n = seg.meta.rows.len()
+    if n < 64 || !vector_masks(filter) {
+        for row in 0..n { if allowed(seg, row, filter, plan) { visit(row)? } }
+        return
+    }
+    let words = filter_masks(seg, filter, std.sync.WaitFlag.new())
+    if words.is_empty() {
+        for row in 0..n { visit(row)? }
+        return
+    }
+    for p in 0..words.len() {
+        let bits = words[p]
+        while bits != 0 {
+            visit(p * 64 + bits.trailing_zeros())?
+            bits &= bits - 1
+        }
+    }
+}
+
 // Grouped collectors need every eligible score before the top-k cut.
 priv fn scan_cosines(index: Index, embedding: Embedding, scoring: VectorScoring, filter: Query, plan: SearchPlan,
                      visit: (Row, f64) -> () fails E)
@@ -195,16 +224,15 @@ priv fn scan_cosines(index: Index, embedding: Embedding, scoring: VectorScoring,
     let .Some(schema) = index.schema else { fail .Invalid }
     let total: u64 = 0
     for seg in index.segments {
-        for row in 0..seg.meta.rows.len() {
-            if !allowed(seg, row, filter, plan) { continue }
+        vector_rows(seg, filter, plan) { row =>
             let .Some(candidate) = row_embedding(seg, row, schema, scoring.projection, embedding.field, scoring.column)?
-                else { continue }
-            if candidate.value.model != embedding.model { continue }
+                else { return }
+            if candidate.value.model != embedding.model { return }
             let score = cosine_score(scoring.query, scoring.norm, candidate)?
-            if score < scoring.minimum { continue }
+            if score < scoring.minimum { return }
             visit(seg.meta.rows[row], score)?
             total += 1
-        }
+        }?
     }
     total
 }

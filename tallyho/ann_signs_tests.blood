@@ -1,0 +1,231 @@
+namespace tallyho
+
+test "coordinate signs preserve SIMD lane order, tails and zero" {
+    for size in [1u64, 15, 16, 63, 64, 65, 127, 129, 256, 383, 384, 385, 16384] {
+        let codes = Vec.filled<u8>(size, 127)
+        for i in 0..size { codes[i] = ((i * 43 + 127) % 255).to_u8() }
+        for j in 0..((size + 63) / 64) {
+            let at = j * 64
+            let expected: u64 = 0
+            let large: u64 = 0
+            for i in at..std.num.min(at + 64, size) {
+                if codes[i] < 127 { expected |= 1u64 << (i - at) }
+                if (codes[i].to_i64() - 127).abs() >= 64 { large |= 1u64 << (i - at) }
+            }
+            assert ann_sign_word(codes.view_of(), at) == expected
+            assert ann_large_word(codes.view_of(), at) == large
+        }
+    }
+}
+
+test "sign screening starts at the physical slot threshold and the maximum distance fits" {
+    let g = hnsw_wide(true)?
+    let signs = AnnSigns {}
+    // Preparation reads only validated codes, including retired slots.
+    let codes = Vec.filled<u8>(128, 0)
+    for i in 0..(SIGN_MIN - 1) {
+        g.nodes.push(HnswNode { id: "$i", vector: HnswVector { codes: codes.clone() } })
+    }
+    ann_prepare_signs(g, [], mut signs)
+    assert signs.blocks.is_empty()
+    g.nodes.push(HnswNode { id: "last", live: false, vector: HnswVector { codes: move codes } })
+    ann_prepare_signs(g, [], mut signs)
+    assert signs.slots == SIGN_MIN && signs.blocks.len() == SIGN_MIN / SIGN_BLOCK
+    assert signs.blocks[signs.blocks.len() - 1][SIGN_BLOCK * 2 - 1] == std.u64.MAX
+    let width = EMBEDDING_DIMENSIONS / 64
+    let ones = Vec.filled<u64>(width, std.u64.MAX)
+    let zeros = Vec.filled<u64>(width, 0)
+    let widest = AnnSigns { slots: 1, blocks: [ones.clone()] }
+    let bins = Vec.filled<u32>(3 * EMBEDDING_DIMENSIONS + 1, 0)
+    let values = ann_sign_distances(widest, zeros.view_of(), ones.view_of(), mut bins)
+    assert values[0].to_u64() == 3 * EMBEDDING_DIMENSIONS && bins[3 * EMBEDDING_DIMENSIONS] == 1
+}
+
+test "sign blocks extend across boundaries and drop at the graph budget" {
+    let g = hnsw_wide(true)?
+    let signs = AnnSigns {}
+    let codes = Vec.filled<u8>(128, 127)
+    for i in 0..(SIGN_BLOCK + 3) {
+        if i == SIGN_BLOCK - 1 {
+            ann_prepare_signs(g, [], mut signs, 1)
+            assert signs.slots == i && signs.blocks.len() == 1
+        }
+        codes[i % 128] = if i % 256 < 128 { 0 } else { 127 }
+        g.nodes.push(HnswNode { id: "$i", vector: HnswVector { codes: codes.clone() } })
+    }
+    let n = g.nodes.len()
+    let charge = ann_sign_charge(n, 2)
+    assert ann_sign_charge(HNSW_SLOTS, 6) <= SIGN_BYTES && ann_sign_charge(HNSW_SLOTS, 9) > SIGN_BYTES
+    g.charge = HNSW_BUDGET - charge
+    ann_prepare_signs(g, [], mut signs, 1)
+    assert signs.blocks.len() == 2 && signs.blocks[0].len() == SIGN_BLOCK * 2
+    assert signs.slots == n && signs.blocks[1].len() == 6
+    let histogram = Vec.filled<u32>(129, 0)
+    let values = ann_sign_distances(signs, [0u64, 0], [0u64, 0], mut histogram)
+    for i in 0..n {
+        let expected = if i % 256 < 128 { i % 256 + 1 } else { 255 - i % 256 }
+        assert values[i].to_u64() == expected
+    }
+    assert histogram[0] == 16 && histogram[128] == 16
+    let weighted = Vec.filled<u32>(385, 0)
+    let heavier = ann_sign_distances(signs, [0u64, 0], [std.u64.MAX, std.u64.MAX], mut weighted)
+    for i in 0..n { assert heavier[i] == 3 * values[i] }
+    assert weighted[0] == 16 && weighted[384] == 16
+    g.charge += 1
+    ann_prepare_signs(g, [], mut signs, 1)
+    assert signs.blocks.is_empty() && signs.slots == 0
+    g.charge = 0
+    ann_prepare_signs(g, [], mut signs)
+    assert signs.blocks.is_empty()
+    g.options.quantized = false
+    ann_prepare_signs(g, [], mut signs, 1)
+    assert signs.blocks.is_empty()
+}
+
+priv fn sign_vector(seed: u64) -> Embedding {
+    let e = hnsw_generated(seed)
+    e.field = "dense"
+    e.model = "example/v1"
+    e.values.push(if seed % 2 == 0 { 32768.0 } else { -32768.0 })
+    move e
+}
+
+priv fn sign_document(i: u64, seed: u64) -> TypedDocument fails { Error } {
+    let doc = vector_doc("s-$i", "note", 0.0, 0.0)?
+    doc.fields[2].value = .I64(i.to_i64())
+    doc.fields.push(embedding_field(sign_vector(seed))?)
+    move doc
+}
+
+priv fn sign_test_enable(mut reader: Ann) {
+    ann_prepare_signs(reader.cache.graph, reader.backing.view_of(), mut reader.cache.signs, 1)
+    assert reader.cache.signs.slots == reader.cache.graph.nodes.len()
+}
+
+// Exercise the refresh path with the small fixture's activation threshold.
+// Check the cache before preparing the next table to catch an unnecessary
+// rebuild on append or stale physical slots retained after compaction.
+priv fn sign_test_append(root: str, move reader: Ann, batch: TypedBatch, compact: bool)
+    -> Ann needs { std.sys.Fs } fails { Error } {
+    errdefer close_ann(move reader)
+    let old = reader.cache.signs.clone()
+    assert old.slots != 0
+    let _ = commit_typed(root, batch)?
+    let .Some(added) = reload_segments(root, mut reader.index)? else { fail .Corrupt }
+    assert added == 1
+    ann_append(reader.index, added, mut reader.cache, mut reader.backing,
+               mut reader.longest_id, mut reader.changes, mut reader.reused)?
+    if compact {
+        assert reader.cache.signs.slots == 0 && reader.cache.signs.blocks.is_empty()
+    } else {
+        assert reader.cache.signs.slots == old.slots && reader.cache.signs.blocks == old.blocks
+    }
+    sign_test_enable(mut reader)
+    let fresh = AnnSigns {}
+    ann_prepare_signs(reader.cache.graph, reader.backing.view_of(), mut fresh, 1)
+    assert fresh.slots == reader.cache.signs.slots && fresh.blocks == reader.cache.signs.blocks
+    move reader
+}
+
+test "sign routing agrees on owned, mapped and refreshed graphs, excluding retired slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-signs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "saved.ann")?
+        let source = TypedBatch { schema: vector_schema(true, false) }
+        for i in 0..384 { source.documents.push(sign_document(i, i)?) }
+        let _ = commit_typed(root, source)?
+        let options = ann_example()
+        options.dimensions = 129
+        options.neighbors = 4
+        let owned = build_ann(open_index(root)?, options)?
+        defer close_ann(move owned)
+        let query = KnnQuery { embedding: sign_vector(97), k: 3 }
+        let fixed = ann_knn(owned, query, AnnSearch { adaptive: false })?
+        let raw = ann_knn(owned, query, AnnSearch { rerank: false })?
+        assert fixed.sign_seeds.is_none() && raw.sign_seeds.is_none()
+        let saved = save_ann_checkpoint(path, owned)?
+        sign_test_enable(mut owned)
+        assert std.json.encode(fixed) == std.json.encode(ann_knn(owned, query, AnnSearch { adaptive: false })?)
+        assert std.json.encode(raw) == std.json.encode(ann_knn(owned, query, AnnSearch { rerank: false })?)
+        let edit = TypedBatch { schema: source.schema.clone(), deletes: ["s-97"],
+            documents: [sign_document(310, 400)?, sign_document(384, 97)?, sign_document(385, 97)?] }
+        let mapped = open_ann(root, path, .Some(saved.clone()))?
+        defer close_ann(move mapped)
+        sign_test_enable(mut mapped)
+        assert ann_mapped(mapped) && ann_reused(mapped) == 384
+        assert mapped.cache.graph.charge == owned.cache.graph.charge
+        assert mapped.cache.signs.blocks == owned.cache.signs.blocks
+        for i in [97u64, 310, 700] {
+            query.embedding = sign_vector(i)
+            for ef in [7u64, 100, 384] {
+                let search = AnnSearch { ef }
+                let a = ann_knn(mapped, query, search)?
+                let b = ann_knn(owned, query, search)?
+                assert std.json.encode(a) == std.json.encode(b)
+                assert a.sign_seeds == .Some(std.num.min(384, 4 * a.breadth))
+                if i < 384 { assert a.hits[0].id == "s-$i" }
+                if ef == 384 { assert std.json.encode(a.hits) == std.json.encode(knn(ann_index(owned), query)?.hits) }
+            }
+        }
+        let prior = open_ann(root, path, .Some(saved))?
+        sign_test_enable(mut prior)
+        let after = sign_test_append(root, move prior, edit, false)?
+        defer close_ann(move after)
+        assert !ann_mapped(after) && after.cache.signs.slots == 387 && ann_count(after) == 385
+        query.embedding = sign_vector(97)
+        query.ranges = [Range { name: "year", low: 96, high: 385 }]
+        query.min_cosine = .Some(0.999)
+        let page = ann_knn(after, query, AnnSearch {})?
+        assert page.exact_fallback && page.hits.len() == 2
+        query.k = 2
+        let tied = ann_knn(after, query, AnnSearch {})?
+        assert tied.sign_seeds == .Some(387)
+        assert !tied.exact_fallback && tied.hits[0].id == "s-384" && tied.hits[1].id == "s-385"
+        assert std.json.encode(tied.hits) == std.json.encode(knn(ann_index(after), query)?.hits)
+        query.ranges = [Range { name: "year", low: 370, high: 385 }]
+        let filtered = ann_knn(after, query, AnnSearch {})?
+        assert filtered.filtered_slots == .Some(16) && filtered.sign_seeds.is_none()
+        assert std.json.encode(filtered.hits) == std.json.encode(tied.hits)
+        query.ranges = [Range { name: "year", low: 95, high: 98 }]
+        let removed = ann_knn(after, query, AnnSearch {})?
+        assert removed.filtered_slots == .Some(3) && removed.hits.is_empty()
+        assert !removed.exact_fallback
+        query.ranges = [Range { name: "year", low: 305, high: 315 }]
+        query.embedding = sign_vector(400)
+        let updated = ann_knn(after, query, AnnSearch {})?
+        assert updated.filtered_slots == .Some(11) && updated.hits[0].id == "s-310"
+        let deletions = TypedBatch { schema: source.schema.clone() }
+        for i in 0..100 { deletions.deletes.push("s-$i") }
+        let before = open_ann(root, path)?
+        sign_test_enable(mut before)
+        let compacted = sign_test_append(root, move before, deletions, true)?
+        defer close_ann(move compacted)
+        assert compacted.cache.signs.slots == ann_count(compacted) && ann_count(compacted) == 286
+        save_ann(path, compacted)?
+        let again = open_ann(root, path)?
+        defer close_ann(move again)
+        sign_test_enable(mut again)
+        assert compacted.cache.graph.charge == again.cache.graph.charge
+        assert compacted.cache.signs.blocks == again.cache.signs.blocks
+        assert std.json.encode(ann_knn(compacted, query, AnnSearch {})?) == std.json.encode(ann_knn(again, query, AnnSearch {})?)
+    }
+}
+
+test "indistinguishable signs retain full precision graph routing" {
+    let g = hnsw_wide(true)?
+    for i in 0..192 {
+        let e = hnsw_generated(i)
+        for x in mut e.values { x = x.abs() }
+        hnsw_upsert(mut g, "$i", e)?
+    }
+    let signs = AnnSigns {}
+    ann_prepare_signs(g, [], mut signs, 1)
+    let q = hnsw_generated(1031)
+    let (a, seeds) = ann_seeded_candidates(g, [], signs, q, 30)?
+    assert seeds.is_none()
+    let b = hnsw_candidates(g, q, 30, 30)?
+    assert a.len() == 30 && b.len() == 30
+    for i in 0..30 { assert a[i].slot == b[i].slot && a[i].score == b[i].score }
+}

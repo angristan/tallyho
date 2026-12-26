@@ -1,0 +1,153 @@
+namespace tallyho
+
+// Keep a row-by-row oracle independent of vector_rows and the graph.
+priv fn compare_vector_rows(index: Index, query: KnnQuery) fails { Error } {
+    let filter = knn_filter(query)
+    let plan = plan_index(index, filter, 0)?
+    for seg in index.segments {
+        let expected: Vec<u64> = []
+        for i in 0..seg.meta.rows.len() {
+            if allowed(seg, i, filter, plan) { expected.push(i) }
+        }
+        let actual: Vec<u64> = []
+        vector_rows(seg, filter, plan) { i => actual.push(i) }
+        assert actual == expected
+    }
+}
+
+test "selective vector masks preserve order across lexical rows, repeated fields and vetoes" {
+    let source = TypedBatch { schema: vector_schema(true, false) }
+    source.schema.fields[1].multiple = true
+    source.schema.fields[2].multiple = true
+    for i in 0..513u64 {
+        let doc = sign_document(i, i)?
+        if i % 7 == 0 { doc.fields.push(TypedField { name: "lang", value: .Keyword("fr") }) }
+        if i % 17 == 0 { doc.fields.push(TypedField { name: "year", value: .I64(-1) }) }
+        if i % 23 == 0 { let _ = doc.fields.remove(3)? }
+        source.documents.push(move doc)
+    }
+    let options = ann_example()
+    options.dimensions = 129
+    options.neighbors = 4
+    let reader = build_ann(in_memory_typed(source)?, options)?
+    defer close_ann(move reader)
+    sign_test_enable(mut reader)
+    let request = KnnQuery { k: 3, embedding: sign_vector(77),
+        tags: [Field { name: "lang", value: "en" }, Field { name: "lang", value: "fr" }],
+        ranges: [Range { name: "year", low: 60, high: 360 },
+                 Range { name: "year", low: -1, high: -1, exclude: .Some(true) }] }
+    compare_vector_rows(ann_index(reader), request)?
+    let exact = knn(ann_index(reader), request)?
+    assert exact.total > 3 && exact.total < 50 && exact.hits[0].id == "s-77"
+    let all = ann_knn(reader, request, AnnSearch {})?
+    assert all.filtered_slots == .Some(exact.total) && all.breadth == exact.total
+    assert all.sign_seeds.is_none() && !all.exact_fallback
+    assert std.json.encode(all.hits) == std.json.encode(exact.hits)
+    let partial = ann_knn(reader, request, AnnSearch { ef: 5 })?
+    assert partial.breadth == 5 && partial.filtered_slots == all.filtered_slots
+    assert partial.hits[0].id == "s-77" && !partial.exact_fallback
+    for search in [AnnSearch { adaptive: false }, AnnSearch { rerank: false }] {
+        let fixed = ann_knn(reader, request, search)?
+        assert fixed.filtered_slots.is_none() && fixed.sign_seeds.is_none()
+    }
+    request.min_cosine = .Some(0.999)
+    let refill = ann_knn(reader, request, AnnSearch { ef: 5 })?
+    assert refill.exact_fallback && refill.filtered_slots == all.filtered_slots
+    assert refill.hits.len() == 1 && refill.hits[0].id == "s-77"
+    request.min_cosine = .None
+    request.allowed_ids = .Some(["s-77", "s-77", "s-23", "missing"])
+    compare_vector_rows(ann_index(reader), request)?
+    let direct = ann_knn(reader, request, AnnSearch {})?
+    assert direct.exact_fallback && direct.filtered_slots.is_none() && direct.hits.len() == 1
+    request.allowed_ids = .None
+    request.ranges = []
+    request.tags = [Field { name: "lang", value: "missing" }]
+    let none = ann_knn(reader, request, AnnSearch {})?
+    assert none.filtered_slots == .Some(0) && !none.exact_fallback && none.hits.is_empty()
+    request.tags[0].value = "en"
+    compare_vector_rows(ann_index(reader), request)?
+    assert ann_knn(reader, request, AnnSearch {})?.filtered_slots.is_none()
+}
+
+test "a fully replaced vector segment skips filter allocation on fresh and refreshed readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-hidden-vectors")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = TypedBatch { schema: vector_schema(true, false) }
+        for i in 0..129u64 { batch.documents.push(sign_document(i, i)?) }
+        let _ = commit_typed(root, batch)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let _ = commit_typed(root, batch)?
+        assert reload_if_changed(root, mut reader)?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        let request = KnnQuery { k: 3, embedding: sign_vector(77),
+            ranges: [Range { name: "year", low: 72, high: 81 }] }
+        check_hidden_vectors(reader, request)?
+        check_hidden_vectors(fresh, request)?
+    }
+}
+
+priv fn check_hidden_vectors(index: Index, request: KnnQuery) fails { Error } {
+    let seg = index.segments[1]
+    assert !seg.has_live && seg.meta.rows.len() == 129
+    let filter = knn_filter(request)
+    let plan = plan_index(index, filter, 0)?
+    let before = std.perf.heap_allocs()
+    vector_rows(seg, filter, plan) { _ => fail Error.Invalid }?
+    assert std.perf.heap_allocs() == before
+    compare_vector_rows(index, request)?
+    let exact = knn(index, request)?
+    assert exact.total == 10 && exact.hits[0].id == "s-77"
+}
+
+test "removed embeddings and changed models cannot take selective reranking slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-retired-filter")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "saved.ann")?
+        let source = TypedBatch { schema: vector_schema(true, false) }
+        let probe = Embedding { field: "dense", model: "example/v1", values: Vec.filled<f64>(129, 0.0) }
+        probe.values[0] = 1.0
+        for i in 0..4u64 {
+            let doc = vector_doc("s-$i", "note", 0.0, 0.0)?
+            doc.fields[2].value = .I64(i.to_i64())
+            let e = probe.clone()
+            // Same graph code as s-2, slightly worse exact cosine.
+            if i == 1 { e.values[1] = 0.001 }
+            doc.fields.push(embedding_field(e)?)
+            source.documents.push(move doc)
+        }
+        for i in 4..70u64 { source.documents.push(sign_document(i, i)?) }
+        let _ = commit_typed(root, source)?
+        let options = ann_example()
+        options.dimensions = 129
+        let lexical = vector_doc("s-0", "changed", 0.0, 0.0)?
+        lexical.fields[2].value = .I64(0)
+        let changed = vector_doc("s-3", "changed", 0.0, 0.0)?
+        changed.fields[2].value = .I64(3)
+        let other = probe.clone()
+        other.model = "example/v2"
+        changed.fields.push(embedding_field(other)?)
+        let edits = TypedBatch { schema: source.schema.clone(), documents: [move lexical, move changed] }
+        let before = build_ann(open_index(root)?, options)?
+        sign_test_enable(mut before)
+        let after = sign_test_append(root, move before, edits, false)?
+        defer close_ann(move after)
+        assert after.cache.graph.nodes.len() == 70 && ann_count(after) == 68
+        let query = KnnQuery { k: 1, embedding: move probe, ranges: [Range { name: "year", low: 0, high: 3 }] }
+        let exact = knn(ann_index(after), query)?
+        assert exact.total == 2 && exact.hits[0].id == "s-2"
+        let page = ann_knn(after, query, AnnSearch { ef: 2 })?
+        assert std.json.encode(page.hits) == std.json.encode(exact.hits)
+        assert page.filtered_slots == .Some(2) && !page.exact_fallback
+        save_ann(path, after)?
+        let again = open_ann(root, path)?
+        defer close_ann(move again)
+        sign_test_enable(mut again)
+        assert std.json.encode(page) == std.json.encode(ann_knn(again, query, AnnSearch { ef: 2 })?)
+    }
+}

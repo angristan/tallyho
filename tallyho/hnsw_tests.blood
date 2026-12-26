@@ -1,5 +1,26 @@
 namespace tallyho
 
+test "quantized graph dot products agree with scalar sums at unaligned offsets and the dimension limit" {
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for i in 0..16389u64 {
+        a.push(((i * 13 + 19) % 255).to_u8())
+        b.push(((i * 37 + i / 3) % 255).to_u8())
+    }
+    for length in [1u64, 2, 15, 16, 17, 31, 32, 48, 63, 64, 129, 256, 384, 16383, 16384] {
+        let x = a.view_of()[1..1 + length]
+        let y = b.view_of()[5..5 + length]
+        let sum: i32 = 0
+        for i in 0..length { sum += (x[i].to_i32() - 127) * (y[i].to_i32() - 127) }
+        assert hnsw_code_dot(x, y) == sum
+        assert hnsw_code_dot(y, x) == sum
+    }
+    let high = Vec.filled<u8>(16384, 254)
+    let low = Vec.filled<u8>(16384, 0)
+    assert hnsw_code_dot(high.view_of(), high.view_of()) == 16384 * 127 * 127
+    assert hnsw_code_dot(low.view_of(), high.view_of()) == -(16384 * 127 * 127)
+}
+
 priv fn hnsw_fixture(quantized: bool) -> Hnsw fails { Error } {
     new_hnsw(HnswOptions { field: "dense", model: "example/v1", dimensions: 2, quantized })?
 }
@@ -41,6 +62,11 @@ test "HNSW signed order ties and incremental changes" {
     }
 }
 
+priv fn check_hnsw_charge(g: Hnsw) fails { Error } {
+    let bytes = encode_hnsw(g)?
+    assert decode_hnsw(bytes.view_of())?.charge == g.charge
+}
+
 test "HNSW snapshot round trips routing and incremental state" {
     for mode in [true, false] {
         let g = hnsw_fixture(mode)?
@@ -51,9 +77,11 @@ test "HNSW snapshot round trips routing and incremental state" {
         }
         let q = sample_embedding(0.0, 1.0)
         hnsw_upsert(mut g, "row0", q)?
+        check_hnsw_charge(g)?
         assert hnsw_delete(mut g, "row1")
         let bytes = encode_hnsw(g)?
         let loaded = decode_hnsw(bytes.view_of())?
+        assert loaded.charge == g.charge
         assert hnsw_stats(loaded).layers > 1 && hnsw_stats(loaded).retired == 2
         let hits = hnsw_search(loaded, q, 10000, 10000)?
         assert hits.len() == 249 && hits[0].id == "row0"
@@ -61,6 +89,8 @@ test "HNSW snapshot round trips routing and incremental state" {
         for hit in hits { assert hit.id != "row1" }
         hnsw_upsert(mut loaded, "new", q)?
         hnsw_upsert(mut g, "new", q)?
+        assert loaded.charge == g.charge
+        check_hnsw_charge(loaded)?
         assert std.bytes.eq(encode_hnsw(loaded)?.view_of(), encode_hnsw(g)?.view_of())
     }
 }
@@ -201,10 +231,12 @@ test "HNSW churn bounds retired slots, including deleted entry points" {
     for i in 0..100 { hnsw_upsert(mut g, "$i", q)? }
     let entry = g.nodes[g.entry].id.clone()
     assert hnsw_delete(mut g, entry)
+    check_hnsw_charge(g)?
     let remaining = hnsw_search(g, q, 100, 100)?
     assert remaining.len() == 99
     for hit in remaining { assert hit.id != entry }
     hnsw_upsert(mut g, entry, q)?
+    check_hnsw_charge(g)?
     for i in 0..250 {
         let id = i % 100
         hnsw_upsert(mut g, "$id", sample_embedding(1.0, i.to_f64()))?
@@ -212,11 +244,13 @@ test "HNSW churn bounds retired slots, including deleted entry points" {
     }
     compact_hnsw(mut g)
     assert hnsw_stats(g).retired == 0
+    check_hnsw_charge(g)?
     let ids: Set<str> = Set.new()
     for hit in hnsw_search(g, q, 100, 100)? { assert ids.insert(hit.id.clone()) }
     assert ids.len() == 100
     for i in 0..100 { assert hnsw_delete(mut g, "$i") }
     assert hnsw_count(g) == 0 && hnsw_stats(g).layers == 0
+    assert g.charge == 0
     hnsw_upsert(mut g, "again", q)?
     assert hnsw_search(g, q, 2, 2)?[0].id == "again"
 }
