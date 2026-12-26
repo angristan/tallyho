@@ -286,22 +286,28 @@ priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails 
 }
 
 priv const PREFETCH_TAIL: u64 = 4096
+priv const PREFETCH_HEAD: u64 = 96 * 1024
+priv const PREFETCH_CALLS: u64 = 512
 
-// Snapshot consumes the newest maps first. With large filesystem read-ahead,
-// an initial fault can fetch several MiB before we know a segment is paged.
-// For a paged manifest, request at most 25 MiB (256 × (96 + 4) KiB).
-// Guards describe the whole snapshot; they only guide the advice here.
-priv fn prefetch_head(guards: u32, remaining: u64) -> u64 {
-    let table = (guards & (MAPPED_TABLE_FORMAT | FLAT_FORMAT)) == MAPPED_TABLE_FORMAT
-    let limit = if table { 16u64 } else if (guards & PAGED_FORMAT) != 0 { 256u64 } else { 64u64 }
-    if remaining > limit { return 0 }
-    if table { 768 * 1024 } else { 96 * 1024 }
+// A small edit needs one request. A large file needs a head and a tail.
+// Charge at most 50 KiB per unit, reserving two even for a single request
+// above that size. The paged window stays within 512 calls and 25 MiB.
+priv fn prefetch_head(guards: u32, remaining: u64, size: u64, mut budget: u64) -> u64 {
+    if (guards & PAGED_FORMAT) != 0 {
+        let cost = if size <= (PREFETCH_HEAD + PREFETCH_TAIL) / 2 { 1u64 } else { 2u64 }
+        if cost > budget { return 0 }
+        budget -= cost
+        return PREFETCH_HEAD
+    }
+    if (guards & (MAPPED_TABLE_FORMAT | FLAT_FORMAT)) == MAPPED_TABLE_FORMAT {
+        return if remaining <= 16 { 768 * 1024 } else { 0 }
+    }
+    if remaining <= 64 { PREFETCH_HEAD } else { 0 }
 }
 
 // Overlap directory and checksum/FST reads without touching the mapping
 // under the shared lease or retaining a descriptor after mmap.
-priv fn hint_segment(fd: std.os.Fd, size: u64, guards: u32, remaining: u64) needs { std.sys.Fs } {
-    let head = prefetch_head(guards, remaining)
+priv fn hint_segment(fd: std.os.Fd, size: u64, head: u64) needs { std.sys.Fs } {
     if head == 0 { return }
     if size <= head + PREFETCH_TAIL {
         let _ = (try std.sys.advise_file(fd.borrow(), 0, size, .WillNeed)).ok()
@@ -311,7 +317,8 @@ priv fn hint_segment(fd: std.os.Fd, size: u64, guards: u32, remaining: u64) need
     let _ = (try std.sys.advise_file(fd.borrow(), size - PREFETCH_TAIL, PREFETCH_TAIL, .WillNeed)).ok()
 }
 
-priv fn map_file(root: str, list: Manifest, i: u64, mut stamps: Vec<std.sys.Stat>) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+priv fn map_file(root: str, list: Manifest, i: u64, mut stamps: Vec<std.sys.Stat>, mut budget: u64)
+    -> std.ReadMap needs { std.sys.Fs } fails { Error } {
     let id = list.segments[i]
     let fd = std.sys.Fs.open("$root/seg-$id.th", std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => {
@@ -322,7 +329,7 @@ priv fn map_file(root: str, list: Manifest, i: u64, mut stamps: Vec<std.sys.Stat
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
     if !(st.kind is .File) || st.len < 16 || st.len > MAX_FILE { fail .Corrupt }
-    hint_segment(fd, st.len, list.guards, list.segments.len() - i)
+    hint_segment(fd, st.len, prefetch_head(list.guards, list.segments.len() - i, st.len, mut budget))
     stamps.push(st)
     std.sys.Fs.mmap_ro_fd(fd) catch { e => fail .Io }
 }
@@ -442,9 +449,20 @@ priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps:
     -> Mapped needs { std.sys.Fs } fails { Error } {
     let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>(), stamps: move stamps }
     errdefer close_maps(move pinned)
-    for i in pinned.stamps.len()..pinned.list.segments.len() {
-        let backing = map_file(root, pinned.list, i, mut pinned.stamps)?
+    let prefix = pinned.stamps.len()
+    let end = pinned.list.segments.len()
+    let budget = PREFETCH_CALLS
+    // Only long paged suffixes can exhaust the budget. Give priority to
+    // the newest files, which are the first ones parsed after the lease.
+    let reverse = (pinned.list.guards & PAGED_FORMAT) != 0 && end - prefix > PREFETCH_CALLS / 2
+    for pos in prefix..end {
+        let i = if reverse { end - 1 - (pos - prefix) } else { pos }
+        let backing = map_file(root, pinned.list, i, mut pinned.stamps, mut budget)?
         pinned.maps.push_linear(move backing)
+    }
+    if reverse {
+        pinned.maps.reverse()
+        for i in 0..((end - prefix) / 2) { pinned.stamps.swap(prefix + i, end - 1 - i) }
     }
     check_lease(root, lock)?
     move pinned

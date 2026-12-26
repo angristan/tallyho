@@ -5,21 +5,70 @@ priv fn sparse_advised(seg: Segment) -> bool {
     hint.with { flag => flag.load(.Relaxed) != 0 }
 }
 
-test "directory prefetch requests at most 25 MiB across the newest 256 paged segments" {
+test "paged prefetch covers small edits without exceeding 512 calls or 25 MiB" {
     let paged = FLAT_FORMAT | PAGED_FORMAT | IMPACT_FORMAT
-    let total: u64 = 0
-    for remaining in 1..=256u64 {
-        let head = prefetch_head(paged, remaining)
-        assert head == 96 * 1024
-        total += head + PREFETCH_TAIL
+    for tiny in [0u64, 1, 100, 511, 512] {
+        let budget = PREFETCH_CALLS
+        let total: u64 = 0
+        for i in 0..tiny {
+            let head = prefetch_head(paged, i + 1, 50 * 1024, mut budget)
+            assert head == 96 * 1024
+            total += 50 * 1024
+        }
+        let large = (512 - tiny) / 2
+        for i in 0..large {
+            let head = prefetch_head(paged, tiny + i + 1, 1024 * 1024, mut budget)
+            assert head == 96 * 1024
+            total += head + PREFETCH_TAIL
+        }
+        if tiny == 100 { assert large >= 200 }
+        assert prefetch_head(paged, 513, 50 * 1024 + 1, mut budget) == 0
+        if tiny % 2 == 1 {
+            assert prefetch_head(paged, 514, 50 * 1024, mut budget) != 0
+            total += 50 * 1024
+        }
+        assert total == 25 * 1024 * 1024 && budget == 0
+        assert prefetch_head(paged, 515, 16, mut budget) == 0
     }
-    assert total == 25 * 1024 * 1024
-    assert prefetch_head(paged, 257) == 0 && prefetch_head(paged, std.u64.MAX) == 0
-    assert prefetch_head(FLAT_FORMAT, 64) == 96 * 1024 && prefetch_head(FLAT_FORMAT, 65) == 0
-    assert prefetch_head(0, 65) == 0
+    let budget = PREFETCH_CALLS
+    assert prefetch_head(FLAT_FORMAT, 64, 16, mut budget) == 96 * 1024
+    assert prefetch_head(0, 65, 16, mut budget) == 0
     let table = MAPPED_TABLE_FORMAT | SPLIT_FORMAT | PACKED_FORMAT
-    assert prefetch_head(table, 16) == 768 * 1024 && prefetch_head(table, 17) == 0
-    assert prefetch_head(table | paged, 256) == 96 * 1024
+    assert prefetch_head(table, 16, 16, mut budget) == 768 * 1024
+    assert prefetch_head(table, 17, 16, mut budget) == 0 && budget == PREFETCH_CALLS
+    assert prefetch_head(table | paged, 256, 16, mut budget) == 96 * 1024
+}
+
+test "a long paged suffix keeps maps and file stamps in manifest order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-prefetch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, paged_fixture(10000))?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let list = manifest(root)?
+        assert (list.guards & PAGED_FORMAT) != 0
+        // Publish the whole suffix once. Pin 257 new maps on reload,
+        // then all 258 on a fresh open.
+        for id in 2..=258u64 {
+            let batch = Batch { documents: [Document { id: "latest", stored: "$id" }] }
+            let seg = build_segment(batch, id)?
+            defer close_segment(move seg)
+            let bytes = seal_version(SEG_MAGIC, directory_format(seg.meta), seg.directory, seg.data, MAX_FILE)?
+            std.sys.Fs.write("$root/seg-$id.th", bytes)?
+            list.segments.push(id)
+        }
+        save_manifest(root, list)?
+        assert reload_segments(root, mut reader)? is .Some(257)
+        assert matching_files(root, reader, list)?
+        assert get(reader, "latest")?.stored == "258"
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert matching_files(root, fresh, list)?
+        assert get(fresh, "latest")?.stored == "258"
+        assert fresh.stamps == reader.stamps
+    }
 }
 
 test "only one reader claims the read-ahead reset" {
