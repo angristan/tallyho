@@ -2,10 +2,14 @@ namespace tallyho
 
 priv const PACK_MAGIC: u32 = 0x4b504854
 // Limit write amplification for tiny edits as well as the largest tail.
-// In a full run each frame is written to CURRENT 12.5 times on average.
+// Count the expanded run even when CURRENT stores it compressed.
 priv const TAIL_BYTES: u64 = 192 * 1024
 priv const TAIL_FRAMES: u64 = 24
 priv const SMALL_FRAME: u64 = 32768
+// Manifest-only: implies TAIL_FORMAT and replaces the inline run with
+// its u32 expanded length and one RFC 1950 stream. Packs stay unchanged.
+priv const TAIL_ZLIB_FORMAT: u32 = 0x80000
+priv const TAIL_FLAGS: u32 = TAIL_FORMAT | TAIL_ZLIB_FORMAT
 priv const TAIL_BASE: u64 = 8
 priv const MAX_CURRENT: u64 = MAX_LIST + MAX_LIST + TAIL_BYTES
 // Use a different checksum from the enclosed segment directories. In
@@ -35,7 +39,8 @@ priv fn has_tail(layout: TailLayout) -> bool {
 }
 
 priv fn manifest_version(wire: u32) -> u32 fails { Error } {
-    let version = base_format(wire & ~TAIL_FORMAT)?
+    if (wire & TAIL_FLAGS) == TAIL_ZLIB_FORMAT { fail .Unsupported }
+    let version = base_format(wire & ~TAIL_FLAGS)?
     if (wire & TAIL_FORMAT) != 0 && version < FORMAT { fail .Unsupported }
     version
 }
@@ -59,13 +64,35 @@ priv fn check_range(ids: Vec<u64>, first: u64, count: u64) fails { Error } {
        ids[first + count - 1] - ids[first] != count - 1 { fail .Corrupt }
 }
 
-priv fn read_tail(raw: [u8], ids: Vec<u64>, guards: u32) -> TailLayout fails { Error } {
+// Keep the canonical bytes in memory for incremental reload, trimming and
+// spill. No codec state or reader changes are needed across publications.
+priv fn compress_tail(layout: TailLayout) -> Vec<u8> {
+    if layout.count < 2 { return [] }
+    let raw = layout.bytes.view_of()
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(raw.len.to_u32())
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw, 1, mut bytes)
+    if bytes.len() >= raw.len { return [] }
+    move bytes
+}
+
+priv fn expand_tail(raw: [u8], count: u64) -> Vec<u8> fails { Error } {
+    if count < 2 || raw.len < 4 { fail .Corrupt }
+    let size = std.bytes.load_u32_le(raw, 0).to_u64()
+    if size < count * (20 + DIRECTORY_BYTES) || size > TAIL_BYTES ||
+       size > count * (SMALL_FRAME + 4) || raw.len >= size { fail .Corrupt }
+    // Require exact output and trailer, and cap work on empty blocks.
+    std.compress.deflate.inflate_into_exact(raw[4..], size, 256) catch { _ => fail .Corrupt }
+}
+
+priv fn read_tail(raw: [u8], ids: Vec<u64>, wire: u32) -> TailLayout fails { Error } {
     if raw.len < 12 { fail .Corrupt }
     let n = std.bytes.load_u32_le(raw, 0).to_u64()
     let first = std.bytes.load_u32_le(raw, 4).to_u64()
     let count = std.bytes.load_u32_le(raw, 8).to_u64()
     let end = 12 + n * PACK_DESCRIPTOR
     if n > ids.len() || n > MAX_PACKS || end > raw.len || raw.len - end > TAIL_BYTES { fail .Corrupt }
+    let compressed = (wire & TAIL_ZLIB_FORMAT) != 0
     let layout = TailLayout { first, count }
     let last: u64 = 0
     for i in 0..n {
@@ -78,17 +105,17 @@ priv fn read_tail(raw: [u8], ids: Vec<u64>, guards: u32) -> TailLayout fails { E
         layout.packs.push(move pack)
     }
     if count == 0 {
-        if first != 0 || n == 0 || end != raw.len { fail .Corrupt }
+        if compressed || first != 0 || n == 0 || end != raw.len { fail .Corrupt }
     } else {
         if first < last { fail .Corrupt }
         check_range(ids, first, count)?
-        let at = end
+        layout.bytes = if compressed { expand_tail(raw[end..], count)? } else { std.slice.to_vec(raw[end..]) }
+        let at: u64 = 0
         for i in first..first + count {
-            let frame = next_frame(raw, mut at, ids[i])?
-            if (std.bytes.load_u32_le(frame, 4) & SEGMENT_GUARDS & ~guards) != 0 { fail .Corrupt }
+            let frame = next_frame(layout.bytes.view_of(), mut at, ids[i])?
+            if (std.bytes.load_u32_le(frame, 4) & SEGMENT_GUARDS & ~wire) != 0 { fail .Corrupt }
         }
-        if at != raw.len { fail .Corrupt }
-        layout.bytes.push_bytes(raw[end..])
+        if at != layout.bytes.len() { fail .Corrupt }
     }
     move layout
 }
@@ -99,8 +126,11 @@ priv fn seal_manifest(list: Manifest, wire: u32, header: [u8]) -> Vec<u8> fails 
     if !has_tail(layout) { return seal_version(LIST_MAGIC, wire, header, "", MAX_LIST)? }
     if layout.packs.len() > MAX_PACKS || layout.bytes.len() > TAIL_BYTES { fail .Limit }
     let extra = 12 + layout.packs.len() * PACK_DESCRIPTOR
-    let size = 12 + header.len() + extra + layout.bytes.len() + TAIL_DIGEST
-    let out = frame_prefix(LIST_MAGIC, wire | TAIL_FORMAT, header.len(), size)
+    let packed = compress_tail(layout)
+    let flags = if packed.is_empty() { TAIL_FORMAT } else { TAIL_FLAGS }
+    let run = if packed.is_empty() { layout.bytes.view_of() } else { packed.view_of() }
+    let size = 12 + header.len() + extra + run.len + TAIL_DIGEST
+    let out = frame_prefix(LIST_MAGIC, wire | flags, header.len(), size)
     out.push_bytes(header)
     out.push_u32_le(layout.packs.len().to_u32())
     out.push_u32_le(layout.first.to_u32())
@@ -111,7 +141,7 @@ priv fn seal_manifest(list: Manifest, wire: u32, header: [u8]) -> Vec<u8> fails 
         if pack.digest.len() != TAIL_DIGEST { fail .Corrupt }
         out.push_bytes(pack.digest.view_of())
     }
-    out.push_bytes(layout.bytes.view_of())
+    out.push_bytes(run)
     let digest = std.hash.blake3(out.view_of())
     out.push_bytes(digest)
     std.bytes.Bytes.into_vec(move out)

@@ -186,7 +186,7 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
         Manifest { segments: move header.segments, payload: move header.payload,
                    analyzer: move header.analyzer, schema: move header.schema }
     }
-    let wire = full & ~TAIL_FORMAT
+    let wire = full & ~TAIL_FLAGS
     let version = base_format(wire)?
     list.guards = wire & SEGMENT_GUARDS
     if version < ANALYSIS_FORMAT { legacy_analysis(mut list.analyzer) }
@@ -202,7 +202,7 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
         if id <= prev { fail .Corrupt }
         prev = id
     }
-    if full != wire { list.tail = read_tail(raw.view_of()[start..raw.len() - TAIL_DIGEST], list.segments, list.guards)? }
+    if full != wire { list.tail = read_tail(raw.view_of()[start..raw.len() - TAIL_DIGEST], list.segments, full)? }
     move list
 }
 

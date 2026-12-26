@@ -7,8 +7,10 @@ import argparse
 import json
 import math
 from pathlib import Path
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import zlib
 
 
 def cli(*command):
@@ -444,6 +446,44 @@ def small_commits(writer, reader, index, previous):
         assert previous("search", index, **query)["total"] == 10
 
 
+def compressed_commits(writer, reader, index, previous):
+    def append(client, i):
+        doc = dict(id=f"d{i}", text=[dict(name="body", value=f"event {i}")])
+        assert client("commit", index, documents=[doc]) == dict(generation=i)
+
+    def run(count):
+        raw = (index / "CURRENT").read_bytes()
+        flags, header = struct.unpack_from("<II", raw, 4)
+        assert struct.unpack_from("<III", raw, 12 + header) == (0, 8, count)
+        return flags & 0xC0000, raw[24 + header:-32]
+
+    for i in range(1, 11):
+        append(previous or writer, i)
+    flags, prior = run(2)
+    if previous:
+        assert flags == 0x40000
+    assert page(writer, reader, "verify", index)["documents"] == 10
+    append(writer, 11)
+    flags, encoded = run(3)
+    assert flags == 0xC0000
+    stream = zlib.decompressobj()
+    frames = stream.decompress(encoded[4:])
+    assert stream.eof and not stream.unused_data and not stream.unconsumed_tail
+    assert len(encoded) < len(frames) == int.from_bytes(encoded[:4], "little") <= 192 * 1024
+    if previous:
+        assert frames.startswith(prior)
+        before = {p.name: p.read_bytes() for p in index.iterdir()}
+        for op in ("verify", "commit", "compact", "gc"):
+            assert "unsupported index version" in previous(op, index, reject=True)
+        assert before == {p.name: p.read_bytes() for p in index.iterdir()}
+    append(reader, 12)
+    assert page(writer, reader, "verify", index)["documents"] == 12
+    query = dict(clauses=[dict(field="body", text="event")], tantivy_f32=True)
+    assert page(writer, reader, "search", index, **query)["total"] == 12
+    assert writer("compact", index) == dict(generation=13)
+    assert page(writer, previous or reader, "verify", index)["documents"] == 12
+
+
 def passages(writer, reader, index):
     def batch(text):
         return dict(scope="chat", model="v1", dimensions=2, storage="I8", options=dict(max_bytes=7),
@@ -537,6 +577,7 @@ def main():
     parser.add_argument("--previous-07", help="optional native 0.7 CLI for position dictionary upgrade and downgrade checks")
     parser.add_argument("--previous-09", help="optional native 0.9 CLI for passage catalog interoperability")
     parser.add_argument("--previous-010", help="optional native 0.10 CLI for ANN and manifest downgrade checks")
+    parser.add_argument("--previous-011", help="optional native 0.11 CLI for compressed manifest upgrades")
     args = parser.parse_args()
     host = cli(args.host)
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
@@ -546,6 +587,7 @@ def main():
                 check(writer, reader, Path(root) / check.__name__)
             for check in (wide_vectors, small_commits):
                 check(writer, reader, Path(root) / check.__name__, cli(args.previous_010) if args.previous_010 else None)
+            compressed_commits(writer, reader, Path(root) / "compressed", cli(args.previous_011) if args.previous_011 else None)
             mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
             if args.previous_07:
                 position_patterns(writer, reader, Path(root) / "patterns", cli(args.previous_07))

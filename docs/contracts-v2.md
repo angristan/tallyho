@@ -64,7 +64,8 @@ ranges have separate checks. Segment offsets are relative to the data area.
 
 A plain manifest has a JSON header followed by its CRC32. With `0x40000`
 the JSON is followed by [inline frames or pack references](format-v3.md#inline-frames-and-packs)
-and a BLAKE3 digest. Referenced `THPK` files carry their own digest.
+and a BLAKE3 digest. `0x80000` additionally marks a zlib-compressed
+inline run. Referenced `THPK` files carry their own digest.
 Opening checks both the pack contents and the digest in `CURRENT`.
 
 The reader checks framing, sizes, declarations and directory structure.

@@ -409,3 +409,116 @@ test "a small ID-only replacement uses the same tail as a direct deletion" {
         verify(index)?
     }
 }
+
+test "inline compression bounds expansion and requires exactly one complete stream" {
+    let run = TailLayout { count: TAIL_FRAMES, bytes: Vec.filled<u8>(TAIL_BYTES, 65) }
+    let encoded = compress_tail(run)
+    assert !encoded.is_empty() && expand_tail(encoded.view_of(), run.count)? == run.bytes
+    for cut in 0..encoded.len() {
+        assert (try expand_tail(encoded.view_of()[0..cut], run.count)) is .Err(.Corrupt)
+    }
+    assert (try expand_tail(encoded.view_of(), 2)) is .Err(.Corrupt)
+    for size in [0u64, TAIL_BYTES - 1, TAIL_BYTES + 1, std.u32.MAX.to_u64()] {
+        let bad = encoded.clone()
+        bad.put_u32_le(0, size.to_u32())
+        assert (try expand_tail(bad.view_of(), run.count)) is .Err(.Corrupt)
+    }
+    // A valid zlib header followed by empty, non-final stored blocks
+    // must not allow an unbounded number of blocks before the payload.
+    let padded = encoded.slice(0, 6)
+    for _ in 0..256 {
+        padded.push(0)
+        padded.push_u16_le(0)
+        padded.push_u16_le(65535)
+    }
+    padded.push_bytes(encoded.view_of()[6..])
+    assert (try expand_tail(padded.view_of(), run.count)) is .Err(.Corrupt)
+    encoded.push(0)
+    assert (try expand_tail(encoded.view_of(), run.count)) is .Err(.Corrupt)
+    let noise = TailLayout { count: 2 }
+    for i in 0..256u64 { noise.bytes.push(i.to_u8()) }
+    assert compress_tail(noise).is_empty()
+}
+
+test "legacy inline runs migrate on append and keep pinned readers across recompression" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail-migration")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let _ = commit(root, tail_edit("one"))?
+        let _ = commit(root, tail_edit("two"))?
+        let list = manifest(root)?
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+        assert (wire & TAIL_FLAGS) == TAIL_FLAGS
+        assert (try base_format(wire & ~TAIL_FORMAT)) is .Err(.Unsupported)
+        assert (try manifest_version(wire & ~TAIL_FORMAT)) is .Err(.Unsupported)
+        assert (try segment_format(wire)) is .Err(.Unsupported)
+        let start = check_frame(raw.view_of(), LIST_MAGIC)? + 12
+        let tail = raw.view_of()[start - 12..raw.len() - TAIL_DIGEST]
+        assert (try read_tail(tail, list.segments, wire & ~TAIL_ZLIB_FORMAT)) is .Err(.Corrupt)
+        // Recreate the 0.11 envelope with the same two ordinary frames.
+        let legacy = raw.slice(0, start)
+        legacy.put_u32_le(4, wire & ~TAIL_ZLIB_FORMAT)
+        legacy.push_bytes(list.tail.bytes.view_of())
+        let digest = std.hash.blake3(legacy.view_of())
+        legacy.push_bytes(digest)
+        assert legacy.len() > raw.len()
+        std.sys.Fs.write("$root/CURRENT", legacy)?
+        let held = open_index(root)?
+        defer close(move held)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.tail == list.tail
+        for id in 11..=13u64 {
+            assert commit(root, tail_edit("$id"))? == id
+            let current = std.sys.Fs.read("$root/CURRENT")?
+            assert (std.bytes.load_u32_le(current.view_of(), 4) & TAIL_FLAGS) == TAIL_FLAGS
+            assert reload_segments(root, mut reader)? is .Some(1)
+            assert get(reader, "hit")?.stored == "$id"
+        }
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        delta_compare(reader, fresh)?
+        assert get(held, "hit")?.stored == "two"
+        verify(held)?
+    }
+}
+
+test "compressed CURRENT rejects damaged streams and frames under a fresh outer digest" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let root = "/compressed"
+        tail_seed(root)?
+        let _ = commit(root, tail_edit("one"))?
+        let _ = commit(root, tail_edit("two"))?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        let start = check_frame(raw.view_of(), LIST_MAGIC)? + 12
+        let end = raw.len() - TAIL_DIGEST
+        let size = reader.tail.bytes.len()
+        assert std.bytes.load_u32_le(raw.view_of(), start).to_u64() == size
+        for pos in [start, start + 4, end - 1] {
+            let bad = raw.slice(0, end)
+            bad[pos] ^= 1
+            let digest = std.hash.blake3(bad.view_of())
+            bad.push_bytes(digest)
+            std.sys.Fs.write("$root/CURRENT", bad)?
+            assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+            assert (try commit(root, tail_edit("bad"))) is .Err(.Corrupt)
+        }
+        let broken = reader.tail.clone()
+        broken.bytes[size - 1] ^= 1
+        let bad = raw.slice(0, start)
+        let packed = compress_tail(broken)
+        assert !packed.is_empty()
+        bad.push_bytes(packed.view_of())
+        let digest = std.hash.blake3(bad.view_of())
+        bad.push_bytes(digest)
+        std.sys.Fs.write("$root/CURRENT", bad)?
+        assert (try committed_generation(root)) is .Err(.Corrupt)
+        assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+        assert get(reader, "hit")?.stored == "two"
+    }
+}

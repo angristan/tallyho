@@ -2,6 +2,19 @@
 
 **Upgrade all readers and writers before the first write or compaction.**
 
+Tallyho 0.12 reads 0.11 indexes unchanged. A write that saves space
+by [compressing the inline frames](format-v3.md#inline-frames-and-packs)
+sets `0x80000` alongside `0x40000` on `CURRENT`. A 0.11 binary refuses
+that manifest. The guard can disappear on a spill or full compaction.
+Keep old writers out even if one snapshot happens to be readable.
+Segment files, immutable packs, THA v1 and THG v1 retain their layouts.
+
+Upgrade every process that executes a query before relying on
+[single-precision BM25](scoring.md#tantivy-comparisons) or answer
+assessment. The older CLI ignores unknown request fields on compatible
+indexes. In particular it can return double-precision results for
+`tantivy_f32: true`. Recompile embedded callers against the new types.
+
 Tallyho 0.11 reads 0.10 indexes without rewriting them. Once an index
 has eight segments, a [small commit](transactions.md#small-commits)
 can set `0x40000` on `CURRENT`. The manifest then stores inline segments,
@@ -153,6 +166,7 @@ projection options, including explicit `false`. By 0.6, the writer also used
 Version 0.7 adds `0x20000000` for their mapped variant. Version 0.8
 adds `0x40000000` for position dictionaries in packed segments.
 Version 0.11 adds the [manifest-only `0x40000` bit](format-v3.md#inline-frames-and-packs).
+Version 0.12 adds `0x80000` for compressed inline runs.
 Appends and partial merges preserve guards for retained segments.
 A full rewrite can remove a storage guard when no output segment uses
 that layout. It cannot change field declarations or guarantee a downgrade.
@@ -266,6 +280,8 @@ a version 1 passage catalog and check refusal of version 2 by 0.9.
 Add `--previous-010 /path/to/0.10/bin/th` to check sidecar
 interoperability, refusal of guarded manifests without file changes
 and access after a compatible full rewrite.
+Add `--previous-011 /path/to/0.11/bin/th` to check migration from a raw
+inline run, refusal of compressed manifests and access after compaction.
 The static binaries need no target sysroot for these tests.
 
 ## Operational limits

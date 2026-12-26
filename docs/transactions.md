@@ -94,8 +94,10 @@ statistics. A merge can discard obsolete rows and change physical statistics.
 
 In the common case the writer syncs one temporary manifest, renames
 it to `CURRENT` and syncs the directory. This saves the separate segment
-publication but rewrites the inline frames on each commit. A run holds
-up to 24 frames or 192 KiB including length prefixes. If the next small
+publication but rewrites the inline frames on each commit. Since 0.12,
+the writer compresses runs of two or more frames when that saves bytes.
+A run holds up to 24 frames or 192 KiB including length prefixes,
+measured before compression. If the next small
 frame would exceed either limit or follow a gap, the writer first saves
 the previous run as a durable [pack](format-v3.md#inline-frames-and-packs).
 The new manifest references the pack and starts a fresh run. The writer

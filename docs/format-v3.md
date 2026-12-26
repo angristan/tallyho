@@ -40,6 +40,7 @@ with the applicable extension bits:
 | `IP_MAPPED_FORMAT` (`0x10000`) | 9–11 | 9–11 | A field uses [mapped IP keys](ip-compatibility.md) |
 | `JSON_OPTIONS_FORMAT` (`0x20000`) | 10–11 | 10–11 | Explicit [dot or date options](json-compatibility.md), including false |
 | `TAIL_FORMAT` (`0x40000`) | 3–11 | None | [Inline frames and packs](#inline-frames-and-packs), whole-manifest BLAKE3 |
+| `TAIL_ZLIB_FORMAT` (`0x80000`) | 3–11 | None | Compressed inline frames; requires `TAIL_FORMAT` |
 | `FLAT_FORMAT` (`0x01000000`) | 3 | 3 | Downgrade guard in `CURRENT`; [ordered single-field directory](flat.md) in a segment |
 | `PAGED_FORMAT` (`0x02000000`) | 3 | 3 | [Mapped lengths and paged metadata](flat.md#paged-directory); requires `FLAT_FORMAT` |
 | `PACKED_FORMAT` (`0x04000000`) | 3 | 3 | [Packed multi-field directory](packed.md) |
@@ -92,7 +93,7 @@ typed indexes. The last ID is the generation, or zero for an empty list.
 
 ### Inline frames and packs
 
-The [0.11 writer](../tallyho/inline.blood) sets `TAIL_FORMAT` exactly
+Since 0.11, the [writer](../tallyho/inline.blood) sets `TAIL_FORMAT` exactly
 when the manifest embeds frames or references a pack. The JSON is
 unchanged. After it come the following fields, with all integers
 little-endian:
@@ -105,9 +106,19 @@ little-endian:
 3. The inline frames. Each is a u32 byte length followed by a complete
    `THSG` frame in segment format 3 or later, at most 32 KiB including
    its original CRC. Together with the length prefixes, these frames
-   occupy at most 192 KiB.
+   occupy at most 192 KiB before compression.
 4. A 32-byte BLAKE3 digest of everything from `THCM` through the last
    preceding byte, replacing the four-byte CRC.
+
+With `TAIL_ZLIB_FORMAT` (0.12), item 3 is a little-endian u32 expanded
+length followed by one complete [zlib stream](https://www.rfc-editor.org/rfc/rfc1950).
+The stream expands to exactly the length-prefixed frames above. It must
+end at the outer digest, use at most 256 DEFLATE blocks and save space
+including the length word. The writer tries level 1 for runs of at least
+two frames and keeps the raw form if the result would be as large or
+larger. The reader checks the outer digest over the stored bytes, bounds
+the expansion by the frame count and 192 KiB, then checks the frames.
+Single frames, descriptors and packs always use their original layout.
 
 Each range covers 1–24 consecutive IDs. Ranges are ordered and disjoint.
 Packs precede the inline range. Standalone files can precede, separate or
