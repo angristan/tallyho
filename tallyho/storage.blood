@@ -168,12 +168,20 @@ priv fn manifest_format(list: Manifest) -> u32 {
 }
 
 priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    decode_manifest(current_bytes(root)?)?
+}
+
+priv fn current_bytes(root: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/CURRENT", MAX_CURRENT) catch {
         e => {
             if e.kind is .NotFound { fail .Missing }
             fail .Io
         }
     }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn decode_manifest(raw: Vec<u8>) -> Manifest fails { Error } {
     let start = check_frame(raw.view_of(), LIST_MAGIC)?
     let full = std.bytes.load_u32_le(raw.view_of(), 4)
     if start + 4 > MAX_LIST || ((full & TAIL_FORMAT) == 0 && start != raw.len() - 4) { fail .Corrupt }
@@ -206,24 +214,29 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     move list
 }
 
-priv fn encode_manifest(list: Manifest) -> Vec<u8> fails { Error } {
-    let wire = manifest_format(list)
+priv fn manifest_header(list: Manifest, wire: u32, move ids: Vec<u64>, payload: str) -> str fails { Error } {
     let modern = base_format(wire)? >= ANALYSIS_FORMAT
     if list.schema.is_some() || modern {
         let analyzer = if modern { list.analyzer.clone() }
             else { legacy_declaration(list.analyzer) }
-        let encoded = ManifestHeader { segments: list.segments.clone(), payload: list.payload.clone(),
+        let encoded = ManifestHeader { segments: move ids, payload: payload.clone(),
             schema: list.schema.clone(), analyzer: move analyzer }
-        seal_manifest(list, wire, std.json.encode(encoded))?
+        std.json.encode(encoded)
     } else if list.analyzer.tokenizer.is_some() {
-        let positioned = PositionManifest { segments: list.segments.clone(), payload: list.payload.clone(),
+        let positioned = PositionManifest { segments: move ids, payload: payload.clone(),
             analyzer: legacy_declaration(list.analyzer) }
-        seal_manifest(list, wire, std.json.encode(positioned))?
+        std.json.encode(positioned)
     } else {
-        let basic = BasicManifest { segments: list.segments.clone(), payload: list.payload.clone(),
+        let basic = BasicManifest { segments: move ids, payload: payload.clone(),
             analyzer: BasicAnalyzer { language: list.analyzer.language.clone(), synonyms: list.analyzer.synonyms.clone() } }
-        seal_manifest(list, wire, std.json.encode(basic))?
+        std.json.encode(basic)
     }
+}
+
+priv fn encode_manifest(list: Manifest) -> Vec<u8> fails { Error } {
+    let wire = manifest_format(list)
+    let header = manifest_header(list, wire, list.segments.clone(), list.payload)?
+    seal_manifest(list, wire, header)?
 }
 
 priv fn save_manifest(root: str, list: Manifest) needs { std.sys.Fs } fails { Error } {

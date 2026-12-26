@@ -1,0 +1,147 @@
+namespace tallyho
+
+priv fn compare_inline_base(writer: Writer) needs { std.sys.Fs } fails { Error } {
+    let reread = manifest(writer.root)?
+    assert same_publication(reread, writer.base)
+    assert same_analysis(reread.analyzer, writer.base.analyzer)
+    assert same_schema(reread.schema, writer.base.schema)
+    assert writer.published == current_bytes(writer.root)?
+    assert writer.published.len() <= SMALL_FRAME
+}
+
+test "a buffered writer rechecks the full publication even after its own successful commit" {
+    provide { std.sys.MemFs } {
+        let root = "/writer"
+        tail_seed(root)?
+        let w = open_writer(root, Analyzer {})?
+        delete_id(mut w, "base1")?
+        assert commit_checkpoint(mut w, "left")? is .Some(9)
+        compare_inline_base(w)?
+        let prior = w.published.clone()
+        delete_id(mut w, "base2")?
+        let replacement = w.base.clone()
+        replacement.payload = "else"
+        let other = encode_manifest(replacement)?
+        assert other.len() == prior.len()
+        let bad = prior.clone()
+        bad[bad.len() - 1] ^= 1
+        for bytes in [move other, move bad] {
+            std.sys.Fs.write("/writer/CURRENT", bytes)?
+            assert (try commit_writer(mut w)) is .Err(.Corrupt)
+            assert current_bytes(root)? == bytes && w.published == prior
+            assert writer_stats(w).pending_deletes == 1 && writer_payload(w) == "left"
+        }
+        std.sys.Fs.remove("/writer/CURRENT")?
+        assert (try commit_writer(mut w)) is .Err(.Missing)
+        assert writer_stats(w).dirty && w.published == prior
+        std.sys.Fs.write("/writer/CURRENT", prior)?
+        assert commit_writer(mut w)? is .Some(10)
+        compare_inline_base(w)?
+
+        // A 0.11 writer could represent the same two frames uncompressed.
+        // Decode and compare semantically when even one byte differs.
+        let wire = manifest_format(w.base) | TAIL_FORMAT
+        let start = check_frame(w.published.view_of(), LIST_MAGIC)? + 12
+        let uncompressed = w.published.slice(0, start)
+        uncompressed.put_u32_le(4, wire)
+        uncompressed.push_bytes(w.base.tail.bytes.view_of())
+        let digest = std.hash.blake3(uncompressed.view_of())
+        uncompressed.push_bytes(digest)
+        assert uncompressed != w.published
+        std.sys.Fs.write("/writer/CURRENT", uncompressed)?
+        delete_id(mut w, "base3")?
+        assert commit_writer(mut w)? is .Some(11)
+        compare_inline_base(w)?
+        delete_id(mut w, "base4")?
+        rollback(mut w)
+        compare_inline_base(w)?
+        delete_id(mut w, "base5")?
+        assert commit_with_payload(root, tail_edit("winner"), "next")? == 12
+        let winning = current_bytes(root)?
+        assert commit_writer(mut w)?.is_none() && writer_stats(w).dirty
+        assert current_bytes(root)? == winning && writer_payload(w) == "left"
+        assert rollback_and_reload(mut w)? == 12 && w.published.is_empty()
+        delete_id(mut w, "base6")?
+        assert commit_writer(mut w)? is .Some(13)
+        compare_inline_base(w)?
+        assert refresh_writer(mut w)? == 13 && w.published.is_empty()
+        delete_id(mut w, "base7")?
+        assert commit_writer(mut w)? is .Some(14)
+        compare_inline_base(w)?
+        // An empty commit takes the staged path.
+        assert commit_writer(mut w)? is .Some(15) && w.published.is_empty()
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert payload(index) == "next" && get(index, "hit")?.stored == "winner"
+        assert get(index, "base5")?.id == "base5"
+    }
+}
+
+test "inline base reuse preserves typed guards and legacy analyzer declarations" {
+    provide { std.sys.MemFs } {
+        let batch = path_fixture(16)
+        let typed = open_typed_writer("/typed", Analyzer {}, batch.schema)?
+        for i in 1..=9u64 {
+            delete_id(mut typed, "old$i")?
+            assert commit_writer(mut typed)? is .Some(generation) && generation == i
+        }
+        compare_inline_base(typed)?
+        assert typed.base.guards == 0
+        for doc in batch.documents { upsert_typed(mut typed, doc)? }
+        assert commit_checkpoint(mut typed, "offset")? is .Some(10)
+        compare_inline_base(typed)?
+        assert (typed.base.guards & JSON_PATH_FORMAT) != 0
+        delete_id(mut typed, "doc0")?
+        assert commit_writer(mut typed)? is .Some(11)
+        compare_inline_base(typed)?
+        let index = open_index("/typed")?
+        defer close(move index)
+        verify(index)?
+        assert index.count == 15 && payload(index) == "offset"
+
+        let legacy = Analyzer { tokenizer: .Some(Tokenizer { kind: "raw_nonempty" }) }
+        let writer = open_writer("/old", legacy)?
+        for i in 1..=11u64 {
+            upsert(mut writer, competitive_doc("id$i", "foo bar"))?
+            assert commit_writer(mut writer)? is .Some(generation) && generation == i
+            if i > 8 { compare_inline_base(writer)? }
+        }
+        assert same_analysis(writer.base.analyzer, legacy)
+    }
+}
+
+test "failed buffered spills retain the prior inline publication and pending input" {
+    for op in 1..=6u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let root = "/writer"
+            tail_seed(root)?
+            let w = open_writer(root, Analyzer {})?
+            for i in 9..=32u64 {
+                delete_id(mut w, "old$i")?
+                assert commit_writer(mut w)? is .Some(generation) && generation == i
+            }
+            compare_inline_base(w)?
+            upsert(mut w, Document { id: "after" })?
+            // 52 writes and syncs for the seed, then three per inline edit.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 52 + 24 * 3 + op, space: 0 })
+            let attempt = try commit_checkpoint(mut w, "new")
+            if op < 6 { assert attempt is .Err(.Io) }
+            else { assert attempt is .Err(.Uncertain) }
+            assert writer_stats(w).base_generation == 32 && writer_stats(w).pending_documents == 1
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if op == 6 {
+                assert commit_writer(mut w)?.is_none()
+                assert rollback_and_reload(mut w)? == 33 && w.published.is_empty()
+            } else {
+                compare_inline_base(w)?
+                assert commit_checkpoint(mut w, "new")? is .Some(33)
+                compare_inline_base(w)?
+            }
+            let reader = open_index(root)?
+            defer close(move reader)
+            verify(reader)?
+            assert payload(reader) == "new" && get(reader, "after")?.id == "after"
+        }
+    }
+}

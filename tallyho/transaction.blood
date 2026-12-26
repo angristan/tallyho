@@ -109,24 +109,30 @@ priv fn reserve_chunk(mut out: Chunks, size: u64) needs { std.sys.Fs } fails { E
     out.used += size
 }
 
-priv fn extend_manifest(mut list: Manifest, replace: u64, last: u64, checkpoint: Option<str>) {
-    let id = last_id(list)
-    list.segments.truncate(list.segments.len() - replace)
-    if checkpoint is .Some(value) { list.payload = value.clone() }
+priv fn extend_ids(mut ids: Vec<u64>, replace: u64, last: u64) {
+    let id = if ids.is_empty() { 0u64 } else { ids[ids.len() - 1] }
+    ids.truncate(ids.len() - replace)
     while id < last {
         id += 1
-        list.segments.push(id)
+        ids.push(id)
     }
 }
 
-// Reject impossible checkpoints before staging. Check the actual number of
-// segments again after a split, and revalidate the winning manifest on install.
+priv fn extend_manifest(mut list: Manifest, replace: u64, last: u64, checkpoint: Option<str>) {
+    extend_ids(mut list.segments, replace, last)
+    if checkpoint is .Some(value) { list.payload = value.clone() }
+}
+
+// Only the JSON header competes with the escaped checkpoint for space.
+// The validated tail has independent limits. Trim and seal it once, on
+// installation, after rechecking the winning manifest under the lease.
 priv fn preflight_manifest(base: Manifest, replace: u64, last: u64, checkpoint: Option<str>) fails { Error } {
-    let list = base.clone()
-    if replace > list.segments.len() { fail .Corrupt }
-    if replace != 0 { trim_tail(mut list, list.segments.len() - replace)? }
-    extend_manifest(mut list, replace, last, checkpoint)
-    let _ = encode_manifest(list)?
+    if replace > base.segments.len() { fail .Corrupt }
+    let ids = base.segments.clone()
+    extend_ids(mut ids, replace, last)
+    let payload = if checkpoint is .Some(value) { value } else { base.payload }
+    let header = manifest_header(base, manifest_format(base), move ids, payload)?
+    check_header_size(header.len())?
 }
 
 priv fn install_chunks(root: str, out: Chunks, replace: u64, checkpoint: Option<str>)
@@ -192,7 +198,7 @@ priv fn append_one(root: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlan
     list.segments.push(id)
     list.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
     if !fresh && small_update(list, seg, batch) {
-        install_inline(root, mut list, mut seg)?
+        let _ = install_inline(root, mut list, mut seg)?
         return .Some(id)
     }
     let raw = prepare_manifest(root, list, fresh)?

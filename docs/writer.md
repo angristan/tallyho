@@ -214,6 +214,13 @@ commit writes a segment. Eligible [small commits](transactions.md#small-commits)
 can store their segment in `CURRENT`. Success clears the buffer and
 advances the writer.
 
+For repeated small commits, keep the same writer open. It retains up
+to 32 KiB of the last successful inline `CURRENT`. Under the exclusive
+lease it reads the file again and reuses the decoded base only on an
+exact byte match. A different encoding goes through normal decoding
+and validation. A larger manifest, staged commit or base refresh drops
+the saved bytes. Rollback of pending changes preserves the base.
+
 For separate staging and publication, `prepare(writer, .Some(checkpoint))`
 or `prepare(writer, .None)` makes an independent, linear `Prepared` copy.
 Consume it exactly once with `publish_prepared(move tx)` or

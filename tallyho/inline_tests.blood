@@ -308,6 +308,46 @@ test "same-generation replacement of valid inline bytes rejects stale writers an
     }
 }
 
+test "buffered checkpoint preflight counts escaped bytes and IDs independently of a compressed run" {
+    provide { std.sys.MemFs } {
+        let root = "/inline"
+        tail_seed(root)?
+        for i in 9..=10u64 { assert commit(root, tail_edit("value$i"))? == i }
+        let writer = open_writer(root, Analyzer {})?
+        assert writer.base.tail.count == 2
+        let initial = std.sys.Fs.read("$root/CURRENT")?
+        assert (std.bytes.load_u32_le(initial.view_of(), 4) & TAIL_ZLIB_FORMAT) != 0
+        let plain = writer.base.clone()
+        plain.tail = TailLayout {}
+        plain.segments.push(11)
+        let room = MAX_LIST - encode_manifest(plain)?.len()
+        let fits = std.text.repeat("\"", room / 2)
+        if room % 2 == 1 { fits.push("x") }
+        let over = "${fits}x"
+        assert over.len() <= MAX_LIST / 2
+        upsert(mut writer, Document { id: "next" })?
+        assert (try commit_checkpoint(mut writer, over)) is .Err(.Limit)
+        assert writer_stats(writer).dirty && std.sys.Fs.read("$root/CURRENT")? == initial
+        assert (try preflight_manifest(writer.base, 0, 12, .Some(fits.clone()))) is .Err(.Limit)
+        preflight_manifest(writer.base, 2, 12, .Some(fits.clone()))?
+        assert (try preflight_manifest(writer.base, 11, 12, .None)) is .Err(.Corrupt)
+        assert commit_checkpoint(mut writer, fits)? is .Some(11)
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        assert raw.len() > MAX_LIST && std.bytes.load_u32_le(raw.view_of(), 8).to_u64() == MAX_LIST - 16
+        assert writer.published.is_empty()
+        assert writer_payload(writer) == fits && manifest(root)?.tail.count == 3
+        delete_id(mut writer, "next")?
+        assert (try commit_writer(mut writer)) is .Err(.Limit)
+        assert std.sys.Fs.read("$root/CURRENT")? == raw && writer_stats(writer).dirty
+        assert commit_checkpoint(mut writer, "ok")? is .Some(12)
+        assert !writer.published.is_empty()
+        let index = open_index(root)?
+        defer close(move index)
+        verify(index)?
+        assert payload(index) == "ok" && (try get(index, "next")) is .Err(.Missing)
+    }
+}
+
 test "size rollover bounds CURRENT independently of frame count and resumes after a large segment" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-tail-size")?

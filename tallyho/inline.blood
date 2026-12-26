@@ -120,8 +120,12 @@ priv fn read_tail(raw: [u8], ids: Vec<u64>, wire: u32) -> TailLayout fails { Err
     move layout
 }
 
+priv fn check_header_size(length: u64) fails { Error } {
+    if length > MAX_LIST - 16 { fail .Limit }
+}
+
 priv fn seal_manifest(list: Manifest, wire: u32, header: [u8]) -> Vec<u8> fails { Error } {
-    if header.len + 16 > MAX_LIST { fail .Limit }
+    check_header_size(header.len)?
     let layout = list.tail
     if !has_tail(layout) { return seal_version(LIST_MAGIC, wire, header, "", MAX_LIST)? }
     if layout.packs.len() > MAX_PACKS || layout.bytes.len() > TAIL_BYTES { fail .Limit }
@@ -202,7 +206,7 @@ priv fn small_update(list: Manifest, seg: Segment, batch: Batch) -> bool {
     !batch.deletes.is_empty() || !batch.documents.is_empty()
 }
 
-priv fn install_inline(root: str, mut list: Manifest, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+priv fn install_inline(root: str, mut list: Manifest, mut seg: Segment) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     set_generation(last_id(list), mut seg)?
     let frame = seal_version(SEG_MAGIC, directory_format(seg.meta), seg.directory, segment_bytes(seg), SMALL_FRAME)?
     let spill = extend_tail(mut list, frame.view_of())
@@ -212,4 +216,5 @@ priv fn install_inline(root: str, mut list: Manifest, mut seg: Segment) needs { 
         publish("$root/seg-$first.th", spill.view_of(), false)?
     }
     publish("$root/CURRENT", raw.view_of(), true)?
+    move raw
 }

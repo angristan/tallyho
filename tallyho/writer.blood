@@ -20,6 +20,8 @@ priv struct Change {
 pub struct Writer {
     priv root: str
     priv base: Manifest
+    // Exact bytes of our own last successful inline publication, if small.
+    priv published: Vec<u8> = []
     priv limits: WriterLimits
     // Schema order is fixed for the lifetime of a typed writer.
     priv projection: ProjectionPlan = ProjectionPlan {}
@@ -174,6 +176,22 @@ priv fn writer_publish(mut writer: Writer, checkpoint: Option<str>) -> Option<u6
     staged_writer(mut writer, checkpoint)?
 }
 
+priv fn adopt_base(mut writer: Writer, move base: Manifest, move published: Vec<u8>) {
+    writer.published = if published.len() <= SMALL_FRAME { move published } else { [] }
+    writer.base = move base
+}
+
+// Under the exclusive lease, byte equality proves the decoded manifest
+// has not changed. A different encoding of the same publication must
+// still pass the ordinary generation, compatibility and integrity checks.
+priv fn inline_base(writer: Writer) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let raw = current_bytes(writer.root)?
+    if !writer.published.is_empty() && std.bytes.eq(raw.view_of(), writer.published.view_of()) {
+        return writer.base.clone()
+    }
+    decode_manifest(raw)?
+}
+
 // A synchronous buffered commit has no Prepared handle to preserve.
 // Build only when the charged input fits one chunk, then check the
 // original base under the same exclusive lease as staged installation.
@@ -205,15 +223,15 @@ priv fn inline_writer(mut writer: Writer, checkpoint: Option<str>) -> Option<u64
     defer close_segment(move seg)
     let lock = lease(writer.root, .Exclusive)?
     defer std.sys.Fs.close_quiet(move lock)
-    let list = manifest(writer.root)?
+    let list = inline_base(writer)?
     if last_id(list) != base { return .None }
     if !same_publication(list, writer.base) { fail .Corrupt }
     if !same_analysis(list.analyzer, writer.base.analyzer) || !same_schema(list.schema, writer.base.schema) { fail .Invalid }
     extend_manifest(mut list, 0, base + 1, checkpoint)
     list.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
-    install_inline(writer.root, mut list, mut seg)?
+    let raw = install_inline(writer.root, mut list, mut seg)?
     rollback(mut writer)
-    writer.base = move list
+    adopt_base(mut writer, move list, move raw)
     .Some(base + 1)
 }
 
@@ -223,7 +241,7 @@ priv fn staged_writer(mut writer: Writer, checkpoint: Option<str>) -> Option<u64
     defer abort_prepared(move tx)
     let .Some(list) = install_manifest(tx.root, tx.out, tx.replace, tx.checkpoint)? else { return .None }
     rollback(mut writer)
-    writer.base = move list
+    adopt_base(mut writer, move list, [])
     .Some(last_id(writer.base))
 }
 
