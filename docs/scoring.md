@@ -48,6 +48,8 @@ normalization and arithmetic. All are off by default:
   trees, field weighting and decay return `Invalid`. Tallyho skips
   competitive pruning and specialized intersections in this mode.
   It widens each final score to `f64` for the usual hit API.
+  Use 0.12 or later on every query executor. The 0.11 CLI silently
+  ignores this field, including for queries that 0.12 rejects.
 
 Single precision changes more than the final rounding. Tallyho converts
 token and document counts before division, sums `ln(1 + x)` values in
