@@ -31,6 +31,9 @@ priv struct HnswNode {
     vector: HnswVector
     layers: Vec<Vec<HnswEdge>> = []
     live: bool = true
+    // Nonzero only inside a mapped ANN reader. Absolute byte offset
+    // of the validated vector, followed by its adjacency lists.
+    position: u64 = 0
 }
 
 pub struct Hnsw {
@@ -64,6 +67,7 @@ pub fn hnsw_count(graph: Hnsw) -> u64 { graph.count }
 
 priv fn hnsw_height(graph: Hnsw) -> u64 {
     if graph.nodes.is_empty() { return 0 }
+    if graph.nodes[graph.entry].position != 0 { return hnsw_levels(graph.entry, graph.options.neighbors) }
     graph.nodes[graph.entry].layers.len()
 }
 
@@ -135,8 +139,11 @@ priv fn hnsw_similarity(a: HnswVector, b: HnswVector) -> f64 {
 }
 
 @inline
-priv fn hnsw_edge(g: Hnsw, q: HnswVector, slot: u64) -> HnswEdge {
-    HnswEdge { slot, score: hnsw_similarity(q, g.nodes[slot].vector) }
+priv fn hnsw_edge(g: Hnsw, bytes: [u8], q: HnswVector, slot: u64) -> HnswEdge {
+    let node = g.nodes[slot]
+    let score = if bytes.len == 0 { hnsw_similarity(q, node.vector) }
+                else { mapped_similarity(g.options, bytes, q, node) }
+    HnswEdge { slot, score }
 }
 
 @inline
@@ -179,15 +186,15 @@ priv fn hnsw_pop(g: Hnsw, mut heap: Vec<HnswEdge>, best: bool) -> HnswEdge {
     top
 }
 
-priv fn hnsw_descend(g: Hnsw, q: HnswVector, stop: u64) -> u64 {
-    let current = hnsw_edge(g, q, g.entry)
+priv fn hnsw_descend(g: Hnsw, bytes: [u8], q: HnswVector, stop: u64) -> u64 {
+    let current = hnsw_edge(g, bytes, q, g.entry)
     let level = hnsw_height(g)
     while level > stop {
         level -= 1
         loop {
             let start = current.slot
-            for edge in g.nodes[start].layers[level] {
-                let next = hnsw_edge(g, q, edge.slot)
+            hnsw_neighbors(g, bytes, start, level) { target =>
+                let next = hnsw_edge(g, bytes, q, target)
                 if hnsw_better(g, next, current) { current = next }
             }
             if current.slot == start { break }
@@ -197,14 +204,19 @@ priv fn hnsw_descend(g: Hnsw, q: HnswVector, stop: u64) -> u64 {
 }
 
 priv struct HnswBeam {
-    seen: Set<u64> = Set.new()
+    // At most 125,000 bytes for the one-million-slot graph. Mark the
+    // physical slot, including retired routing nodes and implicit links.
+    seen: Vec<u64>
     frontier: Vec<HnswEdge> = []
     kept: Vec<HnswEdge> = []
 }
 
-priv fn hnsw_visit(g: Hnsw, q: HnswVector, mut beam: HnswBeam, slot: u64, ef: u64) {
-    if !beam.seen.insert(slot) { return }
-    let edge = hnsw_edge(g, q, slot)
+priv fn hnsw_visit(g: Hnsw, bytes: [u8], q: HnswVector, mut beam: HnswBeam, slot: u64, ef: u64) {
+    let word = slot >> 6
+    let bit = 1u64 << (slot & 63)
+    if beam.seen[word] & bit != 0 { return }
+    beam.seen[word] |= bit
+    let edge = hnsw_edge(g, bytes, q, slot)
     if beam.kept.len() == ef && !hnsw_better(g, edge, beam.kept[0]) { return }
     hnsw_push(g, mut beam.frontier, edge, true)
     if !g.nodes[slot].live { return }
@@ -212,23 +224,22 @@ priv fn hnsw_visit(g: Hnsw, q: HnswVector, mut beam: HnswBeam, slot: u64, ef: u6
     hnsw_push(g, mut beam.kept, edge, false)
 }
 
-priv fn hnsw_layer(g: Hnsw, q: HnswVector, start: u64, level: u64, ef: u64, take: u64) -> Vec<HnswEdge> {
-    let beam = HnswBeam {}
+priv fn hnsw_layer(g: Hnsw, bytes: [u8], q: HnswVector, start: u64, level: u64, ef: u64, take: u64) -> Vec<HnswEdge> {
+    let beam = HnswBeam { seen: Vec.filled((g.nodes.len() + 63) / 64, 0u64) }
     let width = std.num.min(ef, g.nodes.len())
-    beam.seen.reserve(std.num.min(g.nodes.len(), std.num.min(4096, width * g.options.neighbors)))
     beam.kept.reserve(width)
     beam.frontier.reserve(width)
-    hnsw_visit(g, q, mut beam, start, ef)
+    hnsw_visit(g, bytes, q, mut beam, start, ef)
     while !beam.frontier.is_empty() {
         let current = hnsw_pop(g, mut beam.frontier, true)
         if beam.kept.len() == ef && hnsw_better(g, beam.kept[0], current) { break }
-        for edge in g.nodes[current.slot].layers[level] {
-            hnsw_visit(g, q, mut beam, edge.slot, ef)
+        hnsw_neighbors(g, bytes, current.slot, level) { target =>
+            hnsw_visit(g, bytes, q, mut beam, target, ef)
         }
         // Two implicit links keep level zero connected despite pruning.
         if level == 0 {
-            if current.slot > 0 { hnsw_visit(g, q, mut beam, current.slot - 1, ef) }
-            if current.slot + 1 < g.nodes.len() { hnsw_visit(g, q, mut beam, current.slot + 1, ef) }
+            if current.slot > 0 { hnsw_visit(g, bytes, q, mut beam, current.slot - 1, ef) }
+            if current.slot + 1 < g.nodes.len() { hnsw_visit(g, bytes, q, mut beam, current.slot + 1, ef) }
         }
     }
     let result: Vec<HnswEdge> = []
@@ -243,12 +254,16 @@ priv fn hnsw_layer(g: Hnsw, q: HnswVector, start: u64, level: u64, ef: u64, take
 // A slot is valid while the graph is borrowed. In particular, callers
 // filtering or reranking a wide beam need never own all candidate IDs.
 priv fn hnsw_candidates(graph: Hnsw, embedding: Embedding, k: u64, ef: u64) -> Vec<HnswEdge> fails { Error } {
+    graph_candidates(graph, [], embedding, k, ef)?
+}
+
+priv fn graph_candidates(graph: Hnsw, bytes: [u8], embedding: Embedding, k: u64, ef: u64) -> Vec<HnswEdge> fails { Error } {
     if k == 0 || ef < k { fail .Invalid }
     if ef > HNSW_WINDOW { fail .Limit }
     let q = hnsw_vector(graph.options, embedding, false)?
     if graph.count == 0 { return [] }
-    let start = hnsw_descend(graph, q, 1)
-    hnsw_layer(graph, q, start, 0, ef, k)
+    let start = hnsw_descend(graph, bytes, q, 1)
+    hnsw_layer(graph, bytes, q, start, 0, ef, k)
 }
 
 pub fn hnsw_search(graph: Hnsw, embedding: Embedding, k: u64, ef: u64) -> Vec<Hit> fails { Error } {
@@ -322,7 +337,13 @@ priv fn hnsw_backlink(mut g: Hnsw, slot: u64, level: u64, edge: HnswEdge) {
             g.nodes[slot].layers[level][i] = edge
             return
         }
-        if hnsw_better(g, g.nodes[slot].layers[level][worst], old) { worst = i }
+        // Link weights are needed only to evict a neighbor on insertion.
+        // Frames store the targets alone. Recover each missing weight once.
+        if old.score == UNSCORED_LINK {
+            let score = hnsw_similarity(g.nodes[slot].vector, g.nodes[old.slot].vector)
+            g.nodes[slot].layers[level][i].score = score
+        }
+        if hnsw_better(g, g.nodes[slot].layers[level][worst], g.nodes[slot].layers[level][i]) { worst = i }
     }
     if hnsw_better(g, edge, g.nodes[slot].layers[level][worst]) {
         g.nodes[slot].layers[level][worst] = edge
@@ -336,11 +357,11 @@ priv fn hnsw_insert(mut g: Hnsw, move id: str, move vector: HnswVector) {
     let layers: Vec<Vec<HnswEdge>> = []
     for _ in 0..height { layers.push([]) }
     if old > 0 {
-        let start = hnsw_descend(g, vector, height)
+        let start = hnsw_descend(g, [], vector, height)
         let level = std.num.min(old, height)
         while level > 0 {
             level -= 1
-            let candidates = hnsw_layer(g, vector, start, level, g.options.ef_construction, g.options.neighbors * 4)
+            let candidates = hnsw_layer(g, [], vector, start, level, g.options.ef_construction, g.options.neighbors * 4)
             if !candidates.is_empty() { start = candidates[0].slot }
             layers[level] = hnsw_choose(g, candidates)
         }

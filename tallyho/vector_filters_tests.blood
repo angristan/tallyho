@@ -103,8 +103,10 @@ test "passage filters govern graph refill, refinement, runner-up and contiguous 
         assert exact.hits.len() == 1 && exact.hits[0].passage.text == "last"
         assert exact.hits[0].before.is_empty()
         assert exact.hits[0].second_match is .Some(second) && second.passage.text == "first"
-        let refill = ann_passages(reader, q, AnnSearch { ef: 1 })?
+        let refill = ann_passages(reader, q, AnnSearch { ef: 1, adaptive: false })?
         assert refill.exact_fallback && std.json.encode(refill.hits) == std.json.encode(exact.hits)
+        let adaptive = ann_passages(reader, q, AnnSearch { ef: 1 })?
+        assert !adaptive.exact_fallback && std.json.encode(adaptive.hits) == std.json.encode(exact.hits)
         let refined = ann_passages(reader, q, AnnSearch { ef: 3 })?
         assert !refined.exact_fallback && std.json.encode(refined.hits) == std.json.encode(exact.hits)
         q.lexical.clauses = [Clause { kind: "all" }]

@@ -641,7 +641,7 @@ def check_ann_and_suggestions(root):
     assert value("spelling-search", index, **spelling)["total"] == 0
     # Queries refresh the stale graph in memory, leaving both changes for the first sync.
     assert value("ann-knn", index, graph, query=query, search=dict(ef=2, rerank=False)) == dict(
-        generation=2, candidates=1, hits=[dict(id="b", score=1)])
+        generation=2, candidates=1, breadth=1, exact_fallback=False, hits=[dict(id="b", score=1)])
     hybrid = dict(query, lexical=dict(clauses=[dict(field="body", text="winter")]))
     assert value("ann-hybrid", index, graph, query=hybrid) == value("hybrid", index, **hybrid)
     for changes in (dict(upserts=1, deletes=1, unchanged=0), dict(upserts=0, deletes=0, unchanged=1)):

@@ -27,6 +27,7 @@ pub fn encode_hnsw(graph: Hnsw) -> Vec<u8> fails { Error } {
     bind.Pack.pack(graph.nodes.len(), mut out.items)
     let budget = HNSW_BUDGET
     for node in graph.nodes {
+        if node.position != 0 { fail .Invalid }
         let cost = hnsw_node_cost(o, node.id, node.layers.len())
         if cost > budget { fail .Limit }
         budget -= cost
@@ -47,30 +48,29 @@ pub fn encode_hnsw(graph: Hnsw) -> Vec<u8> fails { Error } {
     move out
 }
 
-priv fn hnsw_read_vector(bytes: [u8], mut r: bind.Reader, o: HnswOptions) -> HnswVector fails { Error } {
+priv fn hnsw_read_vector(bytes: [u8], mut r: bind.Reader, o: HnswOptions, owned: bool) -> HnswVector fails { Error } {
     if hnsw_width(o) > bytes.len - r.at { fail .Corrupt }
     let v = HnswVector {}
     let peak = 0.0
     let norm = 0.0
     if o.quantized {
-        v.codes.reserve(o.dimensions)
+        if owned { v.codes.push_bytes(bytes[r.at..r.at + o.dimensions]) }
         for _ in 0..o.dimensions {
             let code = bytes[r.at]
             r.at += 1
             if code > 254 { fail .Corrupt }
-            v.codes.push(code)
             let x = code.to_f64() - 127.0
             peak = std.num.max(peak, x.abs())
             norm += x * x
         }
         if peak != 127.0 { fail .Corrupt }
     } else {
-        v.values.reserve(o.dimensions)
+        if owned { v.values.reserve(o.dimensions) }
         for _ in 0..o.dimensions {
             let x = std.f64.from_bits(std.bytes.load_u64_le(bytes, r.at))
             r.at += 8
             if !x.is_finite() || x.abs() > 1.0 { fail .Corrupt }
-            v.values.push(x)
+            if owned { v.values.push(x) }
             peak = std.num.max(peak, x.abs())
             norm += x * x
         }
@@ -81,20 +81,31 @@ priv fn hnsw_read_vector(bytes: [u8], mut r: bind.Reader, o: HnswOptions) -> Hns
 }
 
 priv fn hnsw_read_layer(bytes: [u8], mut r: bind.Reader, o: HnswOptions, level: u64,
-                         slot: u64, n: u64, mut budget: u64) -> Vec<HnswEdge> fails { Error } {
+                        slot: u64, mut seen: Vec<u32>, mut budget: u64, owned: bool) -> Vec<HnswEdge> fails { Error } {
     let count = json_row_count(bytes, mut r, hnsw_degree(o, level), 1)?
     json_row_charge(mut budget, count * 16)?
-    let layer: Vec<HnswEdge> = Vec.with_capacity(count)
+    let layer: Vec<HnswEdge> = []
+    if owned { layer.reserve(count) }
+    // At most HNSW_SLOTS * HNSW_LEVELS distinct lists. One stamp per
+    // physical slot checks duplicate targets without allocating a row set.
+    let mark = (slot * HNSW_LEVELS + level + 1).to_u32()
     for _ in 0..count {
-        let target = posting_uint(bytes, mut r, n - 1)?
-        if target == slot || hnsw_levels(target, o.neighbors) <= level { fail .Corrupt }
-        for edge in layer { if edge.slot == target { fail .Corrupt } }
-        layer.push(HnswEdge { slot: target, score: 0.0 })
+        let target = posting_uint(bytes, mut r, seen.len() - 1)?
+        if target == slot || seen[target] == mark ||
+           (level != 0 && hnsw_levels(target, o.neighbors) <= level) { fail .Corrupt }
+        seen[target] = mark
+        if owned { layer.push(HnswEdge { slot: target, score: UNSCORED_LINK }) }
     }
     move layer
 }
 
 pub fn decode_hnsw(bytes: [u8]) -> Hnsw fails { Error } {
+    read_hnsw(bytes, 0)?
+}
+
+// A nonzero origin is the offset of this THG frame inside an immutable
+// mapped THA file. Both paths validate every coordinate and every link.
+priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
     if bytes.len < 8 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 71 { fail .Corrupt }
     if bytes[3] != 1 { fail .Unsupported }
     if bytes.len > HNSW_FRAME { fail .Limit }
@@ -111,6 +122,11 @@ pub fn decode_hnsw(bytes: [u8]) -> Hnsw fails { Error } {
     let g = new_hnsw(o) catch { _ => fail .Corrupt }
     let n = json_row_count(data, mut r, HNSW_SLOTS, hnsw_width(o) + 4)?
     let budget = HNSW_BUDGET
+    let owned = origin == 0
+    let seen = Vec.filled<u32>(n, 0)
+    let tallest: u64 = 0
+    g.nodes.reserve(n)
+    g.latest.reserve(n)
     for slot in 0..n {
         let id = json_row_text(data, mut r, HNSW_ID)?
         if id.is_empty() { fail .Corrupt }
@@ -118,27 +134,19 @@ pub fn decode_hnsw(bytes: [u8]) -> Hnsw fails { Error } {
         let live = posting_uint(data, mut r, 1)? == 1
         let height = hnsw_levels(slot, neighbors)
         json_row_charge(mut budget, hnsw_node_cost(o, id, height))?
-        let vector = hnsw_read_vector(data, mut r, o)?
+        let position = if owned { 0u64 } else { origin + r.at }
+        let vector = hnsw_read_vector(data, mut r, o, owned)?
         let layers: Vec<Vec<HnswEdge>> = []
+        if owned { layers.reserve(height) }
         for level in 0..height {
-            layers.push(hnsw_read_layer(data, mut r, o, level, slot, n, mut budget)?)
+            let links = hnsw_read_layer(data, mut r, o, level, slot, mut seen, mut budget, owned)?
+            if owned { layers.push(move links) }
         }
-        if height > hnsw_height(g) { g.entry = slot }
+        if height > tallest { g.entry = slot; tallest = height }
         if live { g.count += 1 }
-        g.latest.insert(id.clone(), slot)
-        g.nodes.push(HnswNode { id: move id, live, vector: move vector, layers: move layers })
+        g.latest.insert_str_view(id, slot)
+        g.nodes.push(HnswNode { id: move id, live, vector: move vector, layers: move layers, position })
     }
     if r.at != data.len || (n > 0 && g.count * 4 <= n * 3) { fail .Corrupt }
-    // Targets may point forward; populate derived scores only after all
-    // coordinates and references have passed validation.
-    for slot in 0..n {
-        for level in 0..g.nodes[slot].layers.len() {
-            for i in 0..g.nodes[slot].layers[level].len() {
-                let target = g.nodes[slot].layers[level][i].slot
-                let score = hnsw_similarity(g.nodes[slot].vector, g.nodes[target].vector)
-                g.nodes[slot].layers[level][i].score = score
-            }
-        }
-    }
     move g
 }

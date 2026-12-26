@@ -14,6 +14,7 @@ priv struct ScaleProbe {
 @derive(std.Json)
 priv struct ScaleRun {
     ef: u64
+    adaptive: bool = false
     probes: Vec<ScaleProbe> = []
     fallbacks: u64 = 0
     worst_parent_overlap: f64 = 1.0
@@ -146,7 +147,7 @@ priv fn scale_pairs(reader: tallyho.Ann, query: tallyho.PassageQuery, truth: tal
     let exact = tallyho.search_passages(tallyho.ann_index(reader), both)?
     report.paired_exact_ns.push(std.perf.now_ns() - start)
     let begin = std.perf.now_ns()
-    let page = tallyho.ann_passages(reader, both, tallyho.AnnSearch { ef: 500 })?
+    let page = tallyho.ann_passages(reader, both, tallyho.AnnSearch { ef: 500, adaptive: false })?
     report.paired_ann_ns.push(std.perf.now_ns() - begin)
     if page.hits.len() != ANN_K || exact.hits.len() != ANN_K { fail .Corrupt }
     if page.exact_fallback { report.paired_fallbacks += 1 }
@@ -190,6 +191,7 @@ priv fn scale_lexical(index: tallyho.Index, i: u64, mut report: ScaleReport) fai
 
 priv fn scale_queries(reader: tallyho.Ann, mut report: ScaleReport) fails { tallyho.Error } {
     for ef in [100u64, 500, 1000] { report.ann.push(ScaleRun { ef }) }
+    report.ann.push(ScaleRun { ef: 100, adaptive: true })
     for i in 0..=report.queries {
         let filtered = i == report.queries
         let query = tallyho.PassageQuery { scope: "scale", k: ANN_K, context: 1,
@@ -200,7 +202,7 @@ priv fn scale_queries(reader: tallyho.Ann, mut report: ScaleReport) fails { tall
         let exact = scale_probe(truth, std.perf.now_ns() - start, truth, filtered)?
         if filtered {
             let begin = std.perf.now_ns()
-            let page = tallyho.ann_passages(reader, query, tallyho.AnnSearch { ef: ANN_K, rerank: true })?
+            let page = tallyho.ann_passages(reader, query, tallyho.AnnSearch { ef: ANN_K, adaptive: false })?
             let probe = scale_probe(page, std.perf.now_ns() - begin, truth, true)?
             if !probe.fallback || std.json.encode(page.hits) != std.json.encode(truth.hits) { fail .Corrupt }
             report.ordinal_zero_exact = .Some(move exact)
@@ -211,7 +213,7 @@ priv fn scale_queries(reader: tallyho.Ann, mut report: ScaleReport) fails { tall
         for slot in 0..report.ann.len() {
             let ef = report.ann[slot].ef
             let begin = std.perf.now_ns()
-            let page = tallyho.ann_passages(reader, query, tallyho.AnnSearch { ef, rerank: true })?
+            let page = tallyho.ann_passages(reader, query, tallyho.AnnSearch { ef, adaptive: report.ann[slot].adaptive })?
             let probe = scale_probe(page, std.perf.now_ns() - begin, truth, false)?
             if ef == 500 && i < 16 { scale_pairs(reader, query, truth, page, mut report)? }
             if probe.fallback { report.ann[slot].fallbacks += 1 }
@@ -274,11 +276,11 @@ priv fn scale_edit(root: str, mut report: ScaleReport) needs { std.sys.Fs } fail
 
 priv fn scale_sync(root: str, path: str, mut report: ScaleReport) needs { std.sys.Fs } fails { tallyho.Error } {
     let begin = std.perf.now_ns()
-    let cache = tallyho.load_ann(path)?
+    let cache = tallyho.map_ann(path)?
     let loaded = std.perf.now_ns()
-    let index = tallyho.open_index(root)?
+    let index = tallyho.open_index(root) catch { e => { tallyho.close_ann_map(move cache); fail e } }
     let opened = std.perf.now_ns()
-    let reader = tallyho.sync_ann(move index, move cache)?
+    let reader = tallyho.sync_mapped_ann(move index, move cache)?
     defer tallyho.close_ann(move reader)
     let synced = std.perf.now_ns()
     tallyho.save_ann(path, reader)?

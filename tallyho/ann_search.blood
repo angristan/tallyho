@@ -4,6 +4,9 @@ namespace tallyho
 pub struct AnnSearch {
     pub ef: u64 = 100
     pub rerank: bool = true
+    /// Explore a wider neighborhood before spending the reranking budget.
+    /// Raw graph scores and adaptive:false use a fixed beam of ef.
+    pub adaptive: bool = true
 }
 
 @derive(std.Json)
@@ -11,6 +14,10 @@ pub struct AnnPage {
     pub generation: u64
     /// Eligible candidates found, before trimming to k. Not an exact total.
     pub candidates: u64
+    /// Number of live graph candidates requested, capped by the graph size.
+    pub breadth: u64
+    /// An exact scan supplied these hits, possibly restricted to explicit IDs.
+    pub exact_fallback: bool
     pub hits: Vec<Hit>
 }
 
@@ -30,25 +37,113 @@ priv fn ann_scoring(reader: Ann, embedding: Embedding, cutoff: Option<f64>, k: u
 }
 
 pub fn ann_knn(reader: Ann, request: KnnQuery, search: AnnSearch) -> AnnPage fails { Error } {
+    ann_knn_with_budget(reader, request, search, HitBudget {})?
+}
+
+priv fn ann_knn_with_budget(reader: Ann, request: KnnQuery, search: AnnSearch,
+                            limit: HitBudget) -> AnnPage fails { Error } {
     let scoring = ann_scoring(reader, request.embedding, request.min_cosine, request.k, search)?
     let filter = knn_filter(request)
     let plan = plan_index(reader.index, filter, 0)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
-    let budget = HitBudget {}
-    let (candidates, _) = scan_ann(reader, request.embedding, scoring, search, filter, plan) { row, score =>
-        keep_ranked(mut heap, request.k, row.id, score, .None, .None, mut budget)?
+    let budget = limit
+    let overflow = false
+    let scan = scan_ann(reader, request.embedding, scoring, search, filter, plan) { row, score =>
+        if !overflow {
+            keep_ranked(mut heap, request.k, row.id, score, .None, .None, mut budget) catch {
+                Error.Limit if search.adaptive && search.rerank => { overflow = true },
+                e => fail e,
+            }
+        }
     }?
-    AnnPage { generation: reader.index.generation, candidates, hits: page_hits(move heap, 0) }
+    if overflow && scan.exact { fail .Limit }
+    if overflow || (search.adaptive && search.rerank && !scan.complete && scan.candidates < request.k) {
+        // Graph order can also overflow the provisional ID budget before
+        // shorter winners arrive. Retry in snapshot order with the same cap.
+        heap = std.BinaryHeap.new()
+        budget = limit
+        scan.candidates = scan_cosines(reader.index, request.embedding, scoring, filter, plan) { row, score =>
+            keep_ranked(mut heap, request.k, row.id, score, .None, .None, mut budget)?
+        }?
+        scan.exact = true
+    }
+    AnnPage { generation: reader.index.generation, candidates: scan.candidates, breadth: scan.breadth,
+              exact_fallback: scan.exact, hits: page_hits(move heap, 0) }
 }
 
-// Report both eligible rows and graph candidates before filtering.
+@derive(Copy)
+priv struct AnnScan {
+    candidates: u64 = 0
+    breadth: u64 = 0
+    complete: bool = false
+    exact: bool = false
+}
+
+// Use a sublinear routing budget. Sample a bounded number of slots to
+// estimate rejection, independently of the query vector. Retired nodes
+// can still route a query, but never count as eligible. This estimate
+// affects work only: every selected row is checked against the snapshot.
+priv fn ann_breadth(reader: Ann, search: AnnSearch, filter: Query, plan: SearchPlan) -> u64 {
+    let n = ann_count(reader)
+    if !search.adaptive || !search.rerank || n <= search.ef { return std.num.min(search.ef, n) }
+    let base = std.num.max(search.ef, std.u64.isqrt(n * 8))
+    if filter.tags.is_empty() && filter.tag_filters.is_empty() && filter.ranges.is_empty() &&
+       filter.allowed_ids.is_none() { return std.num.min(base, n) }
+    let nodes = reader.cache.graph.nodes
+    let samples = std.num.min(nodes.len(), 64)
+    let rejected: u64 = 0
+    for i in 0..samples {
+        let node = nodes[(i * 2 + 1) * nodes.len() / (2 * samples)]
+        if node.live && locate_id(reader.index, node.id) is .Some(at) &&
+           allowed(reader.index.segments[at.segment], at.row, filter, plan) { continue }
+        rejected += 1
+    }
+    std.num.min(std.num.min(n, VECTOR_WINDOW), base + base * rejected / samples)
+}
+
+// Resolve a short explicit allow-list directly. The planner already
+// deduplicated IDs, including any repeated non-ASCII names.
+priv fn ann_allowed_cosines(reader: Ann, embedding: Embedding, scoring: VectorScoring, filter: Query,
+                            plan: SearchPlan, visit: (Row, f64) -> () fails E) -> AnnScan fails { Error, E } {
+    let .Some(schema) = reader.index.schema else { fail .Invalid }
+    let scan = AnnScan { complete: true, exact: true }
+    // Keep the exhaustive scan's visitation order. Transient heap byte
+    // charges and grouped pruning must not depend on the caller's ID order.
+    let rows = Vec.with_capacity<Address>(plan.allowed.len())
+    for id in plan.allowed.items_view() {
+        if locate_id(reader.index, id) is .Some(at) { rows.push(at) }
+    }
+    rows.sort_unstable_by { a, b => a.segment.cmp(b.segment).then(a.row.cmp(b.row)) }
+    for at in rows {
+        let seg = reader.index.segments[at.segment]
+        if !allowed(seg, at.row, filter, plan) { continue }
+        let .Some(item) = row_embedding(seg, at.row, schema, scoring.projection, embedding.field, scoring.column)?
+            else { continue }
+        if item.value.model != embedding.model { continue }
+        let score = cosine_score(scoring.query, scoring.norm, item)?
+        if score < scoring.minimum { continue }
+        visit(seg.meta.rows[at.row], score)?
+        scan.candidates += 1
+    }
+    scan
+}
+
 priv fn scan_ann(reader: Ann, embedding: Embedding, scoring: VectorScoring, search: AnnSearch,
                  filter: Query, plan: SearchPlan, visit: (Row, f64) -> () fails E)
-    -> (u64, u64) fails { Error, E } {
+    -> AnnScan fails { Error, E } {
+    if search.adaptive && search.rerank && filter.allowed_ids.is_some() && plan.allowed.len() <= search.ef &&
+       ann_count(reader) > search.ef {
+        return ann_allowed_cosines(reader, embedding, scoring, filter, plan, visit)?
+    }
     let .Some(schema) = reader.index.schema else { fail .Invalid }
-    let candidates: u64 = 0
-    let found = hnsw_candidates(reader.cache.graph, embedding, search.ef, search.ef)?
+    let scan = AnnScan { breadth: ann_breadth(reader, search, filter, plan) }
+    if scan.breadth == 0 { return AnnScan { complete: true } }
+    let found = graph_candidates(reader.cache.graph, reader.backing.view_of(), embedding, scan.breadth, scan.breadth)?
+    let scored: u64 = 0
+    let examined: u64 = 0
     for hit in found {
+        if scored == search.ef { break }
+        examined += 1
         let id = reader.cache.graph.nodes[hit.slot].id
         let .Some(at) = locate_id(reader.index, id) else { continue }
         let seg = reader.index.segments[at.segment]
@@ -56,12 +151,14 @@ priv fn scan_ann(reader: Ann, embedding: Embedding, scoring: VectorScoring, sear
         let .Some(item) = row_embedding(seg, at.row, schema, scoring.projection, embedding.field, scoring.column)?
             else { continue }
         if item.value.model != embedding.model { continue }
+        scored += 1
         let score = if search.rerank { cosine_score(scoring.query, scoring.norm, item)? } else { hit.score }
         if score < scoring.minimum { continue }
         visit(seg.meta.rows[at.row], score)?
-        candidates += 1
+        scan.candidates += 1
     }
-    (candidates, found.len())
+    scan.complete = examined == ann_count(reader)
+    scan
 }
 
 pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> HybridPage fails { Error } {

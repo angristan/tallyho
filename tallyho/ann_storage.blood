@@ -23,6 +23,10 @@ priv fn encode_ann(cache: AnnCache) -> Vec<u8> fails { Error } {
 }
 
 priv fn decode_ann(bytes: [u8]) -> AnnCache fails { Error } {
+    read_ann(bytes, false)?
+}
+
+priv fn read_ann(bytes: [u8], mapped: bool) -> AnnCache fails { Error } {
     if bytes.len > ANN_BYTES { fail .Limit }
     if bytes.len < 37 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 65 { fail .Corrupt }
     if bytes[3] != 1 { fail .Unsupported }
@@ -31,15 +35,15 @@ priv fn decode_ann(bytes: [u8]) -> AnnCache fails { Error } {
     if !std.bytes.eq(digest, bytes[data.len..bytes.len]) { fail .Corrupt }
     let r = bind.reader_with_budget(4, ANN_BYTES, 0)
     let n = json_row_count(data, mut r, HNSW_SLOTS, 34)?
-    let slots = Map.new<str, u64>()
-    let digests: Vec<u8> = []
+    let slots = Map.with_capacity<str, u64>(n)
+    let digests: Vec<u8> = Vec.with_capacity(n * 32)
     for i in 0..n {
         let id = json_row_text(data, mut r, HNSW_ID)?
         if id.is_empty() || data.len - r.at < 32 || slots.ensure(move id, i) != i { fail .Corrupt }
         digests.push_bytes(data[r.at..r.at + 32])
         r.at += 32
     }
-    let graph = decode_hnsw(data[r.at..data.len])?
+    let graph = read_hnsw(data[r.at..data.len], if mapped { r.at } else { 0u64 })?
     if hnsw_count(graph) != n { fail .Corrupt }
     for node in graph.nodes {
         if node.live && slots.lookup(node.id).is_none() { fail .Corrupt }
@@ -50,6 +54,12 @@ priv fn decode_ann(bytes: [u8]) -> AnnCache fails { Error } {
 /// Atomically replace an explicit cache path separate from all index files.
 pub fn save_ann(path: str, reader: Ann) needs { std.sys.Fs } fails { Error } {
     if path.is_empty() { fail .Invalid }
+    if ann_mapped(reader) {
+        // A mapped graph is still byte-for-byte valid for this snapshot.
+        // Atomic replacement leaves this mapping on the old inode.
+        publish(path, reader.backing.view_of(), true)?
+        return
+    }
     let data = encode_ann(reader.cache)?
     publish(path, data.view_of(), true)?
 }
@@ -63,4 +73,48 @@ pub fn load_ann(path: str) -> AnnCache needs { std.sys.Fs } fails { Error } {
         }
     }
     decode_ann(bytes.view_of())?
+}
+
+/// A checked sidecar, pinned until sync_mapped_ann or close_ann_map.
+/// The cache path can be replaced atomically but never edited in place.
+pub linear struct AnnMap {
+    priv cache: AnnCache
+    priv backing: std.ReadMap
+}
+
+pub fn close_ann_map(move file: AnnMap) {
+    let AnnMap { backing, .. } = move file
+    unmap(move backing)
+}
+
+pub fn map_ann(path: str) -> AnnMap needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    if !(stat.kind is .File) || stat.len > ANN_BYTES { fail .Io }
+    if stat.len < 37 { fail .Corrupt }
+    let backing = std.sys.Fs.mmap_ro_fd(fd) catch { _ => fail .Io }
+    errdefer unmap(move backing)
+    if backing.len() != stat.len { fail .Io }
+    let cache = read_ann(backing.view_of(), true)?
+    AnnMap { cache: move cache, backing: move backing }
+}
+
+/// Both inputs are consumed on success and on error. A stale sidecar
+/// automatically becomes an owned graph when the live vectors change.
+pub fn sync_mapped_ann(move index: Index, move file: AnnMap) -> Ann fails { Error } {
+    let AnnMap { cache, backing } = move file
+    sync_graph(move index, move cache, move backing)?
+}
+
+/// Pin a disk snapshot and synchronize its separately stored graph.
+pub fn open_ann(root: str, path: str) -> Ann needs { std.sys.Fs } fails { Error } {
+    let file = map_ann(path)?
+    let index = open_index(root) catch { e => { close_ann_map(move file); fail e } }
+    sync_mapped_ann(move index, move file)?
 }

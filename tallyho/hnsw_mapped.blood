@@ -1,0 +1,83 @@
+namespace tallyho
+
+// THG v1 links contain only targets. A value outside [-1,1] marks a
+// weight that has never been needed for backlink replacement.
+priv const UNSCORED_LINK: f64 = 2.0
+
+// Only queries run against mapped coordinates. Their query vector is
+// always full precision, including for a quantized graph.
+priv fn mapped_similarity(o: HnswOptions, bytes: [u8], q: HnswVector, node: HnswNode) -> f64 {
+    let x = q.values.view_of()
+    let pos = node.position
+    let dot = 0.0
+    if o.quantized {
+        let y = bytes[pos..pos + o.dimensions]
+        for i in 0..x.len { dot += x[i] * (y[i].to_f64() - 127.0) }
+    } else {
+        for i in 0..x.len { dot += x[i] * std.f64.from_bits(std.bytes.load_u64_le(bytes, pos + i * 8)) }
+    }
+    std.num.max(-1.0, std.num.min(1.0, dot * (q.inverse * node.vector.inverse)))
+}
+
+// Only replay a validated, immutable THG frame. All counts and targets
+// passed the canonical decoder and fit in at most three varint bytes.
+@inline
+priv fn graph_uint(bytes: [u8], mut at: u64) -> u64 {
+    let a = bytes[at].to_u64()
+    at += 1
+    if a < 128 { return a }
+    let b = bytes[at].to_u64()
+    at += 1
+    if b < 128 { return (a & 127) | (b << 7) }
+    let c = bytes[at].to_u64()
+    at += 1
+    (a & 127) | ((b & 127) << 7) | (c << 14)
+}
+
+priv fn hnsw_neighbors(g: Hnsw, bytes: [u8], slot: u64, level: u64, visit: u64 -> ()) {
+    let node = g.nodes[slot]
+    if bytes.len == 0 {
+        for edge in node.layers[level] { visit(edge.slot) }
+        return
+    }
+    let at = node.position + hnsw_width(g.options)
+    for _ in 0..level {
+        let n = graph_uint(bytes, mut at)
+        for _ in 0..n { let _ = graph_uint(bytes, mut at) }
+    }
+    let n = graph_uint(bytes, mut at)
+    for _ in 0..n { visit(graph_uint(bytes, mut at)) }
+}
+
+// Detachment and mutation need an independent graph. Reuse the validated
+// IDs, norms, entry point and order. The mapped bytes stay pinned through
+// the last read and no pointer into the file survives this call.
+priv fn thaw_graph(mut g: Hnsw, bytes: [u8]) {
+    if bytes.len == 0 { return }
+    for slot in 0..g.nodes.len() {
+        let at = g.nodes[slot].position
+        if g.options.quantized {
+            g.nodes[slot].vector.codes.push_bytes(bytes[at..at + g.options.dimensions])
+            at += g.options.dimensions
+        } else {
+            let values = Vec.with_capacity<f64>(g.options.dimensions)
+            for _ in 0..g.options.dimensions {
+                values.push(std.f64.from_bits(std.bytes.load_u64_le(bytes, at)))
+                at += 8
+            }
+            g.nodes[slot].vector.values = move values
+        }
+        let height = hnsw_levels(slot, g.options.neighbors)
+        let layers = Vec.with_capacity<Vec<HnswEdge>>(height)
+        for _ in 0..height {
+            let n = graph_uint(bytes, mut at)
+            let links = Vec.with_capacity<HnswEdge>(n)
+            for _ in 0..n {
+                links.push(HnswEdge { slot: graph_uint(bytes, mut at), score: UNSCORED_LINK })
+            }
+            layers.push(move links)
+        }
+        g.nodes[slot].layers = move layers
+        g.nodes[slot].position = 0
+    }
+}

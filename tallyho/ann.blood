@@ -1,9 +1,10 @@
 namespace tallyho
 
-/// An immutable pairing. Only sync_ann can attach a graph to a reader.
+/// A graph paired with the immutable snapshot that validated its vectors.
 pub linear struct Ann {
     priv index: Index
     priv cache: AnnCache
+    priv backing: std.ReadMap
     priv changes: AnnChanges
     priv reused: u64
     priv longest_id: u64
@@ -26,20 +27,24 @@ pub struct AnnCache {
 pub fn ann_index(reader: Ann) -> view Index { reader.index }
 pub fn ann_options(reader: Ann) -> view HnswOptions { hnsw_options(reader.cache.graph) }
 pub fn ann_count(reader: Ann) -> u64 { hnsw_count(reader.cache.graph) }
+pub fn ann_mapped(reader: Ann) -> bool { reader.backing.len() != 0 }
 pub fn ann_changes(reader: Ann) -> AnnChanges { reader.changes }
 
 /// Unchanged vectors retained without decoding during the last refresh (zero for sync_ann).
 pub fn ann_reused(reader: Ann) -> u64 { reader.reused }
 
 pub fn close_ann(move reader: Ann) {
-    let Ann { index, .. } = move reader
+    let Ann { index, backing, .. } = move reader
+    unmap(move backing)
     close(move index)
 }
 
 /// Release the pinned snapshot while retaining the graph for the next sync.
 pub fn detach_ann(move reader: Ann) -> AnnCache {
-    let Ann { index, cache, .. } = move reader
+    let Ann { index, cache, backing, .. } = move reader
     close(move index)
+    thaw_graph(mut cache.graph, backing.view_of())
+    unmap(move backing)
     move cache
 }
 
@@ -55,22 +60,26 @@ pub fn build_ann(move index: Index, options: HnswOptions) -> Ann fails { Error }
 
 // Validate a cache's vector as well as its digest. An intact table alone
 // cannot establish the graph's association between IDs and coordinates.
-priv fn ann_check_vector(graph: Hnsw, id: str, item: DecodedEmbedding) fails { Error } {
+priv fn ann_check_vector(graph: Hnsw, bytes: [u8], id: str, item: DecodedEmbedding) fails { Error } {
     let .Some(slot) = graph.latest.lookup(id) else { fail .Corrupt }
     if slot >= graph.nodes.len() { fail .Corrupt }
     let node = graph.nodes[slot]
     if !node.live || node.id != id { fail .Corrupt }
-    let size = if graph.options.quantized { node.vector.codes.len() } else { node.vector.values.len() }
+    let size = if bytes.len != 0 { graph.options.dimensions }
+               else if graph.options.quantized { node.vector.codes.len() } else { node.vector.values.len() }
     if size != item.value.values.len() { fail .Corrupt }
     let norm = 0.0
     for i in 0..size {
         let x = item.value.values[i] / item.scale
         if graph.options.quantized {
-            if node.vector.codes[i] != hnsw_code(x) { fail .Corrupt }
-            let q = node.vector.codes[i].to_f64() - 127.0
+            let code = if bytes.len == 0 { node.vector.codes[i] } else { bytes[node.position + i] }
+            if code != hnsw_code(x) { fail .Corrupt }
+            let q = code.to_f64() - 127.0
             norm += q * q
         } else {
-            if node.vector.values[i] != x { fail .Corrupt }
+            let value = if bytes.len == 0 { node.vector.values[i] }
+                        else { std.f64.from_bits(std.bytes.load_u64_le(bytes, node.position + 8 * i)) }
+            if value != x { fail .Corrupt }
             norm += x * x
         }
     }
@@ -86,14 +95,19 @@ priv fn ann_digest(item: DecodedEmbedding, mut scratch: Vec<u8>) -> [u8; 32] {
 /// Scan even at equal generation: generations are local to each directory.
 /// A failed sync consumes both inputs, never exposing a partly updated graph.
 pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } {
+    sync_graph(move index, move cache, std.ReadMap.empty())?
+}
+
+priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.ReadMap) -> Ann fails { Error } {
     errdefer close(move index)
+    errdefer unmap(move backing)
     let AnnCache { graph, slots: previous, digests: fingerprints } = move cache
     let options = hnsw_options(graph).to_owned()
     let .Some(schema) = index.schema else { fail .Invalid }
     let column = embedding_column(schema, options.field)?
     let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
-    let slots = Map.new<str, u64>()
-    let digests: Vec<u8> = []
+    let slots = Map.with_capacity<str, u64>(previous.len())
+    let digests: Vec<u8> = Vec.with_capacity(previous.len() * 32)
     let scratch: Vec<u8> = []
     let changes = AnnChanges {}
     let longest_id: u64 = 0
@@ -115,13 +129,13 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
             digests.push_bytes(digest)
             if previous.lookup(id) is .Some(old) {
                 if std.bytes.eq(digest, fingerprints.view_of()[old * 32..old * 32 + 32]) {
-                    ann_check_vector(graph, id, item)?
+                    ann_check_vector(graph, backing.view_of(), id, item)?
                     changes.unchanged += 1
                     continue
                 }
                 if !hnsw_retire(mut graph, id) { fail .Corrupt }
             }
-            if previous.len() == 0 {
+            if previous.len() == 0 && backing.len() == 0 {
                 hnsw_upsert(mut graph, id, item.value)?
             } else {
                 pending.push(Address { segment: s, row })
@@ -133,6 +147,10 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
         if slots.lookup(id).is_some() { continue }
         if !hnsw_retire(mut graph, id) { fail .Corrupt }
         changes.deletes += 1
+    }
+    if backing.len() != 0 && (changes.upserts != 0 || changes.deletes != 0) {
+        thaw_graph(mut graph, backing.view_of())
+        unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
     }
     // At capacity even a single new ID can require a deletion first.
     // Reclaim all retired nodes in one pass, then replay only changed rows.
@@ -146,5 +164,5 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
     }
     if hnsw_count(graph) != slots.len() { fail .Corrupt }
     let updated = AnnCache { graph: move graph, slots: move slots, digests: move digests }
-    Ann { index: move index, cache: move updated, changes, reused: 0, longest_id }
+    Ann { index: move index, cache: move updated, backing: move backing, changes, reused: 0, longest_id }
 }

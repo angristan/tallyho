@@ -8,6 +8,10 @@ priv struct AnnTiming {
     filtered: bool
     ef: u64
     rerank: bool
+    adaptive: bool = false
+    fallbacks: u64 = 0
+    mean_breadth: f64 = 0.0
+    worst: u64 = ANN_K
     recall_at_k: f64
     returned: u64
     total_ns: u64
@@ -161,11 +165,17 @@ priv fn ann_measure(reader: tallyho.Ann, probes: Vec<AnnProbe>, filtered: bool, 
     let samples: Vec<u64> = []
     let matched: u64 = 0
     let returned: u64 = 0
+    let fallbacks: u64 = 0
+    let breadth: u64 = 0
+    let worst = ANN_K
     for probe in probes {
         if filtered == probe.query.tags.is_empty() { continue }
         let begin = std.perf.now_ns()
         let page = tallyho.ann_knn(reader, probe.query, search)?
         samples.push(std.perf.now_ns() - begin)
+        breadth += page.breadth
+        if page.exact_fallback { fallbacks += 1 }
+        let before = matched
         returned += page.hits.len()
         let seen = Set.new<str>()
         for hit in page.hits {
@@ -177,8 +187,14 @@ priv fn ann_measure(reader: tallyho.Ann, probes: Vec<AnnProbe>, filtered: bool, 
                 if winner.id == hit.id { matched += 1; break }
             }
         }
+        worst = std.num.min(worst, matched - before)
     }
-    ann_summary(mut samples, matched, returned, filtered, search.ef, search.rerank)
+    let result = ann_summary(mut samples, matched, returned, filtered, search.ef, search.rerank)
+    result.adaptive = search.adaptive
+    result.mean_breadth = breadth.to_f64() / samples.len().to_f64()
+    result.worst = worst
+    result.fallbacks = fallbacks
+    result
 }
 
 // THA v1 adds magic/version, packed count, a fixed-width ID and digest per
@@ -214,9 +230,15 @@ priv fn ann_graph_run(root: str, path: str, variant: str, probes: Vec<AnnProbe>,
     }
     let run = AnnRun { variant: variant.clone(), open_ns: opened - start, build_or_sync_ns: elapsed }
     for filtered in [false, true] {
-        for ef in [10u64, 64, 200, 1000] {
+        for ef in [10u64, 64, 100, 200, 1000] {
             for rerank in [false, true] {
-                run.timings.push(ann_measure(reader, probes, filtered, tallyho.AnnSearch { ef, rerank }, deletes > 0)?)
+                if ef == 100 && rerank && filtered {
+                    run.timings.push(ann_measure(reader, probes, filtered, tallyho.AnnSearch {}, deletes > 0)?)
+                }
+                run.timings.push(ann_measure(reader, probes, filtered, tallyho.AnnSearch { ef, rerank, adaptive: false }, deletes > 0)?)
+                if ef == 100 && rerank && !filtered {
+                    run.timings.push(ann_measure(reader, probes, filtered, tallyho.AnnSearch {}, deletes > 0)?)
+                }
             }
         }
     }
@@ -274,6 +296,10 @@ priv fn ann_check_sample(index: tallyho.Index, clustered: bool) fails { tallyho.
 @derive(std.Json)
 priv struct AnnRead {
     variant: str
+    ef: u64 = 0
+    adaptive: bool = false
+    breadth: u64 = 0
+    exact_fallback: bool = false
     open_ns: u64
     load_ns: u64 = 0
     sync_ns: u64 = 0
@@ -281,7 +307,8 @@ priv struct AnnRead {
     hits: Vec<tallyho.Hit> = []
 }
 
-priv fn ann_read(dir: str, mode: str, clustered: bool) -> AnnRead needs { std.sys.Fs } fails { tallyho.Error } {
+priv fn ann_read(dir: str, mode: str, clustered: bool, search: tallyho.AnnSearch = tallyho.AnnSearch { ef: 200, adaptive: false })
+    -> AnnRead needs { std.sys.Fs } fails { tallyho.Error } {
     let q = tallyho.KnnQuery { embedding: ann_vector(200000, clustered), k: ANN_K }
     let begin = std.perf.now_ns()
     let index = tallyho.open_index("$dir/index")?
@@ -294,20 +321,24 @@ priv fn ann_read(dir: str, mode: str, clustered: bool) -> AnnRead needs { std.sy
         report.hits = std.mem.take(mut page.hits)
         ann_check_sample(index, clustered)?
     } else {
-        let cache = tallyho.load_ann("$dir/$mode.ann") catch {
+        let cache = tallyho.map_ann("$dir/$mode.ann") catch {
             e => { tallyho.close(move index); fail e }
         }
         let loaded = std.perf.now_ns()
-        let reader = tallyho.sync_ann(move index, move cache)?
+        let reader = tallyho.sync_mapped_ann(move index, move cache)?
         defer tallyho.close_ann(move reader)
         let synced = std.perf.now_ns()
-        let page = tallyho.ann_knn(reader, q, tallyho.AnnSearch { ef: 200 })?
+        let page = tallyho.ann_knn(reader, q, search)?
         report.first_ns = std.perf.now_ns() - synced
+        report.ef = search.ef
+        report.adaptive = search.adaptive
+        report.breadth = page.breadth
+        report.exact_fallback = page.exact_fallback
         report.load_ns = loaded - opened
         report.sync_ns = synced - loaded
         report.hits = std.mem.take(mut page.hits)
         let delta = tallyho.ann_changes(reader)
-        if delta.upserts != 0 || delta.deletes != 0 ||
+        if !tallyho.ann_mapped(reader) || delta.upserts != 0 || delta.deletes != 0 ||
            tallyho.ann_options(reader).quantized != (mode == "quantized") { fail .Corrupt }
         ann_check_sample(tallyho.ann_index(reader), clustered)?
     }
@@ -317,10 +348,12 @@ priv fn ann_read(dir: str, mode: str, clustered: bool) -> AnnRead needs { std.sy
 
 pub fn ann(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.len() > 5 { return 2 }
-    if args.len() == 4 && args[0] == "read" {
+    if args.len() == 4 && (args[0] == "read" || args[0] == "read-adaptive" || args[0] == "read-fixed") {
+        if args[0] != "read" && args[1] == "exact" { return 2 }
         if args[1] != "exact" && args[1] != "full" && args[1] != "quantized" { return 2 }
         if args[2] != "clustered" && args[2] != "uniform" { return 2 }
-        let read = ann_read(args[3], args[1], args[2] == "clustered") catch {
+        let search = tallyho.AnnSearch { ef: if args[0] == "read" { 200 } else { 100 }, adaptive: args[0] == "read-adaptive" }
+        let read = ann_read(args[3], args[1], args[2] == "clustered", search) catch {
             e => { std.sys.Stdio.eprintln("ann: ${benchmark_error(e)}"); return 1 }
         }
         std.sys.Stdio.write_out("${std.json.encode(read)}\n") catch { std.sys.IoError { .. } => return 1 }

@@ -13,11 +13,12 @@ pub fn refresh_ann(root: str, move reader: Ann) -> Ann needs { std.sys.Fs } fail
         return move reader
     }
     if added == 0 {
-        let Ann { index, cache, .. } = move reader
-        return sync_ann(move index, move cache)?
+        let Ann { index, cache, backing, .. } = move reader
+        return sync_graph(move index, move cache, move backing)?
     }
     errdefer close_ann(move reader)
-    ann_append(reader.index, added, mut reader.cache, mut reader.longest_id, mut reader.changes, mut reader.reused)?
+    ann_append(reader.index, added, mut reader.cache, mut reader.backing,
+               mut reader.longest_id, mut reader.changes, mut reader.reused)?
     move reader
 }
 
@@ -39,8 +40,8 @@ priv fn ann_remove(mut cache: AnnCache, id: str) -> bool fails { Error } {
     true
 }
 
-priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut longest_id: u64,
-                   mut changes: AnnChanges, mut reused: u64) fails { Error } {
+priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: std.ReadMap,
+                   mut longest_id: u64, mut changes: AnnChanges, mut reused: u64) fails { Error } {
     let options = hnsw_options(cache.graph).to_owned()
     let .Some(schema) = index.schema else { fail .Invalid }
     let column = embedding_column(schema, options.field)?
@@ -68,7 +69,7 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut longest_id
                 if cache.slots.lookup(id) is .Some(slot) {
                     let digest = ann_digest(item, mut scratch)
                     if std.bytes.eq(digest, cache.digests.view_of()[slot * 32..slot * 32 + 32]) {
-                        ann_check_vector(cache.graph, id, item)?
+                        ann_check_vector(cache.graph, backing.view_of(), id, item)?
                         checked += 1
                         continue
                     }
@@ -84,6 +85,10 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut longest_id
     reused = changes.unchanged - checked
     changes.upserts = pending.len()
     if changes.unchanged + pending.len() > HNSW_SLOTS { fail .Limit }
+    if backing.len() != 0 && (changes.upserts != 0 || changes.deletes != 0) {
+        thaw_graph(mut cache.graph, backing.view_of())
+        unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
+    }
     // Retire the entire batch before inserting, including at capacity.
     if cache.graph.count * 4 <= cache.graph.nodes.len() * 3 || cache.graph.nodes.len() + pending.len() > HNSW_SLOTS {
         compact_hnsw(mut cache.graph)

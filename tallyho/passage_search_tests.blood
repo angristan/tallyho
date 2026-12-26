@@ -107,8 +107,10 @@ test "ANN respects scope, ID masks, ranges and evidence scores before grouping a
         let exact = search_passages(ann_index(graph), q)?
         assert exact.hits.len() == 2 && exact.hits[0].source == "b" && exact.hits[1].passage.text == "first"
         assert exact.hits[1].after.is_empty() && exact.hits[1].second_match.is_none()
-        let refill = ann_passages(graph, q, AnnSearch { ef: 2 })?
+        let refill = ann_passages(graph, q, AnnSearch { ef: 2, adaptive: false })?
         assert refill.exact_fallback && std.json.encode(refill.hits) == std.json.encode(exact.hits)
+        let direct = ann_passages(graph, q, AnnSearch { ef: 4 })?
+        assert direct.exact_fallback && std.json.encode(direct.hits) == std.json.encode(exact.hits)
         q.lexical.ranges = []
         let all = ann_passages(graph, q, AnnSearch {})?
         let .Some(second) = all.hits[1].second_match else { fail Error.Invalid }
@@ -328,8 +330,10 @@ test "grouped pruning restores the second match from a discarded generation" {
                 let page = ann_passages(reader, q, AnnSearch { ef: 1 })?
                 assert !page.exact_fallback && std.json.encode(page.hits) == std.json.encode(exact.hits)
                 q.lexical.allowed_ids = .Some([exact.hits[0].id.clone()])
-                let masked = ann_passages(reader, q, AnnSearch { ef: 1 })?
+                let masked = ann_passages(reader, q, AnnSearch { ef: 1, adaptive: false })?
                 assert !masked.exact_fallback && masked.hits[0].second_match.is_none()
+                let direct = ann_passages(reader, q, AnnSearch { ef: 1 })?
+                assert direct.exact_fallback && std.json.encode(direct.hits) == std.json.encode(masked.hits)
                 q.lexical.allowed_ids = .None
             }
         }

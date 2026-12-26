@@ -136,18 +136,18 @@ priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearc
     let second_match = request.second_match
     let window = SourceWindow { limit, second_match }
     if reader is .Some(graph) {
-        let (_, found) = scan_ann(graph, embedding, scoring, search, filter, plan) { row, score =>
+        let scan = scan_ann(graph, embedding, scoring, search, filter, plan) { row, score =>
             offer_passage(mut window, row, score)?
         }?
         // The graph budgets passages. If filters or a long conversation
         // exhausted the pool, refill with a full scan on this same snapshot.
-        let partial = found < ann_count(graph)
+        let partial = !scan.complete
         if !partial || window.winners.len() >= needed {
             trim_passages(mut window)
             if partial || (second_match && window.pruned) {
                 refine_sources(index, request.scope, embedding, scoring, filter, plan, needed, mut window)?
             }
-            return (move window.winners, false)
+            return (move window.winners, scan.exact)
         }
         window = SourceWindow { limit, second_match }
     }

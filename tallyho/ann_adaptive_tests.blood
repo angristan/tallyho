@@ -1,0 +1,130 @@
+namespace tallyho
+
+test "oversized provisional hits can be discarded without raising the final ID cap" {
+    // Quantization ties all three directions. The long ID wins graph
+    // order, but both short IDs precede it in snapshot and cosine order.
+    let source = TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("y", "cat", 1.0, 0.0)?, vector_doc("z", "cat", 1.0, 0.0)?,
+        vector_doc("a long name", "cat", 1.0, 0.001)?
+    ] }
+    let options = ann_example()
+    options.quantized = true
+    let reader = build_ann(in_memory_typed(source)?, options)?
+    defer close_ann(move reader)
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 2 }
+    let cap = HitBudget { output: 2 }
+    let search = AnnSearch { ef: 2 }
+    let page = ann_knn_with_budget(reader, q, search, cap)?
+    assert page.exact_fallback && page.breadth == 3 && page.candidates == 3
+    assert std.json.encode(page.hits) == std.json.encode(knn(ann_index(reader), q)?.hits)
+    assert (try ann_knn_with_budget(reader, q, search, HitBudget { output: 1 })) is .Err(.Limit)
+    for fixed in [AnnSearch { ef: 2, adaptive: false }, AnnSearch { ef: 2, rerank: false }] {
+        assert (try ann_knn_with_budget(reader, q, fixed, cap)) is .Err(.Limit)
+    }
+    q.allowed_ids = .Some(["a long name"])
+    assert (try ann_knn_with_budget(reader, q, search, cap)) is .Err(.Limit)
+}
+
+priv fn adaptive_fixture(column: bool) -> Ann fails { Error } {
+    let source = TypedBatch { schema: vector_schema(column, !column) }
+    // A small group at the opposite end of the unit circle is never
+    // inside the closest 100 unfiltered graph hits.
+    for i in 0..384 {
+        let doc = vector_doc("café-$i", "note", if i >= 380 { -1.0 } else { 1.0 }, i.to_f64() / 1000.0)?
+        doc.fields[2].value = .I64(i.to_i64())
+        if i >= 380 { doc.fields[1].value = .Keyword("fr") }
+        source.documents.push(move doc)
+    }
+    source.documents.push(vector_doc("lexical", "note", 0.0, 0.0)?)
+    let options = ann_example()
+    // Keep the first few hundred angular differences distinct. Quantized
+    // coordinates tie in groups of about eight and then sort by ID.
+    options.quantized = false
+    build_ann(in_memory_typed(source)?, options)?
+}
+
+test "adaptive kNN fills a selective page and preserves the raw and fixed budgets" {
+    for column in [false, true] {
+        let reader = adaptive_fixture(column)?
+        defer close_ann(move reader)
+        let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 3,
+            tags: [Field { name: "lang", value: "fr" }],
+            ranges: [Range { name: "year", low: 381, high: 381, exclude: .Some(true) }] }
+        let exact = knn(ann_index(reader), q)?
+        assert exact.total == 3
+        let fixed = ann_knn(reader, q, AnnSearch { ef: 12, adaptive: false })?
+        assert !fixed.exact_fallback && fixed.breadth == 12 && fixed.hits.is_empty()
+        let raw = ann_knn(reader, q, AnnSearch { ef: 12, rerank: false })?
+        assert !raw.exact_fallback && raw.breadth == 12 && raw.hits.is_empty()
+        let page = ann_knn(reader, q, AnnSearch { ef: 12 })?
+        assert page.exact_fallback && page.breadth > 12 && page.breadth < ann_count(reader)
+        assert page.candidates == exact.total && std.json.encode(page.hits) == std.json.encode(exact.hits)
+        let hybrid = HybridQuery { lexical: Query { clauses: [Clause { field: "body", text: "note" }],
+            tags: q.tags.clone(), ranges: q.ranges.clone() }, embedding: q.embedding.clone(), k: 2, window: 3 }
+        let mixed = ann_hybrid(reader, hybrid, AnnSearch { ef: 12 })?
+        assert std.json.encode(mixed) == std.json.encode(hybrid_search(ann_index(reader), hybrid)?)
+        q.min_cosine = .Some(0.0)
+        let empty = ann_knn(reader, q, AnnSearch { ef: 12 })?
+        assert empty.exact_fallback && empty.candidates == 0 && empty.hits.is_empty()
+    }
+}
+
+test "adaptive kNN applies the rerank budget after filters and deduplicates direct IDs" {
+    let reader = adaptive_fixture(true)?
+    defer close_ann(move reader)
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 3,
+        ranges: [Range { name: "year", low: 10, high: 40 }] }
+    let search = AnnSearch { ef: 6 }
+    let fixed = ann_knn(reader, q, AnnSearch { ef: 6, adaptive: false })?
+    assert fixed.hits.is_empty()
+    let page = ann_knn(reader, q, search)?
+    assert !page.exact_fallback && page.breadth > 6 && page.candidates == 6 && page.hits.len() == 3
+    assert std.json.encode(page.hits) == std.json.encode(knn(ann_index(reader), q)?.hits)
+    q.allowed_ids = .Some(["café-39", "missing", "café-39", "lexical", "café-41", "café-10", "café-25"])
+    let short = ann_knn(reader, q, search)?
+    assert short.exact_fallback && short.breadth == 0 && short.candidates == 3
+    assert std.json.encode(short.hits) == std.json.encode(knn(ann_index(reader), q)?.hits)
+    q.allowed_ids = .Some([])
+    let none = ann_knn(reader, q, search)?
+    assert none.breadth == 0 && none.hits.is_empty()
+    q.ranges[0].high = 1
+    assert (try ann_knn(reader, q, search)) is .Err(.Invalid)
+}
+
+test "adaptive score floor replaces a partial heap without duplicates" {
+    let reader = adaptive_fixture(true)?
+    defer close_ann(move reader)
+    let q = KnnQuery { embedding: sample_embedding(1.0, 0.0), k: 8, min_cosine: .Some(1.0) }
+    let page = ann_knn(reader, q, AnnSearch { ef: 8 })?
+    assert page.exact_fallback && page.candidates == 1 && page.hits.len() == 1
+    assert page.hits[0].id == "café-0" && page.hits[0].score == 1.0
+    q.min_cosine = .None
+    let all = ann_knn(reader, q, AnnSearch { ef: 10000 })?
+    assert !all.exact_fallback && all.breadth == 384 && all.candidates == 384
+    assert std.json.encode(all.hits) == std.json.encode(knn(ann_index(reader), q)?.hits)
+}
+
+test "direct ANN ID permutations charge the same transient heap as exact search" {
+    let source = TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "cat", 1.0, 0.0)?, vector_doc("b", "cat", 0.8, 0.6)?,
+        vector_doc("long name", "cat", 0.0, 1.0)?, vector_doc("also long", "cat", -1.0, 0.0)?,
+        vector_doc("other", "cat", 1.0, 0.0)?
+    ] }
+    let reader = build_ann(in_memory_typed(source)?, ann_example())?
+    defer close_ann(move reader)
+    let e = sample_embedding(1.0, 0.0)
+    let scoring = exact_scoring(ann_index(reader), e, .None)?
+    let orders: Vec<Vec<str>> = [["long name", "also long", "a", "b"], ["b", "a", "long name", "also long"]]
+    for ids in orders {
+        let q = Query { allowed_ids: .Some(ids.clone()) }
+        let plan = plan_index(ann_index(reader), q, 0)?
+        let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+        let budget = HitBudget { output: 2 }
+        let scan = scan_ann(reader, e, scoring, AnnSearch { ef: 4 }, q, plan) { row, score =>
+            keep_ranked(mut heap, 2, row.id, score, .None, .None, mut budget)?
+        }?
+        assert scan.complete && scan.exact && scan.candidates == 4 && budget.output == 0
+        let hits = page_hits(move heap, 0)
+        assert hits.len() == 2 && hits[0].id == "a" && hits[1].id == "b"
+    }
+}

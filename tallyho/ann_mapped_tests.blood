@@ -1,0 +1,276 @@
+namespace tallyho
+
+priv fn mapped_ann_docs(n: u64) -> TypedBatch fails { Error } {
+    let source = TypedBatch { schema: vector_schema(true, false) }
+    for i in 0..n {
+        let doc = vector_doc("vec-δ-$i", "note", 0.0, 0.0)?
+        let e = sample_embedding((i % 23).to_f64() - 11.0, (i % 37).to_f64() + 1.0)
+        let storage: EmbeddingStorage = match i % 3 { 0 => .F64, 1 => .F32, _ => .I8 }
+        add_embedding_as(source.schema, mut doc, e, storage)?
+        doc.fields[2].value = .I64(i.to_i64())
+        source.documents.push(move doc)
+    }
+    move source
+}
+
+priv fn mapped_ann_write(root: str, path: str, options: HnswOptions) needs { std.sys.Fs } fails { Error } {
+    let owned = build_ann(open_index(root)?, options)?
+    defer close_ann(move owned)
+    assert !ann_mapped(owned)
+    save_ann(path, owned)?
+}
+
+priv fn check_mapped_pages(mapped: Ann, owned: Ann) fails { Error } {
+    assert ann_count(mapped) == ann_count(owned)
+    for i in 0..7 {
+        let q = KnnQuery { embedding: sample_embedding(i.to_f64() - 3.0, 1.0), k: 7 }
+        if i % 2 == 0 { q.ranges = [Range { name: "year", low: 17, high: 180 }] }
+        for ef in [7u64, 75, 1000] {
+            for search in [AnnSearch { ef }, AnnSearch { ef, adaptive: false }, AnnSearch { ef, rerank: false }] {
+                let a = ann_knn(mapped, q, search)?
+                let b = ann_knn(owned, q, search)?
+                assert std.json.encode(a) == std.json.encode(b)
+            }
+        }
+    }
+}
+
+test "mapped ANN searches both precisions and stays pinned across atomic replacement and removal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-map-ann")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let source = mapped_ann_docs(320)?
+        let _ = commit_typed(root, source)?
+        for quantized in [true, false] {
+            let options = ann_example()
+            options.quantized = quantized
+            mapped_ann_write(root, path, options)?
+            let mapped = open_ann(root, path)?
+            defer close_ann(move mapped)
+            assert ann_mapped(mapped)
+            for node in mapped.cache.graph.nodes {
+                assert node.position != 0 && node.vector.codes.is_empty() && node.vector.values.is_empty()
+                assert node.layers.is_empty()
+            }
+            let cache = load_ann(path)?
+            let owned = sync_ann(open_index(root)?, move cache)?
+            defer close_ann(move owned)
+            check_mapped_pages(mapped, owned)?
+            let before = std.sys.Fs.read(path)?
+            save_ann(path, mapped)?
+            assert std.bytes.eq(before.view_of(), std.sys.Fs.read(path)?.view_of())
+            let copy = open_ann(root, path)?
+            let detached = detach_ann(move copy)
+            assert std.bytes.eq(before.view_of(), encode_ann(detached)?.view_of())
+            std.sys.Fs.remove(path)?
+            let after = sync_ann(open_index(root)?, move detached)?
+            defer close_ann(move after)
+            assert !ann_mapped(after)
+            check_mapped_pages(mapped, after)?
+        }
+    }
+}
+
+test "mapped ANN retains unchanged vectors and materializes on the first change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-promote")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let source = mapped_ann_docs(300)?
+        let _ = commit_typed(root, source)?
+        mapped_ann_write(root, path, ann_example())?
+        let edit = source.documents[2].clone()
+        edit.fields[1].value = .Keyword("de")
+        let tags = TypedBatch { schema: source.schema.clone(), documents: [move edit] }
+        let next = TypedBatch { schema: source.schema.clone(), deletes: ["vec-δ-3"],
+            documents: [vector_doc("vec-δ-7", "edited", 3.0, -2.0)?, vector_doc("new", "added", 0.0, 1.0)?] }
+        let initial = open_ann(root, path)?
+        let same = refresh_ann(root, move initial)?
+        let current = ann_commit_refresh(root, move same, [move tags])?
+        let kept = ann_mapped(current) && ann_changes(current).unchanged == 300 && ann_reused(current) == 299
+        let now = ann_commit_refresh(root, move current, [move next])?
+        defer close_ann(move now)
+        assert kept && !ann_mapped(now) && ann_count(now) == 300
+        assert ann_changes(now).deletes == 1 && ann_changes(now).upserts == 2
+        let from_stale = open_ann(root, path)?
+        defer close_ann(move from_stale)
+        assert !ann_mapped(from_stale)
+        check_mapped_pages(now, from_stale)?
+        assert std.bytes.eq(encode_hnsw(now.cache.graph)?.view_of(), encode_hnsw(from_stale.cache.graph)?.view_of())
+        save_ann(path, now)?
+        let reloaded = open_ann(root, path)?
+        defer close_ann(move reloaded)
+        assert ann_mapped(reloaded) && reloaded.cache.graph.nodes.len() > ann_count(reloaded)
+        check_mapped_pages(reloaded, now)?
+    }
+}
+
+test "empty mapped ANN accepts insertions and last-vector removal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-empty")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let schema = vector_schema(false, true)
+        let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [vector_doc("a", "note", 0.0, 0.0)?] })?
+        mapped_ann_write(root, path, ann_example())?
+        let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [vector_doc("a", "note", 1.0, 0.0)?] })?
+        let updated = open_ann(root, path)?
+        defer close_ann(move updated)
+        let q = KnnQuery { embedding: sample_embedding(1.0, 0.0) }
+        assert !ann_mapped(updated) && ann_knn(updated, q, AnnSearch {})?.hits[0].score == 1.0
+        save_ann(path, updated)?
+        let _ = commit_typed(root, TypedBatch { schema: move schema, deletes: ["a"] })?
+        let after = open_ann(root, path)?
+        defer close_ann(move after)
+        assert !ann_mapped(after) && ann_count(after) == 0 && ann_changes(after).deletes == 1
+        save_ann(path, after)?
+        let empty = open_ann(root, path)?
+        defer close_ann(move empty)
+        assert ann_mapped(empty) && ann_knn(empty, q, AnnSearch {})?.hits.is_empty()
+    }
+}
+
+priv fn inspect_ann_map(path: str) needs { std.sys.Fs } fails { Error } {
+    close_ann_map(map_ann(path)?)
+}
+
+priv fn inspect_mapped_pair(root: str, path: str) needs { std.sys.Fs } fails { Error } {
+    close_ann(open_ann(root, path)?)
+}
+
+test "mapped ANN rejects symlinks, damaged files and resealed invalid coordinates or links" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-damage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let link = std.r#test.TempDir.join(temp, "link")?
+        assert (try inspect_ann_map(path)) is .Err(.Missing)
+        let _ = commit_typed(root, mapped_ann_docs(24)?)?
+        for quantized in [true, false] {
+            let o = ann_example()
+            o.quantized = quantized
+            mapped_ann_write(root, path, o)?
+            let cache = load_ann(path)?
+            let bad = cache.clone()
+            bad.graph.nodes[0].layers[0][0].slot = 0
+            publish(path, encode_ann(bad)?.view_of(), true)?
+            assert (try inspect_ann_map(path)) is .Err(.Corrupt)
+            let replaced = cache.clone()
+            replaced.graph.nodes[0].vector = hnsw_vector(o, sample_embedding(1.0, 0.0), quantized)?
+            publish(path, encode_ann(replaced)?.view_of(), true)?
+            inspect_ann_map(path)?
+            assert (try inspect_mapped_pair(root, path)) is .Err(.Corrupt)
+            if quantized { cache.graph.nodes[0].vector.codes[0] = 255 }
+            else { cache.graph.nodes[0].vector.values[0] = 2.0 }
+            let bytes = encode_ann(cache)?
+            publish(path, bytes.view_of(), true)?
+            assert (try inspect_ann_map(path)) is .Err(.Corrupt)
+            publish(path, bytes.view_of()[0..bytes.len() - 1], true)?
+            assert (try inspect_ann_map(path)) is .Err(.Corrupt)
+        }
+        publish(path, [], true)?
+        assert (try inspect_ann_map(path)) is .Err(.Corrupt)
+        std.sys.Fs.symlink("graph.ann", link)?
+        assert (try inspect_ann_map(link)) is .Err(.Io)
+        assert (try inspect_ann_map(root)) is .Err(.Io)
+    }
+}
+
+test "mapped adjacency handles three byte targets and a full 128-link base layer" {
+    let options = ann_example()
+    options.neighbors = 64
+    let g = new_hnsw(options)?
+    let v = hnsw_vector(options, sample_embedding(1.0, 0.0), true)?
+    for i in 0..16512u64 {
+        let layers = Vec.filled<Vec<HnswEdge>>(hnsw_levels(i, 64), [])
+        g.nodes.push(HnswNode { id: "n-$i", vector: v.clone(), layers: move layers })
+    }
+    for i in 0..128u64 { g.nodes[0].layers[0].push(HnswEdge { slot: i + 16384, score: 1.0 }) }
+    let frame = encode_hnsw(g)?
+    let mapped = read_hnsw(frame.view_of(), 1)?
+    let data: Vec<u8> = [0]
+    data.push_bytes(frame.view_of())
+    let seen: u64 = 0
+    hnsw_neighbors(mapped, data.view_of(), 0, 0) { i =>
+        assert i == 16384 + seen
+        seen += 1
+    }
+    assert seen == 128
+    let at = mapped.nodes[0].position - 1 + hnsw_width(options)
+    // First count (128) occupies two bytes. Reject overlong counts,
+    // overlong links and an incomplete link despite a valid frame CRC.
+    for i in [at, at + 2, at + 2 + 3 * 127] {
+        let bad: Vec<u8> = []
+        bad.push_bytes(frame.view_of()[0..i])
+        if i == at {
+            bad.push_bytes([128, 129, 0])
+            bad.push_bytes(frame.view_of()[i + 2..frame.len() - 4])
+        } else if i == at + 2 {
+            bad.push_bytes([128, 128, 129, 0])
+            bad.push_bytes(frame.view_of()[i + 3..frame.len() - 4])
+        } else {
+            bad.push_bytes([255, 128])
+        }
+        let checksum = std.hash.crc32(bad.view_of())
+        bad.push_u32_le(checksum)
+        assert (try read_hnsw(bad.view_of(), 1)) is .Err(.Corrupt)
+    }
+    thaw_graph(mut mapped, data.view_of())
+    assert std.bytes.eq(encode_hnsw(mapped)?.view_of(), frame.view_of())
+}
+
+test "mapped compaction preserves a checked graph until insertion and rejects a malformed refresh" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-map-compact")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let source = mapped_ann_docs(132)?
+        let _ = commit_typed(root, source)?
+        let _ = commit_typed(root, TypedBatch { schema: source.schema.clone(), documents: [
+            vector_doc("extra", "text", 0.0, 0.0)?
+        ] })?
+        let original = build_ann(open_index(root)?, ann_example())?
+        save_ann(path, original) catch { e => { close_ann(move original); fail e } }
+        let owned = detach_ann(move original)
+        let initial = open_ann(root, path)?
+        let _ = compact(root) catch { e => { close_ann(move initial); fail e } }
+        let result = refresh_ann(root, move initial)?
+        let kept = ann_mapped(result) && ann_changes(result).unchanged == 132 && ann_reused(result) == 0
+        let batch = TypedBatch { schema: source.schema.clone() }
+        for i in 0..24 {
+            let item = vector_doc("new-$i", "test", 1.0, i.to_f64() / 4.0) catch {
+                e => { close_ann(move result); fail e }
+            }
+            batch.documents.push(move item)
+        }
+        let after = ann_commit_refresh(root, move result, [move batch])?
+        defer close_ann(move after)
+        assert kept && !ann_mapped(after)
+        let other = sync_ann(open_index(root)?, move owned)?
+        defer close_ann(move other)
+        assert std.bytes.eq(encode_hnsw(after.cache.graph)?.view_of(), encode_hnsw(other.cache.graph)?.view_of())
+        check_mapped_pages(after, other)?
+        save_ann(path, after)?
+        let bytes = std.sys.Fs.read(path)?
+        let current = open_ann(root, path)?
+        let bad = TypedBatch { schema: source.schema.clone(), documents: [
+            TypedDocument { id: "new-1", fields: [TypedField { name: "dense", value: .Bytes([1]) }] }
+        ] }
+        let unexpected = ann_commit_refresh(root, move current, [move bad]) catch {
+            Error.Corrupt => {
+                assert std.sys.Fs.read(path)? == bytes
+                inspect_ann_map(path)?
+                return
+            },
+            e => fail e,
+        }
+        close_ann(move unexpected)
+        assert false
+    }
+}
