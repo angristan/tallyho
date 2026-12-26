@@ -215,6 +215,7 @@ with `window` and rejects nonzero offset, explicit sort and tie-break fields.
 | `lexical_weight`, `vector_weight` | 1 each | Finite nonnegative weights; at least one must be positive |
 | `min_cosine` | absent | Minimum vector score before fusion; a lexical match remains eligible |
 | `evidence` | absent | Optional [identifier or decision preference](#prefer-a-code-or-decision) |
+| `answer` | absent | Optional [first-answer assessment](#decide-whether-to-show-an-answer); requires `evidence` |
 
 `Rrf` gives each ID in the branch window `weight / (rank_constant + rank)`,
 starting at rank 1. Even a negative cosine receives a positive vote.
@@ -273,8 +274,12 @@ An application that sorts the page again by score loses this preference.
   score at least half the stronger one. Conflicting cues are neutral.
 - `Auto` (default when `evidence` is present) infers one of these intents
   using [English and French words](../tallyho/evidence.blood). Ambiguous
-  questions use `Literal`. This rule can misread negation or a quoted
-  decision. Check the cited text before using it as an answer.
+  questions use `Literal`. With an inferred time preference, a close
+  second hit can win if it alone supplies the requested kind of value
+  and its status is at least as favorable and free of conflict. A bare
+  confirmation cannot displace a value on wording alone. Parts of
+  identifiers never supply values or status. These rules can misread
+  negation or a quoted decision.
 
 `text` must be nonblank and at most 8,192 UTF-8 bytes. `field` defaults
 to `body` and must name a stored `Text` field (name up to 1,024 bytes).
@@ -284,3 +289,61 @@ these reads. [`search-text`](lsa.md#index-and-query) uses the fitted
 model's input field and query text, so its `evidence` takes the intent
 string directly. [Passage search](conversations.md#read-the-evidence)
 can also choose another exchange in the same conversation.
+
+## Decide whether to show an answer
+
+For short notes, a good topic match can still lack the requested fact.
+To distinguish a proposed answer from a page for browsing, add `answer`
+to `hybrid`, `ann-hybrid` (inside `query`) or `search-text`. Supply
+`evidence` as above. For example, on the demo index:
+
+```sh
+./th hybrid demo <<'JSON'
+{"lexical":{"clauses":[{"field":"body","text":"kitten"}]},
+ "embedding":{"field":"dense","model":"example/v1","values":[1,0]},
+ "k":1,"window":100,
+ "evidence":{"text":"How many kittens were confirmed?"},
+ "answer":{"min_cosine":0.72,"min_gap":0.03}}
+JSON
+```
+
+In Blood, set `HybridQuery.answer` or `TextSearch.answer` to
+`.Some(AnswerPolicy {})`. On a successful page, present the first hit
+as an answer only for `.Some(.Show)`. Every other decision recommends
+abstention. You can still display `hits` as search results. The check
+leaves their order, scores and count intact. Without the option,
+`HybridPage.answer` is `.None` and the JSON field is absent. Treat a
+missing decision as unassessed, including with [older readers](compatibility.md).
+
+The [check](../tallyho/answer.blood) runs after any preference and
+before trimming to `k`. Only the eligible branch windows participate.
+An ANN miss, a small `window` or a vector cutoff can hide a competitor.
+
+| Decision | Meaning |
+| --- | --- |
+| `NoMatch` | No eligible hit in either window |
+| `NoVector` | The winner has no vote from the vector branch |
+| `Weak` | Its cosine falls below the policy floor |
+| `MissingText`, `TooLong` | No nonblank evidence, or its assessment exceeds the read limit |
+| `MissingCode`, `MissingValue` | A requested code or recognized kind of value is absent |
+| `ConflictingStatus` | The text indicates the opposite of the requested status |
+| `Ambiguous` | Several distinct codes in the question, or insufficient support for this winner |
+| `Show` | The winner passed the checks below |
+
+`answer: {}` uses the example's defaults. `answer.min_cosine` is a
+finite number in [−1, 1] and never filters retrieval. `answer.min_gap`
+is finite in [0, 2]. Normally the winner must rank first by cosine
+and lead the next eligible vector by at least that gap. This requires
+two vector hits even with a zero gap. An exact code or unambiguous
+matching status can waive the gap for a cosine winner, including a
+singleton. The same support can qualify a promoted hit within 0.08
+of the best competing cosine. The cosine floor still applies.
+
+The check recognizes a limited set of English and French requests for
+numbers, dates, times, colors and names. It looks for a value beyond
+the question's own words. For example, `GX-21 at 07:30` supplies a
+time but gives no seat count. A capitalized place can look like a
+person, and an unrelated quantity can pass. Tune thresholds on held-out
+examples for your encoder and workload. `Show` is a heuristic: verify
+the cited text before relying on it. If ranking itself needs an oversized
+field, the existing `Limit` error still applies.

@@ -1,0 +1,183 @@
+namespace tallyho
+
+priv fn answer_query(text: str) -> HybridQuery {
+    let q = fusion_query()
+    q.k = 1
+    q.lexical_weight = 0.0
+    q.evidence = .Some(EvidenceQuery { text: text.clone() })
+    q.answer = .Some(AnswerPolicy {})
+    move q
+}
+
+test "first-answer decisions use the eligible vector window and preserve rankings" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "train", 1.0, 0.0)?,
+        vector_doc("b", "train", 0.999, 0.001)?,
+        vector_doc("c", "boat", 0.0, 1.0)?
+    ] })?, ann_example())?
+    defer close_ann(move reader)
+    let q = answer_query("Which vehicle?")
+    for hide in [false, true] {
+        if hide { q.lexical.allowed_ids = .Some(["a", "c"]) }
+        let page = hybrid_search(ann_index(reader), q)?
+        assert page.candidates == (if hide { 2u64 } else { 3u64 })
+        assert page.hits.len() == 1 && page.hits[0].id == "a"
+        if hide { assert page.answer is .Some(.Show) }
+        else { assert page.answer is .Some(.Ambiguous) }
+        assert std.json.encode(page) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
+        let plain = q.clone()
+        plain.answer = .None
+        page.answer = .None
+        let unassessed = hybrid_search(ann_index(reader), plain)?
+        assert std.json.encode(unassessed) == std.json.encode(page)
+        assert !std.json.encode(unassessed).contains("answer")
+    }
+    q.window = 1
+    assert hybrid_search(ann_index(reader), q)?.answer is .Some(.Ambiguous)
+    q.window = 3
+    q.min_cosine = .Some(0.1)
+    assert hybrid_search(ann_index(reader), q)?.answer is .Some(.Ambiguous)
+    q.lexical.allowed_ids = .Some([])
+    assert ann_hybrid(reader, q, AnnSearch {})?.answer is .Some(.NoMatch)
+    q.lexical.allowed_ids = .Some(["c"])
+    q.min_cosine = .None
+    assert hybrid_search(ann_index(reader), q)?.answer is .Some(.Weak)
+}
+
+test "answer assessment distinguishes lexical-only, absent text and conflicting decisions" {
+    let absent = vector_doc("empty", "deleted", 1.0, 0.0)?
+    absent.fields[0].value = .Text(" ")
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        move absent, vector_doc("wrong", "Proposal: red.", 1.0, 0.0)?,
+        vector_doc("keyword", "kitten", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let q = answer_query("What is the final color?")
+    q.lexical.allowed_ids = .Some(["empty"])
+    assert hybrid_search(index, q)?.answer is .Some(.MissingText)
+    q.lexical.allowed_ids = .Some(["wrong"])
+    assert hybrid_search(index, q)?.answer is .Some(.ConflictingStatus)
+    q.lexical.allowed_ids = .Some(["keyword"])
+    q.lexical_weight = 1.0
+    assert hybrid_search(index, q)?.answer is .Some(.NoVector)
+    let local = TextSearch { text: "XY98", lexical: .Some(q.lexical.clone()), evidence: .Some(.Auto),
+                             answer: .Some(AnswerPolicy {}) }
+    let page = search_text(index, topic_model()?, local)?
+    assert page.hits[0].id == "keyword" && page.answer is .Some(.NoVector)
+}
+
+test "answer assessment keeps code boundaries, numeric echoes and unsupported facts separate" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Check-in sheet dated 4 May for GX-21+. See RX:42.", 1.0, 0.0)?,
+        vector_doc("b", "GX-21 departure at 07:30. Ask Léa Benoît for the green tag.", 0.98, 0.2)?
+    ] })?
+    defer close(move index)
+    let id = answer_query("What time does GX-21 depart?")
+    let page = hybrid_search(index, id)?
+    assert page.answer is .Some(.Show) && page.hits[0].id == "b" && page.hits[0].promoted is .Some(.Literal)
+    id.lexical.allowed_ids = .Some(["a"])
+    assert hybrid_search(index, id)?.answer is .Some(.MissingCode)
+    assert hybrid_search(index, answer_query("GX-21 or GX-21+?"))?.answer is .Some(.Ambiguous)
+    for question in ["What time for GX-21+?", "How many cases on 4 May for GX-21+?",
+                     "Who approved GX-21+?", "Quelle est la couleur du lot GX-21+ ?"] {
+        assert hybrid_search(index, answer_query(question))?.answer is .Some(.MissingValue)
+    }
+    for question in ["Who handles GX-21?", "GX-21 : quelle couleur ?", "À quelle heure part GX-21 ?"] {
+        assert hybrid_search(index, answer_query(question))?.answer is .Some(.Show)
+    }
+    assert clock_word("15h30") && !clock_word("154h") && !clock_word("cb12")
+    assert value_words("à 2:14") == tokens("à 2h14")
+    assert !supplies_name("La photo de Léa Benoît.", tokens_set_for_answer("Qui a photographié Léa Benoît ?"))
+}
+
+test "identifiers cannot supply status or quantities and timestamps cannot displace counts" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "GX-21 has 21 seats.", 1.0, 0.0)?,
+        vector_doc("b", "GX-21 was confirmed at 07:30.", 0.99, 0.1)?,
+        vector_doc("c", "The red sample is FIX-42.", 0.98, 0.2)?
+    ] })?
+    defer close(move index)
+    let q = answer_query("How many seats were confirmed for GX-21?")
+    let page = hybrid_search(index, q)?
+    assert page.hits[0].id == "a" && page.answer is .Some(.Show)
+    q.lexical.allowed_ids = .Some(["b"])
+    assert hybrid_search(index, q)?.answer is .Some(.MissingValue)
+    let color = answer_query("What is the final color?")
+    color.lexical.allowed_ids = .Some(["c"])
+    assert hybrid_search(index, color)?.answer is .Some(.Ambiguous)
+    let probe = EvidenceQuery { text: "Which label is on DRAFT-23?" }
+    assert evidence_plan(index, .Some(probe))?.intent is .Literal
+    let pending = EvidenceSignals { tentative: true }
+    let blue = EvidenceSignals { tentative: true, supplied: true }
+    assert !prefer_status(pending, blue, EvidencePlan { intent: .Current, automatic: true })
+    blue.confirmed = true
+    assert !prefer_status(EvidenceSignals {}, blue, EvidencePlan { intent: .Current, automatic: true })
+}
+
+test "clock support requires a new time with valid numeric bounds" {
+    let plan = EvidencePlan { need: .Clock, asked: tokens_set_for_answer("7h30") }
+    for text in ["99h99", "42pm", "123:456", "99 heures", "24:01", "7:60", "00 am", "7:30", "7 h 30"] {
+        assert !supplies_value(text, value_words(text), plan)
+    }
+    for text in ["00:00", "23h59", "12pm", "1 am", "9 heures", "midi", "8 h 30", "8h 30"] {
+        assert supplies_value(text, value_words(text), plan)
+    }
+    for text in ["7 h 30", "7h 30", "7 heures 30", "7:30", "7 am"] {
+        assert !supplies_value(text, value_words(text), EvidencePlan { need: .Number })
+    }
+}
+
+test "an oversized assessment abstains without discarding the ranked page" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", std.text.repeat("x ", 32769), 1.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let q = answer_query("Which vehicle?")
+    let page = hybrid_search(index, q)?
+    assert page.answer is .Some(.TooLong) && page.hits[0].id == "a"
+    q.answer = .None
+    page.answer = .None
+    assert std.json.encode(page) == std.json.encode(hybrid_search(index, q)?)
+}
+
+priv fn tokens_set_for_answer(text: str) -> Set<str> {
+    let terms = Set.new<str>()
+    for word in tokens(text) { let _ = terms.insert_str_view(word) }
+    move terms
+}
+
+test "inferred status cannot displace a supplied value with a bare confirmation" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Order twelve chairs.", 1.0, 0.0)?,
+        vector_doc("b", "Confirmed.", 0.99, 0.1)?
+    ] })?
+    defer close(move index)
+    let q = answer_query("How many chairs were confirmed?")
+    assert hybrid_search(index, q)?.hits[0].id == "a"
+    q.answer = .None
+    assert hybrid_search(index, q)?.hits[0].id == "a"
+    q.evidence = .Some(EvidenceQuery { text: "How many chairs were confirmed?", intent: .Current })
+    assert hybrid_search(index, q)?.hits[0].id == "b"
+    q.embedding.values = [0.99, 0.1]
+    q.evidence = .Some(EvidenceQuery { text: "How many chairs?" })
+    q.answer = .Some(AnswerPolicy {})
+    assert hybrid_search(index, q)?.answer is .Some(.MissingValue)
+}
+
+test "answer policy checks evidence and finite inclusive bounds even on an empty index" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?
+    defer close(move index)
+    let q = answer_query("Which vehicle?")
+    let defaults = std.json.decode<AnswerPolicy>("{}")?
+    assert defaults.min_cosine == 0.72 && defaults.min_gap == 0.03
+    for invalid in [AnswerPolicy { min_cosine: -1.01 }, AnswerPolicy { min_gap: -0.01 },
+                    AnswerPolicy { min_gap: 2.01 }, AnswerPolicy { min_cosine: std.f64.from_bits(0x7ff0000000000000) },
+                    AnswerPolicy { min_gap: std.f64.from_bits(0x7ff8000000000000) }] {
+        q.answer = .Some(invalid)
+        assert (try hybrid_search(index, q)) is .Err(.Invalid)
+    }
+    q.answer = .Some(AnswerPolicy { min_cosine: -1.0, min_gap: 2.0 })
+    assert hybrid_search(index, q)?.answer is .Some(.NoMatch)
+    q.evidence = .None
+    assert (try hybrid_search(index, q)) is .Err(.Invalid)
+}

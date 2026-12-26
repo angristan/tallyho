@@ -16,6 +16,10 @@ priv struct EvidencePlan {
     field: str = ""
     code: str = ""
     intent: EvidenceIntent = .Literal
+    automatic: bool = false
+    need: ValueKind = .Any
+    asked: Set<str> = Set.new()
+    multiple: bool = false
 }
 
 priv fn use_evidence(plan: EvidencePlan) -> bool {
@@ -74,39 +78,57 @@ priv fn mentions_code(text: str, code: str) -> bool {
     false
 }
 
-priv fn question_intent(text: str) -> EvidenceIntent {
+priv fn question_intent(words: Vec<str>) -> EvidenceIntent {
     let earlier = false
     let current = false
-    for word in tokens(text) {
+    for word in words {
         match word {
-            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" |
+            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" |
             "rejected" | "abandoned" | "discarded" | "proposal" | "proposed" | "suggested" | "draft" |
             "ancienne" | "ancien" | "origine" | "initiale" | "initialement" | "auparavant" | "départ" |
-            "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" => earlier = true,
+            "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" |
+            "proposait" | "suggéré" | "suggérée" | "envisagé" | "envisagée" => earlier = true,
             "final" | "finally" | "ultimately" | "approved" | "confirmed" | "confirm" | "agreed" |
             "decide" | "decided" | "decision" | "pick" | "picked" | "choose" | "chosen" | "settle" |
             "settled" | "current" | "currently" | "now" | "latest" | "revised" | "updated" | "actual" |
             "correct" | "corrected" | "correction" | "instead" | "replaced" | "replacement" |
+            "actually" | "amended" | "agree" | "chose" | "adopted" |
             "finale" | "finalement" | "retenu" | "retenue" | "décidé" | "décision" | "choisi" | "choisie" |
             "validé" | "validée" | "confirmé" | "confirmée" | "définitif" | "définitive" | "désormais" |
             "actuel" | "actuelle" | "maintenant" | "corrigé" | "corrigée" | "rectifié" | "rectifiée" |
-            "remplace" | "remplacé" | "remplacée" => current = true,
+            "remplace" | "remplacé" | "remplacée" | "réellement" | "vrai" | "vraie" | "rectification" |
+            "approuvé" | "approuvée" | "adopté" | "adoptée" => current = true,
             _ => {}
         }
     }
     if earlier && !current { .Earlier } else if current && !earlier { .Current } else { .Literal }
 }
 
-priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>) -> EvidencePlan fails { Error } {
-    let .Some(q) = input else { return EvidencePlan {} }
+priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool = false) -> EvidencePlan fails { Error } {
+    let .Some(q) = input else {
+        if assess { fail .Invalid }
+        return EvidencePlan {}
+    }
     if q.text.len() > 8192 || q.field.len() > 1024 { fail .Limit }
     if q.text.trim().is_empty() { fail .Invalid }
     let .Some(schema) = index.schema else { fail .Invalid }
     for field in schema.fields {
         if field.name != q.field { continue }
         if !(field.kind is .Text) || !stored_enabled(schema, field) { fail .Invalid }
-        let intent = if q.intent is .Auto { question_intent(q.text) } else { q.intent }
-        return EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent }
+        let words = value_words(without_codes(q.text))
+        let intent = if q.intent is .Auto { question_intent(words) } else { q.intent }
+        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic: q.intent is .Auto }
+        if assess || (plan.automatic && !(intent is .Literal)) {
+            plan.need = requested_value(words)
+            if !(plan.need is .Any) {
+                for word in words { let _ = plan.asked.insert_str_view(word) }
+            }
+            if assess && plan.code.is_empty() {
+                let at: u64 = 0
+                plan.multiple = !next_code(q.text, mut at).is_empty()
+            }
+        }
+        return move plan
     }
     fail .Invalid
 }
@@ -119,22 +141,27 @@ priv struct EvidenceSignals {
     tentative: bool = false
     confirmed: bool = false
     reply: bool = false
+    supplied: bool = false
 }
 
-priv fn read_status(mut signals: EvidenceSignals, text: str) {
-    for word in tokens(text) {
+priv fn read_status(mut signals: EvidenceSignals, words: Vec<str>) {
+    for word in words {
         match word {
             "proposal" | "proposed" | "suggest" | "suggested" | "idea" | "tentative" | "draft" |
-            "initial" | "original" | "pending" | "pencilled" | "penciled" | "maybe" | "perhaps" |
+            "initial" | "original" | "originally" | "initially" | "provisional" |
+            "pending" | "pencilled" | "penciled" | "maybe" | "perhaps" |
             "could" | "might" | "superseded" | "obsolete" | "rejected" |
             "proposerais" | "propose" | "proposé" | "proposition" | "idée" | "projet" | "brouillon" |
             "pourrait" | "pourrions" | "envisage" | "envisageait" | "provisoire" | "initiale" |
             "ancienne" | "ancien" | "écarté" | "écartée" | "abandonné" | "abandonnée" => signals.tentative = true,
             "final" | "agreed" | "approved" | "confirmed" | "decided" | "chosen" | "signed" | "fixed" |
             "correction" | "corrected" | "actually" | "instead" | "update" | "updated" | "now" | "revised" |
+            "amended" | "amend" | "fix" | "typo" | "voted" | "settled" | "adopted" |
             "finale" | "validé" | "validée" | "confirmé" | "confirmée" | "décidé" | "retenu" | "retenue" |
             "tranché" | "définitif" | "définitive" | "corrigé" | "corrigée" | "rectificatif" |
-            "désormais" | "finalement" | "remplace" => signals.confirmed = true,
+            "désormais" | "finalement" | "remplace" | "rectification" | "rectifié" | "rectifiée" |
+            "corriger" | "coquille" | "adopté" | "adoptée" | "acté" | "voté" | "choisi" | "choisie" |
+            "approuvé" | "approuvée" => signals.confirmed = true,
             _ => {}
         }
     }
@@ -143,6 +170,17 @@ priv fn read_status(mut signals: EvidenceSignals, text: str) {
 priv fn signal_quality(signals: EvidenceSignals, intent: EvidenceIntent) -> u64 {
     if intent is .Literal || signals.tentative == signals.confirmed { return 1 }
     if signals.tentative == (intent is .Earlier) { 2 } else { 0 }
+}
+
+// For an inferred intent, a reply that omits the requested kind of
+// value cannot displace one that supplies it on status wording alone.
+priv fn prefer_status(a: EvidenceSignals, b: EvidenceSignals, plan: EvidencePlan) -> bool {
+    let first = signal_quality(a, plan.intent)
+    let next = signal_quality(b, plan.intent)
+    if plan.automatic && a.supplied != b.supplied {
+        return b.supplied && !(b.tentative && b.confirmed) && next > 0 && next >= first
+    }
+    next > first
 }
 
 // A fused winner can have the lower raw score in either branch.

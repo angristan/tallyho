@@ -10,10 +10,14 @@ Keep old writers out even if one snapshot happens to be readable.
 Segment files, immutable packs, THA v1 and THG v1 retain their layouts.
 
 Upgrade every process that executes a query before relying on
-[single-precision BM25](scoring.md#tantivy-comparisons) or answer
-assessment. The older CLI ignores unknown request fields on compatible
+[single-precision BM25](scoring.md#tantivy-comparisons) or
+[answer assessment](hybrid.md#decide-whether-to-show-an-answer).
+The older CLI ignores unknown request fields on compatible
 indexes. In particular it can return double-precision results for
-`tantivy_f32: true`. Recompile embedded callers against the new types.
+`tantivy_f32: true` or omit an answer decision. Recompile embedded
+callers against the new types. Opt-in `Auto` can select different
+hits and citations, especially around decisions and `+` suffixes in
+identifiers. The default fusion and scoring settings are unchanged.
 
 Tallyho 0.11 reads 0.10 indexes without rewriting them. Once an index
 has eight segments, a [small commit](transactions.md#small-commits)

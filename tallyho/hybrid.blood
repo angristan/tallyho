@@ -12,6 +12,8 @@ pub struct HybridQuery {
     pub window: u64 = 100
     pub fusion: FusionMethod = .Rrf
     @std.Json(omit_empty: true) pub evidence: Option<EvidenceQuery> = .None
+    /// Assess the first hit using the question and stored field in evidence.
+    @std.Json(omit_empty: true) pub answer: Option<AnswerPolicy> = .None
     pub rank_constant: u64 = 60
     pub lexical_weight: f64 = 1.0
     pub vector_weight: f64 = 1.0
@@ -42,6 +44,7 @@ pub struct HybridPage {
     /// Unique IDs in the union of the two rank windows, before trimming.
     pub candidates: u64
     pub hits: Vec<HybridHit>
+    @std.Json(omit_empty: true) pub answer: Option<AnswerDecision> = .None
 }
 
 // A flat window gives every match the same full vote, including a singleton.
@@ -90,8 +93,8 @@ priv fn fuse_hits(mut hits: Vec<HybridHit>, mut slots: Map<str, u64>, source: Ve
     }
 }
 
-@derive(Copy)
 priv struct Fusion {
+    answer: Option<AnswerPolicy> = .None
     k: u64
     window: u64
     method: FusionMethod
@@ -113,6 +116,7 @@ priv fn fusion_knn(lexical: Query, move embedding: Embedding, request: Fusion) -
 /// allowed IDs restrict both branches. Clauses and nodes affect lexical hits only.
 pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { Error } {
     fuse_search(index, request.lexical, request.embedding.field, .Some(request.embedding.clone()), request.evidence, Fusion {
+        answer: request.answer,
         k: request.k, window: request.window, method: request.fusion, rank_constant: request.rank_constant,
         lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     })?
@@ -121,7 +125,7 @@ pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { E
 priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Option<Embedding>,
                     evidence: Option<EvidenceQuery>, request: Fusion) -> HybridPage fails { Error } {
     check_fusion(lexical, request)?
-    let plan = evidence_plan(index, evidence)?
+    let plan = evidence_plan(index, evidence, request.answer.is_some())?
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 && embedding.is_some() {
@@ -161,6 +165,10 @@ priv fn fusion_lexical(index: Index, lexical: Query, window: u64, longest_id: u6
 
 priv fn check_fusion(lexical: Query, request: Fusion) fails { Error } {
     let _ = cosine_floor(request.min_cosine)?
+    if request.answer is .Some(policy) {
+        let _ = cosine_floor(.Some(policy.min_cosine))?
+        if !policy.min_gap.is_finite() || policy.min_gap < 0.0 || policy.min_gap > 2.0 { fail .Invalid }
+    }
     if request.window > VECTOR_WINDOW || request.rank_constant > 1_000_000 { fail .Limit }
     if request.k == 0 || request.k > request.window || request.rank_constant == 0 ||
        !request.lexical_weight.is_finite() || request.lexical_weight < 0.0 ||
@@ -176,6 +184,9 @@ priv fn finish_fusion(index: Index, request: Fusion, plan: EvidencePlan,
     }
     let candidates = hits.len()
     if use_evidence(plan) { prefer_document(index, plan, mut hits)? }
+    let answer: Option<AnswerDecision> = if request.answer is .Some(policy) {
+        .Some(assess_answer(index, hits, plan, policy)?)
+    } else { .None }
     if candidates > request.k { hits.truncate(request.k) }
-    HybridPage { generation: index.generation, candidates, hits: move hits }
+    HybridPage { generation: index.generation, candidates, hits: move hits, answer }
 }

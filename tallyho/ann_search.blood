@@ -189,11 +189,12 @@ priv fn scan_ann(reader: Ann, embedding: Embedding, scoring: VectorScoring, sear
 
 pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> HybridPage fails { Error } {
     let fusion = Fusion {
+        answer: request.answer,
         k: request.k, window: request.window, method: request.fusion, rank_constant: request.rank_constant,
         lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     }
     check_fusion(request.lexical, fusion)?
-    let plan = evidence_plan(reader.index, request.evidence)?
+    let plan = evidence_plan(reader.index, request.evidence, request.answer.is_some())?
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 {

@@ -222,10 +222,15 @@ in ordinary search.
 An exact code can promote one source to the front. Within a source the
 engine checks the leading passage, its eligible runner-up and, for codes,
 the other branch's best passage. For a time preference it compares close
-matches in the first eight sources, favoring a stronger cue. When cues
-tie, chronology breaks a close tie (within 0.08 cosine or at least 80%
-of the best lexical score). Earlier ordinals win for `Earlier`, later
-ones for `Current`. A selection change sets `promoted`. The source keeps
+matches in the first eight sources. With `Auto`, only the reply or
+unlabelled text can supply a requested value or status. A bare
+confirmation cannot displace a supplied value on wording alone.
+`Auto` keeps the leading citation when these signals tie. With explicit
+`Earlier` or `Current`, chronology can break a tie in status within
+0.08 cosine or at least 80% of the best lexical score. Earlier ordinals
+win for `Earlier`, later ones for `Current`. Passage queries support
+citation selection only; [answer assessment](hybrid.md#decide-whether-to-show-an-answer)
+applies to document queries. A selection change sets `promoted`. The source keeps
 its score and branch maxima. If the primary citation changes, requesting
 `second_match` also returns the original winner. Context follows the new
 primary. The engine considers the alternative even if `second_match` is

@@ -19,13 +19,13 @@ priv fn code_candidate(hit: HybridHit) -> bool {
     false
 }
 
-priv fn document_signals(index: Index, plan: EvidencePlan, hit: HybridHit, status: bool)
+priv fn document_signals(index: Index, plan: EvidencePlan, hit: HybridHit, status: bool, assess: bool = false)
     -> EvidenceSignals fails { Error } {
     // Resolve each segment independently and include stored-only fields
     // from legacy retained-source schemas as well as current projections.
     let doc = get_typed(index, hit.id) catch { Error.Missing => fail Error.Corrupt, _ => ? }
     let signals = EvidenceSignals {}
-    let codes = !plan.code.is_empty() && code_candidate(hit)
+    let codes = !plan.code.is_empty() && (assess || code_candidate(hit))
     let remaining: u64 = 65536
     for field in doc.fields {
         if field.name != plan.field { continue }
@@ -33,7 +33,7 @@ priv fn document_signals(index: Index, plan: EvidencePlan, hit: HybridHit, statu
         if value.len() > remaining { fail .Limit }
         remaining -= value.len()
         if codes && mentions_code(value, plan.code) { signals.literal = true }
-        if status { read_status(mut signals, value) }
+        if status { read_reply(mut signals, value, plan) }
     }
     signals
 }
@@ -45,7 +45,7 @@ priv fn prefer_document(index: Index, plan: EvidencePlan, mut hits: Vec<HybridHi
     if pair {
         let first = document_signals(index, plan, hits[0], true)?
         let other = document_signals(index, plan, hits[1], true)?
-        prefer_second = signal_quality(other, plan.intent) > signal_quality(first, plan.intent)
+        prefer_second = prefer_status(first, other, plan)
         if first.literal && (!other.literal || !prefer_second) { return }
         if other.literal {
             hits[1].promoted = .Some(if first.literal { plan.intent } else { .Literal })

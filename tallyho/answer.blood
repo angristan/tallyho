@@ -1,0 +1,264 @@
+namespace tallyho
+
+/// An optional first-answer check for short bilingual notes. Calibrate
+/// the cosine floor and separation on examples from the chosen encoder.
+@derive(Copy, std.Json)
+pub struct AnswerPolicy {
+    pub min_cosine: f64 = 0.72
+    /// Required lead over the next cosine when no exact code or
+    /// unambiguous status cue supports the candidate.
+    pub min_gap: f64 = 0.03
+}
+
+/// Only Show recommends presenting the first hit as an answer. All
+/// decisions preserve the complete ranked page for browsing.
+@derive(Copy, std.Json)
+pub enum AnswerDecision {
+    Show, NoMatch, NoVector, Weak, Ambiguous, MissingText, TooLong, MissingCode, MissingValue, ConflictingStatus
+}
+
+@derive(Copy)
+priv enum ValueKind { Any, Number, Time, Clock, Color, Name }
+
+// Recognize a few requests whose answer should contain an observable
+// value. A topic match can be strong even when that value is missing.
+priv fn requested_value(words: Vec<str>) -> ValueKind {
+    let need = ValueKind.Any
+    if !words.is_empty() {
+        match words[0] {
+            "who" | "whose" | "qui" => need = .Name,
+            "when" | "quand" => need = .Time,
+            "à" | "de" | "par" if words.len() > 1 && words[1] == "qui" => need = .Name,
+            _ => {}
+        }
+    }
+    for i in 0..words.len() {
+        let w = words[i]
+        if i > 0 && words[i - 1] == "how" {
+            match w {
+                "many" | "much" | "long" | "far" | "deep" | "high" | "tall" |
+                "wide" | "heavy" | "fast" | "old" | "thick" => return .Number,
+                _ => {}
+            }
+        }
+        match w {
+            "combien" | "quantity" | "quantité" | "cost" | "price" | "prix" | "coût" |
+            "paid" | "fee" | "tarif" | "duration" | "durée" | "distance" | "poids" | "weight" |
+            "width" | "largeur" | "hauteur" | "height" | "profondeur" | "depth" |
+            "longueur" | "length" | "température" | "temperature" | "ph" => return .Number,
+            "time" | "heure" if i > 0 && (words[i - 1] == "what" || words[i - 1] == "quelle") => return .Clock,
+            "date" | "deadline" | "échéance" => need = .Time,
+            "name" | "names" | "nom" | "noms" => need = .Name,
+            "color" | "colour" | "couleur" => return .Color,
+            _ => {}
+        }
+    }
+    need
+}
+
+priv fn digit_word(word: str) -> bool {
+    for i in 0..word.len() {
+        if !std.text.is_ascii_digit(word.byte(i)) { return false }
+    }
+    !word.is_empty()
+}
+
+priv fn number_word(word: str) -> bool {
+    if std.text.is_ascii_digit(word.byte(0)) { return digit_word(word) }
+    match word {
+        "zero" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" |
+        "nine" | "ten" | "eleven" | "twelve" | "thirteen" | "fourteen" | "fifteen" |
+        "sixteen" | "seventeen" | "eighteen" | "nineteen" | "twenty" | "thirty" | "forty" |
+        "fifty" | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "thousand" |
+        "zéro" | "deux" | "trois" | "quatre" | "cinq" | "sept" | "huit" | "neuf" | "dix" |
+        "onze" | "douze" | "treize" | "quatorze" | "quinze" | "seize" | "vingt" | "trente" |
+        "quarante" | "cinquante" | "soixante" | "cent" | "mille" => true,
+        _ => false,
+    }
+}
+
+priv fn time_word(word: str) -> bool {
+    match word {
+        "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" |
+        "lundi" | "mardi" | "mercredi" | "jeudi" | "vendredi" | "samedi" | "dimanche" |
+        "morning" | "noon" | "evening" | "midnight" | "afternoon" | "tonight" | "tomorrow" |
+        "matin" | "midi" | "soir" | "minuit" | "demain" | "today" | "yesterday" | "hier" |
+        "janvier" | "février" | "mars" | "avril" | "mai" | "juin" | "juillet" | "août" |
+        "septembre" | "octobre" | "novembre" | "décembre" | "january" | "february" | "march" |
+        "april" | "may" | "june" | "july" | "august" | "september" | "october" | "november" |
+        "december" | "before" | "after" | "during" | "avant" | "après" | "pendant" => true,
+        _ => false,
+    }
+}
+
+priv fn color_word(word: str) -> bool {
+    match word {
+        "white" | "black" | "red" | "green" | "blue" | "yellow" | "orange" | "grey" |
+        "gray" | "pink" | "brown" | "purple" | "gold" | "silver" | "ochre" | "beige" |
+        "blanc" | "blanche" | "noir" | "noire" | "rouge" | "vert" | "verte" | "bleu" |
+        "bleue" | "jaune" | "gris" | "grise" | "rose" | "marron" | "violet" | "violette" |
+        "ocre" | "doré" | "dorée" | "argenté" | "argentée" => true,
+        _ => false,
+    }
+}
+
+// PX:72 and V-6.3 are identifiers, not measurements or clock readings.
+priv fn without_codes(text: str) -> str {
+    let result = ""
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < text.len() {
+        let code = next_code(text, mut at)
+        if code.is_empty() { break }
+        result.push(text[start..at - code.len()])
+        result.push(" ")
+        start = at
+    }
+    result.push(text[start..])
+    move result
+}
+
+// Require a new capitalized word beyond a sentence opener. A role,
+// a lowercase name or a single-word answer may fail this conservative check.
+priv fn supplies_name(text: str, asked: Set<str>) -> bool {
+    let start = true
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let first = at
+        at += c.len
+        if !std.text.is_alphabetic(c.c) {
+            if c.c == '.' || c.c == '?' || c.c == '!' || c.c == '\n' { start = true }
+            continue
+        }
+        let lower = false
+        while at < text.len() {
+            let next = std.text.decode_char(text, at)
+            if !std.text.is_alphabetic(next.c) { break }
+            if std.text.lower_char(next.c) == next.c { lower = true }
+            at += next.len
+        }
+        if !start && lower && std.text.lower_char(c.c) != c.c {
+            let word = std.text.lower(text[first..at])
+            if !asked.contains(word) && !time_word(word) { return true }
+        }
+        start = false
+    }
+    false
+}
+
+// Preserve a colon between digits as part of one token. A clock like
+// 07:30 can then answer a time question without implying a quantity of 7.
+priv fn value_words(text: str) -> Vec<str> {
+    let start: u64 = 0
+    let normalized = ""
+    for i in 1..text.len() {
+        if text.byte(i) != ':' || i + 1 == text.len() ||
+           !std.text.is_ascii_digit(text.byte(i - 1)) || !std.text.is_ascii_digit(text.byte(i + 1)) { continue }
+        normalized.push(text[start..i])
+        normalized.push("h")
+        start = i + 1
+    }
+    if start > 0 { normalized.push(text[start..]) }
+    let words = if start == 0 { tokens(text) } else { tokens(normalized) }
+    // Also group "7 h 30", "7h 30" and "7 heures 30". Neither the
+    // hour nor the minutes should be mistaken for an unrelated count.
+    let joined = Vec.with_capacity<str>(words.len())
+    let i: u64 = 0
+    while i < words.len() {
+        let word = std.mem.take(mut words[i])
+        i += 1
+        if i < words.len() && digit_word(word) {
+            match words[i] {
+                "h" | "heure" | "heures" => { word.push("h"); i += 1 },
+                "am" | "pm" => { word.push(words[i]); i += 1 },
+                _ => {}
+            }
+        }
+        if i < words.len() && word.ends_with("h") && digit_word(word[0..word.len() - 1]) && digit_word(words[i]) {
+            word.push(words[i])
+            i += 1
+        }
+        joined.push(move word)
+    }
+    move joined
+}
+
+priv fn clock_word(word: str) -> bool {
+    if word == "noon" || word == "midnight" || word == "midi" || word == "minuit" { return true }
+    let at: u64 = 0
+    let hour: u64 = 0
+    while at < word.len() && std.text.is_ascii_digit(word.byte(at)) {
+        if at == 2 { return false }
+        hour = hour * 10 + (word.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if at == 0 || hour > 23 { return false }
+    let suffix = word[at..]
+    if suffix == "am" || suffix == "pm" { return hour >= 1 && hour <= 12 }
+    if suffix == "h" || suffix == "heure" || suffix == "heures" { return true }
+    suffix.len() == 3 && suffix.byte(0) == 'h' &&
+        suffix.byte(1) >= '0' && suffix.byte(1) <= '5' && std.text.is_ascii_digit(suffix.byte(2))
+}
+
+priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool {
+    if plan.need is .Name { return supplies_name(clean, plan.asked) }
+    for i in 0..words.len() {
+        let word = words[i]
+        if plan.asked.contains(word) { continue }
+        match plan.need {
+            .Number => { if number_word(word) { return true } },
+            .Color => { if color_word(word) { return true } },
+            .Clock | .Time => {
+                if clock_word(word) || (plan.need is .Time && (time_word(word) || number_word(word))) {
+                    return true
+                }
+            },
+            .Name | .Any => return false,
+        }
+    }
+    false
+}
+
+priv fn read_reply(mut signals: EvidenceSignals, text: str, plan: EvidencePlan) {
+    if text.trim().is_empty() { return }
+    signals.reply = true
+    if plan.intent is .Literal && (plan.need is .Any || signals.supplied) { return }
+    let clean = without_codes(text)
+    let words = value_words(clean)
+    if !(plan.intent is .Literal) { read_status(mut signals, words) }
+    if plan.need is .Any || signals.supplied { return }
+    signals.supplied = supplies_value(clean, words, plan)
+}
+
+// Work on eligible, untrimmed hits. A promoted result can have a lower
+// cosine than its runner-up. A single observed vector supplies no gap.
+priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
+                      policy: AnswerPolicy) -> AnswerDecision fails { Error } {
+    if hits.is_empty() { return .NoMatch }
+    if plan.multiple { return .Ambiguous }
+    let top = hits[0]
+    let .Some(v) = top.vector else { return .NoVector }
+    if v.score < policy.min_cosine { return .Weak }
+    let signals = document_signals(index, plan, top, true, true) catch {
+        Error.Limit => return .TooLong,
+        e => fail e
+    }
+    if !signals.reply { return .MissingText }
+    if !plan.code.is_empty() && !signals.literal { return .MissingCode }
+    if !(plan.need is .Any) && !signals.supplied { return .MissingValue }
+    let quality = signal_quality(signals, plan.intent)
+    if quality == 0 { return .ConflictingStatus }
+    let second: Option<f64> = .None
+    for i in 1..hits.len() {
+        if hits[i].vector is .Some(other) {
+            second = .Some(std.num.max(second ?? -1.0, other.score))
+        }
+    }
+    let direct = signals.literal || quality == 2
+    if direct && v.rank == 1 { return .Show }
+    let .Some(rival) = second else { return .Ambiguous }
+    if direct && top.promoted.is_some() && v.score >= rival - 0.08 { return .Show }
+    if v.rank != 1 || v.score - rival < policy.min_gap { return .Ambiguous }
+    .Show
+}
