@@ -47,6 +47,10 @@ pub struct Hnsw {
     latest: Map<str, u64> = Map.new()
     vacancies: Vec<u64> = []
     first_vacant: u64 = 0
+    // Lower bound for finding a live construction seed after retirements.
+    live_floor: u64 = 0
+    // Include retired routing nodes: their coordinates are still readable.
+    mapped_nodes: u64 = 0
     entry: u64 = 0
     count: u64 = 0
     // Same physical nodes, IDs and links charged by the THG reader.
@@ -209,13 +213,18 @@ priv fn hnsw_pop(g: Hnsw, mut heap: Vec<HnswEdge>, best: bool) -> HnswEdge {
     top
 }
 
-priv fn hnsw_descend(g: Hnsw, bytes: [u8], q: HnswVector, stop: u64) -> u64 {
+priv fn hnsw_descend(g: Hnsw, bytes: [u8], q: HnswVector, stop: u64, budget: u64 = std.u64.MAX) -> u64 {
     let current = hnsw_edge(g, bytes, q, g.entry)
     let level = hnsw_height(g)
+    let remaining = budget
     while level > stop {
         level -= 1
         loop {
             let start = current.slot
+            if !g.nodes[start].live {
+                if remaining == 0 { return start }
+                remaining -= 1
+            }
             hnsw_neighbors(g, bytes, start, level) { target =>
                 let next = hnsw_edge(g, bytes, q, target)
                 if hnsw_better(g, next, current) { current = next }
@@ -232,6 +241,9 @@ priv struct HnswBeam {
     seen: Vec<u64>
     frontier: Vec<HnswEdge> = []
     kept: Vec<HnswEdge> = []
+    // Queries retain exhaustive traversal. During construction, retired
+    // ties must not outrank every viable neighbor without filling the beam.
+    retired_left: u64 = std.u64.MAX
 }
 
 priv fn hnsw_visit(g: Hnsw, bytes: [u8], q: HnswVector, mut beam: HnswBeam, slot: u64, ef: u64) {
@@ -239,25 +251,30 @@ priv fn hnsw_visit(g: Hnsw, bytes: [u8], q: HnswVector, mut beam: HnswBeam, slot
     let bit = 1u64 << (slot & 63)
     if beam.seen[word] & bit != 0 { return }
     beam.seen[word] |= bit
+    if !g.nodes[slot].live && beam.retired_left == 0 { return }
     let edge = hnsw_edge(g, bytes, q, slot)
     if beam.kept.len() == ef && !hnsw_better(g, edge, beam.kept[0]) { return }
     hnsw_push(g, mut beam.frontier, edge, true)
-    if !g.nodes[slot].live { return }
+    if !g.nodes[slot].live { beam.retired_left -= 1; return }
     if beam.kept.len() == ef { let _ = hnsw_pop(g, mut beam.kept, false) }
     hnsw_push(g, mut beam.kept, edge, false)
 }
 
-priv fn hnsw_layer(g: Hnsw, bytes: [u8], q: HnswVector, start: u64, level: u64, ef: u64, take: u64) -> Vec<HnswEdge> {
+priv fn hnsw_layer(g: Hnsw, bytes: [u8], q: HnswVector, start: u64, level: u64, ef: u64,
+                   anchor: u64) -> HnswBeam {
     let beam = HnswBeam { seen: Vec.filled((g.nodes.len() + 63) / 64, 0u64) }
     let width = std.num.min(ef, g.nodes.len())
     beam.kept.reserve(width)
     beam.frontier.reserve(width)
+    if anchor != std.u64.MAX {
+        beam.retired_left = ef
+        if level == 0 && !g.nodes[start].live { hnsw_visit(g, bytes, q, mut beam, anchor, ef) }
+    }
     hnsw_visit(g, bytes, q, mut beam, start, ef)
-    hnsw_expand(g, bytes, q, level, ef, take, move beam)
+    hnsw_expand(g, bytes, q, level, ef, move beam)
 }
 
-priv fn hnsw_expand(g: Hnsw, bytes: [u8], q: HnswVector, level: u64, ef: u64, take: u64,
-                    move beam: HnswBeam) -> Vec<HnswEdge> {
+priv fn hnsw_expand(g: Hnsw, bytes: [u8], q: HnswVector, level: u64, ef: u64, move beam: HnswBeam) -> HnswBeam {
     while !beam.frontier.is_empty() {
         let current = hnsw_pop(g, mut beam.frontier, true)
         if beam.kept.len() == ef && hnsw_better(g, beam.kept[0], current) { break }
@@ -270,7 +287,11 @@ priv fn hnsw_expand(g: Hnsw, bytes: [u8], q: HnswVector, level: u64, ef: u64, ta
             if current.slot + 1 < g.nodes.len() { hnsw_visit(g, bytes, q, mut beam, current.slot + 1, ef) }
         }
     }
-    let result: Vec<HnswEdge> = []
+    move beam
+}
+
+priv fn hnsw_take(g: Hnsw, take: u64, move beam: HnswBeam) -> Vec<HnswEdge> {
+    let result = Vec.with_capacity<HnswEdge>(std.num.min(take, beam.kept.len()))
     while !beam.kept.is_empty() {
         let edge = hnsw_pop(g, mut beam.kept, false)
         if beam.kept.len() < take { result.push(edge) }
@@ -291,7 +312,7 @@ priv fn graph_candidates(graph: Hnsw, bytes: [u8], embedding: Embedding, k: u64,
     let q = hnsw_vector(graph.options, embedding, false)?
     if graph.count == 0 { return [] }
     let start = hnsw_descend(graph, bytes, q, 1)
-    hnsw_layer(graph, bytes, q, start, 0, ef, k)
+    hnsw_take(graph, k, hnsw_layer(graph, bytes, q, start, 0, ef, std.u64.MAX))
 }
 
 pub fn hnsw_search(graph: Hnsw, embedding: Embedding, k: u64, ef: u64) -> Vec<Hit> fails { Error } {
@@ -309,14 +330,18 @@ pub fn hnsw_search(graph: Hnsw, embedding: Embedding, k: u64, ef: u64) -> Vec<Hi
     move hits
 }
 
-// SplitMix64 finalizer on insertion order gives reproducible geometric
-// promotion without random state in the snapshot.
+// SplitMix64 finalizer on insertion order. Promotion and sparse routing
+// are deterministic, with no random state in the snapshot.
 @overflow(wrap)
-priv fn hnsw_levels(slot: u64, m: u64) -> u64 {
+priv fn hnsw_mix(slot: u64) -> u64 {
     let x = slot + 0x9e3779b97f4a7c15u64
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
-    x = x ^ (x >> 31)
+    x ^ (x >> 31)
+}
+
+priv fn hnsw_levels(slot: u64, m: u64) -> u64 {
+    let x = hnsw_mix(slot)
     let levels: u64 = 1
     while levels < HNSW_LEVELS && x % m == 0 {
         levels += 1
@@ -352,21 +377,21 @@ priv fn hnsw_choose(g: Hnsw, bytes: [u8], candidates: Vec<HnswEdge>) -> Vec<Hnsw
     move selected
 }
 
-priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: HnswEdge) {
+priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: HnswEdge, force: bool) -> bool {
     if g.nodes[slot].layers.is_empty() { own_links(mut g, bytes, slot) }
-    if g.nodes[edge.slot].recycled && refresh_backlink(mut g.nodes[slot].layers[level], edge) { return }
+    if g.nodes[edge.slot].recycled && refresh_backlink(mut g.nodes[slot].layers[level], edge) { return true }
     let limit = hnsw_degree(g.options, level)
     if g.nodes[slot].layers[level].len() < limit {
         g.nodes[slot].layers[level].push(edge)
         g.charge += 16
-        return
+        return true
     }
     let worst: u64 = 0
     for i in 0..limit {
         let old = g.nodes[slot].layers[level][i]
         if !g.nodes[old.slot].live {
             g.nodes[slot].layers[level][i] = edge
-            return
+            return true
         }
         // Link weights are needed only to evict a neighbor on insertion.
         // Never evict using a score from a previous occupant of a slot.
@@ -376,9 +401,27 @@ priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: Hns
         }
         if hnsw_better(g, g.nodes[slot].layers[level][worst], g.nodes[slot].layers[level][i]) { worst = i }
     }
-    if hnsw_better(g, edge, g.nodes[slot].layers[level][worst]) {
+    let old = g.nodes[slot].layers[level][worst]
+    if force || hnsw_better(g, edge, old) {
+        // A duplicate is no reason to evict a different direction. In
+        // particular this would immediately discard a forced outlier
+        // backlink. Use geometry so save/reopen preserves the decision.
+        let old_index = worst
+        if edge.score > old.score {
+            for i in 0..limit {
+                let other = g.nodes[slot].layers[level][i]
+                if other.score == edge.score && hnsw_pair(g, bytes, edge.slot, other.slot) >= 1.0 - 1.0e-12 {
+                    if !force { return false }
+                    // A forced route replaces another representative of
+                    // its direction, preferring to keep lower IDs.
+                    if worst == old_index || hnsw_better(g, g.nodes[slot].layers[level][worst], other) { worst = i }
+                }
+            }
+        }
         g.nodes[slot].layers[level][worst] = edge
+        return true
     }
+    false
 }
 
 // The ID is new or has already been retired. The old occupant remains
@@ -390,11 +433,14 @@ priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVec
     let layers: Vec<Vec<HnswEdge>> = []
     for _ in 0..height { layers.push([]) }
     if g.count > 0 {
-        let start = hnsw_descend(g, bytes, vector, height)
+        let ef = g.options.ef_construction
+        let anchor = if g.nodes.len() - g.count > ef { live_seed(mut g) } else { std.u64.MAX }
+        let start = hnsw_descend(g, bytes, vector, height, ef)
         let level = std.num.min(old, height)
         while level > 0 {
             level -= 1
-            let candidates = hnsw_layer(g, bytes, vector, start, level, g.options.ef_construction, g.options.neighbors * 4)
+            let beam = hnsw_layer(g, bytes, vector, start, level, ef, anchor)
+            let candidates = hnsw_take(g, g.options.neighbors * 4, move beam)
             if !candidates.is_empty() { start = candidates[0].slot }
             layers[level] = hnsw_choose(g, bytes, candidates)
         }
@@ -406,12 +452,17 @@ priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVec
     g.latest.insert_str_view(g.nodes[slot].id, slot)
     g.count += 1
     if height > old { g.entry = slot }
+    let recycled = g.nodes[slot].recycled
     for level in 0..height {
         let n = g.nodes[slot].layers[level].len()
         g.charge += n * 16
+        // An outlier replacing a duplicate may lose every backlink vote.
+        // Process its closest neighbor last so it can keep a route in.
+        let linked = false
         for i in 0..n {
-            let edge = g.nodes[slot].layers[level][i]
-            hnsw_backlink(mut g, bytes, edge.slot, level, HnswEdge { slot, score: edge.score })
+            let edge = g.nodes[slot].layers[level][if recycled { n - i - 1 } else { i }]
+            let force = recycled && !linked && i + 1 == n
+            if hnsw_backlink(mut g, bytes, edge.slot, level, HnswEdge { slot, score: edge.score }, force) { linked = true }
         }
     }
     slot
@@ -423,6 +474,8 @@ pub fn compact_hnsw(mut graph: Hnsw) {
     graph.latest = Map.new()
     graph.vacancies = []
     graph.first_vacant = 0
+    graph.live_floor = 0
+    graph.mapped_nodes = 0
     graph.count = 0
     graph.charge = 0
     graph.entry = 0
@@ -442,7 +495,7 @@ priv fn hnsw_retire(mut graph: Hnsw, id: str) -> bool {
 
 pub fn hnsw_delete(mut graph: Hnsw, id: str) -> bool {
     if !hnsw_retire(mut graph, id) { return false }
-    if graph.count * 4 <= graph.nodes.len() * 3 { compact_hnsw(mut graph) }
+    if graph.count * 4 <= graph.nodes.len() * 3 { prune_hnsw(mut graph, []) }
     true
 }
 

@@ -1,0 +1,282 @@
+namespace tallyho
+
+// Discard exactly a quarter, including the entry and both low and high
+// slots. Some tail nodes must change height when filling prefix holes.
+test "bulk HNSW pruning preserves live coordinates, validates every new layer and permits more edits" {
+    for mode in [true, false] {
+        let g = hnsw_wide(mode)?
+        g.options.neighbors = 5
+        for i in 0..768 { hnsw_upsert(mut g, "row$i", hnsw_generated(i))? }
+        let entry = g.entry
+        assert hnsw_delete(mut g, "row$entry")
+        let removed = Set.new<str>()
+        let _ = removed.insert("row$entry")
+        for i in 0..768 {
+            let at = (i * 197 + 3) % 768
+            if !removed.insert("row$at") { continue }
+            assert hnsw_delete(mut g, "row$at")
+            if removed.len() == 192 { break }
+            assert g.nodes.len() == 768
+        }
+        assert g.nodes.len() == 576 && g.count == 576 && g.latest.len() == 576 && g.vacancies.is_empty()
+        assert g.latest.lookup("row$entry").is_none()
+        let bytes = encode_hnsw(g)?
+        let decoded = decode_hnsw(bytes.view_of())?
+        assert decoded.entry == g.entry && decoded.charge == g.charge
+        let changed: u64 = 0
+        for i in 0..768 {
+            if removed.contains("row$i") { continue }
+            let .Some(slot) = g.latest.lookup("row$i") else { fail Error.Invalid }
+            let node = g.nodes[slot]
+            let expected = hnsw_vector(g.options, hnsw_generated(i), mode)?
+            assert node.id == "row$i" && node.live
+            assert node.vector.inverse == expected.inverse
+            assert node.vector.codes == expected.codes && node.vector.values == expected.values
+            assert node.layers.len() == hnsw_levels(slot, 5)
+            if node.layers.len() != hnsw_levels(i, 5) { changed += 1 }
+        }
+        assert changed != 0
+        for i in 0..13 {
+            let q = hnsw_generated(8000 + i)
+            let all = hnsw_search(g, q, 576, 576)?
+            assert all.len() == 576 && std.json.encode(all) == std.json.encode(hnsw_search(decoded, q, 576, 576)?)
+            for hit in all { assert !removed.contains(hit.id) }
+            hnsw_upsert(mut g, "extra$i", q)?
+            hnsw_upsert(mut decoded, "extra$i", q)?
+        }
+        assert std.bytes.eq(encode_hnsw(g)?.view_of(), encode_hnsw(decoded)?.view_of())
+        check_hnsw_charge(g)?
+    }
+}
+
+test "mapped pruning retains file coordinates across an entry change, checkpoint and detachment" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-map-prune")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for mode in [true, false] {
+            let root = std.r#test.TempDir.join(temp, "idx-$mode")?
+            let path = std.r#test.TempDir.join(temp, "graph-$mode")?
+            let batch = mapped_ann_docs(640)?
+            let _ = commit_typed(root, batch)?
+            let options = ann_example()
+            options.neighbors = 3
+            options.quantized = mode
+            mapped_ann_write(root, path, options)?
+            let owned = load_ann(path)?
+            let prior = open_ann(root, path)?
+            let entry = prior.cache.graph.entry
+            let del = TypedBatch { schema: batch.schema.clone() }
+            for i in 0..640 {
+                if i % 3 == 2 || i == entry { del.deletes.push("vec-δ-$i") }
+            }
+            let live = 640 - del.deletes.len()
+            let next = ann_commit_refresh(root, move prior, [move del])?
+            defer close_ann(move next)
+            let after = sync_ann(open_index(root)?, move owned)?
+            defer close_ann(move after)
+            assert !ann_mapped(next) && next.backing.len() != 0
+            assert next.cache.graph.nodes.len() == live && ann_count(next) == live
+            for node in next.cache.graph.nodes {
+                assert node.position != 0 && node.vector.codes.is_empty() && node.vector.values.is_empty()
+                assert !node.layers.is_empty()
+            }
+            assert next.cache.graph.charge == after.cache.graph.charge
+            assert next.cache.graph.latest.lookup("vec-δ-$entry").is_none()
+            assert std.bytes.eq(graph_bytes(next.cache.graph, next.backing.view_of())?.view_of(),
+                                encode_hnsw(after.cache.graph)?.view_of())
+            check_mapped_pages(next, after)?
+            let copy = detach_ann(open_ann(root, path)?)
+            assert std.bytes.eq(encode_hnsw(copy.graph)?.view_of(), encode_hnsw(after.cache.graph)?.view_of())
+            let receipt = save_ann_checkpoint(path, next)?
+            let reopened = open_ann(root, path, .Some(receipt))?
+            defer close_ann(move reopened)
+            assert ann_mapped(reopened) && ann_reused(reopened) == live
+            check_mapped_pages(next, reopened)?
+        }
+    }
+}
+
+test "bulk graph replacement and full deletion never retain a stale graph or sign table" {
+    let source = mapped_ann_docs(191)?
+    let graph = detach_ann(build_ann(in_memory_typed(source)?, ann_example())?)
+    let replace = TypedBatch { schema: source.schema.clone() }
+    for i in 0..191 { replace.documents.push(vector_doc("new$i", "next", 2.0, i.to_f64())?) }
+    let fresh = sync_ann(in_memory_typed(replace)?, move graph)?
+    assert ann_count(fresh) == 191 && fresh.cache.graph.nodes.len() == 191
+    assert ann_changes(fresh).upserts == 191 && ann_changes(fresh).deletes == 191
+    let cache = detach_ann(move fresh)
+    let rebuilt = build_ann(in_memory_typed(replace)?, ann_example())?
+    defer close_ann(move rebuilt)
+    assert std.bytes.eq(encode_ann(cache)?.view_of(), encode_ann(rebuilt.cache)?.view_of())
+    let empty = TypedBatch { schema: source.schema.clone() }
+    let none = sync_ann(in_memory_typed(empty)?, move cache)?
+    defer close_ann(move none)
+    assert ann_count(none) == 0 && none.cache.graph.nodes.is_empty() && none.cache.graph.charge == 0
+    assert none.cache.graph.latest.len() == 0 && none.cache.signs.slots == 0
+}
+
+test "pruning restores upper routes when all original promoted nodes retire" {
+    let g = hnsw_wide(true)?
+    g.options.neighbors = 4
+    for i in 0..1024 { hnsw_upsert(mut g, "row$i", hnsw_generated(i))? }
+    for i in 0..1024 {
+        if hnsw_levels(i, 4) > 1 || i % 3 == 2 { assert hnsw_retire(mut g, "row$i") }
+    }
+    assert g.count > 256 && !g.nodes[g.entry].live
+    prune_hnsw(mut g, [])
+    assert g.count == g.nodes.len() && g.nodes[g.entry].layers.len() > 1
+    let counts = Vec.filled<u64>(HNSW_LEVELS, 0)
+    for node in g.nodes {
+        for level in 1..node.layers.len() { counts[level] += 1 }
+    }
+    for node in g.nodes {
+        for level in 1..node.layers.len() {
+            assert node.layers[level].len() == (if counts[level] == 1 { 0u64 } else { 1u64 })
+        }
+    }
+    check_hnsw_charge(g)?
+    let loaded = decode_hnsw(encode_hnsw(g)?.view_of())?
+    for i in 0..8 {
+        let q = hnsw_generated(i + 100)
+        assert std.json.encode(hnsw_search(g, q, 10, 64)?) == std.json.encode(hnsw_search(loaded, q, 10, 64)?)
+    }
+    // A very small survivor set can move even the final entry.
+    for slot in 0..g.nodes.len() - 1 {
+        let id = g.nodes[slot].id.clone()
+        assert hnsw_retire(mut g, id)
+    }
+    prune_hnsw(mut g, [])
+    assert g.nodes.len() == 1 && g.entry == 0 && node_links(g.nodes[0]) == 0
+    check_hnsw_charge(g)?
+    let last = g.nodes[0].id.clone()
+    assert hnsw_delete(mut g, last) && g.nodes.is_empty() && g.charge == 0
+    hnsw_upsert(mut g, "again", hnsw_generated(7))?
+    check_hnsw_charge(g)?
+}
+
+test "pruning a legacy graph drops every stale physical copy of a live ID" {
+    let g = legacy_vacancies()?
+    for i in 0..75 {
+        if i != 3 && i != 70 { assert hnsw_retire(mut g, "row$i") }
+    }
+    prune_hnsw(mut g, [])
+    assert g.count == 127 && g.latest.len() == 127
+    let .Some(slot) = g.latest.lookup("row194") else { fail Error.Invalid }
+    assert g.nodes[slot].id == "row194" && g.nodes[slot].live
+    assert decode_hnsw(encode_hnsw(g)?.view_of())?.count == g.count
+    hnsw_upsert(mut g, "row194", sample_embedding(0.0, -1.0))?
+    assert g.latest.lookup("row194") == .Some(slot)
+    check_hnsw_charge(g)?
+}
+
+priv fn prune_cluster(prefix: bool) fails { Error } {
+    let g = hnsw_fixture(true)?
+    let a = sample_embedding(1.0, 0.0)
+    let b = sample_embedding(-1.0, 0.0)
+    for i in 0..1280u64 {
+        if i >= 700 && i < 960 { hnsw_upsert(mut g, "id${10000 + i}", b)? }
+        else { hnsw_upsert(mut g, "id${10000 + i}", a)? }
+    }
+    for i in 0..1280u64 {
+        let outside = if prefix { i < 300 } else { i >= 980 }
+        if outside || (i >= 700 && i < 960 && hnsw_levels(i, 12) > 1) {
+            assert hnsw_delete(mut g, "id${10000 + i}")
+        }
+    }
+    assert g.count == 960 && g.nodes.len() == g.count
+    let exact = hnsw_search(g, b, 10, 960)?
+    let approx = hnsw_search(g, b, 10, 100)?
+    assert exact[9].score == 1.0 && approx[9].score == 1.0
+    assert std.json.encode(approx) == std.json.encode(exact)
+    let copy = decode_hnsw(encode_hnsw(g)?.view_of())?
+    assert std.json.encode(approx) == std.json.encode(hnsw_search(copy, b, 10, 100)?)
+}
+
+test "pruning keeps bounded routes into an unpromoted cluster with empty or saturated neighborhoods" {
+    prune_cluster(true)?
+    prune_cluster(false)?
+}
+
+test "a recycled outlier retains an incoming path when all closer neighbors tie" {
+    let g = hnsw_fixture(true)?
+    let a = sample_embedding(1.0, 0.0)
+    let b = sample_embedding(-1.0, 0.0)
+    for i in 0..774u64 { hnsw_upsert(mut g, "id${10000 + i}", a)? }
+    hnsw_upsert(mut g, "id10773", b)?
+    assert g.nodes.len() == 774 && g.latest.lookup("id10773") == .Some(773)
+    let hits = hnsw_search(g, b, 1, 100)?
+    assert hits.len() == 1 && hits[0].id == "id10773" && hits[0].score == 1.0
+    let restored = decode_hnsw(encode_hnsw(g)?.view_of())?
+    for i in 774..805u64 {
+        hnsw_upsert(mut g, "id${10000 + i}", a)?
+        hnsw_upsert(mut restored, "id${10000 + i}", a)?
+        assert hnsw_search(g, b, 1, 100)?[0].score == 1.0
+        assert hnsw_search(restored, b, 1, 100)?[0].score == 1.0
+    }
+    // Both an append and a recycled duplicate can request a backlink
+    // from a full list whose only different direction is the outlier.
+    hnsw_upsert(mut g, "id10804", a)?
+    hnsw_upsert(mut restored, "id10804", a)?
+    assert hnsw_search(g, b, 1, 100)?[0].score == 1.0
+    assert hnsw_search(restored, b, 1, 100)?[0].score == 1.0
+    assert std.bytes.eq(encode_hnsw(g)?.view_of(), encode_hnsw(restored)?.view_of())
+    check_hnsw_charge(g)?
+}
+
+test "replacing the last mapped coordinate releases the obsolete sidecar" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-map-replace")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "cache.ann")?
+        let source = mapped_ann_docs(128)?
+        let _ = commit_typed(root, source)?
+        mapped_ann_write(root, path, ann_example())?
+        let a = TypedBatch { schema: source.schema.clone() }
+        let b = TypedBatch { schema: source.schema.clone() }
+        for i in 0..128 {
+            let doc = vector_doc("vec-δ-$i", "note", -3.0, -4.0)?
+            if i < 64 { a.documents.push(move doc) } else { b.documents.push(move doc) }
+        }
+        let first = ann_commit_refresh(root, open_ann(root, path)?, [move a])?
+        assert first.cache.graph.mapped_nodes == 64 && first.backing.len() != 0
+        let last = ann_commit_refresh(root, move first, [move b])?
+        defer close_ann(move last)
+        assert !ann_mapped(last) && last.cache.graph.mapped_nodes == 0 && last.backing.len() == 0
+        assert last.cache.graph.nodes.len() == 128 && ann_count(last) == 128
+        let receipt = save_ann_checkpoint(path, last)?
+        let next = open_ann(root, path, .Some(receipt))?
+        defer close_ann(move next)
+        assert ann_mapped(next) && next.cache.graph.mapped_nodes == 128
+        check_mapped_pages(last, next)?
+    }
+}
+
+test "reverse replacement of a tied prefix bounds retired candidates and keeps a live construction seed" {
+    let g = hnsw_fixture(true)?
+    let a = sample_embedding(1.0, 0.0)
+    let b = sample_embedding(2.0, 0.0)
+    for i in 0..2048u64 { hnsw_upsert(mut g, "id${10000 + i}", a)? }
+    for i in 0..1024u64 { assert hnsw_retire(mut g, "id${10000 + i}") }
+    let q = hnsw_vector(g.options, a, true)?
+    let ef = g.options.ef_construction
+    let first = live_seed(mut g)
+    let start = hnsw_descend(g, [], q, 1, ef)
+    let beam = hnsw_layer(g, [], q, start, 0, ef, first)
+    assert beam.retired_left == 0 && beam.kept.len() == ef
+    assert hnsw_take(g, 1, move beam)[0].slot == 1024
+    // The same query must still be able to cross the retired prefix.
+    let search = hnsw_layer(g, [], q, start, 0, ef, std.u64.MAX)
+    assert std.u64.MAX - search.retired_left == 1024 && search.kept.len() == ef
+    for i in 0..1024u64 {
+        assert live_seed(mut g) == 1024 - i
+        let slot = 1023 - i
+        hnsw_upsert(mut g, "id${10000 + slot}", b)?
+        assert !g.nodes[slot].layers[0].is_empty()
+    }
+    assert live_seed(mut g) == 0 && g.count == 2048 && g.nodes.len() == 2048
+    let copy = decode_hnsw(encode_hnsw(g)?.view_of())?
+    let hits = hnsw_search(copy, a, 2048, 2048)?
+    assert hits.len() == 2048 && hits[0].id == "id10000" && hits[2047].id == "id12047"
+    check_hnsw_charge(g)?
+}

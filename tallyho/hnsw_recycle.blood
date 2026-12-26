@@ -24,6 +24,17 @@ priv fn vacant_slot(mut g: Hnsw, id: str) -> u64 {
     g.nodes.len()
 }
 
+// Only needed when there are more retired slots than the construction
+// beam can visit. The caller has at least one survivor. Skip full words
+// and remember the prefix across the entire batch of insertions.
+priv fn live_seed(mut g: Hnsw) -> u64 {
+    let word = g.live_floor >> 6
+    while word < g.vacancies.len() && g.vacancies[word] == std.u64.MAX { word += 1 }
+    g.live_floor = word * 64
+    if word < g.vacancies.len() { g.live_floor += (~g.vacancies[word]).trailing_zeros() }
+    g.live_floor
+}
+
 priv fn node_links(node: HnswNode) -> u64 {
     if node.layers.is_empty() { return node.links.to_u64() }
     let links: u64 = 0
@@ -33,7 +44,9 @@ priv fn node_links(node: HnswNode) -> u64 {
 
 priv fn reuse_node(mut g: Hnsw, slot: u64, height: u64, move node: HnswNode) {
     node.recycled = true
+    if slot < g.live_floor { g.live_floor = slot }
     let previous = std.mem.replace(mut g.nodes[slot], move node)
+    if previous.position != 0 { g.mapped_nodes -= 1 }
     g.vacancies[slot >> 6] &= ~(1u64 << (slot & 63))
     g.charge -= hnsw_node_cost(g.options, previous.id, height) + node_links(previous) * 16
     if previous.id != g.nodes[slot].id && g.latest.lookup(previous.id) == .Some(slot) {

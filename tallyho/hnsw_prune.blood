@@ -1,0 +1,134 @@
+namespace tallyho
+
+// Remove retired routing nodes without performing a graph search for
+// every survivor. Keep live prefix slots in place and use live suffix
+// nodes to fill holes of the same height first. THG v1 derives promotion
+// from the *new* slot, so a few nodes can gain or lose layers.
+priv fn prune_targets(g: Hnsw) -> Vec<u32> {
+    let targets = Vec.filled<u32>(g.nodes.len(), std.u32.MAX)
+    let holes = Vec.filled<Vec<u32>>(HNSW_LEVELS, [])
+    let m = g.options.neighbors
+    for i in 0..g.count {
+        if g.nodes[i].live { targets[i] = i.to_u32() }
+        else { holes[hnsw_levels(i, m) - 1].push(i.to_u32()) }
+    }
+    for i in g.count..g.nodes.len() {
+        if !g.nodes[i].live { continue }
+        if (try holes[hnsw_levels(i, m) - 1].pop()) is .Ok(to) { targets[i] = to }
+    }
+    let level: u64 = 0
+    for i in g.count..g.nodes.len() {
+        if !g.nodes[i].live || targets[i] != std.u32.MAX { continue }
+        // Exactly as many unassigned suffix nodes as remaining holes.
+        while holes[level].is_empty() { level += 1 }
+        let last = holes[level].len() - 1
+        targets[i] = holes[level][last]
+        holes[level].truncate(last)
+    }
+    move targets
+}
+
+// A deleted base-layer neighbor can still tell us how to reach a live
+// one. Inspect each deleted list once. Never follow a chain of deletions.
+priv fn prune_bridges(g: Hnsw, bytes: [u8], targets: Vec<u32>) -> Vec<u32> {
+    let bridge = targets.clone()
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].live { continue }
+        let next = std.u32.MAX
+        hnsw_neighbors(g, bytes, i, 0) { neighbor =>
+            if next == std.u32.MAX { next = targets[neighbor] }
+        }
+        bridge[i] = next
+    }
+    move bridge
+}
+
+// A bridge may give several old edges the same target, including the
+// source itself. Use one stamp per list, as in the wire decoder.
+priv fn prune_layer(mut layer: Vec<HnswEdge>, slots: Vec<u32>, mut seen: Vec<u32>, slot: u64, level: u64, m: u64) {
+    let mark = (slot * HNSW_LEVELS + level + 1).to_u32()
+    let kept: u64 = 0
+    for i in 0..layer.len() {
+        let target = slots[layer[i].slot].to_u64()
+        if target >= seen.len() || target == slot || seen[target] == mark ||
+           (level != 0 && hnsw_levels(target, m) <= level) { continue }
+        seen[target] = mark
+        layer[kept] = HnswEdge { slot: target, score: UNSCORED_LINK }
+        kept += 1
+    }
+    layer.truncate(kept)
+}
+
+// Level zero already has implicit predecessor/successor edges. Above it,
+// a promoted node or a node whose entire neighborhood retired may have
+// no way out. Give each empty list the next slot at its height, wrapping
+// at the last one. A level with just one node needs no edge.
+priv fn prune_route(mut g: Hnsw, from: u64, to: u64, level: u64) {
+    if from != to && g.nodes[from].layers[level].is_empty() {
+        g.nodes[from].layers[level].push(HnswEdge { slot: to, score: UNSCORED_LINK })
+        g.charge += 16
+    }
+}
+
+priv fn prune_hnsw(mut g: Hnsw, bytes: [u8]) {
+    if g.nodes.len() == g.count { return }
+    g.vacancies = []
+    g.first_vacant = 0
+    g.live_floor = 0
+    g.mapped_nodes = 0
+    g.entry = 0
+    g.charge = 0
+    if g.count == 0 {
+        g.nodes = []
+        g.latest = Map.new()
+        return
+    }
+    let targets = prune_targets(g)
+    let bridge = prune_bridges(g, bytes, targets)
+    let seen = Vec.filled<u32>(g.count, 0)
+    let m = g.options.neighbors
+    // Decode at the original height while offsets still refer to that
+    // slot. All coordinates, including mapped ones, move without copying.
+    for i in 0..g.nodes.len() {
+        if !g.nodes[i].live { continue }
+        own_links(mut g, bytes, i)
+        if g.nodes[i].position != 0 { g.mapped_nodes += 1 }
+        let slot = targets[i].to_u64()
+        let height = hnsw_levels(slot, m)
+        if height < g.nodes[i].layers.len() { g.nodes[i].layers.truncate(height) }
+        while height > g.nodes[i].layers.len() { g.nodes[i].layers.push([]) }
+        prune_layer(mut g.nodes[i].layers[0], bridge, mut seen, slot, 0, m)
+        // Even a full neighborhood can be trapped among local ties
+        // after every promoted node in a distant cluster disappears.
+        // Keep one deterministic cross-link within the degree bound.
+        if g.count > 2 {
+            let jump = (slot + 1 + hnsw_mix(slot) % (g.count - 1)) % g.count
+            if seen[jump] != (slot * HNSW_LEVELS + 1).to_u32() {
+                let edge = HnswEdge { slot: jump, score: UNSCORED_LINK }
+                if g.nodes[i].layers[0].len() == 2 * m { g.nodes[i].layers[0][2 * m - 1] = edge }
+                else { g.nodes[i].layers[0].push(edge) }
+            }
+        }
+        for level in 1..height { prune_layer(mut g.nodes[i].layers[level], targets, mut seen, slot, level, m) }
+        g.nodes[i].recycled = false
+        if slot != i { g.nodes.swap(i, slot) }
+    }
+    g.nodes.truncate(g.count)
+    g.latest.clear()
+    let tallest: u64 = 0
+    let first = Vec.filled(HNSW_LEVELS, std.u64.MAX)
+    let last = Vec.filled(HNSW_LEVELS, std.u64.MAX)
+    for slot in 0..g.count {
+        let node = g.nodes[slot]
+        let height = node.layers.len()
+        if height > tallest { g.entry = slot; tallest = height }
+        g.latest.insert_str_view(node.id, slot)
+        g.charge += hnsw_node_cost(g.options, node.id, height) + node_links(node) * 16
+        for level in 1..height {
+            if first[level] == std.u64.MAX { first[level] = slot }
+            else { prune_route(mut g, last[level], slot, level) }
+            last[level] = slot
+        }
+    }
+    for level in 1..tallest { prune_route(mut g, last[level], first[level], level) }
+}

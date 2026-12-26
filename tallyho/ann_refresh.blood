@@ -105,18 +105,21 @@ priv fn ann_apply(index: Index, schema: Schema, projection: ProjectionPlan, colu
                   mut backing: std.ReadMap, mut scratch: Vec<u8>) fails { Error } {
     if changes.upserts != 0 || changes.deletes != 0 { cache.modified = true }
     // Retire the entire batch before inserting, including at capacity.
-    // Count net deletions: each pending vector can fill one vacancy.
-    if !cache.graph.nodes.is_empty() && (cache.graph.count + pending.len()) * 4 <= cache.graph.nodes.len() * 3 {
-        thaw_graph(mut cache.graph, backing.view_of())
-        unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
+    // Count net deletions. Also prune before a bulk replacement would
+    // start routing new nodes through a mostly retired graph.
+    let n = cache.graph.nodes.len()
+    if n != 0 && ((cache.graph.count + pending.len()) * 4 <= n * 3 || cache.graph.count * 2 < n) {
+        prune_hnsw(mut cache.graph, backing.view_of())
         cache.signs = AnnSigns {}
-        compact_hnsw(mut cache.graph)
     }
     for at in pending {
         let seg = index.segments[at.segment]
         let id = seg.meta.rows[at.row].id
         let .Some(item) = row_embedding(seg, at.row, schema, projection, cache.graph.options.field, column)? else { fail .Corrupt }
         ann_insert(mut cache, backing.view_of(), id, item, mut scratch)?
+    }
+    if cache.modified && cache.graph.mapped_nodes == 0 && backing.len() != 0 {
+        unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
     }
     if cache.graph.count != cache.slots.len() || cache.digests.len() != cache.slots.len() * 32 { fail .Corrupt }
 }
