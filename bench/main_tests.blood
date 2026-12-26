@@ -23,3 +23,22 @@ test "first calls are separate from the single warm sample for both collectors" 
     assert exact.p50_ns == exact.p95_ns && exact.p95_ns == exact.p99_ns
     assert top.p50_ns == top.p95_ns && top.p95_ns == top.p99_ns
 }
+
+test "a preceding stored read has its own timer on the same reader" {
+    let index = tallyho.in_memory(corpus(100))?
+    defer tallyho.close(move index)
+    let request = std.json.decode<Request>("{\"queries\":[],\"repeats\":1}")?
+    request.queries.push(tallyho.parse("migration")?)
+    let direct = measure_index(index, request, 123)?
+    assert direct.open_ns == 123 && direct.exact[0].first_cold && direct.get_ns.is_none()
+    assert !std.json.encode(direct).contains("get_ns")
+    request.get_id = .Some("doc0")
+    let after = measure_index(index, request, 456)?
+    assert after.open_ns == 456 && after.get_ns.is_some()
+    assert !after.exact[0].first_cold && !after.top_k[0].first_cold
+    assert after.exact[0].total == direct.exact[0].total
+    assert same_ranking(direct.exact[0].hits, after.exact[0].hits)
+    assert same_ranking(direct.top_k[0].hits, after.top_k[0].hits)
+    request.get_id = .Some("missing")
+    assert (try measure_index(index, request, 0)) is .Err(.Missing)
+}

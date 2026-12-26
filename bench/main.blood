@@ -50,6 +50,7 @@ priv fn run(size: u64) needs { std.sys.Stdio } fails { tallyho.Error } {
 priv struct Request {
     queries: Vec<tallyho.Query>
     repeats: u64
+    get_id: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -68,6 +69,7 @@ priv struct Report {
     open_ns: u64
     segments: u64
     documents: u64
+    @std.Json(omit_empty: true) get_ns: Option<u64> = .None
     exact: Vec<Timing> = []
     top_k: Vec<Timing> = []
 }
@@ -112,6 +114,23 @@ priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exac
     }
 }
 
+priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64) -> Report fails { tallyho.Error } {
+    let stats = tallyho.stats(index)
+    let report = Report { open_ns: elapsed, segments: stats.segments, documents: stats.documents }
+    if request.get_id is .Some(id) {
+        let begin = std.perf.now_ns()
+        let doc = tallyho.get(index, id)?
+        report.get_ns = .Some(std.perf.now_ns() - begin)
+        if doc.id != id { fail .Corrupt }
+    }
+    for q in request.queries {
+        let cold = report.exact.is_empty() && report.get_ns.is_none()
+        report.exact.push(measure_query(index, q, request.repeats, true, cold)?)
+        report.top_k.push(measure_query(index, q, request.repeats, false, false)?)
+    }
+    move report
+}
+
 priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
     let buf = std.bytes.Bytes.new()
     while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
@@ -124,13 +143,7 @@ priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyh
     let index = tallyho.open_index(root)?
     defer tallyho.close(move index)
     let elapsed = std.perf.now_ns() - begin
-    let stats = tallyho.stats(index)
-    let report = Report { open_ns: elapsed, segments: stats.segments, documents: stats.documents }
-    for q in request.queries {
-        let cold = report.exact.is_empty()
-        report.exact.push(measure_query(index, q, request.repeats, true, cold)?)
-        report.top_k.push(measure_query(index, q, request.repeats, false, false)?)
-    }
+    let report = measure_index(index, request, elapsed)?
     let response = std.json.encode(report)
     std.sys.Stdio.write_out("$response\n") catch { e => fail tallyho.Error.Io }
 }
