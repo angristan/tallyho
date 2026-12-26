@@ -100,7 +100,7 @@ fn probe(
             for (key, value) in input.as_object().ok_or("expected query")? {
                 match key.as_str() {
                     "limit" | "clauses" => (),
-                    "tantivy_norms" | "tantivy_stats" if value.is_boolean() => (),
+                    "tantivy_norms" | "tantivy_stats" | "tantivy_f32" if value.is_boolean() => (),
                     "offset" if value.as_u64() == Some(0) => (),
                     _ => return Err("unsupported body query option".into()),
                 }
@@ -284,6 +284,11 @@ mod tests {
         assert!(multifield::read_query(&schema, &q).is_err());
         q["tantivy_f32"] = json!("true");
         assert!(multifield::query(&schema, &q).is_err());
+        assert!(query(body, &q).is_err());
+        q["tantivy_f32"] = json!(true);
+        q["clauses"][0]["kind"] = json!("fuzzy_prefix");
+        assert!(query(body, &q).is_err());
+        q["clauses"][0]["kind"] = json!("term");
         q.as_object_mut().unwrap().remove("tantivy_f32");
         q["clauses"].as_array_mut().unwrap().push(clause);
         assert!(query(body, &q).is_err());
@@ -390,7 +395,8 @@ mod tests {
         let index = Index::create_in_ram(body_schema().0);
         let row = |word| json!({"id":"a","text":[{"name":"body","value":word}]});
         let request = json!({
-            "queries":[{"limit":1,"clauses":[{"field":"body","kind":"term","text":"test"}]}],
+            "queries":[{"limit":1,"tantivy_f32":true,"tantivy_stats":true,
+                        "clauses":[{"field":"body","kind":"term","text":"test"}]}],
             "batches":[{"documents":[row("test")]},{"documents":[row("other")]}]
         });
         let result = execute(index, &serde_json::to_vec(&request)?, 0)?;

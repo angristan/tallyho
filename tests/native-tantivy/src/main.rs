@@ -225,6 +225,14 @@ fn checked_clauses(input: &Json) -> Result<&[Json]> {
     if clauses.len() > 256 || filters > 1024 {
         return Err("too many clauses or filters".into());
     }
+    for key in ["tantivy_stats", "tantivy_f32"] {
+        if input.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("expected boolean {key}").into());
+        }
+    }
+    if input["tantivy_f32"] == true && clauses.iter().any(|c| c["kind"] == "fuzzy_prefix") {
+        return Err("single-precision replay requires term or phrase queries".into());
+    }
     Ok(clauses)
 }
 

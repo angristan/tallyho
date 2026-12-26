@@ -123,13 +123,9 @@ pub fn query(schema: &Schema, input: &Json) -> Result<Box<dyn Query>> {
     // Keep multi-read's input contract unchanged.
     super::checked_clauses(input)?;
     let mut input = input.clone();
-    for key in ["tantivy_stats", "tantivy_f32"] {
-        if let Some(flag) = input.as_object_mut().and_then(|o| o.remove(key)) {
-            if !flag.is_boolean() {
-                return Err(format!("expected boolean {key}").into());
-            }
-        }
-    }
+    let fields = input.as_object_mut().ok_or("expected query")?;
+    fields.remove("tantivy_stats");
+    fields.remove("tantivy_f32");
     compile(schema, serde_json::from_value(input)?)
 }
 
