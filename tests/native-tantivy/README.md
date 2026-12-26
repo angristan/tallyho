@@ -159,6 +159,24 @@ steps between positive `f32` values, reports the number of differing
 scores and largest absolute difference in `tv_top_k_deltas`, and always
 rejects an omitted hit above the cutoff.
 
+Per query, `exact_f64` counts matches equal to the widened Tantivy score;
+`equal_f32` and `max_f32_ulps` compare after casting Tallyho to `f32`.
+`tv_top_k_witness` shows one shared ID with different `counted_bits` and
+`top_bits`. `first_reversal` shows the first inversion found in descending
+Tallyho order (`id`, original `th_score`, `th_f32_bits`, `tv_bits`,
+`clause_bits` for each hit).
+Clause scores are independent seeks in request order, zero for nonmatches;
+their sum can round differently from the traversal. Bits are unsigned `f32`
+bit patterns. Both witnesses default to `null`.
+
+`tv_stats` reports native `total_docs`, `total_num_tokens` by field and
+`doc_freq` by field then term for statistics requested by BM25. For a
+compaction experiment, add e.g. `"token_totals":{"body":12345}` alongside
+`queries` in the native audit request. Each positive `u64` must name a
+fixture text field used by BM25 in at least one query. `effective_token_totals`
+shows the totals used by the traversal and both collectors. Document counts,
+DF and field norms stay native.
+
 With `native-tantivy` on `PATH`, run the Bash block below from the
 repository root. The default checks 511 tickets. To replay 100 edits,
 set `replay=1 fixture=multi size=100000` before the block. The ordered

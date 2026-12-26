@@ -1,17 +1,96 @@
 //! Exhaustive score comparison for the two synthetic fixtures. Separate
 //! from `read`: resolving every ID and sorting every hit would skew timing.
 //! Run native-tantivy audit ROOT SCORES < REQUEST with ranked.blood's
-//! request. Omit both optional fields for a dense, deletion-free fixture.
+//! request. Omit both ID fields for a dense, deletion-free fixture.
 //! For mixed fixtures supply original_documents (live count to 10M) and
 //! live_ids (path from cwd, one binary 0/1 byte per original ID starting at
 //! d00000000; replacements stay live). Each score block uses that same
 //! universe, including -1.0 for every deleted ID.
 use super::{multifield, query, stored, Hits, Json, Result};
 use serde_json::json;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read};
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::EnableScoring;
+use tantivy::query::{Bm25StatisticsProvider, EnableScoring};
+use tantivy::schema::Field;
+use tantivy::Term;
 use tantivy::{DocAddress, Index, Searcher, TantivyDocument};
+
+// Weights are built separately for the traversal and each collector.
+// Cache exactly the statistics Tantivy requests, including phrase terms.
+struct Stats<'a> {
+    searcher: &'a Searcher,
+    docs: u64,
+    tokens: RefCell<HashMap<Field, u64>>,
+    df: RefCell<HashMap<Term, u64>>,
+    overrides: &'a HashMap<Field, u64>,
+}
+
+impl Bm25StatisticsProvider for Stats<'_> {
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        Ok(self.docs)
+    }
+
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        let mut tokens = self.tokens.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(slot) = tokens.entry(field) {
+            slot.insert(self.searcher.total_num_tokens(field)?);
+        }
+        Ok(self
+            .overrides
+            .get(&field)
+            .copied()
+            .unwrap_or(tokens[&field]))
+    }
+
+    fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
+        let mut df = self.df.borrow_mut();
+        if let Some(&n) = df.get(term) {
+            return Ok(n);
+        }
+        let n = self.searcher.doc_freq(term)?;
+        df.insert(term.clone(), n);
+        Ok(n)
+    }
+}
+
+impl Stats<'_> {
+    fn report(&self) -> Json {
+        let schema = self.searcher.schema();
+        let mut native = BTreeMap::new();
+        let mut effective = BTreeMap::new();
+        for (&field, &n) in self.tokens.borrow().iter() {
+            let name = schema.get_field_name(field);
+            native.insert(name, n);
+            effective.insert(name, self.overrides.get(&field).copied().unwrap_or(n));
+        }
+        let mut df = json!({});
+        for (term, &n) in self.df.borrow().iter() {
+            // The fixture only uses text and raw string term queries.
+            df[schema.get_field_name(term.field())][term.value().as_str().unwrap()] = json!(n);
+        }
+        json!({"total_docs": self.docs, "total_num_tokens": native,
+               "effective_token_totals": effective, "doc_freq": df})
+    }
+}
+
+fn token_totals(searcher: &Searcher, request: &Json) -> Result<HashMap<Field, u64>> {
+    let mut totals = HashMap::new();
+    if let Some(value) = request.get("token_totals") {
+        for (name, value) in value.as_object().ok_or("expected token_totals object")? {
+            if !matches!(name.as_str(), "body" | "title") {
+                return Err("expected body or title in token_totals".into());
+            }
+            let n = value
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or("invalid token total")?;
+            totals.insert(searcher.schema().get_field(name)?, n);
+        }
+    }
+    Ok(totals)
+}
 
 struct Hit {
     th: f64,
@@ -106,12 +185,12 @@ fn check_page(
     keys: &[Vec<u32>],
     hits: &[Hit],
     limit: usize,
-    top_only: bool,
-) -> Result<(usize, f64)> {
+    counted: Option<&HashMap<usize, f32>>,
+) -> Result<((usize, f64), Option<Json>)> {
     if page.len() != limit.min(hits.len()) {
         return Err("wrong Tantivy page size".into());
     }
-    let mut shown = std::collections::HashMap::new();
+    let mut shown = HashMap::new();
     let mut previous = f32::INFINITY;
     for &(score, addr) in page {
         let id = keys[addr.segment_ord as usize][addr.doc_id as usize];
@@ -127,18 +206,25 @@ fn check_page(
     let mut lowest = f32::INFINITY;
     let mut highest_omitted = f32::NEG_INFINITY;
     let mut changed = 0;
+    let mut witness = None;
     let mut max_delta = 0f64;
     for hit in hits {
         if let Some(score) = shown.remove(&hit.id) {
             if score != hit.tv {
-                if !top_only
-                    || score <= 0.0
-                    || hit.tv <= 0.0
-                    || score.to_bits().abs_diff(hit.tv.to_bits()) > 4
-                {
+                let counted = counted.ok_or("counted score disagrees with unpruned scorer")?;
+                if score <= 0.0 || hit.tv <= 0.0 || score.to_bits().abs_diff(hit.tv.to_bits()) > 4 {
                     return Err("collector score disagrees with unpruned scorer".into());
                 }
                 changed += 1;
+                // At a tied cutoff this ID may be absent from the counted page.
+                if witness.is_none() {
+                    if let Some(other) = counted.get(&hit.id) {
+                        witness = Some(json!({
+                            "id": format!("d{:08}", hit.id),
+                            "counted_bits": other.to_bits(), "top_bits": score.to_bits()
+                        }));
+                    }
+                }
                 max_delta = max_delta.max((f64::from(score) - f64::from(hit.tv)).abs());
             }
             lowest = lowest.min(hit.tv);
@@ -149,10 +235,12 @@ fn check_page(
     if !shown.is_empty() || highest_omitted > lowest {
         return Err("nonmatching hit or better result omitted".into());
     }
-    Ok((changed, max_delta))
+    Ok(((changed, max_delta), witness))
 }
 
-fn summarize(hits: &mut [Hit], limit: usize) -> Json {
+type ScorePair = [(f64, f32, usize); 2];
+
+fn summarize(hits: &mut [Hit], limit: usize) -> (Json, Option<ScorePair>) {
     let page = |hits: &[Hit], score: fn(&Hit) -> f64| {
         hits.iter()
             .take(limit)
@@ -164,12 +252,20 @@ fn summarize(hits: &mut [Hit], limit: usize) -> Json {
     let mut groups = 0;
     let mut prev = None;
     let mut max_delta = 0f64;
+    let mut exact_f64 = 0;
+    let mut equal_f32 = 0;
+    let mut max_f32_ulps = 0;
     for h in hits.iter_mut() {
         if prev != Some(h.tv) {
             prev = Some(h.tv);
             groups += 1;
         }
         h.rank = groups;
+        let rounded = h.th as f32;
+        exact_f64 += usize::from(h.th == f64::from(h.tv));
+        equal_f32 += usize::from(rounded == h.tv);
+        // Nonnegative scores have monotone bit patterns; normalize signed zero.
+        max_f32_ulps = max_f32_ulps.max(rounded.abs().to_bits().abs_diff(h.tv.abs().to_bits()));
         max_delta = max_delta.max((h.th - f64::from(h.tv)).abs());
     }
 
@@ -181,6 +277,7 @@ fn summarize(hits: &mut [Hit], limit: usize) -> Json {
     let mut lowest = (0.0, f32::INFINITY, 0);
     let mut max_gap = 0.0;
     let mut witness = None;
+    let mut first = None;
     let mut pos = 0;
     // The Fenwick tree counts prior hits by descending Tantivy score.
     // Query a whole group before inserting it to exclude Tallyho ties.
@@ -188,6 +285,7 @@ fn summarize(hits: &mut [Hit], limit: usize) -> Json {
         for h in block {
             let gap = f64::from(h.tv) - f64::from(lowest.1);
             if gap > max_gap {
+                first.get_or_insert([lowest, (h.th, h.tv, h.id)]);
                 max_gap = gap;
                 witness = Some((lowest, (h.th, h.tv, h.id)));
             }
@@ -217,12 +315,59 @@ fn summarize(hits: &mut [Hit], limit: usize) -> Json {
             pos += 1;
         }
     }
-    json!({
+    let report = json!({
+        "exact_f64": exact_f64, "equal_f32": equal_f32, "max_f32_ulps": max_f32_ulps,
         "count": hits.len(), "max_delta": max_delta, "strict_pairs": strict,
         "reversed": reversed, "tied_only_by_tv": ties,
         "max_inverted_tv_gap": max_gap, "witness": witness,
         "tallyho_page": page(hits, |h| h.th), "tantivy_page": tv_page
-    })
+    });
+    (report, first)
+}
+
+// Keep the actual traversal score. Seek just the two witness documents
+// with individual clause weights; their addition order can differ in an OR.
+fn reversal(
+    pair: ScorePair,
+    keys: &[Vec<u32>],
+    clauses: &[Json],
+    stats: &Stats<'_>,
+) -> Result<Json> {
+    let mut entries = Vec::new();
+    for (th, tv, id) in pair {
+        let (segment, doc) = keys
+            .iter()
+            .enumerate()
+            .find_map(|(segment, ids)| {
+                ids.iter()
+                    .position(|&n| n == id as u32)
+                    .map(|doc| (segment, doc as u32))
+            })
+            .ok_or("missing reversal ID")?;
+        let searcher = stats.searcher;
+        let mut bits = Vec::new();
+        for clause in clauses {
+            let field = searcher
+                .schema()
+                .get_field(clause["field"].as_str().ok_or("missing field")?)?;
+            let q = super::text_clause(field, clause)?;
+            let weight = q.weight(EnableScoring::enabled_from_statistics_provider(
+                stats, searcher,
+            ))?;
+            let mut scorer = weight.scorer(searcher.segment_reader(segment as u32), 1.0)?;
+            let score = if scorer.doc() <= doc && scorer.seek(doc) == doc {
+                scorer.score()
+            } else {
+                0.0
+            };
+            bits.push(score.to_bits());
+        }
+        entries.push(json!({
+            "id": format!("d{id:08}"), "th_score": th, "th_f32_bits": (th as f32).to_bits(),
+            "tv_bits": tv.to_bits(), "clause_bits": bits
+        }));
+    }
+    Ok(json!(entries))
 }
 
 pub fn audit(root: &str, data: &str) -> Result<Json> {
@@ -245,6 +390,8 @@ fn compare(
     let n = expected.as_ref().map_or(live as usize, Vec::len);
     let schema = searcher.schema();
     let body = schema.get_field("body")?;
+    let overrides = token_totals(searcher, request)?;
+    let mut unused = overrides.clone();
     let keys = mapping(searcher, expected)?;
     let mut reports = Vec::new();
     let queries = request["queries"]
@@ -265,11 +412,18 @@ fn compare(
             .filter(|x| (1..=10000).contains(x))
             .ok_or("invalid limit")?;
         let limit = limit as usize;
-        let text = !input["clauses"]
-            .as_array()
-            .ok_or("missing clauses")?
-            .is_empty();
-        let weight = q.weight(EnableScoring::enabled_from_searcher(searcher))?;
+        let clauses = input["clauses"].as_array().ok_or("missing clauses")?;
+        let text = !clauses.is_empty();
+        let stats = Stats {
+            searcher,
+            docs: searcher.total_num_docs()?,
+            tokens: RefCell::default(),
+            df: RefCell::default(),
+            overrides: &overrides,
+        };
+        let scoring = || EnableScoring::enabled_from_statistics_provider(&stats, searcher);
+        let weight = q.weight(scoring())?;
+        unused.retain(|field, _| !stats.tokens.borrow().contains_key(field));
         let mut bytes = [0; 8];
         file.read_exact(&mut bytes)?;
         let count = u64::from_le_bytes(bytes);
@@ -318,16 +472,35 @@ fn compare(
             return Err("count or membership mismatch".into());
         }
         let collector = || TopDocs::with_limit(limit).order_by_score();
-        let (page, total) = searcher.search(q.as_ref(), &(collector(), Count))?;
+        let (page, total) =
+            searcher.search_with_statistics_provider(q.as_ref(), &(collector(), Count), &stats)?;
         if total != hits.len() {
             return Err("wrong Tantivy count".into());
         }
-        check_page(&page, &keys, &hits, limit, false)?;
-        let top = searcher.search(q.as_ref(), &collector())?;
-        let deltas = check_page(&top, &keys, &hits, limit, true)?;
-        let mut report = summarize(&mut hits, limit);
+        check_page(&page, &keys, &hits, limit, None)?;
+        let top = searcher.search_with_statistics_provider(q.as_ref(), &collector(), &stats)?;
+        let counted = page
+            .iter()
+            .map(|&(score, addr)| {
+                (
+                    keys[addr.segment_ord as usize][addr.doc_id as usize] as usize,
+                    score,
+                )
+            })
+            .collect();
+        let (deltas, witness) = check_page(&top, &keys, &hits, limit, Some(&counted))?;
+        let (mut report, first) = summarize(&mut hits, limit);
+        report["first_reversal"] = match first {
+            Some(pair) => reversal(pair, &keys, clauses, &stats)?,
+            None => Json::Null,
+        };
         report["tv_top_k_deltas"] = json!(deltas);
+        report["tv_top_k_witness"] = json!(witness);
+        report["tv_stats"] = stats.report();
         reports.push(report);
+    }
+    if !unused.is_empty() {
+        return Err("unused token_totals field".into());
     }
     if file.read(&mut [0])? != 0 {
         return Err("trailing scores".into());
@@ -368,6 +541,8 @@ fn mixed_ranking_uses_only_live_versions() -> Result<()> {
     }
     let report = compare(&searcher, &request, Some(vec![0, 1, 1]), scores.as_slice())?;
     assert_eq!(report[0]["tantivy_page"][0]["id"], "d00000002");
+    assert_eq!(report[0]["tv_stats"]["total_docs"], 4);
+    assert_eq!(report[0]["tv_stats"]["doc_freq"]["body"]["test"], 3);
     scores[8..16].copy_from_slice(&1f64.to_le_bytes());
     assert!(compare(&searcher, &request, Some(vec![0, 1, 1]), scores.as_slice()).is_err());
     writer.add_document(doc!(id => "d00000002", body => "duplicate"))?;
@@ -410,7 +585,8 @@ fn all_short_rankings_agree_with_pairwise_comparison() {
                 }
             }
         }
-        let report = summarize(&mut hits, 4);
+        let (report, first) = summarize(&mut hits, 4);
+        assert_eq!(first.is_some(), reversed > 0);
         assert_eq!(report["strict_pairs"], strict);
         assert_eq!(report["reversed"], reversed);
         assert_eq!(report["tied_only_by_tv"], ties);
@@ -439,4 +615,115 @@ fn all_short_rankings_agree_with_pairwise_comparison() {
             }
         }
     }
+}
+
+#[test]
+fn score_precision_and_collector_witness() -> Result<()> {
+    let next = 1.0f32.next_up();
+    let mut hits = [
+        Hit {
+            th: 1.0,
+            tv: 1.0,
+            id: 0,
+            rank: 0,
+        },
+        Hit {
+            th: 1.0 + f64::EPSILON,
+            tv: 1.0,
+            id: 1,
+            rank: 0,
+        },
+        Hit {
+            th: 1.0,
+            tv: next,
+            id: 2,
+            rank: 0,
+        },
+        Hit {
+            th: -0.0,
+            tv: 0.0,
+            id: 3,
+            rank: 0,
+        },
+    ];
+    let (report, first) = summarize(&mut hits, 4);
+    let [(high, _, _), (low, _, _)] = first.unwrap();
+    assert!(high > low && high as f32 == low as f32);
+    assert_eq!(report["exact_f64"], 2);
+    assert_eq!(report["equal_f32"], 3);
+    assert_eq!(report["max_f32_ulps"], 1);
+    let top = vec![(next, DocAddress::new(0, 0))];
+    let keys = [vec![0]];
+    let counted = HashMap::from([(0, 1.0)]);
+    let hit = hits.iter().find(|h| h.id == 0).unwrap();
+    let one = std::slice::from_ref(hit);
+    assert!(check_page(&top, &keys, one, 1, None).is_err());
+    let (_, witness) = check_page(&top, &keys, one, 1, Some(&counted))?;
+    assert_eq!(
+        witness.unwrap(),
+        json!({
+            "id":"d00000000", "top_bits":next.to_bits(), "counted_bits":1f32.to_bits()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_overrides_only_requested_bm25_fields() -> Result<()> {
+    use tantivy::doc;
+    use tantivy::schema::{Schema, STORED, STRING, TEXT};
+    let mut schema = Schema::builder();
+    let id = schema.add_text_field("id", STRING | STORED);
+    let body = schema.add_text_field("body", TEXT);
+    schema.add_text_field("title", TEXT);
+    let index = Index::create_in_ram(schema.build());
+    let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+    writer.add_document(doc!(id => "d00000000", body => "a b"))?;
+    writer.add_document(doc!(id => "d00000001", body => "a b c"))?;
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+    let mut request = json!({"queries":[{"limit":2, "tantivy_norms":true, "clauses":[
+        {"field":"body","kind":"phrase","text":"a b"},
+        {"field":"body","kind":"term","text":"a"}
+    ]}]});
+    let mut scores = 2u64.to_le_bytes().to_vec();
+    scores.extend(1f64.to_le_bytes());
+    scores.extend(2f64.to_le_bytes());
+    let run = |req: &Json| compare(&searcher, req, None, scores.as_slice());
+    let native = run(&request)?;
+    request["token_totals"] = json!({"body":50});
+    let changed = run(&request)?;
+    assert_ne!(native[0]["tantivy_page"], changed[0]["tantivy_page"]);
+    assert_eq!(
+        changed[0]["tv_stats"],
+        json!({
+            "total_docs":2, "total_num_tokens":{"body":5}, "effective_token_totals":{"body":50},
+            "doc_freq":{"body":{"a":2,"b":2}}
+        })
+    );
+    let pair = &changed[0]["first_reversal"];
+    assert_eq!(pair[0]["id"], "d00000001");
+    for i in 0..2 {
+        let sum: f32 = pair[i]["clause_bits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| f32::from_bits(v.as_u64().unwrap() as u32))
+            .sum();
+        assert_eq!(pair[i]["tv_bits"], sum.to_bits());
+    }
+    for bad in [
+        json!(null),
+        json!([]),
+        json!({"body":0}),
+        json!({"body":-1}),
+        json!({"body":1.5}),
+        json!({"id":4}),
+        json!({"other":2}),
+        json!({"title":1}),
+    ] {
+        request["token_totals"] = bad;
+        assert!(run(&request).is_err());
+    }
+    Ok(())
 }
