@@ -45,10 +45,12 @@ let restored = tallyho.decode_hnsw(bytes.view_of())?
   before copying results. Reduce `k` if the IDs exceed it.
 - `quantized` defaults to true. Divide each coordinate by the vector's
   maximum absolute coordinate before rounding to the nearest multiple of
-  1/127 (half steps toward positive infinity). Store one byte per dimension,
+  1/127 (half steps away from zero). Store one byte per dimension,
   with zero encoded as 127. Full precision stores the scaled coordinates as
-  eight-byte floats. Each node caches its inverse norm. Queries always use
-  full precision. Scores include negative values and are clamped to [-1, 1].
+  eight-byte floats. Each node caches its inverse norm. `hnsw_search`
+  uses a full-precision query. The [adaptive ANN adapter](ann.md#large-quantized-graphs)
+  can use a quantized query to find candidates before exact reranking.
+  Scores include negative values and are clamped to [-1, 1].
   Quantization can change ordering even with exhaustive traversal. Keep
   original embeddings separately if exact reranking is required.
 
@@ -97,5 +99,7 @@ The [large-window test](../tallyho/hnsw_tests.blood) builds 12,000
 deterministic 128D rows, reloads the graph and requests 10,000 hits
 with `ef = 10000`. The [ANN benchmark](ann-benchmark.md) measures recall
 against exact cosine on 48D data through 100,000 documents, including
-updates, deletions and filtered searches. Tune on representative data:
-recall at a given search breadth varies with the distribution.
+updates, deletions and filtered searches. A [384D study](benchmarks/ann-09.md)
+compares adaptive and fixed search up to a million slots. Tune on
+representative data: recall at a given search breadth varies with the
+distribution.

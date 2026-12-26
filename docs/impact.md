@@ -24,12 +24,18 @@ candidates. This covers norm collisions, subnormal boosts and other
 rounded ties. The test is conservative even when the adjacent length
 never occurs.
 
-Thus for `offset + limit <= 32`, every omitted row has at least that
-many rows ahead of it. Candidates arrive out of ID order, so compare
-the complete `(score descending, range, row)` key against the heap root.
-Only the ordered all-live single-term path uses the summary. Its exact
-match count is the sum of segment document frequencies. Missing sections,
-larger pages, and unsupported cases retain the ordinary collectors.
+For `k = offset + limit <= 32`, each truncated group must still have
+at least `k` visible rows in its summary. Otherwise the collector reads
+the primary postings. This ensures that every omitted row has at least
+`k` live rows ahead of it. Complete groups can simply skip hidden rows.
+Candidates arrive out of ID order, so compare the complete
+`(score descending, range, row)` key against the heap root.
+
+Single-term queries can use summaries on ordered base segments after
+edits. The count uses the live document frequency even when BM25 uses
+physical statistics. Overlapping edits compete with the surviving base
+hits by score and document ID. Missing sections, larger pages and
+unsupported cases use the ordinary collectors.
 
 ## Storage and integration
 
@@ -49,11 +55,17 @@ larger pages, and unsupported cases retain the ordinary collectors.
   populates `FlatDirectory.impacts` with absolute mapped offsets, and
   returns the prefix length for either [flat directory decoder](flat.md).
   Opening checks ordinals against the decoded word count.
-- `impact_search` runs before `score_cursor` so a successful lookup reads
-  and checksums just the secondary list. Damage confined to the unused
-  primary list is detected on primary access or by `verify`. A row can
-  belong to only one frequency group. The reader tracks the first 65,536
-  row ordinals with a bitmap and larger ordinals with a set.
+- A successful `impact_search` can read and checksum just the secondary
+  list when the index uses direct ID lookup and every segment is fully
+  live with cached field lengths. Ordinary single-field segments can also
+  cache lengths. Damage confined to the unused primary list is detected
+  on primary access or by `verify`.
+- Otherwise the reader checks the primary list's CRC on every access.
+  It validates positions against field lengths even on untouched segments,
+  reusing the [validation result](execution.md#competitive-eligibility)
+  where available.
+- A row can belong to only one frequency group. The reader tracks the
+  first 65,536 row ordinals with a bitmap and larger ordinals with a set.
   `verify_impacts` rebuilds every stored list from the primary postings
   and lengths and requires byte equality, even if both checksums were
   recomputed.

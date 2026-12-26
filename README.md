@@ -8,12 +8,19 @@ CLI exposes the engine through JSON and needs no running service.
 Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
-The [0.8 search measurements](docs/benchmarks/performance-08.md) compare
-Tallyho with native Tantivy on two million documents and 100,000 multi-field
-tickets. See [vector retrieval](docs/benchmarks/ann-08.md) for recall,
-latency and memory on full and quantized graphs. Earlier studies cover
-[filtering and fuzzy search](docs/benchmarks/performance-07.md) and
-[refreshing an open reader](docs/benchmarks/portable.md).
+
+The 0.9 measurements cover three workloads:
+
+- [Search after updates](docs/benchmarks/performance-09.md) compares Tallyho
+  and native Tantivy through ten million documents, including writes,
+  compaction and ranking checks.
+- [Cold reads](docs/benchmarks/cold-09.md) shows how long it takes to open
+  an index and run the first query, with and without a stored-document read.
+- [Vector retrieval](docs/benchmarks/ann-09.md) compares recall, latency
+  and reader memory on quantized graphs with up to a million vectors.
+
+See the 0.8 studies for [static lexical workloads](docs/benchmarks/performance-08.md)
+and [full and quantized graphs](docs/benchmarks/ann-08.md).
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
@@ -22,7 +29,9 @@ or [packed multi-field](docs/packed.md) layout that older builds reject.
 Eligible multi-field segments with at least 1,024 rows can use a
 [memory-mapped directory](docs/packed.md#mapped-rectangular-core) and
 [position dictionaries](docs/blocks.md#position-dictionaries).
-The latter require 0.8, even to append to the index.
+The latter require 0.8, even to append to the index. Version 0.9 keeps
+the 0.8 formats. Its [adaptive vector search](docs/ann.md#large-quantized-graphs)
+can return different approximate neighbors on the same saved graph.
 Upgrade all readers and writers before writing to a shared index.
 For [grouped tags and numeric exclusions](docs/query.md#global-filters),
 use a 0.7 or newer query client even on older files. The 0.6 CLI ignores
@@ -129,7 +138,9 @@ in-memory readers, as above. Reuse it for `search` and `get`, then call
 refresh or a mutable in-memory index, see [live readers](docs/live-readers.md).
 Each CLI command opens its own snapshot. For a long-running application,
 [keep a reader](docs/live-readers.md) across requests and
-[refresh its ANN graph](docs/ann.md) after writes. Interactive callers can
+[refresh its ANN graph](docs/ann.md) after writes. Applications that
+can retain a trusted [checkpoint](docs/ann.md#reuse-a-verified-pair)
+can also speed up reopening a saved graph. Interactive callers can
 [cancel superseded searches](docs/custom.md#cancel-a-search).
 See the [API guide](docs/contracts.md)
 for a persistent example, failure handling and limits.

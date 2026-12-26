@@ -23,6 +23,10 @@ For the opt-in behaviors, see [Boolean parsing and wildcard scoring](boolean-com
 [mapped IP fields](ip-compatibility.md) and [JSON projection options](json-compatibility.md).
 The [native Rust JSON phrase test](json-compatibility.md#positive-phrase-slop)
 checks slop that the reference Python parser drops.
+For search after replacements, deletions and compaction, the
+[native ranking check](../tests/native-tantivy/README.md#check-every-matching-score)
+compares every matching ID and score. See [the results](benchmarks/performance-09.md#counts-pages-and-scores)
+for the difference between tied cutoffs and changes in rank.
 
 The following guides give the fixtures, commands and known differences
 for each part of the engine:

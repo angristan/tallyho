@@ -11,7 +11,8 @@ One heap spans all segments. Its capacity `k` is the smaller of the live
 document count and `offset + limit` (saturating addition). A zero limit
 or an offset at or beyond the live count sets `k` to zero and disables
 scoring. `search` still evaluates membership. For totals alone, see
-[count and ID visits](count.md). For timings, see [performance](performance.md).
+[count and ID visits](count.md). See measurements of [in-memory search](performance.md),
+[search after updates](benchmarks/performance-09.md) and [cold reads](benchmarks/cold-09.md).
 
 ## Snapshot and scoring
 
@@ -67,18 +68,53 @@ nonnegative finite boosts and pagination are supported. Nodes, explicit
 sort or tie-break fields, allowed IDs (even an empty set), field weights
 and any nondefault decay setting rule out competitive disjunctions.
 
-With ordered, disjoint IDs and all rows live, the collector first tries an
-[ordered lexical scan](../tallyho/ordered_search.blood) for up to eight named single-token
-clauses. The [rectangular path](../tallyho/ordered_table.blood) also
-supports different fields, exact tags, grouped tag filters and numeric
-ranges. It gathers document frequencies before masking rows so a filter
-does not change BM25 scores. Filtered disjunctions of optional terms
-outside that path use the general scan. Required terms can still use
-posting intersection with filters, sorting or decay.
+The [ordered lexical scan](../tallyho/ordered_query.blood) adds these
+requirements:
 
-Each clause opens a cursor per matching field in dictionary order.
-Opening a cursor checks the entire mapped list CRC, even if all its
-blocks later lose. A live-frequency scan can check the same list earlier.
+- An untyped index of v2 or v3 segments, with disjoint ordered ID
+  ranges or an ordered base followed by edits.
+- A nonzero page budget and at most eight scoring clauses. Each names
+  a field, analyzes to one token and has a positive boost for which
+  `boost * 1024` is finite.
+- At least one live base segment with a [rectangular directory](../tallyho/ordered_table.blood)
+  or, for an unfiltered query on one field, cached field lengths.
+
+The rectangular path supports different fields, exact tags, grouped
+tag filters and numeric ranges. It gathers document frequencies before
+applying the filters so they do not change BM25 scores. Filtered
+disjunctions of optional terms outside that path use the general scan.
+Required terms can still use posting intersection with filters, sorting
+or decay.
+
+The ordered collector computes one set of BM25 weights across the base
+and newer segments. It masks superseded base rows before counting or
+comparing scores. Base hits stay as `(range, row)` pairs. When an edit
+can enter the page, the [merge](../tallyho/ordered_merge.blood) reuses
+the heap's storage and compares tied rows by their IDs in the snapshot.
+Both phases share the same `offset + limit` budget. Comparing ties
+can temporarily reconstruct numbered IDs. Only returned hits retain
+owned IDs. Sparse filtered terms can probe matching rows directly,
+without allocating a score for every row in the table. Filtered searches
+on the base and edits still check positions in losing blocks. So do
+skewed disjunctions on a fully visible base table.
+
+On a partially visible ordered segment, the first live-frequency pass
+checks every posting against its field length. Paged and rectangular
+readers can remember successful validation for the first 32,768 term
+ordinals in at most 4 KiB per segment. This survives append refreshes of
+the same mapping. Later passes can skip blocks with no hidden rows and
+subtract hidden matches in the others. For widely spaced postings the
+reader decodes the block instead of scanning more visibility words than
+postings. A fresh reader checks again.
+
+Opening a posting cursor checks the entire mapped list CRC, even if all
+its blocks later lose. The live-frequency pass can supply that check
+within the same query. A successful [impact search](impact.md) can skip
+the primary list only when the index uses direct ID lookup and every
+segment is fully live with cached field lengths. Otherwise it checks the
+primary CRC and validates positions even in untouched segments, reusing
+the position checks described above.
+
 When the ordered paths decline an unfiltered query, each segment first
 tries the [single-list or dense OR scan](dense.md).
 Other segments use Block-Max MaxScore, including segments with separate
@@ -144,7 +180,9 @@ For a filter-only query with ordinary ranking, the
 [filter collector](../tallyho/filters.blood) can count matching bits
 and return IDs in ascending order. On disjoint ordered segments it
 skips complete bitmap words before the requested offset. On overlapping
-segments it compares IDs in a heap. An explicit allow-list of at most
+segments it compares IDs in a heap. With an ordered base, only its first
+`offset + limit` visible matches need to compete with edits.
+An explicit allow-list of at most
 one eighth of the live rows can probe the ID directory directly.
 
 [Exhaustive search](../tallyho/search.blood) can avoid a match record per

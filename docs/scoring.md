@@ -56,6 +56,12 @@ at the top-k cutoff, where ties can change membership. Matching fieldnorms
 alone does not guarantee identical scores: floating-point precision and
 the documents included in field statistics also matter.
 
+After a merge involving deletions, Tantivy 0.26.2 can estimate token
+totals from the surviving rows' rounded field norms. Tallyho keeps
+unrounded totals even with both flags enabled. In the [ticket comparison](benchmarks/performance-09.md#why-a-native-merge-changes-ticket-rankings),
+the compacted indexes agreed on the top 20 after breaking ties by ID,
+but the difference in average field length changed deeper rankings.
+
 ## Other contributions
 
 Prefixes, fuzzy terms, regexes and phrase prefixes of one or two words

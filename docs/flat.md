@@ -57,6 +57,9 @@ For at least 8,192 rows with at most 255 tokens each, the writer sets
 `PAGED_FORMAT` (`0x02000000`) alongside `FLAT_FORMAT`. The reader uses
 the exact length bytes directly in the mapping. It allocates a visibility
 mask for an ordered range only when a later segment hides a row.
+The reader also packs hidden rows into 64-bit words. An append refresh
+sets the newly hidden bits. This lets [live-frequency scans](execution.md#competitive-eligibility)
+and column filters skip work on unaffected rows.
 
 The [paged header](../tallyho/pages.blood) follows the common codes and
 IDs. It contains, in order:
@@ -94,6 +97,37 @@ Either flat layout can end its header with [impact lists](impact.md)
 under `IMPACT_FORMAT` (`0x08000000`). The full header, including these
 lists, is covered by the frame CRC32. Keep all required bits in `CURRENT`.
 
+### Linux read-ahead
+
+When pinning a snapshot with the paged format flag, the reader asks
+Linux to prefetch the first 96 KiB and last 4 KiB of each file. For
+files up to 100 KiB it requests the whole file in one call. If more
+than 256 files need pinning, the reader starts with the newest.
+
+The reader has a budget of 512 units across all layouts in that snapshot.
+Files up to 50 KiB cost one unit each; larger files cost two even if
+they need only one call. This covers 256 large segments or a mix such
+as the 200 large segments and 100 small updates in the
+[10M benchmark](benchmarks/cold-09.md). Requests total at most 25 MiB
+and 512 calls. Actual I/O depends on the filesystem.
+
+After checking the header and FST, the reader requests random access
+for paged mappings of at least 1 MiB. This reduces the extra pages read
+for a short list in each segment. Reading a record, verifying the segment
+or opening a list of at least 64 KiB restores normal read-ahead for that
+mapping. Dictionary expansions do the same if they cover at least 256
+terms and a quarter of the dictionary. Explicit `term_set` lookups
+check each word separately.
+
+While the random hint is active, a text range on the mapped field can
+trigger an early switch. If the dictionary has at least 256 terms, the
+reader uses the FST to estimate the insertion rank of each supplied
+bound, even one absent from the vocabulary. Each probe examines at
+most 1,024 arcs. A failed estimate only skips the early hint. The
+ordinary dictionary search determines the interval and checks the pages.
+These hints are local to the mapping, best effort and independent of the
+file format. See the [cold-query measurements](benchmarks/cold-09.md).
+
 ### Stored text
 
 A record beginning with byte `3` holds the original text byte count, a
@@ -113,8 +147,12 @@ can rank `(range, row)` pairs and materialize the IDs on the final page.
 Field length and frequency select reusable BM25 factors. A bitmap tracks
 the touched rows in each 4,096-row window, including rows with score zero.
 Top-k can skip windows with a losing upper bound. Highly skewed list sizes
-fall back to the existing [MaxScore collector](execution.md). Exact counts
-still include losing rows.
+use [MaxScore](execution.md#block-max-maxscore) with the same resolved
+lists and weights. Exact counts still include losing rows. Updates can
+reuse this ordered base and [merge winners](../tallyho/ordered_merge.blood)
+with newer rows by score and stable ID. A tie across segments can require
+temporary numbered IDs. The heap retains row addresses even for a deep
+offset, and only the returned hits keep owned IDs.
 
 For a constant-score union such as a fuzzy prefix, the
 [bitmap collector](../tallyho/term_union.blood) can mark rows directly
@@ -123,11 +161,12 @@ with gap widths below eight bits and one-byte positions. It checks row
 and position bounds, the canonical width and padding. Other frames use
 the general decoder. Filters and deletions still apply to the union.
 
-For one frequent term on all-live ordered ranges, a page ending at
+For one frequent term on ordered ranges, a page ending at
 rank 32 or earlier may only need the [shortest rows per frequency](impact.md).
-The collector computes exact BM25 for the requested statistics, verifies
-that rounding cannot change the cutoff and falls back to the full postings
-when necessary.
+After edits, the collector excludes hidden rows and checks that enough
+survivors remain in each frequency group. It computes exact BM25 for the
+requested statistics, verifies that rounding cannot change the cutoff
+and falls back to the full postings when necessary.
 
 Two distinct terms at fixed phrase positions use an ordered intersection.
 Short position lists can be matched with shifted bit sets. Other cases

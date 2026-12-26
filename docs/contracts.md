@@ -60,8 +60,15 @@ with `cursor_index(cursor)` between calls to `search_after(mut cursor)?`.
 `stats(index)` reports the generation, segment count, live document count
 and sum of segment data lengths. `bytes` excludes the frame header and
 manifest. It includes metadata pages stored in a segment's data region.
-Use file lengths to measure total disk space. `header(index, id)?`,
-`headers(index)` and `visit_headers(index, visit)` skip stored records.
+
+`mapped_segment_bytes(index)` sums the full lengths of pinned segment
+files, including headers and checksums. It excludes `CURRENT` and
+unreferenced files, and returns zero for an in-memory index.
+To measure the whole directory, include the manifest and any other
+files separately.
+
+`header(index, id)?`, `headers(index)` and `visit_headers(index, visit)`
+skip stored records.
 For untyped disk indexes, [project selected tags](packed.md#search-with-selected-tags)
 and use `hit_headers(index, hits)?` to recover complete results.
 Use `get` for text and `get_typed` for typed values.

@@ -1,6 +1,8 @@
 # Measure ANN recall, latency and storage
 
-See [0.8 results](benchmarks/ann-08.md) for the adaptive default, fixed
+See [0.9 results](benchmarks/ann-09.md) for million-vector search,
+selective filters and verified reopen, and
+[0.8 results](benchmarks/ann-08.md) for the earlier adaptive default, fixed
 controls, mapped reader startup and grouped passage retrieval.
 
 For the [256-dimensional storage comparison](benchmarks/recall.md#storage-at-100000-vectors),
@@ -9,8 +11,9 @@ document count (100–100,000, default 10,000) and query count (1–256,
 default 32). This workload uses the clustered generator below, independent
 F64 and I8 indexes and batches of up to 10,000. Build time includes
 generation and encoding. It discards one warmup, then replays identical
-probes for each exact scan and four fixed-breadth reranked searches
-of a quantized graph on the I8 index. `vs_f64` measures the combined loss; `vs_i8`
+probes for each exact scan, four fixed-breadth reranked searches and
+the adaptive default on a quantized graph over the I8 index.
+`vs_f64` measures the combined loss; `vs_i8`
 isolates graph misses. `worst` is the minimum overlap count on a single
 top-ten page. `ann.sidecar_bytes` includes `ann.graph_bytes`.
 
@@ -50,6 +53,86 @@ Defaults are `all clustered 10000 100`. Choose `exact`, `full`, `quantized`
 or `all`; `clustered` or `uniform`; 100–100,000 documents; and 1–10,000
 queries per filter setting. Each graph mode also runs exact search to
 establish ground truth. The exact-only mode skips graph creation.
+
+## Reuse a million-vector fixture
+
+`--ann-scale` runs one phase per process. Use a fresh private directory
+on a filesystem with advisory locks and space for the index, sidecar
+and temporary replacements. The following example uses GNU `cp` and
+`jq` for the two copies and the caller's receipt. Run it in an empty
+directory with `bench-th` available there, or set `bench_bin` to the
+absolute path of the executable. After the [Nix build](benchmark.md#prepare-the-workspace),
+use `bench_bin="$bench/bin/bench-static"` for the static Linux binary.
+The example keeps the JSON reports and removes the fixtures.
+Set `total=33768` before the block for a smaller trial that still
+exercises sign screening and selective filters.
+
+```sh
+(
+set -eu
+umask 077
+total=${total:-1000000}
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+run() { "${bench_bin:-./bench-th}" --ann-scale "$@"; }
+run index "$scratch/base" "$((total - 1000))" > index.json
+run build "$scratch/base" > build.json
+cp -a --reflink=auto "$scratch/base" "$scratch/full"
+cp -a --reflink=auto "$scratch/base" "$scratch/edited"
+run grow "$scratch/full" "$total" > grow.json
+run churn "$scratch/edited" 100 > churn.json
+run uniform "$scratch/uniform" "$total" > uniform-index.json
+run build "$scratch/uniform" > uniform-build.json
+for name in full edited uniform; do
+  dir=$scratch/$name
+  run exact "$dir" 100 > "$name-exact.json"
+  run search "$dir" > "$name-mapped.json"
+  run owned "$dir" > "$name-owned.json"
+  run checkpoint "$dir" > "$name-checkpoint.json"
+  jq -c '.checkpoint' "$name-checkpoint.json" |
+    run reopen "$dir" > "$name-reopen.json"
+done
+)
+```
+
+- `index` (clustered) and `uniform` create 1,500–1,000,000 projected
+  384-dimensional I8 vectors in batches of up to 10,000. They use
+  the two distributions described below with separate sample numbers:
+  initial rows start at 0, replacements at 1,000,000 and held-out queries
+  at 2,000,000. `build` uses `neighbors=5` and `ef_construction=80`.
+  The base layer allows ten links per node and upper layers allow five.
+  This keeps the million-slot quantized graph within the storage limits.
+- `grow` takes the new total, adding at most 10,000 rows before any
+  churn. `churn` replaces ten even IDs and deletes the next ten odd
+  IDs per commit, up to 100 rounds in total. Each of the two groups
+  may affect at most 10% of the original rows. Initial rows plus
+  replacements cannot exceed a million. `steps` separates commit
+  from refresh time and reports how many vectors the reader reused.
+- `exact` takes 1–1,000 queries per setting: all buckets, ten consecutive
+  buckets and one bucket. The bucket is the original ID number modulo
+  100; the lower bound rotates with the query number. Each scan verifies
+  its expected population. The driver atomically saves the top ten IDs
+  with a checksum of the generation, fixture state, query count and
+  winners in `truth.json`. Regenerate it after mutations.
+- `search` maps and synchronizes the sidecar. `owned` loads it into
+  memory. `checkpoint` performs ordinary sync and saves a verified pair;
+  `reopen` requires the matching [trusted receipt](ann.md#reuse-a-verified-pair)
+  on stdin. All three search phases run fixed `ef=100`, adaptive `ef=100`
+  and fixed `ef=1000`, in that order, with reranking. `first_ns` is
+  the first fixed query. Compare `pages_blake3` across processes: it
+  covers each page's length followed by ordered IDs and binary64 scores.
+  `sign_queries` and `filtered_queries` count uses of each optimization;
+  `sign_seeds` and `filtered_slots` sum their work across queries.
+- If committed edits outlive the last graph save, `sync` reconciles and
+  republishes it. Several missed commits can change insertion order.
+  Even one missed commit can change the order of the ID and digest
+  table without changing the graph. Use `sidecar_blake3` to check
+  byte identity and `pages_blake3` to compare returned results.
+  `index_bytes` counts `CURRENT` plus the pinned segment files.
+  `orphan_segments` counts extra regular files with canonical segment
+  names. The driver never removes them. Search phases take a shared
+  directory lease; all other phases require an exclusive lease. A
+  conflict fails immediately. Keep other writers out of the fixture.
 
 ## Measure a fresh reader
 

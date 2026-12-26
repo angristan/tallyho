@@ -1,6 +1,8 @@
 # Persistent search benchmark
 
-See [0.8 search, cold opening and native Tantivy comparisons](benchmarks/performance-08.md),
+See [0.9 mixed updates and compaction through ten million documents](benchmarks/performance-09.md),
+[cold first queries](benchmarks/cold-09.md),
+[0.8 search, cold opening and native Tantivy comparisons](benchmarks/performance-08.md),
 [0.7 reader, filter and fuzzy search measurements](benchmarks/performance-07.md),
 [static builds, reader refresh and recent pages](benchmarks/portable.md),
 [native results through two million documents](benchmarks/scale.md),
@@ -28,6 +30,12 @@ bench=$(nix-build --no-out-link bench.nix)
 "$bench/bin/bench-th" --recent 100000 31 > recent.json
 "$bench/bin/bench-static" --recent 100000 31 > recent-static.json
 ```
+
+For the optional [update replay and score checks](../tests/native-tantivy/README.md#check-every-matching-score),
+pass `--argstr driver updates`, `changes` or `ranked` to `bench.nix`.
+Each produces a host executable and a `-static` variant in `bin/`.
+With `--arg src`, the driver comes from this checkout and the engine
+comes from the selected source tree.
 
 The Nix package installs `th` and builds `bench-th` as a check. To keep
 both binaries, start in a clean disposable copy of the source tree. These
@@ -161,8 +169,8 @@ length encoding and scoring can also change rank.
   Each reader reuses one snapshot. For each query it runs exact first,
   then top-k without a count. `first_ns` measures each mode’s first call
   separately. Only the subsequent `repeats` calls contribute to percentiles.
-  `first_cold` is true only for the first exact query (`rare_term`): the
-  reader has yet to run a search. Even the first top-k call follows an
+  `first_cold` is true only for the first exact query (`rare_term`) on
+  a reader with no prior document read. Even the first top-k call follows an
   exact search for the same query. This flag says nothing about the OS
   page cache. The driver reports `null` for both fields with older readers
   that omit them.
@@ -191,6 +199,14 @@ The response includes `open_ns`, `documents`, `segments` and parallel
 `first_cold`, the first call’s hits with IDs and scores, and the three warm
 latency percentiles. Only `exact` reports a numeric total. Requests are
 limited to 1 MiB and 1–100,000 repetitions.
+
+To time a stored document read before searching, include a top-level
+`"get_id":"d00000000"` with an existing ID. `get_ns` measures `get` on
+that same reader, after opening and before the first exact query.
+`first_cold` is then false throughout. Add `open_ns`, `get_ns` if present
+and the first exact `first_ns` **within each trial** before computing
+percentiles. Use the [standalone update drivers](../tests/native-tantivy/README.md)
+to measure commit, reload, search and compaction separately.
 
 ### Replay the two-million-document workload
 

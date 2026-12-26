@@ -60,10 +60,11 @@ Choose `1 <= k <= ef <= 10000` for `ann_knn` or
 The defaults are `k: 10` and `window: 100`. The query embedding must match
 the graph's field, model and dimensions.
 
-- **Adaptive reranking:** For `n` live vectors, request the larger of `ef`
-  and `floor(sqrt(8 * n))`, capped at `n`. With filters and `n > ef`, sample
-  up to 64 evenly spaced graph slots and increase breadth by the fraction
-  rejected, up to twice the base, `n` or 10,000, whichever is smallest.
+- **Adaptive reranking:** For ordinary traversal over `n` live vectors,
+  request the larger of `ef` and `floor(sqrt(8 * n))`, capped at `n`.
+  With filters and `n > ef`, sample up to 64 evenly spaced graph slots
+  and increase breadth by the fraction rejected, up to twice the base,
+  `n` or 10,000, whichever is smallest.
   Rerank up to `ef` eligible candidates by exact cosine from the
   [stored coordinates](hybrid.md#coordinate-precision).
 - **Fixed reranking:** Set `adaptive: false` to request `min(ef, n)`
@@ -77,15 +78,18 @@ against the pinned snapshot before spending the scoring budget. The
 inclusive `min_cosine` applies **after** scoring. Ties favor ascending ID.
 A hybrid hit can lose vector evidence and keep its lexical contribution.
 
-Adaptive reranking has two exact paths:
+Adaptive reranking can skip or retry the graph search:
 
 1. If `n > ef` and explicit `allowed_ids` contains at most `ef` distinct
    IDs, score those IDs directly with all other filters, skipping the graph.
-2. If the scan stops before examining all live vectors and yields
-   fewer than `k` qualifying hits (`window` for hybrid), discard it and
-   scan the snapshot with the same filters and score floor. This can cost
-   a full exact search. The same retry applies if the graph order would
-   exceed the 16 MiB retained-ID budget before shorter winners arrive.
+2. If the scan is incomplete and yields fewer than `k` qualifying hits
+   (`window` for hybrid), discard it and scan the snapshot with the
+   same filters and score floor. This can cost a full exact search.
+   Ordinary traversal is complete if it examines
+   every live vector. A [selective scan](#large-quantized-graphs) only
+   needs to examine every eligible vector. The same retry applies if
+   the graph order would exceed the 16 MiB retained-ID budget before
+   shorter winners arrive.
    Exhaustive scoring starts with a fresh heap and the same byte limit.
 
 Fixed and raw kNN can underfill even when enough matches exist. A full
@@ -94,10 +98,11 @@ results and a total. Use separate graphs for security boundaries that
 require independent traversal, timing or recall.
 
 `AnnPage.breadth` reports the number requested from the graph, including
-before a fallback, and is zero for direct IDs or an empty graph.
-`exact_fallback` flags either exact path. `candidates` counts qualifying
-hits from the final path before trimming to `k`; it can exceed `ef` after
-fallback. Breadth does not measure nodes visited.
+before a fallback. It is zero for direct IDs, an empty graph or a
+selective scan with no eligible vectors.
+`exact_fallback` flags direct ID scoring or a full retry. `candidates`
+counts qualifying hits from the final path before trimming to `k`; it
+can exceed `ef` after fallback. Breadth does not measure nodes visited.
 
 `ann_hybrid` uses the same [weighted reciprocal rank fusion](hybrid.md)
 and evidence as `hybrid_search`. Put shared filters in `lexical`. Lexical
@@ -110,6 +115,46 @@ ID disappears. If the bound times `window` fits the budget, the lexical
 branch can use `top_k`. Otherwise it scans ranked matches and checks the budget as
 each hit enters the heap. Stored-only fields can require a record read
 for each eligible candidate.
+
+### Large quantized graphs
+
+Adaptive reranking can use a table of coordinate signs. It requires a
+quantized graph with at least 32,768 physical slots and 128 dimensions.
+The table must fit both a 64 MiB allowance and the remaining graph
+budget. Tallyho reserves space in blocks of 4,096 slots, charging each
+row for a power-of-two number of 64-bit words. The table is built in
+memory from graph codes and discarded on graph compaction. Appends
+extend it. Both paths below use a quantized query to select candidates,
+then rerank them with the original query and the stored coordinates.
+Fixed and raw searches keep their ordinary routing.
+
+- **Selective filters.** With one to four conditions in total across
+  `tags` and `ranges`, and no `tag_filters` or `allowed_ids`, Tallyho can
+  intersect column masks first. It tries this when the index has at
+  most twice as many physical rows as live vectors. If the matching
+  row count is at most one eighth of the live vector count, Tallyho
+  scores every eligible live graph code, retains up to `ef` and
+  reranks those candidates using stored coordinates.
+  `filtered_slots` counts the codes scored. `breadth` counts the retained
+  candidates. If `filtered_slots <= ef`, reranking covers every eligible
+  vector. Even a short page then needs no retry. Otherwise quantization
+  can cause the scan to miss a neighbor.
+- **Sign screening.** Otherwise, score each slot by the number of signs
+  that disagree with the query. A disagreement costs three when the
+  query code differs from its zero point by at least 64. Use up to
+  four times the breadth as starting points, or sixteen times with
+  filters, capped at 32,768. Ties use slot order. `sign_seeds` counts
+  these selections, which may include retired slots and overlap the
+  ordinary greedy entry. Graph traversal and reranking determine the
+  hits. If over half the slots tie at the selection boundary, Tallyho
+  uses the ordinary graph search. The screening pass reads the whole
+  sign table and needs two scratch bytes per slot plus a histogram.
+
+`sign_seeds` and `filtered_slots` are optional and mutually exclusive.
+They describe the initial search even when it needs a retry.
+Compare recall and latency against `knn` on your own distribution.
+Narrow filters can also make exact search cheaper, since it can use
+the same column masks.
 
 ## Grouped conversation search
 
@@ -168,6 +213,16 @@ without decoding. Replacing a document with identical coordinates can
 increase `unchanged` without increasing `ann_reused`. A build or full
 sync reports zero reused vectors.
 
+**Leave room for updates.** The [graph](hnsw.md#mutations-and-storage)
+holds up to 1,000,000 physical slots. Changing a vector's coordinates
+retires its old slot and uses a new one. Before inserting a batch,
+Tallyho synchronously rebuilds the graph if at least a quarter of its
+slots are retired or the batch would exceed the slot cap. At capacity,
+even one replacement can trigger a rebuild. If more than 1,000,000 live
+vectors match the field and model, synchronization fails with `Limit`.
+The typed index can already contain the write.
+See the [capacity measurements](benchmarks/ann-09.md#growth-edits-and-capacity).
+
 ## Open a saved cache
 
 ```blood
@@ -200,15 +255,20 @@ for that reader. `close_ann` releases the snapshot and any mapping.
 also returns an owned cache. Neither can answer queries until passed to
 `sync_ann(move index, move cache)`, which consumes both inputs.
 
-A full sync scans physical rows, decodes live frames and compares
-stable IDs and BLAKE3 digests of the
-selected model's binary64 coordinates. On a digest match it also checks
-the graph's scaled coordinates or byte codes. Even unrelated indexes can
-have the same generation. Only new or changed vectors need graph upserts.
+A full sync scans physical rows, decodes live frames and compares stable
+IDs and BLAKE3 digests of the selected model's binary64 coordinates. On
+a digest match it also checks the graph's scaled coordinates or byte
+codes and the inverse norm. Unrelated indexes can have the same generation.
+Only new or changed vectors need graph upserts.
 Deletes, missing embeddings and model changes remove old entries.
 Retired slots retain IDs and coordinates for traversal until graph
 compaction. Compaction of the typed index alone preserves the live vectors.
-Sync temporarily holds both old and new ID and digest tables.
+Full sync reuses the saved ID and digest tables. It needs one byte per
+old slot to track matches, plus a list of row addresses for new and
+changed vectors. Canonical projected F64 frames and projected I8 frames
+with a quantized graph share scratch buffers across rows. The digest
+always covers decoded binary64 values, including for I8 data. Other
+layouts and very small I8 scales use the ordinary decoder.
 Rebuild with `build_ann` to change options or discard graph history
 after heavy churn.
 
@@ -220,6 +280,36 @@ publishes the verified bytes directly. Checksums detect accidental
 damage; use only trusted caches. Saving runs independently of index
 commits. A failed save can leave the old cache or, on `Uncertain`, a
 published replacement. Either needs sync on load.
+
+### Reuse a verified pair
+
+If the application can retain trusted metadata between processes, it
+can request a receipt when saving the graph and pass it to the next
+mapped open:
+
+```blood
+let receipt = tallyho.save_ann_checkpoint(cache_path, reader)?
+// Keep receipt in application state after the save succeeds.
+let reopened = tallyho.open_ann(root, cache_path, .Some(move receipt))?
+defer tallyho.close_ann(move reopened)
+let reused = tallyho.ann_reused(reopened)
+```
+
+`AnnCheckpoint` supports JSON. Keep it separate from the graph and
+index. **Only supply a receipt from a successful save of a trusted
+pair.** The checksum provides no authentication. Never accept a receipt
+from an untrusted client or pick one up automatically beside a cache.
+The CLI always runs ordinary synchronization.
+
+`save_ann_checkpoint` requires a disk snapshot with mapped segments
+and writes the same THA v1 bytes as `save_ann`. `open_ann` and
+`sync_mapped_ann` still validate the graph. They compare the receipt
+against the verified trailer, generation, guards, schema, analyzer,
+payload, longest ID bound and ordered BLAKE3 digests of the **complete**
+segment files. Matching still reads those bytes. It avoids per-vector
+decoding and comparison and reports all live vectors as reused.
+A missing or mismatched receipt takes the full sync path. If decoding
+the receipt fails, omit it. A damaged graph still fails validation.
 
 For a missing, damaged or unsupported cache, build from the typed snapshot
 and save again. A failed build or sync closes the supplied index; reopen

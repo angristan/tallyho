@@ -1,12 +1,18 @@
 # Compatibility and upgrades
 
 **Upgrade all readers and writers before the first write or compaction.**
+Tallyho 0.9 keeps the 0.8 segment, manifest, embedding and graph formats.
+Opening an existing index leaves it unchanged. Recompile Blood callers
+for the new reader and page definitions. Large quantized graphs can
+return different approximate neighbors with adaptive reranking. For
+reproducible fixed-beam comparisons, set `adaptive: false` on both builds
+and keep the same graph, `ef`, filters and `rerank`.
+
 Tallyho 0.8 reads 0.7 indexes. When a packed segment contains at least
 1,024 rows, a new writer can encode repeated positions in a
 [dictionary](blocks.md#position-dictionaries). A 0.7 reader or writer
-rejects the resulting `CURRENT`, including on append. Opening an existing
-index leaves it unchanged. To repack older rows, compact or rebuild from
-source after upgrading every client.
+rejects the resulting `CURRENT`, including on append. To repack older
+rows, compact or rebuild from source after upgrading every client.
 
 Tallyho 0.7 also reads 0.6 indexes. When writing at least 1,024 rows with
 matching fields, it can select a [mapped rectangular directory](packed.md#mapped-rectangular-core)
@@ -89,8 +95,10 @@ documents when moving from another engine such as Tantivy.
   default. To reproduce a 0.7 graph search, set `adaptive: false` and
   the same `ef` and `rerank`. An older CLI can silently ignore `adaptive`.
   Never truncate or overwrite a mapped file in place. Use `save_ann`
-  for atomic replacement. Recompile Blood callers that construct
-  `AnnSearch` or consume `AnnPage` against the new definitions.
+  for atomic replacement. The 0.9 [optional checkpoint](ann.md#reuse-a-verified-pair)
+  belongs in trusted application state. Losing it costs a full sync.
+  The CLI continues to verify the association on each open. `AnnPage`
+  can include `sign_seeds` or `filtered_slots` when those paths run.
 - [Suggestions and autocomplete](suggestions.md) and [spelling repair](relevance.md#typo-tolerant-bm25-for-natural-language-queries)
   are separate requests. Existing query defaults stay the same.
 
@@ -155,7 +163,8 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [measured sizes and platform checks](benchmarks/performance-08.md#build-targets).
+See the [0.9 platform checks](benchmarks/performance-09.md#platform-checks)
+and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
