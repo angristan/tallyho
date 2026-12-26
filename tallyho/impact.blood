@@ -124,18 +124,63 @@ priv fn verify_impacts(seg: Segment) fails { Error } {
     }
 }
 
+// Check every retained key, even if its group cannot beat the heap.
+// The first 65,536 row numbers fit in a bitmap. Use a set for the rest.
+priv fn check_impact_keys(seg: Segment, bytes: [u8], groups: u64) fails { Error } {
+    let seen: [u64; 1024] = [0; 1024]
+    let high = Set.new<u64>()
+    let at: u64 = 0
+    while at < bytes.len {
+        let tf = std.bytes.load_u32_le(bytes, at).to_u64()
+        let n = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        at += 8
+        let last: u64 = 0
+        for _ in 0..std.num.min(n, IMPACT_K) {
+            let key = std.bytes.load_u64_le(bytes, at)
+            at += 8
+            let row = key & 0xffff_ffff
+            let length = key >> 32
+            if key <= last || row >= row_count(seg) || length < tf || cached_length(seg, row) != length { fail .Corrupt }
+            if groups > 1 {
+                if row < 65536 {
+                    let slot = row >> 6
+                    let mask = 1u64 << (row & 63)
+                    if (seen[slot] & mask) != 0 { fail .Corrupt }
+                    seen[slot] |= mask
+                } else if !high.insert(row) { fail .Corrupt }
+            }
+            last = key
+        }
+    }
+}
+
+// On an immutable paged map, a nonzero capacity certifies the retained
+// keys and the minimum number of live rows in any truncated group.
+// Recheck the list CRC and both score boundaries on every request.
+priv fn impact_capacity(seg: Segment, slot: u64) -> u64 {
+    let .Some(bits) = seg.validated else { return 0 }
+    bits.with { checks =>
+        let impacts = checks.impacts.view_of()
+        impacts[slot].load(.Relaxed)
+    }
+}
+
 // For fixed TF, BM25 is nonincreasing with length, including rounded
 // arithmetic. A cutoff tie may cross either length boundary: an omitted
 // row of the cutoff length can precede a shorter retained row by ID.
 // Prove both strict drops before touching the heap.
-priv fn impact_search(seg: Segment, term: u64, live_df: u64, weight: Weight, boost: f64, range: u64,
+priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f64, range: u64,
                       k: u64, exact: bool, mut heap: std.BinaryHeap<OrderedHit>,
                       mut run: Execution) -> bool fails { Error } {
     if k > IMPACT_K { return false }
-    for list in seg.flat.impacts {
-        if list.term != term { continue }
+    for slot in 0..seg.flat.impacts.len() {
+        let list = seg.flat.impacts[slot]
+        if list.term != term.ordinal { continue }
         let bytes = impact_bytes(seg, list)?
-        let df = term_info(seg, term)?.df
+        let checked = impact_capacity(seg, slot)
+        if checked != 0 && checked < k { return false }
+        let capacity = IMPACT_K
+        let df = term.info.df
         let total: u64 = 0
         let prev: u64 = 0
         let at: u64 = 0
@@ -153,7 +198,7 @@ priv fn impact_search(seg: Segment, term: u64, live_df: u64, weight: Weight, boo
             if n > IMPACT_K {
                 // In a truncated group k retained, still-visible rows
                 // must precede every omission. Decide before offering.
-                if !seg.all_live {
+                if !seg.all_live && checked == 0 {
                     let kept: u64 = 0
                     for j in 0..IMPACT_K {
                         let row = std.bytes.load_u32_le(bytes, at - 8 * (j + 1)).to_u64()
@@ -161,6 +206,7 @@ priv fn impact_search(seg: Segment, term: u64, live_df: u64, weight: Weight, boo
                         if row_live(seg, row) { kept += 1 }
                     }
                     if kept < k { return false }
+                    capacity = std.num.min(capacity, kept)
                 }
                 let length = std.bytes.load_u64_le(bytes, at - 8) >> 32
                 let first = std.bytes.load_u64_le(bytes, at - 8 * IMPACT_K) >> 32
@@ -171,36 +217,39 @@ priv fn impact_search(seg: Segment, term: u64, live_df: u64, weight: Weight, boo
             }
         }
         if total != df { fail .Corrupt }
+        if checked == 0 {
+            check_impact_keys(seg, bytes, groups)?
+            if seg.validated is .Some(bits) {
+                bits.with { checks =>
+                    let impacts = checks.impacts.view_of()
+                    impacts[slot].store(capacity, .Relaxed)
+                }
+            }
+        }
         at = 0
-        // Check a repeated row across TF groups without growing a hash
-        // table on every small segment. Only higher ordinals need a set.
-        let seen: [u64; 1024] = [0; 1024]
-        let high = Set.new<u64>()
         let floor = ordered_floor(heap, k)
         while at < bytes.len {
             let tf = std.bytes.load_u32_le(bytes, at).to_u64()
             let n = std.bytes.load_u32_le(bytes, at + 4).to_u64()
             at += 8
-            let last: u64 = 0
-            for _ in 0..std.num.min(n, IMPACT_K) {
+            let end = at + 8 * std.num.min(n, IMPACT_K)
+            let previous: u64 = 0
+            let score: f64 = 0.0
+            while at < end {
                 let key = std.bytes.load_u64_le(bytes, at)
                 at += 8
                 let row = key & 0xffff_ffff
                 let length = key >> 32
-                if key <= last || row >= row_count(seg) || length < tf || cached_length(seg, row) != length { fail .Corrupt }
-                if groups > 1 {
-                    if row < 65536 {
-                        let slot = row >> 6
-                        let mask = 1u64 << (row & 63)
-                        if (seen[slot] & mask) != 0 { fail .Corrupt }
-                        seen[slot] |= mask
-                    } else if !high.insert(row) { fail .Corrupt }
+                if length != previous {
+                    previous = length
+                    score = bm25_length(weight, length, tf)? * boost
                 }
-                last = key
+                // Later rows have no higher score. Within one range a
+                // tied score can still win by ID across lengths or TFs.
+                if score < floor { break }
+                if score == floor && heap.peek_view() is .Some(worst) && worst.range < range { break }
                 if !row_live(seg, row) { continue }
-                let score = bm25_length(weight, length, tf)? * boost
                 run.scored_rows += 1
-                if score < floor { continue }
                 if !score.is_finite() { fail .Invalid }
                 let hit = OrderedHit { range, row, score }
                 if heap.len() < k { heap.push(hit) }
@@ -209,8 +258,9 @@ priv fn impact_search(seg: Segment, term: u64, live_df: u64, weight: Weight, boo
                 }
                 floor = ordered_floor(heap, k)
             }
+            at = end
         }
-        if exact { run.page.total += live_df }
+        if exact { run.page.total += term.candidates }
         run.skipped_blocks += (df + 127) / 128
         run.pruned_windows += 1
         return true

@@ -89,23 +89,38 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
     let floor = ordered_floor(heap, k)
+    // The cursor already checked the primary CRC. All earlier ranges
+    // precede this one by ID, so even a rounded tie loses. Use the
+    // current weight, norms and boost; only lengths survive queries.
+    if floor >= 0.0 && live_hint(seg, c.term) is .Some(hint) && hint.shortest != 0 &&
+       ordered_score(c, factors, hint.shortest, 1)? <= floor {
+        run.skipped_blocks += c.table.blocks
+        run.pruned_windows += 1
+        if exact { run.page.total += hint.df }
+        return
+    }
+    let shortest = if seg.flat.norms == 0 { 0u64 } else { 255u64 }
     for b in 0..c.table.blocks {
         if stop.is_set() { return }
         let frame = if b == 0 { c.frame } else { block_frame(data, c.table, b)? }
         if !exact && block_ceiling(c, frame) < floor {
+            shortest = 0
             run.skipped_blocks += 1
             run.pruned_windows += 1
             continue
         }
         run.decoded_blocks += 1
+        if frame.bound.max_tf != 1 { shortest = 0 }
         // Preserve the decoder's error precedence if a boost can overflow
         // before the final gap check. BM25's TF factor is at most 2.2.
         if seg.flat.norms != 0 && frame.bound.max_tf == 1 && (c.weight.idf * 3.0 * c.boost).is_finite() {
             let width = ordered_width(data, frame)?
             if width <= 8 {
                 let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
-                run.scored_rows += ordered_unit(data, frame, norms, width, c, factors, range, k,
-                                                 mut heap, mut floor, seg.live.view_of())?
+                let (scored, minimum) = ordered_unit(data, frame, norms, width, c, factors, range, k,
+                                                     mut heap, mut floor, seg.live.view_of())?
+                run.scored_rows += scored
+                shortest = std.num.min(shortest, minimum)
                 continue
             }
         }
@@ -115,14 +130,15 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
             let length = cached_length(seg, item.row)
             if item.last >= length { fail .Corrupt }
             if !row_live(seg, item.row) { continue }
+            shortest = std.num.min(shortest, length)
             run.scored_rows += 1
             let score = ordered_score(c, factors, length, item.count)?
             ordered_offer(mut heap, k, range, item.row, score, mut floor)?
         }
     }
-    // An exact collector visits every live posting, including when a
-    // physical-statistics union resolved to one list on this segment.
-    if exact { run.page.total += run.scored_rows - before }
+    let count = run.scored_rows - before
+    if shortest != 0 && count != 0 { remember_live(seg, c.term, count, shortest) }
+    if exact { run.page.total += count }
 }
 
 // A sparse frame can span many windows. Specialize unit-frequency

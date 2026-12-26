@@ -102,10 +102,26 @@ On a partially visible ordered segment, the first live-frequency pass
 checks every posting against its field length. Paged and rectangular
 readers can remember successful validation for the first 32,768 term
 ordinals in at most 4 KiB per segment. This survives append refreshes of
-the same mapping. Later passes can skip blocks with no hidden rows and
-subtract hidden matches in the others. For widely spaced postings the
-reader decodes the block instead of scanning more visibility words than
-postings. A fresh reader checks again.
+the same mapping. On a later scan the reader can skip blocks with no
+hidden rows and subtract hidden matches in the others. For widely spaced
+postings it decodes the block instead of scanning more visibility words
+than postings.
+
+The reader also keeps up to 64 [live counts](../tallyho/ordered_visibility.blood)
+per eligible segment. Each eight-byte atomic slot holds a term ordinal,
+a 24-bit count (including zero) and an optional minimum length. A collision
+evicts the old entry. Larger counts go uncached. A change to a segment's
+visibility clears its counts and [impact capacities](impact.md), leaving
+other segments alone. A fresh reader starts with empty tables.
+
+For a paged list where every frequency is one, a complete scan can record
+the shortest **visible** field length. When a later search reaches that
+list with a full heap, it scores that length using the current statistics,
+norms and boost. If the score cannot beat the heap's worst hit, the
+[single-list collector](../tallyho/ordered_search.blood) can skip the
+range and still add its exact live count. A tie loses because all earlier
+base ranges precede it in ID order. Overlapping edits still compete by ID.
+Scans that omit blocks cannot establish a minimum.
 
 Opening a posting cursor checks the entire mapped list CRC, even if all
 its blocks later lose. The live-frequency pass can supply that check

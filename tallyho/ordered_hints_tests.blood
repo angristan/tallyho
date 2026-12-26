@@ -1,0 +1,271 @@
+namespace tallyho
+
+test "a repeated unit list prunes tied ranges and recomputes live counts after reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-unit-bound")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["a", "z"] {
+            let batch = Batch {}
+            for i in 0..8192u64 {
+                let text = if i % 32 == 0 { "rare twice" } else { "pad" }
+                if i == 8160 { text.push(" twice") }
+                batch.documents.push(competitive_doc("$prefix${10000 + i}", text))
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 10, offset: 2, clauses: [Clause { field: "body", text: "rare" }] }
+        let ord = lookup_terms(index.segments[0], "body", "rare", "term")?[0]
+        assert live_hint(index.segments[0], ord).is_none()
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert search_cancellable(index, q, stop)?.is_none()
+        assert live_hint(index.segments[0], ord).is_none()
+        let cold = check_competitive(index, q, true)?
+        assert cold.decoded_blocks == 4 && cold.page.total == 512
+        let .Some(hint) = live_hint(index.segments[0], ord) else { fail Error.Invalid }
+        assert hint.df == 256 && hint.shortest == 2
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            q.tantivy_norms = physical
+            q.clauses[0].boost = if physical { std.f64.from_bits(1) } else { 1.7 }
+            for exact in [false, true] {
+                let warm = check_competitive(index, q, exact)?
+                assert warm.skipped_blocks == 2 && warm.scored_rows == 256
+                assert warm.page.hits[0].id == "a10064"
+            }
+        }
+        // Force ordinary scoring despite the impact summary. Every match
+        // underflows to positive zero and still counts on a skipped tie.
+        let zero = Query { limit: 33, clauses: [
+            Clause { field: "body", text: "pad", boost: std.f64.from_bits(1) }
+        ] }
+        assert check_competitive(index, zero, true)?.page.total == 15872
+        for exact in [false, true] {
+            let warm = check_competitive(index, zero, exact)?
+            assert warm.skipped_blocks == 62 && warm.scored_rows == 7936
+            assert warm.page.hits[0].id == "a10001"
+            for hit in warm.page.hits { assert hit.score.to_bits() == 0 }
+        }
+        // A later block has a second occurrence. The first block alone
+        // cannot establish a unit-frequency bound for the whole list.
+        q.clauses[0].text = "twice"
+        q.clauses[0].boost = 1.0
+        let _ = check_competitive(index, q, true)?
+        assert check_competitive(index, q, true)?.decoded_blocks == 4
+        let _ = commit(root, Batch { deletes: ["z10000", "z10032"] })?
+        assert reload_segments(root, mut index)? is .Some(1)
+        assert live_hint(index.segments[1], ord).is_none()
+        assert live_hint(index.segments[2], ord).is_some()
+        q.clauses[0].text = "rare"
+        assert check_competitive(index, q, true)?.page.total == 510
+        let .Some(edited) = live_hint(index.segments[1], ord) else { fail Error.Invalid }
+        assert edited.df == 254 && edited.shortest == 2
+        // The physical union has a dictionary DF of 256 in the second
+        // range. Its counted collector needs the live value, even on a tie.
+        q.clauses.push(Clause { field: "body", text: "absent" })
+        let union = check_competitive(index, q, true)?
+        assert union.page.total == 510 && union.skipped_blocks == 2
+        let _ = commit(root, Batch { documents: [competitive_doc("z10000", "rare")], deletes: ["z10064"] })?
+        assert reload_segments(root, mut index)? is .Some(1)
+        assert live_hint(index.segments[2], ord).is_none()
+        assert checked_postings(index.segments[2], ord)
+        q.tantivy_stats = false
+        q.offset = 0
+        compare_ordered(index, q)?
+        assert search(index, q)?.hits[0].id == "z10000"
+    }
+}
+
+test "only a complete unit-frequency validation learns a live length bound" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-first-bound")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let text = if i == 0 { "rare" } else if i == 256 { "rare twice twice" }
+                       else if i < 256 { "pad pad pad rare twice" } else { "pad" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10000"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[1]
+        let ord = lookup_terms(seg, "body", "rare", "term")?[0]
+        let t = term_info(seg, ord)?
+        let stop = std.sync.WaitFlag.new()
+        assert ordered_frequency(seg, ord, t, stop)? == 256
+        let .Some(hint) = live_hint(seg, ord) else { fail Error.Invalid }
+        // The sole shortest live posting is in the one-row final block.
+        assert hint.shortest == 3 && hint.df == 256
+        let mixed = lookup_terms(seg, "body", "twice", "term")?[0]
+        assert ordered_frequency(seg, mixed, term_info(seg, mixed)?, stop)? == 256
+        assert live_hint(seg, mixed) is .Some(other) && other.shortest == 0
+        // A later validated scan can skip everything after the first
+        // block and cannot claim its minimum covers the whole list.
+        clear_live_hints(seg)
+        assert checked_postings(seg, ord) && live_hint(seg, ord).is_none()
+        assert ordered_frequency(seg, ord, t, stop)? == 256
+        assert live_hint(seg, ord) is .Some(count) && count.shortest == 0
+        let q = Query { limit: 1, clauses: [Clause { field: "body", text: "rare" }] }
+        let run = check_competitive(index, q, false)?
+        assert run.page.hits[0].id == "id10256"
+        assert live_hint(seg, ord) is .Some(scored) && scored.shortest == 3
+    }
+}
+
+test "unit validation checks hidden lengths and the suffix before returning a bound" {
+    let rows: Vec<Posting> = []
+    for i in 0..257u64 { rows.push(Posting { row: i * 2, positions: [1] }) }
+    let bytes = encode_blocks(rows)?
+    let norms = Vec.filled<u8>(513, 255)
+    let live = Vec.filled<bool>(513, true)
+    let table = open_blocks(bytes.view_of(), 513)?
+    let stop = std.sync.WaitFlag.new()
+    live[128] = false
+    let hint = unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)?
+    assert hint is .Some(found) && found.shortest == 255 && found.df == 256
+    for row in [128u64, 256, 512] {
+        norms[row] = 1
+        assert (try unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)) is .Err(.Corrupt)
+        norms[row] = 255
+    }
+    std.slice.fill(mut live.items.slice_mut(0, 513), false)
+    let empty = unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)?
+    assert empty is .Some(none) && none.shortest == 0 && none.df == 0
+    stop.notify_all()
+    assert unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)?.is_none()
+}
+
+priv fn race_live_count(slots: [std.sync.Atomic<u64>], ordinal: u64, count: u64, length: u64) {
+    for _ in 0..4096 {
+        store_live(slots, ordinal, count, length)
+        if load_live(slots, ordinal) is .Some(hint) { assert hint.df == count && hint.shortest == length }
+    }
+}
+
+test "concurrent eviction keeps the live count and length with their ordinal" {
+    provide { std.tasks.PoolTasks } {
+        let slots = Vec.zeroed_atomic_u64(64)
+        scope {
+            let other = fork { race_live_count(slots.view_of(), 0, 0, 0) }
+            race_live_count(slots.view_of(), 64, 0xff_ffff, 255)
+            other.join_ok()
+        }
+        store_live(slots.view_of(), 0, 17, 1)
+        store_live(slots.view_of(), 64, 0x100_0000, 1)
+        store_live(slots.view_of(), 64, 32, 256)
+        assert load_live(slots.view_of(), 64).is_none()
+        assert load_live(slots.view_of(), 0) is .Some(hint) && hint.df == 17 && hint.shortest == 1
+    }
+}
+
+test "live count slots distinguish a hidden ordinal zero from empty and colliding terms" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-count-collision")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let text = if i == 0 { "abscond" } else { "token${100 + i % 128}" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10000", "id10063"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[1]
+        assert seg.flat.norms != 0 && term_count(seg) == 129
+        let hidden = term_info(seg, 0)?
+        let visible = term_info(seg, 64)?
+        let stop = std.sync.WaitFlag.new()
+        assert live_hint(seg, 0).is_none()
+        assert ordered_frequency(seg, 0, hidden, stop)? == 0
+        assert live_hint(seg, 0) is .Some(zero) && zero.df == 0
+        assert live_hint(seg, 64).is_none()
+        assert ordered_frequency(seg, 64, visible, stop)? == 63
+        assert live_hint(seg, 0).is_none() && checked_postings(seg, 0)
+        assert live_hint(seg, 64) is .Some(kept) && kept.df == 63
+        let bad = visible
+        bad.crc ^= 1
+        assert (try ordered_frequency(seg, 64, bad, stop)) is .Err(.Corrupt)
+        assert ordered_frequency(seg, 0, hidden, stop)? == 0
+        assert live_hint(seg, 64).is_none()
+        let q = Query { limit: 8, clauses: [Clause { field: "body", text: "abscond" },
+                                           Clause { field: "body", text: "token163" }] }
+        compare_ordered(index, q)?
+    }
+}
+
+test "impact capacity expires with the mask and warm requests still check the summary CRC" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-capacity")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let text = if i % 2 == 0 { "common" } else { "common common" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 32, clauses: [Clause { field: "body", text: "common" }] }
+        assert impact_capacity(index.segments[0], 0) == 0
+        assert check_competitive(index, q, true)?.decoded_blocks == 0
+        assert impact_capacity(index.segments[0], 0) == 32
+        let _ = commit(root, Batch { deletes: ["id10000", "id10001", "id10003", "id10005"] })?
+        assert reload_segments(root, mut index)? is .Some(1)
+        assert impact_capacity(index.segments[1], 0) == 0
+        q.limit = 10
+        assert check_competitive(index, q, false)?.decoded_blocks == 0
+        // Two truncated groups retain 31 and 29 live rows respectively.
+        assert impact_capacity(index.segments[1], 0) == 29
+        q.limit = 29
+        q.tantivy_norms = true
+        assert check_competitive(index, q, true)?.decoded_blocks == 0
+        q.clauses[0].boost = std.f64.from_bits(1)
+        assert check_competitive(index, q, true)?.decoded_blocks == 64
+        q.clauses[0].boost = 1.0
+        q.limit = 30
+        let full = check_competitive(index, q, true)?
+        assert full.decoded_blocks == 64 && full.page.hits[29].id == "id10065"
+        index.segments[1].flat.impacts[0].crc ^= 1
+        for k in [10u64, 32] {
+            q.limit = k
+            assert (try search(index, q)) is .Err(.Corrupt)
+            assert (try top_k(index, q)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "a tied impact in the same range can win by ID at a greater length" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-tie")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        let filler = std.text.repeat(" pad", 24)
+        for i in 0..8192u64 {
+            // The complete TF=2 group visits the shorter, later ID first.
+            let text = if i < 2 { "hit hit${std.text.repeat(" pad", 39 - i)}" } else { "hit$filler" }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 1, clauses: [Clause { field: "body", text: "hit" }] }
+        for norms in [true, false, true] {
+            q.tantivy_norms = norms
+            for exact in [false, true] {
+                let run = check_competitive(index, q, exact)?
+                assert run.decoded_blocks == 0
+                assert run.page.hits[0].id == (if norms { "id10000" } else { "id10001" })
+            }
+        }
+    }
+}

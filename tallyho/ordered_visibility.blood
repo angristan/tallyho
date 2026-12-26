@@ -1,12 +1,23 @@
 namespace tallyho
 
-// Cap the proof table at 4 KiB per map; other terms take the complete
-// validation pass each time. Reuse it if a later edit hides a row.
+priv struct PostingChecks {
+    positions: Vec<std.sync.Atomic<u64>>
+    live: Vec<std.sync.Atomic<u64>>
+    impacts: Vec<std.sync.Atomic<u64>>
+}
+
+// Up to 4 KiB of position checks survive edits. Keep the much smaller
+// live-frequency table separate so a changed mask can invalidate it.
 priv fn prepare_validation(mut seg: Segment) {
     if seg.validated.is_some() || seg.start == 0 || (seg.flat.norms == 0 && seg.table.records.is_empty()) { return }
     let n = std.num.min(512, (term_count(seg) + 63) / 64)
     if n == 0 { return }
-    let previous = std.mem.replace(mut seg.validated, .Some(Shared.new(Vec.zeroed_atomic_u64(n))))
+    let checks = PostingChecks {
+        positions: Vec.zeroed_atomic_u64(n),
+        live: Vec.zeroed_atomic_u64(std.num.min(64, term_count(seg))),
+        impacts: Vec.zeroed_atomic_u64(seg.flat.impacts.len())
+    }
+    let previous = std.mem.replace(mut seg.validated, .Some(Shared.new(move checks)))
     if move previous is .Some(old) { Shared.release(move old) }
 }
 
@@ -17,8 +28,8 @@ priv fn prepare_hidden(mut seg: Segment) {
 
 priv fn checked_postings(seg: Segment, ordinal: u64) -> bool {
     let .Some(bits) = seg.validated else { return false }
-    bits.with { words =>
-        let view_bits = words.view_of()
+    bits.with { checks =>
+        let view_bits = checks.positions.view_of()
         ordinal / 64 < view_bits.len && view_bits[ordinal / 64].load(.Relaxed) & (1u64 << (ordinal % 64)) != 0
     }
 }
@@ -27,11 +38,53 @@ priv fn checked_postings(seg: Segment, ordinal: u64) -> bool {
 // buffer. Concurrent first readers can safely repeat the same validation.
 priv fn mark_postings_checked(seg: Segment, ordinal: u64) {
     let .Some(bits) = seg.validated else { return }
-    bits.with { words =>
-        let view_bits = words.view_of()
+    bits.with { checks =>
+        let view_bits = checks.positions.view_of()
         if ordinal / 64 < view_bits.len {
             let _ = view_bits[ordinal / 64].fetch_or(1u64 << (ordinal % 64), .Relaxed)
         }
+    }
+}
+
+@derive(Copy)
+priv struct LiveHint {
+    df: u64
+    // Nonzero only after visiting a whole list with unit frequencies.
+    shortest: u64
+}
+
+// Keep the ordinal, exact live count and optional byte-length bound in
+// one atomic word. Concurrent eviction only causes a miss. Adding one to
+// the ordinal distinguishes empty slots from a cached zero count.
+priv fn load_live(slots: [std.sync.Atomic<u64>], ordinal: u64) -> Option<LiveHint> {
+    let pair = slots[ordinal % slots.len].load(.Relaxed)
+    if pair >> 32 != ordinal + 1 { return .None }
+    .Some(LiveHint { df: pair & 0xff_ffff, shortest: (pair >> 24) & 255 })
+}
+
+priv fn store_live(slots: [std.sync.Atomic<u64>], ordinal: u64, df: u64, shortest: u64) {
+    if ordinal >= 0xffff_ffff || df > 0xff_ffff || shortest > 255 { return }
+    let pair = ((ordinal + 1) << 32) | (shortest << 24) | df
+    slots[ordinal % slots.len].store(pair, .Relaxed)
+}
+
+priv fn live_hint(seg: Segment, ordinal: u64) -> Option<LiveHint> {
+    let .Some(bits) = seg.validated else { return .None }
+    bits.with { checks => load_live(checks.live.view_of(), ordinal) }
+}
+
+priv fn remember_live(seg: Segment, ordinal: u64, df: u64, shortest: u64) {
+    let .Some(bits) = seg.validated else { return }
+    bits.with { checks => store_live(checks.live.view_of(), ordinal, df, shortest) }
+}
+
+priv fn clear_live_hints(seg: Segment) {
+    let .Some(bits) = seg.validated else { return }
+    bits.with { checks =>
+        let slots = checks.live.view_of()
+        for i in 0..slots.len { slots[i].store(0, .Relaxed) }
+        let impacts = checks.impacts.view_of()
+        for i in 0..impacts.len { impacts[i].store(0, .Relaxed) }
     }
 }
 
@@ -39,9 +92,9 @@ priv fn mark_postings_checked(seg: Segment, ordinal: u64) {
 // range filters and lets a scorer skip unchanged portions of a segment.
 priv fn cache_hidden(mut seg: Segment) {
     seg.hidden = []
-    // Impacts can skip primary positions on an untouched segment even
-    // when an edit elsewhere makes their validation mandatory.
-    if seg.all_live && !seg.flat.impacts.is_empty() { prepare_validation(mut seg) }
+    clear_live_hints(seg)
+    // Fully visible paged lists can learn a score bound before any edit.
+    if seg.all_live && seg.flat.norms != 0 && seg.ordered_ids { prepare_validation(mut seg) }
     if seg.all_live || !seg.has_live || !seg.ordered_ids { return }
     prepare_hidden(mut seg)
     for i in 0..seg.live.len() {
@@ -84,6 +137,40 @@ priv fn ordered_hidden(data: [u8], f: BlockFrame, width: u64, norms: [u8], live:
     hidden
 }
 
+// On the first scan, every position needs checking. For unit lists
+// collect the shortest visible length at the same time. Later scans can
+// skip entire blocks, so they cannot establish this bound.
+@overflow(wrap)
+priv fn unit_frequency(data: [u8], t: BlockTable, norms: [u8], live: [bool], stop: std.sync.WaitFlag)
+    -> Option<LiveHint> fails { Error } {
+    let df = t.df
+    let shortest = 255u64
+    let items = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    for b in 0..t.blocks {
+        if stop.is_set() { return .None }
+        let frame = block_frame(data, t, b)?
+        if frame.bound.max_tf != 1 { fail .Corrupt }
+        let width = ordered_width(data, frame)?
+        if width <= 8 {
+            ordered_walk(data, frame, width, 0) { _, row, _, last =>
+                if row >= norms.len || last >= norms[row].to_u64() { fail .Corrupt }
+                if live[row] { shortest = std.num.min(shortest, norms[row].to_u64()) }
+                else { df -= 1 }
+            }?
+            continue
+        }
+        frame_counts(data, frame, mut items)?
+        for i in 0..frame.n {
+            let hit = items[i]
+            let length = norms[hit.row].to_u64()
+            if hit.last >= length { fail .Corrupt }
+            if live[hit.row] { shortest = std.num.min(shortest, length) }
+            else { df -= 1 }
+        }
+    }
+    .Some(LiveHint { df, shortest: if df == 0 { 0 } else { shortest } })
+}
+
 // The dictionary DF counts physical rows. Subtract the hidden matches
 // using the checked block bounds. Check all positions on first use,
 // including blocks with no hidden rows. Always recheck the posting CRC.
@@ -95,6 +182,15 @@ priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.
     if checked && seg.all_live { return info.df }
     let t = open_blocks(data, row_count(seg))?
     if t.df != info.df { fail .Corrupt }
+    if !seg.all_live && live_hint(seg, ordinal) is .Some(hint) { return hint.df }
+    if !checked && !seg.all_live && seg.flat.norms != 0 && t.df > 128 &&
+       std.bytes.load_u32_le(data, t.payload - 4).to_u64() == t.df {
+        let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + t.rows]
+        let .Some(hint) = unit_frequency(data, t, norms, seg.live.view_of(), stop)? else { return 0 }
+        mark_postings_checked(seg, ordinal)
+        remember_live(seg, ordinal, hint.df, hint.shortest)
+        return hint.df
+    }
     let field = term_field(seg, ordinal)
     let df = t.df
     let cached = cached_lengths(seg)
@@ -133,5 +229,6 @@ priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.
         }
     }
     if !checked { mark_postings_checked(seg, ordinal) }
+    if !seg.all_live { remember_live(seg, ordinal, df, 0) }
     df
 }

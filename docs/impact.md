@@ -66,6 +66,14 @@ unsupported cases use the ordinary collectors.
   where available.
 - A row can belong to only one frequency group. The reader tracks the
   first 65,536 row ordinals with a bitmap and larger ordinals with a set.
+  On an immutable paged map, it can reuse the checked keys and the
+  smallest surviving count among truncated groups, up to 32. This costs
+  eight bytes per summary, at most 256 bytes per segment. A visibility
+  change clears the counts. Each use still checks the summary CRC and
+  each qualifying request checks the score boundaries again.
+- Within a group the collector scores each distinct length once. It can
+  stop when the score drops below the threshold or ties a hit from an
+  earlier range. A tie within the current range still needs the ID check.
   `verify_impacts` rebuilds every stored list from the primary postings
   and lengths and requires byte equality, even if both checksums were
   recomputed.
