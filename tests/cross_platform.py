@@ -375,7 +375,7 @@ def vectors(writer, reader, index):
     compare(page(writer, reader, "ann-knn", index, graph, query=cutoff)["hits"], nearest["hits"])
 
 
-def wide_vectors(writer, reader, index):
+def wide_vectors(writer, reader, index, previous):
     # Exercise complete SIMD blocks and a tail in quantized construction.
     def vector(i):
         return dict(field="dense", model="codes/v1",
@@ -392,6 +392,56 @@ def wide_vectors(writer, reader, index):
     exact = page(writer, reader, "knn", index, **query)
     assert ids(exact)[0] == "v47"
     compare(page(writer, reader, "ann-knn", index, a, query=query)["hits"], exact["hits"])
+    # Apply the same mapped replacement and then a bulk deletion to
+    # independent caches on each architecture. THA and THG stay at v1.
+    for edit, changes in [
+        (dict(documents=[dict(document("v1"), embeddings=[vector(111)])]),
+         dict(upserts=1, deletes=0, unchanged=95)),
+        (dict(deletes=[f"v{i}" for i in range(0, 96, 3)]),
+         dict(upserts=0, deletes=32, unchanged=64)),
+    ]:
+        reader("commit-vectors", index, schema=SCHEMA, storage="I8", **edit)
+        assert writer("sync-ann", index, a)["changes"] == changes
+        assert reader("sync-ann", index, b)["changes"] == changes
+        assert a.read_bytes() == b.read_bytes()
+        exact = page(writer, reader, "knn", index, **query)
+        ann = page(writer, reader, "ann-knn", index, a, query=query)
+        compare(ann["hits"], exact["hits"])
+        if previous:
+            compare(previous("ann-knn", index, b, query=query)["hits"], exact["hits"])
+
+
+def small_commits(writer, reader, index, previous):
+    def append(client, i):
+        doc = dict(id=f"d{i}", text=[dict(name="body", value=f"event {i}")])
+        assert client("commit-with-payload", index, batch=dict(documents=[doc]),
+                      payload=f"offset:{i}") == dict(generation=i)
+
+    for i in range(1, 9):
+        append(previous or writer, i)
+    append(writer, 9)
+    current = index / "CURRENT"
+    pack = index / "seg-9.th"
+    assert not pack.exists()
+    assert page(writer, reader, "payload", index) == "offset:9"
+    assert reader("commit", index) == dict(generation=10)
+    append(reader, 11)
+    assert pack.read_bytes()[:4] == b"THPK" and not (index / "seg-11.th").exists()
+    assert page(writer, reader, "verify", index)["documents"] == 10
+    assert page(writer, reader, "payload", index) == "offset:11"
+    query = dict(clauses=[dict(field="body", text="event")])
+    assert page(writer, reader, "search", index, **query)["total"] == 10
+    if previous:
+        before = {p.name: p.read_bytes() for p in index.iterdir()}
+        for op in ("verify", "commit", "compact", "gc"):
+            assert "unsupported index version" in previous(op, index, reject=True)
+        assert before == {p.name: p.read_bytes() for p in index.iterdir()}
+    assert writer("compact", index) == dict(generation=12)
+    assert not pack.exists() and int.from_bytes(current.read_bytes()[4:8], "little") & 0x40000 == 0
+    assert page(writer, reader, "verify", index)["documents"] == 10
+    if previous:
+        assert previous("payload", index) == "offset:11"
+        assert previous("search", index, **query)["total"] == 10
 
 
 def passages(writer, reader, index):
@@ -486,13 +536,16 @@ def main():
     parser.add_argument("--previous", help="optional native 0.6 CLI for mixed generations and downgrade checks")
     parser.add_argument("--previous-07", help="optional native 0.7 CLI for position dictionary upgrade and downgrade checks")
     parser.add_argument("--previous-09", help="optional native 0.9 CLI for passage catalog interoperability")
+    parser.add_argument("--previous-010", help="optional native 0.10 CLI for ANN and manifest downgrade checks")
     args = parser.parse_args()
     host = cli(args.host)
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
     for writer, reader in [(host, target), (target, host)]:
         with TemporaryDirectory(prefix="th-cross-") as root:
-            for check in (flat, columns, typed, extensions, learned, vectors, wide_vectors, passages):
+            for check in (flat, columns, typed, extensions, learned, vectors, passages):
                 check(writer, reader, Path(root) / check.__name__)
+            for check in (wide_vectors, small_commits):
+                check(writer, reader, Path(root) / check.__name__, cli(args.previous_010) if args.previous_010 else None)
             mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
             if args.previous_07:
                 position_patterns(writer, reader, Path(root) / "patterns", cli(args.previous_07))

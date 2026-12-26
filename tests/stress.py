@@ -319,6 +319,35 @@ def interruptions(tmp):
         print(f"Passed: SIGKILL {point}, recovered generation {gen}, GC removed {removed}", flush=True)
 
 
+def interrupt_small_commits(tmp):
+    # An empty publication breaks the run so the next edit seals a pack.
+    for point in ("inline", "spill", "after-spill"):
+        root = tmp / point
+        live = {}
+        gen = 9 if point == "inline" else 10
+        for i in range(1, gen + 1):
+            seed = batch([] if i == 10 else [shipment(f"old-{i}", i, i)], "old")
+            assert run(root, COMMIT, seed) == dict(generation=i)
+            apply(live, seed)
+        current = root / "CURRENT"
+        pack = root / "seg-9.th"
+        assert not pack.exists()
+        before = current.read_bytes()
+        change = batch([shipment("pending", gen, 0)], "new", ["old-9"])
+        crash(root, COMMIT, change, pack.exists if point == "spill" else lambda: current.read_bytes() != before)
+        if point == "spill":
+            assert current.read_bytes() == before
+            verify(root, gen, live, "old")
+            assert run(root, "gc")["removed"] == [9] and not pack.exists()
+            assert run(root, COMMIT, change) == dict(generation=gen + 1)
+        apply(live, change)
+        verify(root, gen + 1, live, "new")
+        assert not (root / f"seg-{gen + 1}.th").exists()
+        assert run(root, "gc")["removed"] == []
+        assert pack.exists() == (point != "inline")
+        print(f"Passed: SIGKILL {point}, verified generation {gen + 1}", flush=True)
+
+
 def corruption(root):
     seed = batch([shipment(f"parcel-{i}", 1, i) for i in range(256)], "clean")
     live = {}
@@ -366,5 +395,6 @@ if __name__ == "__main__":
         tmp = Path(directory)
         # Complete all fork/trace work before starting Python threads.
         interruptions(tmp)
+        interrupt_small_commits(tmp)
         corruption(tmp / "damage")
         compete(tmp / "competition", args.rounds)
