@@ -9,6 +9,13 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 
+The [0.13 study](docs/benchmarks/performance-013.md) compares search
+and writes with 0.12. After 100 small commits on ten million documents,
+repeated top-20 searches took 3.510 → 0.245 ms for a rare term and
+12.089 → 5.545 ms for a common one. First calls cost more. Reusing a
+buffered writer saved work, but durable commits still stalled in
+filesystem syncs. Version 0.13 keeps the 0.12 index formats.
+
 Two studies compare 0.12 with 0.11:
 
 - [Finding an answer](docs/benchmarks/retrieval-012.md). With pretrained
@@ -35,10 +42,11 @@ Earlier studies cover [0.11 graph updates](docs/benchmarks/ann-011.md),
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
-Upgrade all readers and writers first. Since 0.11 a
+If upgrading from 0.11 or earlier, update all readers and writers first.
+Since 0.11 a
 [small commit](docs/transactions.md#small-commits) can put segments
-inside `CURRENT` or an immutable pack. Version 0.12 can compress
-inline segments. A 0.11 reader refuses a compressed manifest.
+inside `CURRENT` or an immutable pack. Since 0.12 the writer can
+compress inline segments. A 0.11 reader refuses a compressed manifest.
 An ordinary commit or compaction can select an [ordered](docs/flat.md)
 or [packed multi-field](docs/packed.md) layout that older builds reject.
 Eligible multi-field segments with at least 1,024 rows can use a

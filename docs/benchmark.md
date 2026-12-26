@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [0.12 search, reopening and single-precision BM25](benchmarks/performance-012.md),
+See [0.13 single terms and write latency](benchmarks/performance-013.md),
+[0.12 search, reopening and single-precision BM25](benchmarks/performance-012.md),
 [0.11 compaction, durable writes and ranking checks](benchmarks/performance-011.md),
 [0.10 filtered search, updates and score checks](benchmarks/performance-010.md),
 [0.9 mixed updates and compaction through ten million documents](benchmarks/performance-09.md),
@@ -205,11 +206,19 @@ The response includes `open_ns`, `documents`, `segments` and parallel
 latency percentiles. Only `exact` reports a numeric total. Requests are
 limited to 1 MiB and 1–100,000 repetitions.
 
+By default the counted search runs first for each query. Set the
+top-level `"top_first":true` to time top-only search first. Only the
+first collector of the first query can have `first_cold:true`. To
+compare both first calls, start a separate process for each order with
+one query. This gives each collector a fresh reader; cached file pages
+can still affect both. Both collectors must agree on every hit ID and
+score bit in rank order.
+
 To time a stored document read before searching, include a top-level
 `"get_id":"d00000000"` with an existing ID. `get_ns` measures `get` on
-that same reader, after opening and before the first exact query.
+that same reader, after opening and before the first query.
 `first_cold` is then false throughout. Add `open_ns`, `get_ns` if present
-and the first exact `first_ns` **within each trial** before computing
+and the first collector's `first_ns` **within each trial** before computing
 percentiles. Use the [standalone update drivers](../tests/native-tantivy/README.md)
 to measure commit, reload, search and compaction separately.
 

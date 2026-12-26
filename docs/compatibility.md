@@ -1,15 +1,20 @@
 # Compatibility and upgrades
 
-**Upgrade all readers and writers before the first write or compaction.**
+**Coming from 0.11 or earlier? Upgrade all readers and writers before
+the first write or compaction.**
 
-Tallyho 0.12 reads 0.11 indexes unchanged. A write that saves space
+Tallyho 0.13 keeps the 0.12 formats. Both versions can exchange
+indexes, including compressed inline runs. Recompile embedded callers
+with the matching compiler and standard library.
+
+Both versions read 0.11 indexes unchanged. A write that saves space
 by [compressing the inline frames](format-v3.md#inline-frames-and-packs)
 sets `0x80000` alongside `0x40000` on `CURRENT`. A 0.11 binary refuses
 that manifest. The guard can disappear on a spill or full compaction.
 Keep old writers out even if one snapshot happens to be readable.
 Segment files, immutable packs, THA v1 and THG v1 retain their layouts.
 
-Upgrade every process that executes a query before relying on
+Update every 0.11 or older query client before relying on
 [single-precision BM25](scoring.md#tantivy-comparisons) or
 [answer assessment](hybrid.md#decide-whether-to-show-an-answer).
 The older CLI ignores unknown request fields on compatible
@@ -19,7 +24,7 @@ callers against the new types. Opt-in `Auto` can select different
 hits and citations, especially around decisions and `+` suffixes in
 identifiers. The default fusion and scoring settings are unchanged.
 
-An `Auto` question such as “What did we agree?” can now trigger a
+Since 0.12, an `Auto` question such as “What did we agree?” can trigger a
 comparison of the first two hits. If either inspected field exceeds
 65,536 bytes, ranking returns `Limit` even at `k: 1`. A 0.11 request
 that never read those fields could succeed. Use `Literal` for code
@@ -218,13 +223,13 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.12 platform checks](benchmarks/performance-012.md#compatibility-and-recovery)
+See the [0.13 platform checks](benchmarks/performance-013.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
-The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).
+The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/57c3a3ced87622d27cf8a864cbf43902edcd36b0#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
-uses [blood-nix v0.4.1](https://github.com/grisetio/blood-nix/releases/tag/v0.4.1)
-and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
+uses [blood-nix v0.5.0](https://github.com/grisetio/blood-nix/releases/tag/v0.5.0)
+and [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
 Keep the compiler, sealed standard library and `pkgs.blood.source`
 packages together. Nix may need network access to populate its store.
 The Linux standard library reseal and application builds run offline with
