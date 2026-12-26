@@ -1,0 +1,72 @@
+namespace tallyho
+
+// Only specialize fixed-width columns that can hold the validated query's
+// canonical THV header and exactly one coordinate per query dimension.
+priv fn cosine_header(columns: Columns, embedding: Embedding, scoring: VectorScoring) -> Vec<u8> {
+    if !scoring.column { return [] }
+    let .Some(col) = columns.tags.get_view(embedding.field) else { return [] }
+    if col.stride == 0 { return [] }
+    let header: Vec<u8> = [84, 72, 86, 2]
+    bind.Pack.pack(embedding.field, mut header.items)
+    bind.Pack.pack(embedding.model, mut header.items)
+    bind.Pack.pack(scoring.query.len(), mut header.items)
+    if col.stride == header.len() + scoring.query.len() * 4 { return move header }
+    if col.stride == header.len() + scoring.query.len() * 8 {
+        header[3] = 1
+        return move header
+    }
+    []
+}
+
+// Unsigned magnitudes preserve IEEE order. Infinities and every NaN
+// sort above all finite magnitudes, so one maximum validates the row.
+priv fn packed_scale(data: [u8], n: u64, wide: bool) -> f64 fails { Error } {
+    if wide {
+        let peak: u64 = 0
+        for i in 0..n {
+            peak = std.num.max(peak, std.bytes.load_u64_le(data, i * 8) & 0x7fff_ffff_ffff_ffff)
+        }
+        if peak == 0 || peak >= 0x7ff0_0000_0000_0000 { fail .Corrupt }
+        return std.f64.from_bits(peak)
+    }
+    let peak: u32 = 0
+    for i in 0..n {
+        peak = std.num.max(peak, std.bytes.load_u32_le(data, i * 4) & 0x7fff_ffff)
+    }
+    if peak == 0 || peak >= 0x7f80_0000 { fail .Corrupt }
+    std.f32.from_bits(peak).to_f64()
+}
+
+priv fn packed_cosine(data: [u8], wide: bool, scoring: VectorScoring) -> f64 fails { Error } {
+    let n = scoring.query.len()
+    let scale = packed_scale(data, n, wide)?
+    let dot = 0.0
+    let squared = 0.0
+    for i in 0..n {
+        let value = if wide { std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)) }
+            else { std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)).to_f64() }
+        let x = value / scale
+        dot += scoring.query[i] * x
+        squared += x * x
+    }
+    std.num.max(-1.0, std.num.min(1.0, dot / std.f64.sqrt(scoring.norm * squared)))
+}
+
+priv fn row_cosine(seg: Segment, row: u64, schema: Schema, embedding: Embedding, scoring: VectorScoring,
+                   header: [u8]) -> Option<f64> fails { Error } {
+    if header.len != 0 {
+        for tag in seg.meta.rows[row].tags {
+            if tag.name != embedding.field { continue }
+            let raw = packed_tag(seg.columns, row, embedding.field)
+            if raw.len >= header.len && std.bytes.eq(raw[0..header.len], header) {
+                return .Some(packed_cosine(raw[header.len..], header[3] == 1, scoring)?)
+            }
+            break
+        }
+    }
+    // Even foreign models must pass full decoding before being skipped.
+    let .Some(candidate) = row_embedding(seg, row, schema, scoring.projection, embedding.field, scoring.column)?
+        else { return .None }
+    if candidate.value.model != embedding.model { return .None }
+    .Some(cosine_score(scoring.query, scoring.norm, candidate)?)
+}

@@ -227,11 +227,9 @@ priv fn scan_cosines(index: Index, embedding: Embedding, scoring: VectorScoring,
     let .Some(schema) = index.schema else { fail .Invalid }
     let total: u64 = 0
     for seg in index.segments {
+        let header = cosine_header(seg.columns, embedding, scoring)
         vector_rows(seg, filter, plan) { row =>
-            let .Some(candidate) = row_embedding(seg, row, schema, scoring.projection, embedding.field, scoring.column)?
-                else { return }
-            if candidate.value.model != embedding.model { return }
-            let score = cosine_score(scoring.query, scoring.norm, candidate)?
+            let .Some(score) = row_cosine(seg, row, schema, embedding, scoring, header.view_of())? else { return }
             if score < scoring.minimum { return }
             visit(seg.meta.rows[row], score)?
             total += 1
