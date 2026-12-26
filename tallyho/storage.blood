@@ -285,7 +285,25 @@ priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails 
     if meta.fst_length != size - at { fail .Corrupt }
 }
 
-priv fn map_file(root: str, id: u64, mut stamps: Vec<std.sys.Stat>) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+// Snapshot consumes the newest maps first. Overlap their directory and
+// checksum/FST reads without faulting under the lease or retaining FDs.
+// Guards are only a size hint: mapped tables include a larger column core.
+// Bound both the number of requests and the bytes even for a huge manifest.
+priv fn hint_segment(fd: std.os.Fd, size: u64, guards: u32, remaining: u64) needs { std.sys.Fs } {
+    let table = (guards & (MAPPED_TABLE_FORMAT | FLAT_FORMAT)) == MAPPED_TABLE_FORMAT
+    if remaining > (if table { 16u64 } else { 64u64 }) { return }
+    let head = if table { 768u64 * 1024 } else { 96u64 * 1024 }
+    let tail: u64 = 4096
+    if size <= head + tail {
+        let _ = (try std.sys.advise_file(fd.borrow(), 0, size, .WillNeed)).ok()
+        return
+    }
+    let _ = (try std.sys.advise_file(fd.borrow(), 0, head, .WillNeed)).ok()
+    let _ = (try std.sys.advise_file(fd.borrow(), size - tail, tail, .WillNeed)).ok()
+}
+
+priv fn map_file(root: str, list: Manifest, i: u64, mut stamps: Vec<std.sys.Stat>) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    let id = list.segments[i]
     let fd = std.sys.Fs.open("$root/seg-$id.th", std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => {
             if e.kind is .NotFound { fail .Corrupt }
@@ -295,6 +313,7 @@ priv fn map_file(root: str, id: u64, mut stamps: Vec<std.sys.Stat>) -> std.ReadM
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
     if !(st.kind is .File) || st.len < 16 || st.len > MAX_FILE { fail .Corrupt }
+    hint_segment(fd, st.len, list.guards, list.segments.len() - i)
     stamps.push(st)
     std.sys.Fs.mmap_ro_fd(fd) catch { e => fail .Io }
 }
@@ -332,7 +351,7 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
         std.json.decode_bytes<Metadata>(raw[12..start]) catch { e => fail .Corrupt }
     }
     if meta.generation != id || !same_analysis(meta.analyzer, analyzer) { fail .Corrupt }
-    if version < FORMAT && (meta.flat || meta.paged || meta.packed || meta.split || meta.mapped_table || meta.impacts || !meta.record_blocks.is_empty() ||
+    if version < FORMAT && (meta.flat || meta.paged || meta.packed || meta.patterns || meta.split || meta.mapped_table || meta.impacts || !meta.record_blocks.is_empty() ||
        filtered_analysis(meta.analyzer) || extended_analysis(meta.analyzer)) { fail .Corrupt }
     if version >= FORMAT && directory_format(meta) != wire { fail .Corrupt }
     if version < POSITION_FORMAT && !meta.extents.is_empty() { fail .Corrupt }
@@ -367,7 +386,7 @@ priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, r
     let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns, mut flat, mut lengths,
                              selected, mut source, mut table, mut columns)?
     if !meta.split && selected is .Some(names) { select_tags(names, mut meta.rows, mut source) }
-    if has_columns { columns = build_columns(meta.rows) }
+    if has_columns { columns = read_columns(mut meta.rows, repeated.byte_columns)? }
     let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
     let version = segment_format(std.bytes.load_u32_le(backing.view_of(), 4))?
     let size = backing.len() - start - 4
@@ -413,7 +432,7 @@ priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps:
     let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>(), stamps: move stamps }
     errdefer close_maps(move pinned)
     for i in pinned.stamps.len()..pinned.list.segments.len() {
-        let backing = map_file(root, pinned.list.segments[i], mut pinned.stamps)?
+        let backing = map_file(root, pinned.list, i, mut pinned.stamps)?
         pinned.maps.push_linear(move backing)
     }
     check_lease(root, lock)?
@@ -453,6 +472,7 @@ priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix:
            (seg.meta.impacts && (pinned.list.guards & IMPACT_FORMAT) == 0) ||
            (seg.meta.split && (pinned.list.guards & SPLIT_FORMAT) == 0) ||
            (seg.meta.mapped_table && (pinned.list.guards & MAPPED_TABLE_FORMAT) == 0) ||
+           (seg.meta.patterns && (pinned.list.guards & PATTERN_FORMAT) == 0) ||
            (seg.meta.flat && (pinned.list.guards & FLAT_FORMAT) == 0) ||
            (seg.meta.paged && (pinned.list.guards & PAGED_FORMAT) == 0) {
             close_segment(move seg)

@@ -23,8 +23,11 @@ priv const FLAT_FORMAT: u32 = 0x1000000
 // Short field lengths and a separately checksummed directory in the data region.
 priv const PAGED_FORMAT: u32 = 0x02000000
 priv const PACKED_FORMAT: u32 = 0x04000000
+// Position dictionaries in packed multi-field segments. Keep the bit
+// in CURRENT as well so older clients refuse even an append-only write.
+priv const PATTERN_FORMAT: u32 = 0x40000000
 priv const SEGMENT_GUARDS: u32 = RECORD_FORMAT | JSON_PATH_FORMAT | FLAT_FORMAT | PAGED_FORMAT | PACKED_FORMAT |
-    IMPACT_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT
+    IMPACT_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT | PATTERN_FORMAT
 
 // Required by the analyzer declaration itself, even in an empty index.
 priv const GREEDY_FORMAT: u32 = 0x4000
@@ -45,6 +48,7 @@ priv fn base_format(frame: u32) -> u32 fails { Error } {
     if (frame & (PAGED_FORMAT | IMPACT_FORMAT)) != 0 && (frame & FLAT_FORMAT) == 0 { fail .Unsupported }
     if (frame & MAPPED_TABLE_FORMAT) != 0 && (frame & SPLIT_FORMAT) == 0 { fail .Unsupported }
     if (frame & SPLIT_FORMAT) != 0 && (frame & PACKED_FORMAT) == 0 { fail .Unsupported }
+    if (frame & PATTERN_FORMAT) != 0 && (frame & PACKED_FORMAT) == 0 { fail .Unsupported }
     if (frame & (FLAT_FORMAT | PACKED_FORMAT)) != 0 && version != FORMAT { fail .Unsupported }
     if (frame & (JSON_PATH_FORMAT | JSON_OPTIONS_FORMAT)) != 0 && version < JSON_FORMAT { fail .Unsupported }
     if version == 0 || version > FAST_JSON_FORMAT { fail .Unsupported }
@@ -58,7 +62,8 @@ priv fn base_format(frame: u32) -> u32 fails { Error } {
 priv fn segment_format(wire: u32) -> u32 fails { Error } {
     let version = base_format(wire)?
     if (wire & FLAT_FORMAT) != 0 && (wire & ~(PAGED_FORMAT | IMPACT_FORMAT)) != (FLAT_FORMAT | FORMAT) { fail .Unsupported }
-    if (wire & PACKED_FORMAT) != 0 && (wire & ~(RECORD_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT)) != (PACKED_FORMAT | FORMAT) { fail .Unsupported }
+    if (wire & PACKED_FORMAT) != 0 &&
+       (wire & ~(RECORD_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT | PATTERN_FORMAT)) != (PACKED_FORMAT | FORMAT) { fail .Unsupported }
     if version > POSITION_FORMAT && version < TEXT_FORMAT { fail .Unsupported }
     version
 }
@@ -68,6 +73,7 @@ priv fn directory_format(meta: Metadata) -> u32 {
     if meta.flat { version |= FLAT_FORMAT }
     if meta.paged { version |= PAGED_FORMAT }
     if meta.packed { version |= PACKED_FORMAT }
+    if meta.patterns { version |= PATTERN_FORMAT }
     if meta.split { version |= SPLIT_FORMAT }
     if meta.mapped_table { version |= MAPPED_TABLE_FORMAT }
     if meta.impacts { version |= IMPACT_FORMAT }

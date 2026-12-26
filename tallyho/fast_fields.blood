@@ -128,11 +128,11 @@ priv fn fast_tag_budget(field: FastField) -> FastTagBudget {
     FastTagBudget { work: std.u64.MAX, bytes: std.u64.MAX }
 }
 
-priv fn fast_tag_matches(tag: Field, name: str, mut budget: FastTagBudget) -> bool fails { Error } {
+priv fn fast_tag_matches(columns: Columns, row: u64, tag: Field, name: str, mut budget: FastTagBudget) -> bool fails { Error } {
     json_charge(mut budget.work, 1)?
     json_charge(mut budget.bytes, tag.name.len())?
     if tag.name != name { return false }
-    json_charge(mut budget.bytes, tag.value.len())?
+    json_charge(mut budget.bytes, tag_value(columns, row, tag).len())?
     true
 }
 
@@ -145,7 +145,7 @@ priv fn read_fast_row(seg: Segment, row: u64, plan: FastPlan, mut budget: FastTa
     values.clear()
     // Tag ordinals retain only the first occurrence of each key in a row.
     for tag in row_tags(seg, row).view_of() {
-        if fast_tag_matches(tag, plan.name, mut budget)? {
+        if fast_tag_matches(seg.columns, row, tag, plan.name, mut budget)? {
             values.push(fast_tag(plan.kind, tag.value)?)
         }
     }
@@ -234,7 +234,7 @@ pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
                 if plan.repeated_tags {
                     count = 0
                     for tag in row_tags(seg, i).view_of() {
-                        if fast_tag_matches(tag, plan.name, mut budget)? { count += 1 }
+                        if fast_tag_matches(seg.columns, i, tag, plan.name, mut budget)? { count += 1 }
                     }
                 }
                 result.max_per_document = std.num.max(result.max_per_document, count)

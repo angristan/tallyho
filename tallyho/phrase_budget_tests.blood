@@ -1,0 +1,43 @@
+namespace tallyho
+
+test "phrase budgets cover mixed position blocks per regex slot and distinct literal list" {
+    let batch = Batch {}
+    for i in 0..1025u64 {
+        let text = std.text.repeat("tea ", 8)
+        if i < 128 { text.push("leaf tea") }
+        batch.documents.push(Document { id: "doc$i", text: [
+            Field { name: "title", value: move text }, Field { name: "other", value: "x" },
+        ] })
+    }
+    let seg = build_configured_segment(batch, 1, .None, .Some(CHUNK_BYTES))?
+    defer close_segment(move seg)
+    let tea = lookup_terms(seg, "title", "tea", "term")?[0]
+    let leaf = lookup_terms(seg, "title", "leaf", "term")?[0]
+    let data = term_bytes(seg, tea)?
+    let table = open_blocks(data, row_count(seg))?
+    assert block_frame(data, table, 0)?.patterns
+    assert !block_frame(data, table, table.blocks - 1)?.patterns
+    let expanded = 1025 * (POSTING_COST + 8) + 128
+    assert expanded > data.len + 1025 * (POSTING_COST + 1)
+    let c = regex_phrase_case(["te.", "te."])
+    c.tantivy_slop = true
+    c.slop = 1
+    let exact = 2 * expanded
+    assert regex_phrase_terms(seg, c, 2, 6, exact)? == [[tea], [tea]]
+    assert (try regex_phrase_terms(seg, c, 2, 6, exact - 1)) is .Err(.Limit)
+
+    let ordinary = term_info(seg, leaf)?
+    assert ordinary.df == 128 && !pattern_list(term_bytes(seg, leaf)?)
+    let combined = expanded + ordinary.length + ordinary.df * (POSTING_COST + 1)
+    let words: Vec<str> = ["tea", "leaf", "tea"]
+    assert slop_counts(seg, tea, words, [], 1, combined)?.len() == 128
+    assert (try slop_counts(seg, tea, words, [], 1, combined - 1)) is .Err(.Limit)
+
+    // A one-position dictionary still pays for its encoded bytes.
+    let x = lookup_terms(seg, "other", "x", "term")?[0]
+    let single = term_bytes(seg, x)?
+    assert pattern_list(single)
+    let floor = single.len + 1025 * (POSTING_COST + 1)
+    assert slop_counts(seg, x, ["x", "x"], [], 1, floor)?.len() == 1025
+    assert (try slop_counts(seg, x, ["x", "x"], [], 1, floor - 1)) is .Err(.Limit)
+}

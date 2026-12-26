@@ -1,0 +1,158 @@
+namespace tallyho
+
+// A full list may mix ordinary and dictionary blocks. The list flag is
+// outside the DF budget and below the two mode bits. Short lists use the
+// third-byte sentinel and never have flags in their fourth byte.
+priv const PATTERN_FLAG: u8 = 32
+
+@inline
+priv fn pattern_list(data: [u8]) -> bool {
+    data.len >= 4 && data[2] != 255 && (data[3] & PATTERN_FLAG) != 0
+}
+
+@inline
+priv fn pattern_bytes(n: u64) -> u64 {
+    if n == 1 { 0 } else if n <= 16 { 64 } else { 128 }
+}
+
+// Only the low half of a packed hit is a position. Equal frequency and
+// last position alone cannot distinguish different interior positions.
+priv fn same_positions(hits: Vec<u64>, a: u64, b: u64, n: u64) -> bool {
+    for j in 0..n {
+        if hits[a + j].to_u32() != hits[b + j].to_u32() { return false }
+    }
+    true
+}
+
+// Try a local dictionary for 128 rows, each with at most 32 positions.
+// The first pass leaves the output untouched on any miss. Require at
+// least 32 bytes saved even against the shortest ordinary varints.
+priv fn write_patterns(hits: Vec<u64>, starts: [u64; 129], mut out: Vec<u8>) -> Option<u64> {
+    let slots: [u8; 128] = [0; 128]
+    let rows: [u8; 64] = [0; 64]
+    let codes: [u8; 128] = [0; 128]
+    let n: u64 = 0
+    let size: u64 = 1
+    let raw = 128 + starts[128] - starts[0]
+    for i in 0..128u64 {
+        let start = starts[i]
+        let end = starts[i + 1]
+        let count = end - start
+        let last = hits[end - 1] & 0xffff_ffff
+        if last > 65535 { return .None }
+        let h = (last * 31 + count * 13 + (hits[start] & 127)) & 127
+        loop {
+            let code = slots[h].to_u64()
+            if code == 0 {
+                if n == 64 { return .None }
+                size += count + 2
+                if size + pattern_bytes(n + 1) + 32 > raw { return .None }
+                let previous: u64 = 0
+                for j in start..end - 1 {
+                    let p = hits[j] & 0xffff_ffff
+                    if p - previous >= 128 { return .None }
+                    previous = p
+                }
+                codes[i] = n.to_u8()
+                rows[n] = i.to_u8()
+                n += 1
+                slots[h] = n.to_u8()
+                break
+            }
+            let other = rows[code - 1].to_u64()
+            if starts[other + 1] - starts[other] == count && same_positions(hits, starts[other], start, count) {
+                codes[i] = (code - 1).to_u8()
+                break
+            }
+            h = (h + 1) & 127
+        }
+    }
+    out.push(n.to_u8())
+    for i in 0..n {
+        let j = rows[i].to_u64()
+        out.push((starts[j + 1] - starts[j]).to_u8())
+        out.push_u16_le((hits[starts[j + 1] - 1] & 0xffff).to_u16())
+    }
+    if n > 16 {
+        out.push_bytes(codes)
+    } else if n > 1 {
+        for i in 0..64u64 { out.push(codes[2 * i] | (codes[2 * i + 1] << 4)) }
+    }
+    let pos = out.len()
+    for i in 0..n {
+        let j = rows[i].to_u64()
+        let previous: u64 = 0
+        for k in starts[j]..starts[j + 1] - 1 {
+            let p = hits[k] & 0xffff_ffff
+            out.push((p - previous).to_u8())
+            previous = p
+        }
+    }
+    .Some(pos)
+}
+
+// Validate the frame before handing off any rows. Scores use only the
+// count and last position. Phrase searches and full decoding expand at
+// most 128 * 31 bytes, reusing one buffer per cursor.
+priv fn read_patterns(data: [u8], f: BlockFrame, mut values: [Frequency; 128],
+                      expand: bool, mut deltas: Vec<u8>) fails { Error } {
+    let width = data[f.start].to_u64() & 127
+    let bits = width * 127
+    let at = f.start + 1 + (bits + 7) / 8
+    if width > 16 || at >= f.pos { fail .Corrupt }
+    if bits % 8 != 0 && (data[at - 1].to_u64() >> (bits % 8)) != 0 { fail .Corrupt }
+    let n = data[at].to_u64()
+    let codes = at + 1 + 3 * n
+    if n == 0 || n > 64 || codes + pattern_bytes(n) != f.pos { fail .Corrupt }
+    let offsets: [u64; 65] = [0; 65]
+    let cursor = f.pos
+    let peak: u64 = 0
+    for j in 0..n {
+        let entry = at + 1 + 3 * j
+        let count = data[entry].to_u64()
+        let last = std.bytes.load_u16_le(data, entry + 1).to_u64()
+        if count == 0 || count > 32 || count > last + 1 || count - 1 > f.end - cursor { fail .Corrupt }
+        offsets[j] = cursor
+        peak = std.num.max(peak, count)
+        let p: u64 = 0
+        for i in 0..count - 1 {
+            let delta = data[cursor].to_u64()
+            if delta >= 128 || (i != 0 && delta == 0) { fail .Corrupt }
+            p += delta
+            if p >= last { fail .Corrupt }
+            cursor += 1
+        }
+    }
+    if cursor != f.end || peak != f.bound.max_tf { fail .Corrupt }
+    offsets[n] = cursor
+    let gaps: [u64; 128] = [0; 128]
+    if width != 0 { unpack_gaps(data[f.start + 1..at], width, 127, mut gaps) }
+    let row = f.bound.first
+    let total: u64 = 0
+    let used: u64 = 0
+    let next: u64 = 0
+    if expand { deltas.reserve(f.occurrences - 128) }
+    for i in 0..128u64 {
+        let key = if n == 1 { 0u64 } else if n <= 16 {
+            (data[codes + i / 2].to_u64() >> (4 * (i % 2))) & 15
+        } else { data[codes + i].to_u64() }
+        if key > next || key >= n { fail .Corrupt }
+        if key == next { next += 1 }
+        let entry = at + 1 + 3 * key
+        let count = data[entry].to_u64()
+        let last = std.bytes.load_u16_le(data, entry + 1).to_u64()
+        if expand && count > 1 { deltas.push_bytes(data[offsets[key]..offsets[key + 1]]) }
+        values[i] = Frequency { row, count, last }
+        total += count
+        used |= gaps[i]
+        row += gaps[i] + 1
+    }
+    if next != n || total != f.occurrences || row != f.bound.last + 1 || gap_width(used) != width { fail .Corrupt }
+}
+
+priv fn position_counts(data: [u8], f: BlockFrame, mut values: [Frequency; 128],
+                        mut deltas: Vec<u8>) fails { Error } {
+    deltas.clear()
+    if f.patterns { return read_patterns(data, f, mut values, true, mut deltas)? }
+    frame_counts(data, f, mut values)?
+}

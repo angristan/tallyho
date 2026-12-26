@@ -1,0 +1,108 @@
+namespace tallyho
+
+// Force the reference down the row-by-row path, independent of bitmap
+// generation, ID ordering and pagination in the optimized collector.
+priv fn compare_filter_page(index: Index, query: Query, ids: Vec<str>) fails { Error } {
+    let reference = query.clone()
+    if reference.allowed_ids.is_none() { reference.allowed_ids = .Some(ids.clone()) }
+    let expected = search_exhaustive(index, reference)?
+    assert std.json.encode(search(index, query)?) == std.json.encode(expected)
+    assert std.json.encode(top_k(index, query)?) == std.json.encode(expected.hits)
+    assert count(index, query)? == expected.total
+}
+
+test "filter pages skip offsets in ID order across disjoint ranges then respect replacements" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-filter-pages")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let ids: Vec<str> = []
+        for base in [1200u64, 1000, 1400] {
+            let batch = Batch {}
+            for i in 0..137u64 {
+                let id = "r${base + i}"
+                ids.push(id.clone())
+                let doc = Document { id, tags: [Field { name: "all", value: "yes" },
+                    Field { name: "team", value: if i % 3 == 0 { "a" } else { "b" } }],
+                    numbers: [Number { name: "stamp", value: i.to_i64() }] }
+                if i < 68 { doc.tags.push(Field { name: "prefix", value: if i % 2 == 0 { "p" } else { "q" } }) }
+                batch.documents.push(move doc)
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids
+        let all = Field { name: "all", value: "yes" }
+        let team = Field { name: "team", value: "b" }
+        let queries = [
+            Query {}, Query { tags: [all.clone(), team.clone()] },
+            Query { tags: [team.clone(), Field { name: "prefix", value: "p" }] },
+            Query { tags: [all.clone(), Field { name: "absent", value: "yes" }] },
+            Query { tags: [team.clone(), Field { name: "team", value: "a" }] },
+            Query { tags: [team.clone(), team.clone()], ranges: [Range { name: "stamp", low: 63, high: 128 }] },
+            Query { ranges: [Range { name: "stamp", low: 1, high: 63, exclude: .Some(true) }] },
+            Query { allowed_ids: .Some(["r1001", "r1400", "r1001", "r1002", "none"]), tags: [team.clone()] },
+        ]
+        for changed in [false, true] {
+            if changed {
+                let _ = commit(root, Batch { deletes: ["r1001", "r1400", "r1264"],
+                    documents: [Document { id: "r1002" }, Document { id: "r1064", tags: [team.clone()] }] })?
+                assert reload_if_changed(root, mut index)?
+                assert !index.direct_ids
+            }
+            for source in queries {
+                let q = source.clone()
+                for offset in [0u64, 1, 63, 64, 128, 136, 137, 410, std.u64.MAX] {
+                    q.offset = offset
+                    q.limit = 3
+                    compare_filter_page(index, q, ids)?
+                }
+                q.offset = 1
+                for limit in [0u64, std.u64.MAX] {
+                    q.limit = limit
+                    compare_filter_page(index, q, ids)?
+                }
+            }
+        }
+    }
+}
+
+test "filter masks intersect repeated tags, missing rows, signed ranges and vetoes" {
+    let batch = TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "tag", kind: .Keyword, multiple: true },
+        SchemaField { name: "n", kind: .I64, multiple: true },
+    ] } }
+    let ids: Vec<str> = []
+    for i in 0..201u64 {
+        let doc = TypedDocument { id: "r$i", fields: [] }
+        ids.push(doc.id.clone())
+        if i % 3 != 0 { doc.fields.push(TypedField { name: "tag", value: .Keyword("a") }) }
+        if i % 5 != 0 { doc.fields.push(TypedField { name: "tag", value: .Keyword("b") }) }
+        if i % 7 == 0 { doc.fields.push(TypedField { name: "tag", value: .Keyword("veto") }) }
+        if i % 11 == 0 { doc.fields.push(TypedField { name: "n", value: .I64(std.i64.MIN) }) }
+        if i % 13 == 0 { doc.fields.push(TypedField { name: "n", value: .I64(std.i64.MAX) }) }
+        if i % 4 != 0 { doc.fields.push(TypedField { name: "n", value: .I64(i.to_i64() - 64) }) }
+        batch.documents.push(move doc)
+    }
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let q = Query { tags: [Field { name: "tag", value: "a" }, Field { name: "tag", value: "b" }],
+        tag_filters: [TagFilter { name: "tag", exclude: ["eto"], substring: true }], limit: 5 }
+    for exclude in [true, false] {
+        for low in [std.i64.MIN, -1i64, 0, std.i64.MAX] {
+            q.ranges = [Range { name: "n", low, high: std.i64.MAX, exclude: .Some(exclude) }]
+            for offset in [0u64, 2, 63, 64] {
+                q.offset = offset
+                compare_filter_page(index, q, ids)?
+            }
+        }
+    }
+    let stop = std.sync.WaitFlag.new()
+    stop.notify_all()
+    assert filter_search(index, q, plan_index(index, q, index.count)?, stop)?.is_none()
+    q.limit = 0
+    q.ranges = [Range { name: "n", low: 1, high: -1 }]
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try top_k(index, q)) is .Err(.Invalid)
+}

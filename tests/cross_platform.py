@@ -55,6 +55,7 @@ def flat(writer, reader, index):
     segments = [("a", 4100), ("z", 8193)]
     total = sum(count for _, count in segments)
     special = []
+    green = []
     for generation, (prefix, count) in enumerate(segments, 1):
         docs = []
         for i in range(count):
@@ -65,6 +66,10 @@ def flat(writer, reader, index):
                 text = "blue café 海 🌏"
             elif i % 200 == 0:
                 text = "blue blue green"
+            if "green" in text:
+                green.append(key)
+                if i % 4:
+                    text += " teal"
             docs.append(doc(key, text))
         assert writer("commit", index, documents=docs)["generation"] == generation
         # Both flat segments have impacts; only the second has a paged directory.
@@ -84,6 +89,17 @@ def flat(writer, reader, index):
     full = page(writer, reader, "search", index, clauses=clauses, limit=33)
     assert full["total"] == total and len(full["hits"]) == 33
     compare(broad["hits"], full["hits"][:32])
+    # Repeated dense scorers, missing lanes and unequal ID spans. Even
+    # when every contribution underflows, zero-score hits must survive.
+    for boost in (0.25, 5e-324):
+        union = [dict(field="body", text=t, boost=boost) for t in ("green", "teal", "green")]
+        first = page(writer, reader, "search", index, clauses=union, limit=21, offset=3)
+        assert first["total"] == len(green)
+        if boost < 1e-300:
+            assert ids(first) == green[3:24]
+            assert all(hit["score"] == 0 for hit in first["hits"])
+        else:
+            assert all(hit["score"] > 0 for hit in first["hits"])
     rare = dict(clauses=[dict(field="body", text="café")])
     assert ids(page(writer, reader, "search", index, **rare)) == special
     for key in special:
@@ -159,6 +175,63 @@ def mapped_columns(writer, reader, index, previous):
                       ranges=[dict(name="stamp", low=-(2**63), high=0, exclude=True)])
         assert result["total"] == len(expected) and ids(result) == [d["id"] for d in expected[1:18]]
         assert page(writer, reader, "get", index, new[1024]["id"]) == new[1024]
+
+
+def position_patterns(writer, reader, index, previous):
+    def patterns(name):
+        return bool(int.from_bytes((index / name).read_bytes()[4:8], "little") & 0x40000000)
+
+    def documents(prefix, offset):
+        return [dict(id=f"{prefix}:{i:04d}",
+                     text=[dict(name="title", value="café"),
+                           dict(name="body", value=("green hot tea leaf " if i % 2 else "green tea tea leaf ") * 4)],
+                     tags=[dict(name="group", value="tea")], numbers=[dict(name="stamp", value=i * 3 + offset)],
+                     stored=f"source {prefix} {i}") for i in range(1024)]
+
+    def check(left, right, batches):
+        count = sum(map(len, batches))
+        assert page(left, right, "verify", index)["documents"] == count
+        title = dict(clauses=[dict(field="title", text="café")])
+        assert page(left, right, "search", index, **title)["total"] == count
+        result = page(left, right, "search", index, clauses=[dict(field="body", kind="phrase", text="tea tea")],
+                      sort="stamp", ascending=True, limit=2 * len(batches))
+        assert result["total"] == sum((len(batch) + 1) // 2 for batch in batches)
+        assert ids(result) == [batch[i]["id"] for i in (0, 2) for batch in batches]
+        for batch in batches:
+            assert page(left, right, "get", index, batch[-1]["id"]) == batch[-1]
+
+    def snapshot():
+        return {p: p.read_bytes() for p in index.rglob("*") if p.is_file()}
+
+    batches = [documents(prefix, offset) for offset, prefix in enumerate("abc")]
+    previous("commit", index, documents=batches[0])
+    assert not patterns("CURRENT") and not patterns("seg-1.th")
+    check(previous, reader, batches[:1])
+    for generation, batch in enumerate(batches[1:], 2):
+        writer("commit", index, documents=batch)
+        assert patterns("CURRENT") and patterns(f"seg-{generation}.th")
+    check(writer, reader, batches)
+
+    # Keep 1023 rows, including matches from all three segments.
+    deleted = [doc["id"] for batch in batches for doc in batch[341:]]
+    reader("commit", index, deletes=deleted)
+    live = [batch[:341] for batch in batches]
+    check(writer, reader, live)
+    assert patterns("CURRENT")
+    for batch in batches:
+        writer("get", index, batch[342]["id"], reject=True)
+
+    before = snapshot()
+    for op, request in [("verify", {}), ("search", dict(clauses=[dict(field="title", text="café")])),
+                        ("commit", dict(deletes=[live[0][0]["id"]])), ("compact", {})]:
+        assert "unsupported index version" in previous(op, index, reject=True, **request)
+        assert snapshot() == before, op
+
+    generation = reader("compact", index)["generation"]
+    assert not patterns("CURRENT") and not patterns(f"seg-{generation}.th")
+    check(writer, previous, live)
+    for batch in batches:
+        previous("get", index, batch[342]["id"], reject=True)
 
 
 def typed(writer, reader, index):
@@ -327,6 +400,7 @@ def main():
     parser.add_argument("target")
     parser.add_argument("--emulator")
     parser.add_argument("--previous", help="optional native 0.6 CLI for mixed generations and downgrade checks")
+    parser.add_argument("--previous-07", help="optional native 0.7 CLI for position dictionary upgrade and downgrade checks")
     args = parser.parse_args()
     host = cli(args.host)
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
@@ -335,6 +409,8 @@ def main():
             for check in (flat, columns, typed, extensions, learned, vectors, passages):
                 check(writer, reader, Path(root) / check.__name__)
             mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
+            if args.previous_07:
+                position_patterns(writer, reader, Path(root) / "patterns", cli(args.previous_07))
     print("Cross-platform CLI checks passed in both directions")
 
 

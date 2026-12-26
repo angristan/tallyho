@@ -1,0 +1,116 @@
+namespace tallyho
+
+// A projected snapshot can still read individual original columns.
+// Keep one gzip block per requested stripe and reuse the output strings.
+priv struct TagReader {
+    column: Option<u64> = .None
+    stripe: u64 = 0
+    block: CachedTagBlock = CachedTagBlock {}
+    group: u64 = std.u64.MAX
+}
+
+priv fn tag_readers(seg: Segment, names: Vec<str>) -> Vec<TagReader> fails { Error } {
+    let readers = Vec.with_capacity<TagReader>(names.len())
+    for name in names {
+        let column = seg.columns.tags.index_of_str_opt(name)
+        if column.is_some() {
+            readers.push(TagReader { column })
+        } else {
+            for i in 0..seg.tag_source.stripes.len() {
+                if seg.tag_source.stripes[i].name == name {
+                    readers.push(TagReader { stripe: i })
+                    break
+                }
+            } else { fail .Missing }
+        }
+    }
+    move readers
+}
+
+priv fn read_table_tag(seg: Segment, row: u64, mut reader: TagReader, mut value: str) fails { Error } {
+    std.text.clear(mut value)
+    if reader.column is .Some(slot) {
+        value.push(table_tag(seg.columns.tags.values_view()[slot], row))
+        return
+    }
+    let bytes = seg.map.view_of()[12..seg.start - 4]
+    let stripe = seg.tag_source.stripes[reader.stripe]
+    if !stripe.keys.is_empty() {
+        value.push(stripe.keys[bytes[stripe.codes + row].to_u64()])
+        return
+    }
+    let group = row / TAG_ROWS
+    if group != reader.group {
+        let count = std.num.min(TAG_ROWS, row_count(seg) - group * TAG_ROWS)
+        load_tag_block(bytes, stripe.blocks[group], count, mut reader.block)?
+        reader.group = group
+    }
+    let span = reader.block.spans[row % TAG_ROWS]
+    let bytes = reader.block.data.view_of()[span.start.to_u64()..span.end.to_u64()]
+    // Blood's push_utf8 stages a separate owned string for long slices.
+    if bytes.len > 46 { value = std.bytes.to_str(bytes) catch { _ => fail .Corrupt } }
+    else { std.text.push_utf8(mut value, bytes) catch { _ => fail .Corrupt } }
+}
+
+priv fn required_tags(fields: Vec<Field>, names: Vec<str>, mut values: Vec<str>) fails { Error } {
+    for i in 0..names.len() {
+        let found = false
+        for field in fields {
+            if field.name != names[i] { continue }
+            if found { fail .Invalid }
+            values[i] = field.value.clone()
+            found = true
+        }
+        if !found { fail .Missing }
+    }
+}
+
+/// Visit live IDs and required, single-valued original tags in snapshot
+/// order, even when the projection omitted them. Values follow the order
+/// of names. A missing tag fails Missing, a repeated tag fails Invalid.
+/// Untyped indexes only. Returning false ends the scan and counts that row.
+pub fn visit_required_tags(index: Index, names: Vec<str>,
+                           visit: (str, Vec<str>) -> bool fails E) -> u64 fails { Error, E } {
+    visit_required_tags_range(index, names, 0, index.segments.len()) { key, values => visit(key, values)? }?
+}
+
+/// Restrict visit_required_tags to segment ordinals [first, end) of this
+/// pinned snapshot. Use stats(index).segments as the exclusive upper bound.
+pub fn visit_required_tags_range(index: Index, names: Vec<str>, first: u64, end: u64,
+                                 visit: (str, Vec<str>) -> bool fails E) -> u64 fails { Error, E } {
+    if first > end || end > index.segments.len() { fail .Invalid }
+    if index.schema.is_some() || names.is_empty() { fail .Invalid }
+    check_tag_names(names)?
+    let values = Vec.filled(names.len(), "")
+    let count: u64 = 0
+    let key = ""
+    for s in first..end {
+        let seg = index.segments[s]
+        let readers: Vec<TagReader> = []
+        for i in 0..row_count(seg) {
+            if !row_live(seg, i) { continue }
+            count += 1
+            if !seg.table.records.is_empty() {
+                if readers.is_empty() { readers = tag_readers(seg, names)? }
+                for j in 0..readers.len() {
+                    read_table_tag(seg, i, mut readers[j], mut values[j])?
+                }
+                if seg.table.id_start != 0 {
+                    std.text.clear(mut key)
+                    key.push(seg.table.prefix)
+                    std.text.push_utf8(mut key, mapped_suffix(seg, i)) catch { _ => fail .Corrupt }
+                    if !visit(key, values)? { return count }
+                    continue
+                }
+            } else if seg.flat.count != 0 {
+                fail .Missing
+            } else if !seg.tag_source.original.is_empty() {
+                required_tags(seg.tag_source.original[i], names, mut values)?
+            } else {
+                required_tags(seg.meta.rows[i].tags, names, mut values)?
+            }
+            if !visit(row_id(seg, i), values)? { return count }
+        }
+    }
+    count
+}

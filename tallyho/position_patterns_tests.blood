@@ -1,0 +1,182 @@
+namespace tallyho
+
+priv fn repeated_positions(n: u64, step: u64, variants: u64, count: u64) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in 0..n {
+        let row = (i * step) << 32
+        let first = i % variants
+        for j in 0..count {
+            let at = if j + 1 == count { 65535u64 } else { first + 127 * j }
+            hits.push(row | at)
+        }
+    }
+    move hits
+}
+
+priv fn check_patterns(hits: Vec<u64>, rows: u64, expected: bool) fails { Error } {
+    let plain: Vec<u8> = []
+    let packed: Vec<u8> = []
+    let df = encode_positions(hits, mut plain)?
+    assert encode_positions(hits, mut packed, true)? == df
+    assert pattern_list(packed.view_of()) == expected && !pattern_list(plain.view_of())
+    if !expected { assert packed == plain }
+    else { assert packed.len() + 32 <= plain.len() }
+    let list = decode_blocks(packed.view_of(), rows)?
+    let counts = block_counts(packed.view_of(), rows)?
+    assert list.len() == df && counts.len() == df
+    let at: u64 = 0
+    for i in 0..df {
+        let p = list[i]
+        assert p.row == counts[i].row && p.positions.len() == counts[i].count
+        assert p.positions[p.positions.len() - 1] == counts[i].last
+        for pos in p.positions {
+            assert ((p.row << 32) | pos) == hits[at]
+            at += 1
+        }
+    }
+    assert at == hits.len()
+    for start in [0u64, 127, 128, 256, rows / 2, rows - 1] {
+        let a = skip_blocks(packed.view_of(), rows, start, start + 113)?
+        let b = skip_blocks(plain.view_of(), rows, start, start + 113)?
+        assert a.len() == b.len()
+        for i in 0..a.len() {
+            assert a[i].row == b[i].row && a[i].last == b[i].last && a[i].count == b[i].count
+        }
+    }
+}
+
+test "position dictionaries round trip implicit, four and eight bit codes across skip groups" {
+    for step in [1u64, 2, 4, 6, 9, 64, 129, 256, 511, 4096, 65536] {
+        for variants in [1u64, 2, 16, 17, 64] {
+            check_patterns(repeated_positions(259, step, variants, 8), 259 * step, true)?
+        }
+    }
+    check_patterns(repeated_positions(2107, 1, 16, 32), 2107, true)?
+    check_patterns(repeated_positions(256, 1, 1, 1), 256, true)?
+    // Interior differences matter even if the endpoints agree.
+    let hits = repeated_positions(385, 1, 2, 4)
+    for i in 0..385u64 {
+        hits[i * 4] = i << 32
+        hits[i * 4 + 1] = (i << 32) | (100 + i % 2)
+        hits[i * 4 + 2] = (i << 32) | 200
+    }
+    check_patterns(hits, 385, true)?
+}
+
+test "unsupported position dictionaries fall back independently by block" {
+    for n in [1u64, 127, 128] { check_patterns(repeated_positions(n, 1, 1, 4), n, false)? }
+    check_patterns(repeated_positions(256, 1, 1, 33), 256, false)?
+    check_patterns(repeated_positions(256, 1, 65, 8), 256, false)?
+    check_patterns(repeated_positions(256, 1, 64, 2), 256, false)?
+    check_patterns(repeated_positions(256, 65537, 1, 4), 256 * 65537, false)?
+    let mixed = repeated_positions(515, 1, 16, 3)
+    mixed[128 * 3 + 2] += 1
+    mixed[256 * 3 + 1] += 1
+    check_patterns(mixed, 515, true)?
+    let out: Vec<u8> = []
+    let _ = encode_positions(mixed, mut out, true)?
+    let table = open_blocks(out.view_of(), 515)?
+    for i in 0..5u64 {
+        let f = block_frame(out.view_of(), table, i)?
+        assert f.patterns == (i == 0 || i == 3)
+    }
+}
+
+priv fn reject_pattern(bytes: Vec<u8>, at: u64, value: u8) {
+    let bad = bytes.clone()
+    bad[at] = value
+    assert (try block_counts(bad.view_of(), 1024)) is .Err(.Corrupt)
+    assert (try decode_blocks(bad.view_of(), 1024)) is .Err(.Corrupt)
+}
+
+test "position dictionaries reject invalid rows, codes, counts and delta streams" {
+    for variants in [2u64, 17] {
+        let bytes: Vec<u8> = []
+        let _ = encode_positions(repeated_positions(256, 2, variants, 4), mut bytes, true)?
+        let table = open_blocks(bytes.view_of(), 1024)?
+        let f = block_frame(bytes.view_of(), table, 0)?
+        let n = f.start + 17
+        let codes = n + 1 + variants * 3
+        assert f.patterns && bytes[n].to_u64() == variants && bytes[codes - 3] == 4
+        reject_pattern(bytes, 3, 0)
+        reject_pattern(bytes, f.start, 145)
+        reject_pattern(bytes, n - 1, 255)
+        reject_pattern(bytes, n, 0)
+        reject_pattern(bytes, n, 65)
+        reject_pattern(bytes, n + 1, 0)
+        reject_pattern(bytes, n + 1, 33)
+        reject_pattern(bytes, n + 1, 3)
+        let short = bytes.clone()
+        short[n + 2] = 254
+        reject_pattern(short, n + 3, 0)
+        reject_pattern(bytes, codes, 1)
+        reject_pattern(bytes, codes + 5, 255)
+        reject_pattern(bytes, f.pos, 128)
+        reject_pattern(bytes, f.pos + 1, 0)
+        reject_pattern(bytes, f.pos + 1, 255)
+        reject_pattern(bytes, table.headers + 16, 5)
+        reject_pattern(bytes, table.headers + 20, 0)
+        reject_pattern(bytes, table.headers + 24, 0)
+        reject_pattern(bytes, table.headers + 28, 1)
+        for end in 0..bytes.len() {
+            assert (try block_counts(bytes.view_of()[0..end], 1024)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "packed position dictionaries preserve search, phrase windows, edits and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-pattern")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for split in [true, false] {
+            let root = std.r#test.TempDir.join(temp, "idx-$split")?
+            let batch = varied_columns(2139)
+            for i in 0..batch.documents.len() {
+                let body = if i % 2 == 0 { "green tea tea leaf " } else { "green hot tea leaf " }
+                let text = std.text.repeat(body, 1 + i % 9)
+                if i == 200 { text.push(std.text.repeat("tea ", 40)) }
+                batch.documents[i].text[2].value = move text
+            }
+            if !split { batch.documents[0].tags.clear() }
+            let memory = in_memory(batch)?
+            defer close(move memory)
+            let _ = commit(root, batch)?
+            let list = manifest(root)?
+            assert (list.guards & PATTERN_FORMAT) != 0
+            let bad = list.clone()
+            bad.guards &= ~PATTERN_FORMAT
+            save_manifest(root, bad)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            save_manifest(root, list)?
+            let disk = open_index(root)?
+            defer close(move disk)
+            assert disk.segments[0].meta.patterns && disk.segments[0].meta.split == split
+            verify(disk)?
+            for text in ["green", "tea", "green tea", "tea tea", "tea leaf", "green tea leaf", "tea leaf green"] {
+                for slop in [0u64, 1, 3] {
+                    let kind = if text.contains(" ") { "phrase" } else { "term" }
+                    let c = Clause { field: "content", text: text.clone(), slop: if kind == "phrase" { slop } else { 0 }, kind }
+                    let q = Query { clauses: [move c], offset: 7, limit: 34 }
+                    let page = search(memory, q)?
+                    assert page.total == count(disk, q)?
+                    assert std.json.encode(page) == std.json.encode(search(disk, q)?)
+                    assert std.json.encode(page.hits) == std.json.encode(top_k(disk, q)?)
+                }
+            }
+            let a: Vec<LivePosting> = []
+            let b: Vec<LivePosting> = []
+            let _ = visit_postings(disk, "content", "tea") { p => a.push(p.clone()); true }?
+            let _ = visit_postings(memory, "content", "tea") { p => b.push(p.clone()); true }?
+            assert std.json.encode(a) == std.json.encode(b)
+            let q = Query { clauses: [Clause { field: "content", kind: "phrase", text: "tea leaf" }] }
+            let _ = commit(root, Batch { deletes: [batch.documents[128].id.clone()] })?
+            let _ = compact(root)?
+            let now = open_index(root)?
+            defer close(move now)
+            verify(now)?
+            assert count(disk, q)? == 2139 && count(now, q)? == 2138
+        }
+        assert (try segment_format(FORMAT | PATTERN_FORMAT)) is .Err(.Unsupported)
+        assert (try base_format(FORMAT | PATTERN_FORMAT | FLAT_FORMAT)) is .Err(.Unsupported)
+    }
+}

@@ -1,0 +1,136 @@
+namespace tallyho
+
+// Full position blocks with one-byte counts and positions can score as
+// the gaps are unpacked. Restrict rows to u32 so even 128 malformed steps
+// of 256 fit in u64. Other encodings use frame_counts.
+@inline
+priv fn ordered_width(data: [u8], f: BlockFrame) -> u64 fails { Error } {
+    if f.n != 128 || !(f.mode is .Position) || f.bound.last > 0xffff_ffff { return 64 }
+    let width = data[f.start].to_u64()
+    if width > 8 || f.pos != f.start + 1 + (127 * width + 7) / 8 + 256 { return 64 }
+    if width != 0 && width < 8 && data[f.pos - 257].to_u64() >> (8 - width) != 0 { fail .Corrupt }
+    width
+}
+
+// Eight gaps occupy width bytes. An eight-byte load may extend into
+// the 256 pair bytes. The 128th gap is either padding (checked above)
+// or, at width eight, the first count byte, which we mask out.
+@inline(always)
+@overflow(wrap)
+priv fn ordered_gaps(data: [u8], f: BlockFrame, width: u64, g: u64) -> u64 {
+    let gaps = std.bytes.load_u64_le(data, f.start + 1 + g * width)
+    if g == 15 && width == 8 { gaps &= 0x00ff_ffff_ffff_ffff }
+    gaps
+}
+
+@overflow(wrap)
+priv fn ordered_unit(data: [u8], f: BlockFrame, norms: [u8], width: u64,
+                     c: ScoreCursor, factors: OrderedFactors, range: u64, k: u64,
+                     mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64) fails { Error } {
+    ordered_walk(data, f, width, 0) { _, row, _, last =>
+        if row >= norms.len { fail .Corrupt }
+        let length = norms[row].to_u64()
+        if last >= length { fail .Corrupt }
+        let score = if length < 64 { c.weight.idf * factors.values[length] * c.boost }
+                    else { bm25_length(c.weight, length, 1)? * c.boost }
+        if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+    }?
+}
+
+// Validate eight little-endian (count, last) pairs per load. A sign
+// bit flags last >= 128, count == 0 or last < count - 1. Check the
+// count high bit via the peak. Even 128 * 255 fits a signed 16-bit sum.
+@overflow(wrap)
+priv fn ordered_pairs(data: [u8], f: BlockFrame) fails { Error } {
+    let bytes = data[f.pos - 256..f.pos]
+    if f.bound.max_tf == 1 {
+        let flags = std.simd.i16x8.splat(0)
+        for g in 0..16u64 {
+            flags |= std.simd.i16x8.load(bytes, g * 16) ^ std.simd.i16x8.splat(1)
+        }
+        // Mask 0x80ff checks the count byte and the position continuation bit.
+        let mask = std.simd.i16x8.splat(0x80ffu16.to_i16())
+        if ((flags & mask) != std.simd.i16x8.splat(0)).bitmask() != 0 ||
+           f.occurrences != 128 { fail .Corrupt }
+        return
+    }
+    let peak = std.simd.i16x8.splat(0)
+    let total = peak
+    let bad = peak
+    for g in 0..16u64 {
+        let pairs = std.simd.i16x8.load(bytes, g * 16)
+        let count = pairs & std.simd.i16x8.splat(255)
+        let last = pairs >> std.simd.i16x8.splat(8)
+        let extra = count - std.simd.i16x8.splat(1)
+        bad |= pairs | extra | (last - extra)
+        peak = std.simd.i16x8.select(count > peak, count, peak)
+        total += count
+    }
+    if f.bound.max_tf >= 128 { fail .Corrupt }
+    let top = std.simd.i16x8.splat(f.bound.max_tf.to_i16())
+    if (bad < std.simd.i16x8.splat(0)).bitmask() != 0 || (peak > top).bitmask() != 0 ||
+       (peak == top).bitmask() == 0 ||
+       std.simd.i16x8.reduce_add(total).to_u64() != f.occurrences { fail .Corrupt }
+}
+
+@overflow(wrap)
+priv fn ordered_full(data: [u8], f: BlockFrame, norms: [u8], width: u64, start: u64,
+                     c: ScoreCursor, factors: OrderedFactors, mut scores: [f64; 4096]) fails { Error } {
+    let idf = c.weight.idf
+    let boost = c.boost
+    if !factors.dense.is_empty() {
+        let factors256 = factors.dense.view_of()
+        if f.bound.max_tf > 16 || norms.len > 4096 || factors256.len != 4096 { fail .Corrupt }
+        ordered_walk(data, f, width, start) { _, slot, count, last =>
+            if slot >= norms.len { fail .Corrupt }
+            let length = norms[slot].to_u64()
+            if last >= length { fail .Corrupt }
+            scores[slot] += idf * factors256[length * 16 + (count & 15)] * boost
+        }?
+        return
+    }
+    ordered_walk(data, f, width, start) { _, slot, count, last =>
+        if slot >= norms.len { fail .Corrupt }
+        let length = norms[slot].to_u64()
+        if last >= length { fail .Corrupt }
+        if length < 64 {
+            scores[slot] += idf * factors.values[(count - 1) * 64 + length] * boost
+        } else {
+            scores[slot] += bm25_length(c.weight, length, count)? * boost
+        }
+    }?
+}
+
+// Keep a decoded suffix when the block spans multiple scoring windows.
+@overflow(wrap)
+priv fn ordered_buffer(data: [u8], f: BlockFrame, width: u64,
+                       mut items: [Frequency; 128]) fails { Error } {
+    ordered_walk(data, f, width, 0) { i, row, count, last =>
+        items[i] = Frequency { row, count, last }
+    }?
+}
+
+// Validate the packed pairs before emitting rows. A malformed gap can
+// still exceed the segment, so consumers check the row before indexing.
+@inline(always)
+@overflow(wrap)
+priv fn ordered_walk(data: [u8], f: BlockFrame, width: u64, start: u64,
+                     visit: (u64, u64, u64, u64) -> () fails E) fails { Error, E } {
+    ordered_pairs(data, f)?
+    let mask = (1u64 << width) - 1
+    let row = f.bound.first - start
+    let pairs = data[f.pos - 256..f.pos]
+    let used: u64 = 0
+    for g in 0..16u64 {
+        let gaps = ordered_gaps(data, f, width, g)
+        for j in 0..8u64 {
+            let at = g * 16 + j * 2
+            visit(g * 8 + j, row, pairs[at].to_u64(), pairs[at + 1].to_u64())?
+            let gap = gaps & mask
+            gaps = gaps >> width
+            used |= gap
+            row += gap + 1
+        }
+    }
+    if row + start != f.bound.last + 1 || gap_width(used) != width { fail .Corrupt }
+}

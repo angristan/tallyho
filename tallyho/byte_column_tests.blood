@@ -1,0 +1,138 @@
+namespace tallyho
+
+priv fn byte_fixture(retain: bool) -> TypedBatch {
+    let source = TypedBatch { schema: Schema { retain_source: retain, fields: [
+        SchemaField { name: "blob", kind: .Bytes, indexed: false, fast: .Some(true), stored: .Some(true) },
+        SchemaField { name: "extra", kind: .Bytes, indexed: false, fast: .Some(true), stored: .Some(retain) },
+        SchemaField { name: "label", kind: .Keyword },
+    ] } }
+    for i in 0..8 {
+        let doc = TypedDocument { id: "doc$i", stored: std.text.repeat("abc", 55) }
+        if i != 1 {
+            let bytes: Vec<u8> = if i == 2 { [] } else { Vec.filled(44, 197u8) }
+            doc.fields.push(TypedField { name: "blob", value: .Bytes(move bytes) })
+        }
+        doc.fields.push(TypedField { name: "label", value: .Keyword("first") })
+        if i != 3 { doc.fields.push(TypedField { name: "extra", value: .Bytes([1, 2, 3]) }) }
+        source.documents.push(move doc)
+    }
+    move source
+}
+
+priv fn check_byte_reads(actual: Index, expected: Index) fails { Error } {
+    verify(actual)?
+    assert std.json.encode(headers(actual)) == std.json.encode(headers(expected))
+    let visits = visit_headers(actual) { id, tags, _numbers =>
+        assert std.json.encode(tags) == std.json.encode(header(expected, id)?.tags)
+        assert std.json.encode(get_typed(actual, id)?) == std.json.encode(get_typed(expected, id)?)
+        assert std.json.encode(get(actual, id)?) == std.json.encode(get(expected, id)?)
+        for key in ["blob", "extra"] {
+            let field = FastField.Typed(key.clone())
+            assert std.json.encode(fast_values(actual, id, field)?) == std.json.encode(fast_values(expected, id, field)?)
+        }
+        true
+    }?
+    assert visits == 8
+    for name in ["blob", "extra"] {
+        let request = Aggregation { levels: [occurrence_metric(name)] }
+        assert aggregate(actual, Query {}, request)?[0].count == 7
+    }
+}
+
+test "reopened single-valued bytes retain order, visibility, empty and missing values through compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-column-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for retain in [false, true] {
+            let root = std.r#test.TempDir.join(temp, "idx-$retain")?
+            let input = byte_fixture(retain)
+            let expected = in_memory_typed(input)?
+            defer close(move expected)
+            let _ = commit_typed(root, input)?
+            let before = open_index(root)?
+            defer close(move before)
+            let seg = before.segments[0]
+            assert seg.columns.indirect.len() == 2 && seg.meta.rows[0].tags[0].value.is_empty()
+            let .Some(col) = seg.columns.tags.get_view("blob") else { assert false; return }
+            assert col.dictionary.len() == 2
+            let request = Aggregation { levels: [occurrence_metric("blob")] }
+            let plan = aggregation_plan(before.schema, request)?
+            let state = new_collector(request)
+            let remaining = state.bytes
+            collect_groups(mut state, plan, 0, 0, seg.columns, [], seg.meta.rows[0].tags, 0)?
+            let charge = remaining - state.bytes
+            assert charge >= 88
+            for extra in 0..2 {
+                let limited = new_collector(request)
+                limited.bytes = charge - extra
+                let result = try collect_groups(mut limited, plan, 0, 0, seg.columns, [], seg.meta.rows[0].tags, 0)
+                if extra == 0 { assert result.is_ok() && limited.bytes == 0 }
+                else { assert result is .Err(.Limit) }
+            }
+            check_byte_reads(before, expected)?
+            let _ = commit_typed(root, TypedBatch { schema: input.schema.clone(), documents: [
+                TypedDocument { id: "other", fields: [TypedField { name: "label", value: .Keyword("one") }] }
+            ] })?
+            let sparse = open_index(root)?
+            defer close(move sparse)
+            assert sparse.segments[0].columns.indirect.len() == 0
+            let _ = commit_typed(root, TypedBatch { schema: input.schema.clone(), deletes: ["other"] })?
+            let _ = compact(root)?
+            let after = open_index(root)?
+            defer close(move after)
+            check_byte_reads(after, expected)?
+            check_byte_reads(before, expected)?
+        }
+    }
+}
+
+priv fn reject_byte_directory(root: str) needs { std.sys.Fs } fails { Error } {
+    let bad = open_index(root) catch {
+        Error.Corrupt => return,
+        e => fail e,
+    }
+    close(move bad)
+    assert false
+}
+
+test "byte dictionaries validate canonical keys and occurrence counts even with valid directory checksums" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-column-block")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let input = byte_fixture(false)
+        let _ = commit_typed(root, input)?
+        let batch = typed_projection(input)?
+        let seg = build_configured_segment(batch, 1, .Some(input.schema.clone()), .None)?
+        defer close_segment(move seg)
+        assert seg.meta.fst_length == 0 && seg.meta.terms.is_empty()
+        seg.data.clear()
+        seg.meta.record_blocks = store_records(batch.documents.view_of(), true, Set.new(), mut seg.meta.rows, mut seg.data, true)?
+        assert !seg.meta.record_blocks.is_empty()
+        seg.size = seg.data.len()
+        seg.directory = encode_metadata(seg.meta, BUILDER_SEGMENT_LIMIT - seg.size)?
+        write_segment(root, 1, mut seg)?
+        let list = manifest(root)?
+        list.guards |= RECORD_FORMAT
+        save_manifest(root, list)?
+        let expected = in_memory_typed(input)?
+        defer close(move expected)
+        let actual = open_index(root)?
+        check_byte_reads(actual, expected) catch { e => { close(move actual); fail e } }
+        close(move actual)
+        let row = seg.meta.rows[0].tags
+        assert row[0].name == "blob"
+        let original = row[0].clone()
+        for bad in ["F0", "ag", "0"] {
+            seg.meta.rows[0].tags[0].value = bad.clone()
+            seg.directory = encode_metadata(seg.meta, BUILDER_SEGMENT_LIMIT - seg.size)?
+            write_segment(root, 1, mut seg)?
+            reject_byte_directory(root)?
+        }
+        seg.meta.rows[0].tags[0] = original.clone()
+        seg.meta.rows[0].tags.push(move original)
+        seg.directory = encode_metadata(seg.meta, BUILDER_SEGMENT_LIMIT - seg.size)?
+        write_segment(root, 1, mut seg)?
+        reject_byte_directory(root)?
+    }
+}

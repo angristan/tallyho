@@ -139,7 +139,7 @@ priv fn builder_write_term(move field: str, move word: str, df: u64, encoded: [u
 }
 
 priv fn builder_packed_dictionary(move lists: Map<str, Map<str, Vec<u64>>>, modes: Map<str, PostingMode>,
-                                  mut data: Vec<u8>) -> Vec<Term> fails { Error } {
+                                  try_patterns: bool, mut patterns: bool, mut data: Vec<u8>) -> Vec<Term> fails { Error } {
     let fields = lists.into_entries()
     fields.sort_unstable_by { a, b => std.Ord.cmp(a.0, b.0) }
     let total: u64 = 0
@@ -154,11 +154,12 @@ priv fn builder_packed_dictionary(move lists: Map<str, Map<str, Vec<u64>>>, mode
         for entry in move entries {
             let (word, hits) = move entry
             let df = if mode is .Position {
-                encode_positions(hits, mut encoded)?
+                encode_positions(hits, mut encoded, try_patterns)?
             } else {
                 encode_reduced(hits, mode, mut encoded)?
                 hits.len()
             }
+            if try_patterns && pattern_list(encoded.view_of()) { patterns = true }
             terms.push(builder_write_term(field.clone(), move word, df, encoded.view_of(), mut data)?)
         }
     }
@@ -237,7 +238,9 @@ priv fn build_validated_segment(analyzer: Analyzer, documents: [Document], move 
 
     // Release the position lists before copying IDs, tags and numbers.
     let data: Vec<u8> = []
-    let terms = builder_packed_dictionary(move lists, modes, mut data)?
+    let packed = chunk_target.is_some() && schema.is_none() && packed_candidate(analyzer, documents)
+    let patterns = false
+    let terms = builder_packed_dictionary(move lists, modes, packed && documents.len >= 1024, mut patterns, mut data)?
     let rows: Vec<Row> = Vec.with_capacity(documents.len())
     for lengths in move norms {
         let doc = documents[rows.len()]
@@ -249,7 +252,6 @@ priv fn build_validated_segment(analyzer: Analyzer, documents: [Document], move 
     let flat = chunk_target.is_some() && schema.is_none() && deletes.is_empty() && flat_candidate(analyzer, rows)
     let paged = flat && paged_candidate(rows)
     if paged { cluster_postings(rows.len(), mut terms, mut data) }
-    let packed = chunk_target.is_some() && schema.is_none() && packed_candidate(analyzer, documents)
     let common: Vec<u16> = []
     let blocks: Vec<RecordBlock> = []
     if flat { store_flat(documents, terms, mut common, mut rows, mut data)? }
@@ -265,7 +267,7 @@ priv fn build_validated_segment(analyzer: Analyzer, documents: [Document], move 
                   else if split { stripe_columns(rows) } else { empty_columns() }
     let live: Vec<bool> = if write_only { [] } else { Vec.filled(rows.len(), true) }
     let meta = Metadata {
-        flat, packed, split, paged, mapped_table: split && rows.len() >= 1024,
+        flat, packed, patterns, split, paged, mapped_table: split && rows.len() >= 1024,
         json_rows: move json_rows, record_blocks: move blocks,
         generation, analyzer: analyzer.clone(), fst_length: fst.len(), fst_crc: std.hash.crc32(fst.view_of()),
         rows: move rows, terms: move terms, deletes: move deletes, extents: move extents,
@@ -339,11 +341,11 @@ priv fn read_stored_row(seg: Segment, row: u64, info: Row, mut cache: RecordCach
         if record_crc(info.id, bytes) != info.crc { fail .Corrupt }
         if !info.compressed {
             if seg.meta.split { return decode_record(bytes, info)? }
-            return unpack_record(bytes, seg.meta, row)?
+            return unpack_record(bytes, seg.meta, row, seg.columns)?
         }
         let plain = std.compress.gzip.decompress(bytes, BUILDER_DOCUMENT_LIMIT) catch { _ => fail .Corrupt }
         if seg.meta.split { return decode_record(plain, info)? }
-        return unpack_record(plain, seg.meta, row)?
+        return unpack_record(plain, seg.meta, row, seg.columns)?
     }
     if seg.version == 2 && std.hash.crc32(bytes) != info.crc { fail .Corrupt }
     let doc: Document = if info.compressed {

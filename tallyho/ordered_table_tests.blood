@@ -1,0 +1,222 @@
+namespace tallyho
+
+test "ordered table terms share an ID heap across fields, filters and segment boundaries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered-table")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["a", "z"] {
+            let batch = mapped_fixture(1537)
+            for i in 0..batch.documents.len() {
+                batch.documents[i].id = "$prefix:${10000 + i}"
+                batch.documents[i].text[0].value = if i % 2 == 0 { "deploy" } else { "keep" }
+                let body = if i % 3 == 0 { "delay delay " } else { "other " }
+                if i == 130 { body.push("delay delay delay delay delay ") }
+                if i == 1000 { body.push(std.text.repeat("pad ", 140)); body.push("delay ") }
+                if prefix == "z" { body.push("extra ") }
+                batch.documents[i].text[2].value = move body
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids && index.id_order[0] == 1
+        for seg in index.segments { assert seg.meta.mapped_table && seg.all_live }
+        for norms in [false, true] {
+            let q = Query { limit: 20, offset: 13, tantivy_norms: norms, tantivy_stats: !norms,
+                            clauses: [Clause { field: "title", text: "deploy", boost: 0.7 }] }
+            assert check_competitive(index, q, true)?.page.total == 1538
+            let _ = check_competitive(index, q, false)?
+            q.clauses.push(Clause { field: "content", text: "delay", boost: 1.3 })
+            q.clauses.push(Clause { field: "content", text: "extra" })
+            q.clauses.push(Clause { field: "absent", text: "deploy" })
+            q.clauses.push(Clause { field: "title", text: "deploy", boost: 0.2 })
+            let _ = check_competitive(index, q, true)?
+            let _ = check_competitive(index, q, false)?
+            q.tags = [Field { name: "present", value: "" }, Field { name: "topic", value: "group2" }]
+            q.ranges = [Range { name: "price", low: -100, high: 1200 },
+                        Range { name: "price", low: 0, high: 100, exclude: .Some(true) }]
+            q.tag_filters = [TagFilter { name: "id_tag", include: ["1", "3"], exclude: ["00"], substring: true }]
+            let run = check_competitive(index, q, true)?
+            assert run.page.total > 20 && run.page.hits.len() == 20
+            let _ = check_competitive(index, q, false)?
+            q.tags.push(Field { name: "topic", value: "group3" })
+            assert check_competitive(index, q, true)?.page.total == 0
+            q.tags = [Field { name: "missing", value: "a" }]
+            assert check_competitive(index, q, true)?.page.total == 0
+            q.tags = []
+            q.clauses = [Clause { field: "content", text: "delay" }]
+            let _ = check_competitive(index, q, true)?
+            q.limit = 0
+            assert competitive(index, q, true)?.is_none()
+            assert search(index, q)?.total == search_exhaustive(index, q)?.total
+            q.limit = 20
+            q.clauses[0].field = ""
+            assert competitive(index, q, true)?.is_none()
+        }
+
+        // Even a completely empty selection must validate the list.
+        let q = Query { limit: 20, clauses: [Clause { field: "title", text: "deploy" }],
+                        tags: [Field { name: "missing", value: "no" }] }
+        let overflow = Query { limit: 1, clauses: [
+            Clause { field: "content", text: "delay", boost: std.f64.from_bits(0x7fef_ffff_ffff_ffff) },
+        ] }
+        assert (try search(index, overflow)) is .Err(.Invalid)
+        overflow.tags = q.tags.clone()
+        assert competitive(index, overflow, true)?.is_none()
+        assert search(index, overflow)?.total == 0
+        overflow.tags = []
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert competitive(index, q, true, stop)?.is_none()
+        // Newest segment overflows first in storage order, before the
+        // corrupt list from the earlier ID range can be visited.
+        let older = index.segments[1]
+        let delay = lookup_terms(older, "content", "delay", "term")?[0]
+        let damaged_bytes: Vec<u8> = []
+        damaged_bytes.push_bytes(older.map.view_of())
+        damaged_bytes[older.start + term_info(older, delay)?.offset] ^= 1
+        publish("$root/seg-1.th", damaged_bytes.view_of(), false)?
+        let older_bad = open_index(root)?
+        defer close(move older_bad)
+        assert (try search(older_bad, overflow)) is .Err(.Invalid)
+        assert (try top_k(older_bad, overflow)) is .Err(.Invalid)
+        let seg = index.segments[0]
+        let term = lookup_terms(seg, "title", "deploy", "term")?[0]
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(seg.map.view_of())
+        bytes[seg.start + term_info(seg, term)?.offset] ^= 1
+        let newest_delay = lookup_terms(seg, "content", "delay", "term")?[0]
+        bytes[seg.start + term_info(seg, newest_delay)?.offset] ^= 1
+        publish("$root/seg-2.th", bytes.view_of(), false)?
+        let damaged = open_index(root)?
+        defer close(move damaged)
+        assert (try search(damaged, overflow)) is .Err(.Corrupt)
+        assert (try top_k(damaged, overflow)) is .Err(.Corrupt)
+        assert (try search(damaged, q)) is .Err(.Corrupt)
+        assert (try top_k(damaged, q)) is .Err(.Corrupt)
+    }
+}
+
+@overflow(wrap)
+priv fn check_table_positions(data: [u8], f: BlockFrame, lengths: [u32]) -> u64 fails { Error } {
+    let count: u64 = 0
+    let done = table_positions(data, f, lengths) { row, length =>
+        assert length == lengths[row].to_u64()
+        count += 1
+    }?
+    if done { count } else { 0 }
+}
+
+test "ordered table single-position dictionaries check codes, gap padding and field lengths" {
+    for step in [1u64, 2, 3, 5, 9, 17, 33, 65, 256, 257] {
+        for n in [1u64, 7, 16, 17] {
+            let hits: Vec<u64> = []
+            for i in 0..256u64 { hits.push((i * step << 32) | (i % n)) }
+            let bytes: Vec<u8> = []
+            let _ = encode_positions(hits, mut bytes, true)?
+            let lengths = Vec.filled<u32>(256 * step, n.to_u32())
+            let table = open_blocks(bytes.view_of(), lengths.len())?
+            let f = block_frame(bytes.view_of(), table, 1)?
+            assert f.patterns && f.bound.max_tf == 1
+            let count = check_table_positions(bytes.view_of(), f, lengths.view_of())?
+            if step > 256 || n > 16 { assert count == 0; continue }
+            assert count == 128
+            lengths[step * 255] = (255 % n).to_u32()
+            assert (try check_table_positions(bytes.view_of(), f, lengths.view_of())) is .Err(.Corrupt)
+            lengths[step * 255] = n.to_u32()
+            let width = gap_width(step - 1)
+            let at = f.start + 1 + (127 * width + 7) / 8
+            if width > 0 && width < 8 {
+                bytes[at - 1] |= 128
+                assert (try check_table_positions(bytes.view_of(), f, lengths.view_of())) is .Err(.Corrupt)
+                bytes[at - 1] ^= 128
+            }
+            if step != 5 || n != 7 { continue }
+            let codes = at + 1 + n * 3
+            let edits: [(u64, u8); 5] = [(at, 0), (at + 1, 2),
+                                         (codes, 1), (codes + 10, 7), (f.start + 1, 0)]
+            for edit in edits {
+                let bad = bytes.clone()
+                bad[edit.0] = edit.1
+                assert (try check_table_positions(bad.view_of(), f, lengths.view_of())) is .Err(.Corrupt)
+            }
+            for i in codes..f.pos { bytes[i] = 0 }
+            assert (try check_table_positions(bytes.view_of(), f, lengths.view_of())) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "ordered table cache scores ordinary blocks with 128 distinct positions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-table-ordinary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        for i in 0..batch.documents.len() {
+            let text = std.text.repeat("pad ", i % 128)
+            text.push("deploy")
+            batch.documents[i].text[0].value = move text
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[0]
+        assert index.direct_ids && seg.meta.mapped_table
+        let term = lookup_terms(seg, "title", "deploy", "term")?[0]
+        let data = term_bytes(seg, term)?
+        let table = open_blocks(data, row_count(seg))?
+        assert table.df == 1025 && table.blocks == 9
+        for b in 0..8u64 {
+            let f = block_frame(data, table, b)?
+            assert !f.patterns && f.bound.max_tf == 1 && ordered_width(data, f)? == 0
+        }
+        let q = Query { limit: 20, offset: 7, tantivy_norms: true,
+                        clauses: [Clause { field: "title", text: "deploy", boost: 1.7 }] }
+        assert check_competitive(index, q, true)?.page.total == 1025
+        let _ = check_competitive(index, q, false)?
+        q.clauses.push(Clause { field: "content", text: "tea" })
+        q.tags = [Field { name: "topic", value: "group1" }]
+        assert check_competitive(index, q, true)?.page.total == 256
+        let _ = check_competitive(index, q, false)?
+    }
+}
+
+@overflow(wrap)
+priv fn compare_table_rows(data: [u8], f: BlockFrame, lengths: [u32]) fails { Error } {
+    let block = DenseBlock {}
+    frame_counts(data, f, mut block.items)?
+    let i: u64 = 0
+    let done = table_positions(data, f, lengths) { row, length =>
+        assert i < f.n && row == block.items[i].row
+        assert length == lengths[block.items[i].row].to_u64()
+        assert block.items[i].count == 1 && block.items[i].last < length
+        i += 1
+    }?
+    assert done && i == f.n
+}
+
+test "ordered table visits irregular dictionary rows in frame order" {
+    for width in 1..=8u64 {
+        for n in [1u64, 7, 16] {
+            let hits: Vec<u64> = []
+            let lengths = Vec.filled<u32>(256 << width, 0)
+            let row: u64 = 0
+            let mask = (1u64 << width) - 1
+            for i in 0..256u64 {
+                let pos = (i * 13) % n
+                hits.push((row << 32) | pos)
+                lengths[row] = (pos + 1 + i % 53).to_u32()
+                row += 1 + ((i * 73 + mask) & mask)
+            }
+            let bytes: Vec<u8> = []
+            let _ = encode_positions(hits, mut bytes, true)?
+            let table = open_blocks(bytes.view_of(), lengths.len())?
+            for b in 0..2u64 {
+                let f = block_frame(bytes.view_of(), table, b)?
+                assert f.patterns && (bytes[f.start].to_u64() & 127) == width
+                compare_table_rows(bytes.view_of(), f, lengths.view_of())?
+            }
+        }
+    }
+}

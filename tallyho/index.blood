@@ -37,6 +37,7 @@ priv fn list_bytes(seg: Segment, t: TermInfo) -> [u8] fails { Error } {
     if t.offset > data.len() || t.length > data.len() - t.offset { fail .Corrupt }
     let bytes = data[t.offset..t.offset + t.length]
     if seg.version >= 2 && seg.start != 0 && std.hash.crc32(bytes) != t.crc { fail .Corrupt }
+    if seg.version >= 2 && !seg.meta.patterns && pattern_list(bytes) { fail .Corrupt }
     bytes
 }
 
@@ -338,10 +339,14 @@ priv fn row_header(seg: Segment, i: u64, hidden: Set<str>) -> Header {
     }
     let row = seg.meta.rows[i]
     if hidden.len() == 0 {
-        return Header { id: row.id.clone(), tags: row.tags.clone(), numbers: row.numbers.clone() }
+        return Header { id: row.id.clone(), tags: copy_tags(seg.columns, i, row.tags), numbers: row.numbers.clone() }
     }
     let info = Header { id: row.id.clone(), tags: [], numbers: [] }
-    for tag in row.tags { if !hidden.contains(tag.name) { info.tags.push(tag.clone()) } }
+    for tag in row.tags {
+        if !hidden.contains(tag.name) {
+            info.tags.push(Field { name: tag.name.clone(), value: tag_value(seg.columns, i, tag).to_owned() })
+        }
+    }
     for n in row.numbers { if !hidden.contains(n.name) { info.numbers.push(n.clone()) } }
     move info
 }
@@ -362,7 +367,7 @@ pub fn visit_headers(index: Index, visit: (str, Vec<Field>, Vec<Number>) -> bool
         for i in 0..row_count(seg) {
             if !row_live(seg, i) { continue }
             count += 1
-            if seg.flat.count == 0 && seg.table.records.is_empty() && hidden.len() == 0 {
+            if seg.flat.count == 0 && seg.table.records.is_empty() && hidden.len() == 0 && seg.columns.indirect.len() == 0 {
                 let row = seg.meta.rows[i]
                 if !visit(row.id, row.tags, row.numbers)? { return count }
             } else {

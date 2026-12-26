@@ -1,0 +1,76 @@
+namespace tallyho
+
+test "a required tag must occur exactly once even after earlier valid rows" {
+    let field = Field { name: "marker", value: "" }
+    for repeated in [false, true] {
+        let tags: Vec<Field> = if repeated { [field.clone(), field.clone()] } else { [] }
+        let index = in_memory(Batch { documents: [
+            Document { id: "a", tags: [field.clone()] }, Document { id: "b", tags: move tags }
+        ] })?
+        defer close(move index)
+        let seen: u64 = 0
+        let result = try visit_required_tags(index, ["marker"]) { key, values =>
+            seen += 1
+            assert key == "a" && values[0] == ""
+            true
+        }
+        assert seen == 1
+        if repeated { assert result is .Err(.Invalid) }
+        else { assert result is .Err(.Missing) }
+    }
+}
+
+test "required tags stream the original values and live IDs in order on all reader layouts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tag-scan")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for n in [523u64, 1305] {
+            let b = varied_columns(n)
+            for i in 0..n {
+                b.documents[i].id = "📚:$n/${b.documents[i].id}"
+                b.documents[i].tags[0].value = std.text.repeat("résumé 📚 $i ", 6)
+            }
+            let _ = commit(root, b)?
+            let update = Batch { deletes: [b.documents[127].id.clone()], documents: [b.documents[128].clone()] }
+            update.documents[0].tags[1].value = "new topic"
+            let _ = commit(root, update)?
+        }
+        let full = open_index(root)?
+        defer close(move full)
+        let expected = headers(full)
+        let fields: Vec<str> = ["topic", "present", "id_tag"]
+        let projections: Vec<Vec<str>> = [[], ["id_tag"], ["topic"], fields.clone()]
+        for columns in projections {
+            let slim = open_projected(root, columns)?
+            defer close(move slim)
+            let at: u64 = 0
+            let count = visit_required_tags(slim, fields) { key, values =>
+                assert expected[at].id == key
+                assert values.len() == 3 && values[0] == expected[at].tags[1].value
+                assert values[1] == "" && values[2] == expected[at].tags[0].value
+                at += 1
+                true
+            }?
+            assert at == expected.len() && count == at
+            at = 0
+            let n = stats(slim).segments
+            for i in 0..n {
+                let _ = visit_required_tags_range(slim, fields, i, i + 1) { key, values =>
+                    assert expected[at].id == key && values[2] == expected[at].tags[0].value
+                    at += 1
+                    true
+                }?
+            }
+            assert at == count && n > 1
+            assert visit_required_tags_range(slim, fields, n, n) { _, _ => false }? == 0
+            assert (try visit_required_tags_range(slim, fields, n, 0) { _, _ => true }) is .Err(.Invalid)
+            assert (try visit_required_tags_range(slim, fields, 0, n + 1) { _, _ => true }) is .Err(.Invalid)
+            assert visit_required_tags(slim, ["topic"]) { _, _ => false }? == 1
+            assert (try visit_required_tags(slim, ["absent"]) { _, _ => true }) is .Err(.Missing)
+            assert (try visit_required_tags(slim, []) { _, _ => true }) is .Err(.Invalid)
+            assert (try visit_required_tags(slim, ["topic", "topic"]) { _, _ => true }) is .Err(.Invalid)
+            assert (try visit_required_tags(slim, fields) { _, _ => fail Error.Limit }) is .Err(.Limit)
+        }
+    }
+}

@@ -22,7 +22,7 @@ test "mapped tables preserve word ranges, projected tags and full prefixed IDs a
         defer close(move full)
         let disk = open_projected(root, ["topic"])?
         defer close(move disk)
-        let guard = PACKED_FORMAT | RECORD_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT
+        let guard = PACKED_FORMAT | RECORD_FORMAT | SPLIT_FORMAT | MAPPED_TABLE_FORMAT | PATTERN_FORMAT
         let saved = manifest(root)?
         assert saved.guards == guard && disk.direct_ids
         let bad = saved.clone()
@@ -285,7 +285,7 @@ test "mapped directory retries gzip within a smaller expanded budget and clears 
         seg.directory = packed_directory(mut seg.meta, capacity, Map.new(), seg.columns)?
         assert !seg.meta.mapped_table && seg.meta.split
         let guards = directory_format(seg.meta) & SEGMENT_GUARDS
-        assert guards == (PACKED_FORMAT | SPLIT_FORMAT | RECORD_FORMAT)
+        assert guards == (PACKED_FORMAT | SPLIT_FORMAT | RECORD_FORMAT | PATTERN_FORMAT)
         let _ = open_writer(root, Analyzer {})?
         write_segment(root, 1, mut seg)?
         save_manifest(root, Manifest { segments: [1], guards })?

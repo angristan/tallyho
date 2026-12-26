@@ -227,6 +227,26 @@ priv struct TagCache {
     blocks: Vec<CachedTagBlock> = []
 }
 
+priv fn load_tag_block(bytes: [u8], block: TagBlock, count: u64, mut cache: CachedTagBlock) fails { Error } {
+    cache.data.clear()
+    cache.spans.clear()
+    let packed = bytes[block.offset..block.offset + block.length]
+    let n = std.compress.gzip.decompress_into(packed, block.raw, mut cache.data) catch { _ => fail .Corrupt }
+    if n != block.raw { fail .Corrupt }
+    let r = bind.reader_with_budget(0, n, 0)
+    cache.spans.reserve(count)
+    // Validate every value, including rows after the last requested hit.
+    let data = cache.data.view_of()
+    for _ in 0..count {
+        let size = json_row_count(data, mut r, 2040, 1)?
+        let start = r.at
+        r.at += size
+        std.bytes.validate_utf8(data[start..r.at]) catch { _ => fail .Corrupt }
+        cache.spans.push(TagSpan { start: start.to_u32(), end: r.at.to_u32() })
+    }
+    if r.at != n { fail .Corrupt }
+}
+
 priv fn load_tag_group(seg: Segment, group: u64, mut cache: TagCache) fails { Error } {
     if cache.group == group { return }
     let count = std.num.min(TAG_ROWS, row_count(seg) - group * TAG_ROWS)
@@ -237,19 +257,9 @@ priv fn load_tag_group(seg: Segment, group: u64, mut cache: TagCache) fails { Er
             blocks.push(CachedTagBlock {})
             continue
         }
-        let data = tag_block_data(bytes, stripe.blocks[group])?
-        let r = bind.reader_with_budget(0, data.len(), 0)
-        let spans: Vec<TagSpan> = Vec.with_capacity(count)
-        // Validate every value, including rows after the last requested hit.
-        for _ in 0..count {
-            let size = json_row_count(data.view_of(), mut r, 2040, 1)?
-            let start = r.at
-            r.at += size
-            std.bytes.validate_utf8(data.view_of()[start..r.at]) catch { _ => fail .Corrupt }
-            spans.push(TagSpan { start: start.to_u32(), end: r.at.to_u32() })
-        }
-        if r.at != data.len() { fail .Corrupt }
-        blocks.push(CachedTagBlock { data: move data, spans: move spans })
+        let block = CachedTagBlock {}
+        load_tag_block(bytes, stripe.blocks[group], count, mut block)?
+        blocks.push(move block)
     }
     cache.blocks = move blocks
     cache.group = group
@@ -286,12 +296,16 @@ priv fn verify_stripes(seg: Segment) fails { Error } {
 /// Search, aggregation, get and header see the projection. Text, numbers
 /// and stored strings are unchanged. This is not an access boundary.
 pub fn open_projected(root: str, tags: Vec<str>) -> Index needs { std.sys.Fs } fails { Error } {
+    check_tag_names(tags)?
+    finish_index(snapshot_projected(pin(root)?, .Some(tags.clone()))?)?
+}
+
+priv fn check_tag_names(tags: Vec<str>) fails { Error } {
     if tags.len() > 128 { fail .Limit }
     let names = Set.new<str>()
     for name in tags {
         if name.len() > 1024 || !valid_name(name) || !names.insert_str_view(name) { fail .Invalid }
     }
-    finish_index(snapshot_projected(pin(root)?, .Some(tags.clone()))?)?
 }
 
 /// Return a complete header on a projected snapshot. Ordinary snapshots

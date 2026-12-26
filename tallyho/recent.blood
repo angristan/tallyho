@@ -1,35 +1,64 @@
 namespace tallyho
 
-// One word per numeric page. An empty vector means every row is live
-// and selected. Resolve an exact tag once, including sparse/repeated tags.
-priv fn recent_masks(seg: Segment, tags: Vec<Field>, stop: std.sync.WaitFlag) -> Vec<u64> {
-    if seg.all_live && tags.is_empty() { return [] }
-    let masks = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
-    if tags.is_empty() {
-        for i in 0..row_count(seg) {
-            if i % 2048 == 0 && stop.is_set() { return [] }
-            if row_live(seg, i) { masks[i / 64] |= 1u64 << (i % 64) }
-        }
-        return masks
+// A dense column has one ordinal per row, possibly ending before the
+// segment does. Missing suffix rows never match an exact tag.
+priv fn dense_tag_bits(ordinals: [u32], start: u64, code: u32) -> u64 {
+    let end = std.num.min(start + 64, ordinals.len)
+    let bits: u64 = 0
+    let at = start
+    let target = std.simd.u32x8.splat(code)
+    while at + 8 <= end {
+        let group = std.simd.u32x8.load_slice(ordinals, at)
+        bits |= (group == target).bitmask().to_u64() << (at - start)
+        at += 8
     }
-    let .Some(col) = seg.columns.tags.get_view(tags[0].name) else { return masks }
-    let .Some(code) = col.dictionary.index_of_str_opt(tags[0].value) else { return masks }
-    if col.rows.is_empty() {
-        if seg.all_live && col.dictionary.len() == 1 && col.ordinals.len() == row_count(seg) { return [] }
-        for i in 0..col.ordinals.len() {
-            if i % 2048 == 0 && stop.is_set() { return [] }
-            if col.ordinals[i].to_u64() == code && row_live(seg, i) { masks[i / 64] |= 1u64 << (i % 64) }
-        }
-    } else {
-        for slot in 0..col.rows.len() {
-            if slot % 2048 == 0 && stop.is_set() { return [] }
-            let i = col.rows[slot]
-            if !row_live(seg, i) { continue }
-            for ord in tag_slot(col, slot) {
-                if ord.to_u64() == code {
-                    masks[i / 64] |= 1u64 << (i % 64)
-                    break
+    while at < end {
+        if ordinals[at] == code { bits |= 1u64 << (at - start) }
+        at += 1
+    }
+    bits
+}
+
+// One word per numeric page. Empty means every row is live and selected.
+// Intersect each tag independently, then apply visibility once: two keys
+// of one repeated field can be satisfied by different values in a row.
+priv fn recent_masks(seg: Segment, tags: Vec<Field>, stop: std.sync.WaitFlag) -> Vec<u64> {
+    let n = row_count(seg)
+    let masks: Vec<u64> = []
+    for tag in tags {
+        if stop.is_set() { return [] }
+        let .Some(col) = seg.columns.tags.get_view(tag.name) else { return Vec.filled<u64>((n + 63) / 64, 0) }
+        let .Some(code) = col.dictionary.index_of_str_opt(tag.value) else { return Vec.filled<u64>((n + 63) / 64, 0) }
+        if col.rows.is_empty() {
+            if col.dictionary.len() == 1 && col.ordinals.len() == n { continue }
+            if masks.is_empty() { masks = full_mask(n) }
+            for p in 0..masks.len() {
+                if p % 32 == 0 && stop.is_set() { return [] }
+                if masks[p] != 0 { masks[p] &= dense_tag_bits(col.ordinals.view_of(), p * 64, code.to_u32()) }
+            }
+        } else {
+            let next = Vec.filled<u64>((n + 63) / 64, 0)
+            for slot in 0..col.rows.len() {
+                if slot % 2048 == 0 && stop.is_set() { return [] }
+                let row = col.rows[slot]
+                let bit = 1u64 << (row % 64)
+                if !masks.is_empty() && (masks[row / 64] & bit) == 0 { continue }
+                for ord in tag_slot(col, slot) {
+                    if ord.to_u64() == code { next[row / 64] |= bit; break }
                 }
+            }
+            masks = move next
+        }
+    }
+    if !seg.all_live {
+        if masks.is_empty() { masks = full_mask(n) }
+        for p in 0..masks.len() {
+            if p % 32 == 0 && stop.is_set() { return [] }
+            let bits = masks[p]
+            while bits != 0 {
+                let bit = bits.trailing_zeros()
+                bits &= bits - 1
+                if !row_live(seg, p * 64 + bit) { masks[p] ^= 1u64 << bit }
             }
         }
     }

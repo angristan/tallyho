@@ -107,11 +107,11 @@ priv fn previous_passages(base: Index, scope: str, targets: Map<str, u64>) -> Ve
     move rows
 }
 
-priv fn prior_vector(row: Row, batch: PassageBatch) -> bool fails { Error } {
-    for tag in row.tags {
+priv fn prior_vector(seg: Segment, row: u64, batch: PassageBatch) -> bool fails { Error } {
+    for tag in seg.meta.rows[row].tags {
         if tag.name != "dense" { continue }
         if batch.dimensions == 0 { return false }
-        let bytes = std.enc.hex_decode_vec(tag.value) catch { _ => fail .Corrupt }
+        let bytes = std.enc.hex_decode_vec(tag_value(seg.columns, row, tag)) catch { _ => fail .Corrupt }
         let old = read_embedding("dense", bytes.view_of())?
         if old.value.model != batch.model { return false }
         if old.value.values.len() != batch.dimensions { fail .Corrupt }
@@ -138,7 +138,7 @@ priv fn prepare_source(mut update: PassageUpdate, base: Index, batch: PassageBat
             delete_id(mut update.writer, row.id)?
             update.receipt.deletes += 1
         }
-        if !prior_vector(row, batch)? { continue }
+        if !prior_vector(seg, at.row, batch)? { continue }
         // A block slot is local to one segment. An earlier partial edit
         // can leave this conversation spread across several generations.
         if cached_segment != at.segment {
@@ -180,8 +180,12 @@ priv fn prepare_source(mut update: PassageUpdate, base: Index, batch: PassageBat
                 update.parts.push(move parts)
                 continue
             }
-            let row = base.segments[at.segment].meta.rows[at.row]
-            let data = std.enc.hex_decode_vec(passage_tag(row, "dense")?) catch { _ => fail .Corrupt }
+            let seg = base.segments[at.segment]
+            let data = for tag in seg.meta.rows[at.row].tags {
+                if tag.name == "dense" {
+                    break std.enc.hex_decode_vec(tag_value(seg.columns, at.row, tag)) catch { _ => fail .Corrupt }
+                }
+            } else { fail .Corrupt }
             doc.fields.push(TypedField { name: "dense", value: .Bytes(move data) })
             update.receipt.reused += 1
         }

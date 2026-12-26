@@ -61,7 +61,7 @@ test "repeated empty strings cannot contribute a token through a separator" {
     encode_record(get(index, "x")?, mut bytes)
     index.segments[0].meta.rows[0].lengths[0].value = 1
     index.segments[0].meta.extents[0][0] = 1
-    assert (try unpack_record(bytes.view_of(), index.segments[0].meta, 0)) is .Err(.Corrupt)
+    assert (try unpack_record(bytes.view_of(), index.segments[0].meta, 0, index.segments[0].columns)) is .Err(.Corrupt)
 }
 
 test "a trailing empty string cannot extend the last emitted position" {
@@ -70,7 +70,7 @@ test "a trailing empty string cannot extend the last emitted position" {
     let bytes: Vec<u8> = []
     encode_record(get(index, "x")?, mut bytes)
     index.segments[0].meta.extents[0][0] = 2
-    assert (try unpack_record(bytes.view_of(), index.segments[0].meta, 0)) is .Err(.Corrupt)
+    assert (try unpack_record(bytes.view_of(), index.segments[0].meta, 0, index.segments[0].columns)) is .Err(.Corrupt)
 }
 
 test "configured whitespace tokens cannot outnumber positions in the directory" {

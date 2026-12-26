@@ -40,6 +40,7 @@ priv fn ordered_offer(mut heap: std.BinaryHeap<OrderedHit>, k: u64, range: u64, 
 priv struct OrderedFactors {
     values: [f64; 1024] = [0.0; 1024]
     counts: u64 = 0
+    dense: Vec<f64> = []
 }
 
 // All leaves share a field. Reuse the exact BM25 term-frequency factor
@@ -56,7 +57,23 @@ priv fn ordered_factors(weight: Weight, df: u64, mut out: OrderedFactors) fails 
     }
 }
 
-@inline
+// Dense unions can amortize a full table for byte lengths. Keep the 16
+// frequencies for a length together. TF 16 occupies slot zero; the block
+// validator establishes 1 <= TF <= 16 before the masked lookup.
+priv fn ordered_dense_factors(weight: Weight, mut out: OrderedFactors) fails { Error } {
+    let unit = weight
+    unit.idf = 1.0
+    out.dense = Vec.filled<f64>(4096, 0.0)
+    for length in 1..256u64 {
+        for count in 1..=16u64 {
+            out.dense[length * 16 + (count & 15)] = if length < 64 {
+                out.values[(count - 1) * 64 + length]
+            } else { bm25_length(unit, length, count)? }
+        }
+    }
+}
+
+@inline(always)
 priv fn ordered_score(c: ScoreCursor, factors: OrderedFactors, length: u64, count: u64) -> f64 fails { Error } {
     if length < 64 && count <= factors.counts {
         return c.weight.idf * factors.values[(count - 1) * 64 + length] * c.boost
@@ -79,9 +96,19 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
             run.pruned_windows += 1
             continue
         }
-        frame_counts(data, frame, mut items)?
         run.decoded_blocks += 1
         run.scored_rows += frame.n
+        // Preserve the decoder's error precedence if a boost can overflow
+        // before the final gap check. BM25's TF factor is at most 2.2.
+        if seg.flat.norms != 0 && frame.bound.max_tf == 1 && (c.weight.idf * 3.0 * c.boost).is_finite() {
+            let width = ordered_width(data, frame)?
+            if width <= 8 {
+                let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
+                ordered_unit(data, frame, norms, width, c, factors, range, k, mut heap, mut floor)?
+                continue
+            }
+        }
+        frame_counts(data, frame, mut items)?
         for i in 0..frame.n {
             let item = items[i]
             let length = cached_length(seg, item.row)
@@ -93,8 +120,32 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
     if exact { run.page.total += c.table.df }
 }
 
+// A sparse frame can span many windows. Specialize unit-frequency
+// frames so each suffix reads the mapped length column directly.
+@inline(always)
+priv fn ordered_suffix(seg: Segment, mut c: ScoreCursor, block: DenseBlock, start: u64, end: u64,
+                       factors: OrderedFactors, sparse: bool, unit: bool, norms: [u8],
+                       mut seen: [u64; 64], mut scores: [f64; 4096], mut next: u64) -> bool fails { Error } {
+    for i in c.at..c.frame.n {
+        let item = block.items[i]
+        if item.row >= end {
+            c.at = i
+            next = std.num.min(next, item.row)
+            return false
+        }
+        let length = if unit { norms[item.row].to_u64() } else { cached_length(seg, item.row) }
+        if item.last >= length { fail .Corrupt }
+        // A block skip can land inside another list's frame.
+        if item.row < start { continue }
+        let slot = item.row - start
+        if sparse { seen[slot / 64] |= 1u64 << (slot % 64) }
+        scores[slot] += ordered_score(c, factors, length, if unit { 1 } else { item.count })?
+    }
+    true
+}
+
 priv fn ordered_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, start: u64, end: u64,
-                    factors: OrderedFactors, mut seen: [u64; 64], mut scores: [f64; 4096],
+                    factors: OrderedFactors, sparse: bool, mut seen: [u64; 64], mut scores: [f64; 4096],
                     mut next: u64, mut run: Execution) fails { Error } {
     let t = c.info
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
@@ -104,37 +155,45 @@ priv fn ordered_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, sta
                 next = std.num.min(next, c.frame.bound.first)
                 break
             }
-            frame_counts(data, c.frame, mut block.items)?
             run.decoded_blocks += 1
-        }
-        for i in c.at..c.frame.n {
-            let item = block.items[i]
-            if item.row >= end {
-                c.at = i
-                next = std.num.min(next, item.row)
-                return
+            let width = ordered_width(data, c.frame)?
+            if width <= 8 {
+                if !sparse && c.frame.bound.max_tf <= factors.counts &&
+                   c.frame.bound.first >= start && c.frame.bound.last < end {
+                    let norms = seg.map.view_of()[seg.flat.norms + start..seg.flat.norms + end]
+                    ordered_full(data, c.frame, norms, width, start, c, factors, mut scores)?
+                    dense_next(data, mut c)?
+                    continue
+                }
+                ordered_buffer(data, c.frame, width, mut block.items)?
+            } else {
+                frame_counts(data, c.frame, mut block.items)?
             }
-            let length = cached_length(seg, item.row)
-            if item.last >= length { fail .Corrupt }
-            // A block skip can land inside another list's frame.
-            if item.row < start { continue }
-            let slot = item.row - start
-            seen[slot / 64] |= 1u64 << (slot % 64)
-            scores[slot] += ordered_score(c, factors, length, item.count)?
         }
+        let unit = sparse && seg.flat.norms != 0 && c.frame.bound.max_tf == 1
+        let consumed = if unit {
+            let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
+            ordered_suffix(seg, mut c, block, start, end, factors, true, true, norms, mut seen, mut scores, mut next)?
+        } else {
+            ordered_suffix(seg, mut c, block, start, end, factors, sparse, false, [], mut seen, mut scores, mut next)?
+        }
+        if !consumed { return }
         dense_next(data, mut c)?
     }
 }
 
-// Accumulate in clause order. The bitmap distinguishes a zero score from
-// an absent row and lets sparse lists skip untouched groups of 64 rows.
+// Accumulate in clause order. Negative zero marks untouched rows: adding
+// any nonnegative contribution (including underflow to +0) clears its sign.
 priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k: u64, exact: bool,
                       factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
                       stop: std.sync.WaitFlag) fails { Error } {
     let blocks: Vec<DenseBlock> = Vec.with_capacity(cursors.len())
     for _ in cursors { blocks.push(DenseBlock {}) }
     let n = row_count(seg)
-    let scores: [f64; 4096] = [0.0; 4096]
+    let df: u64 = 0
+    for c in cursors { df += c.table.df }
+    let sparse = df < n || seg.flat.norms == 0
+    let scores: [f64; 4096] = [-0.0; 4096]
     let floor = ordered_floor(heap, k)
     let start: u64 = 0
     while start < n {
@@ -150,17 +209,44 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
         let seen: [u64; 64] = [0; 64]
         let next = n
         for j in 0..cursors.len() {
-            ordered_add(seg, mut cursors[j], mut blocks[j], start, end, factors, mut seen, mut scores, mut next, mut run)?
+            ordered_add(seg, mut cursors[j], mut blocks[j], start, end, factors, sparse,
+                        mut seen, mut scores, mut next, mut run)?
         }
         let count: u64 = 0
-        for page in 0..64u64 {
-            let bits = seen[page]
-            count += bits.popcount()
-            while bits != 0 {
-                let slot = page * 64 + bits.trailing_zeros()
-                bits &= bits - 1
-                ordered_offer(mut heap, k, range, start + slot, scores[slot], mut floor)?
-                scores[slot] = 0.0
+        if sparse {
+            for page in 0..64u64 {
+                let bits = seen[page]
+                count += bits.popcount()
+                while bits != 0 {
+                    let slot = page * 64 + bits.trailing_zeros()
+                    bits &= bits - 1
+                    if scores[slot] > floor {
+                        ordered_offer(mut heap, k, range, start + slot, scores[slot], mut floor)?
+                    }
+                    scores[slot] = 0.0
+                }
+            }
+        } else {
+            // The final group can extend past end. Every unused lane is
+            // still -0.0. Offer winners in row order and recheck the floor
+            // as each insertion may raise it for the rest of the group.
+            let slot: u64 = 0
+            while slot < end - start {
+                let v = std.simd.f64x4.load_slice(scores, slot)
+                let lanes = std.simd.f64x4.to_array(v)
+                let missing = (lanes[0].to_bits() >> 63) + (lanes[1].to_bits() >> 63) +
+                              (lanes[2].to_bits() >> 63) + (lanes[3].to_bits() >> 63)
+                count += 4 - missing
+                let wins = (v > std.simd.f64x4.splat(floor)).bitmask().to_u64()
+                while wins != 0 {
+                    let i = wins.trailing_zeros()
+                    wins &= wins - 1
+                    if lanes[i].to_bits() >> 63 == 0 {
+                        ordered_offer(mut heap, k, range, start + slot + i, lanes[i], mut floor)?
+                    }
+                }
+                std.simd.f64x4.store_slice(std.simd.f64x4.splat(-0.0), mut scores, slot)
+                slot += 4
             }
         }
         if exact { run.page.total += count }
@@ -223,6 +309,9 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
     }
     let factors = OrderedFactors {}
     ordered_factors(weights[0], largest, mut factors)?
+    if plan.clauses.len() > 1 && largest >= 16384 && largest * 8 >= index.count {
+        ordered_dense_factors(weights[0], mut factors)?
+    }
     let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
     for range in 0..index.segments.len() {
         if stop.is_set() { return false }
@@ -246,7 +335,13 @@ priv fn ordered_search(index: Index, plan: SearchPlan, offset: u64,
             ordered_union(seg, mut cursors, range, plan.k, exact, factors, mut heap, mut run, stop)?
         }
     }
+    ordered_page(index, offset, move heap, mut run, stop)
+}
+
+priv fn ordered_page(index: Index, offset: u64, move heap: std.BinaryHeap<OrderedHit>,
+                     mut run: Execution, stop: std.sync.WaitFlag) -> bool {
     if stop.is_set() { return false }
+    if offset >= heap.len() { return true }
     let sorted = std.BinaryHeap.into_sorted_vec(move heap)
     for i in offset..sorted.len() {
         if i % 1024 == 0 && stop.is_set() { return false }

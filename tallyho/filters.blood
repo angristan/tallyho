@@ -173,3 +173,72 @@ pub fn visit_number_range(index: Index, name: str, low: i64, high: i64, stop: st
         }
     }
 }
+
+// Empty clauses and plain ranking leave just one key: ascending ID.
+// Direct snapshots already prove a disjoint ID order, so skip whole
+// words before the offset and only materialize the requested hits.
+// With overlapping segments retain the ordinary heap and ID comparison.
+priv fn filter_search(index: Index, query: Query, plan: SearchPlan,
+                      stop: std.sync.WaitFlag) -> Option<Page> fails { Error } {
+    if !query.clauses.is_empty() || !query.nodes.is_empty() || !plain_rank(query) { return .None }
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let hits: Vec<Hit> = []
+    let total: u64 = 0
+    // Probe a short allowlist through the snapshot's live ID directory.
+    // For large lists keep the general scan with constant-time set tests.
+    if query.allowed_ids.is_some() {
+        let ids = plan.allowed.items_view()
+        if ids.len > index.count / 8 { return .None }
+        for i in 0..ids.len {
+            if i % 256 == 0 && stop.is_set() { return .None }
+            let .Some(at) = locate_id(index, ids[i]) else { continue }
+            let seg = index.segments[at.segment]
+            if !row_live(seg, at.row) || !column_accepts(seg.columns, at.row, query) { continue }
+            total += 1
+            retain_hit(mut heap, plan.k, ids[i], .None, .None, 0.0)?
+        }
+        if stop.is_set() { return .None }
+        return .Some(Page { generation: index.generation, total, hits: page_hits(move heap, query.offset) })
+    }
+    for s in 0..index.segments.len() {
+        if stop.is_set() { return .None }
+        let slot = if index.id_order.is_empty() { s } else { index.id_order[s] }
+        let seg = index.segments[slot]
+        if !seg.has_live { continue }
+        let masks = filter_masks(seg, query, stop)
+        if stop.is_set() { return .None }
+        let n = row_count(seg)
+        let seen: u64 = 0
+        for p in 0..((n + 63) / 64) {
+            if p % 32 == 0 && stop.is_set() { return .None }
+            let bits = if masks.is_empty() { std.u64.mask_below(std.num.min(64u64, n - p * 64)) } else { masks[p] }
+            let before = total
+            let count = bits.popcount()
+            total += count
+            if plan.k == 0 || bits == 0 { continue }
+            if index.direct_ids {
+                if total <= query.offset || before >= plan.k { continue }
+                let rank = before
+                while bits != 0 && rank < plan.k {
+                    if rank >= query.offset {
+                        hits.push(Hit { id: row_id(seg, p * 64 + bits.trailing_zeros()), score: 0.0 })
+                    }
+                    bits &= bits - 1
+                    rank += 1
+                }
+            } else {
+                // In one ordered segment only its first k matches can
+                // compete, even when other segments overlap its ID range.
+                while bits != 0 && (!seg.ordered_ids || seen < plan.k) {
+                    let row = p * 64 + bits.trailing_zeros()
+                    bits &= bits - 1
+                    retain_row(mut heap, plan.k, seg, row, .None, .None, 0.0)?
+                    seen += 1
+                }
+            }
+        }
+    }
+    if stop.is_set() { return .None }
+    if !index.direct_ids { hits = page_hits(move heap, query.offset) }
+    .Some(Page { generation: index.generation, total, hits: move hits })
+}

@@ -24,6 +24,7 @@ priv struct TagColumn {
 }
 
 priv struct Columns {
+    indirect: Set<str> = Set.new()
     unique_tags: bool = false
     numbers: Map<str, NumericColumn>
     tags: Map<str, TagColumn>
@@ -87,6 +88,10 @@ priv fn pack_numbers(entries: Vec<(u64, i64)>) -> NumericColumn {
 
 priv fn append_tag(mut col: TagColumn, row: u64, value: str) {
     let ordinal = col.dictionary.ensure_str(value, std.u64.MAX)
+    append_ordinal(mut col, row, ordinal)
+}
+
+priv fn append_ordinal(mut col: TagColumn, row: u64, ordinal: u64) {
     if col.dictionary.values_view()[ordinal] == row { return }
     let last = col.dictionary.values_view_mut()
     last[ordinal] = row
@@ -116,7 +121,55 @@ priv fn empty_columns() -> Columns {
     Columns { numbers: Map.new(), tags: Map.new() }
 }
 
-priv fn build_columns(rows: Vec<Row>) -> Columns {
+// A loaded vector used to own its hex string twice. Move it into the
+// dictionary and keep the field in its original row slot for presence,
+// ordering and duplicate checks. In-memory writers still need full rows
+// to serialize. Repeated and indexed fields keep their occurrence data.
+priv fn read_columns(mut rows: Vec<Row>, names: Set<str>) -> Columns fails { Error } {
+    if names.len() == 0 { return build_columns(rows) }
+    let columns = build_columns(rows, names)
+    for name in columns.tags.keys_view() {
+        if names.contains(name) { let _ = columns.indirect.insert_str_view(name) }
+    }
+    if columns.indirect.len() == 0 { return move columns }
+    for i in 0..rows.len() {
+        for tag in mut rows[i].tags {
+            if !names.contains(tag.name) { continue }
+            let .Some(slot) = columns.tags.index_of_str_opt(tag.name) else { fail .Corrupt }
+            let col = columns.tags.values_view_mut()
+            let ordinal = col[slot].dictionary.ensure(std.mem.take(mut tag.value), std.u64.MAX)
+            append_ordinal(mut col[slot], i, ordinal)
+        }
+    }
+    move columns
+}
+
+priv fn tag_key(col: TagColumn, i: u64) -> view str from { col } {
+    col.dictionary.keys_view()[i]
+}
+
+priv fn tag_value(columns: Columns, row: u64, tag: Field) -> view str from { columns, tag } {
+    if columns.indirect.len() == 0 || !columns.indirect.contains(tag.name) { return tag.value }
+    // read_columns creates an ordinal for every present field, including
+    // the empty byte string. Schema validation rejects a second occurrence.
+    let .Some(slot) = columns.tags.index_of_str_opt(tag.name) else { return tag.value }
+    let codes = tag_ordinals(columns.tags.values_view()[slot], row)
+    tag_key(columns.tags.values_view()[slot], codes[0].to_u64())
+}
+
+priv fn copy_tags(columns: Columns, row: u64, tags: Vec<Field>) -> Vec<Field> {
+    let copy = tags.clone()
+    if columns.indirect.len() != 0 {
+        for i in 0..tags.len() {
+            if columns.indirect.contains(tags[i].name) {
+                copy[i].value = tag_value(columns, row, tags[i]).to_owned()
+            }
+        }
+    }
+    move copy
+}
+
+priv fn build_columns(rows: Vec<Row>, skip: Set<str> = Set.new()) -> Columns {
     let numbers: Map<str, NumericColumn> = Map.new()
     // Fields are only inserted, so their map slots also index the page buffers.
     let pages: Vec<Vec<(u64, i64)>> = []
@@ -135,7 +188,7 @@ priv fn build_columns(rows: Vec<Row>) -> Columns {
                 tags.ensure_str(tag.name, TagColumn { dictionary: Map.new() })
             }
             let fields = tags.values_view_mut()
-            append_tag(mut fields[slot], row, tag.value)
+            if skip.len() == 0 || !skip.contains(tag.name) { append_tag(mut fields[slot], row, tag.value) }
         }
     }
     let fields = numbers.values_view_mut()

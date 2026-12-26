@@ -11,7 +11,7 @@ priv fn position_table(df: u64, total: u64) -> BlockTable fails { Error } {
     table
 }
 
-priv fn encode_positions(hits: Vec<u64>, mut out: Vec<u8>) -> u64 fails { Error } {
+priv fn encode_positions(hits: Vec<u64>, mut out: Vec<u8>, patterns: bool = false) -> u64 fails { Error } {
     let total = hits.len()
     if total > POSTING_UNITS { fail .Limit }
     let df: u64 = 0
@@ -55,8 +55,16 @@ priv fn encode_positions(hits: Vec<u64>, mut out: Vec<u8>) -> u64 fails { Error 
             start_small(mut out, .Position, n, first, last, peak, occurrences)
             bind.Pack.pack(counts + ((n - 1) * width + 7) / 8, mut out.items)
         }
+        let payload = out.len()
         out.push(width.to_u8())
         pack_gaps(mut out, n, width) { i => hits[starts[i]] >> 32 }
+        if patterns && !small && n == 128 && width <= 16 && peak <= 32 &&
+           write_patterns(hits, starts, mut out) is .Some(pos) {
+            out[3] |= PATTERN_FLAG
+            out[payload] |= 128
+            finish_block(mut out, table, b, first, last, PayloadStats { peak, pos, total: occurrences }, end)
+            continue
+        }
         for i in 0..n {
             bind.Pack.pack(starts[i + 1] - starts[i], mut out.items)
             bind.Pack.pack(hits[starts[i + 1] - 1] & 0xffff_ffff, mut out.items)

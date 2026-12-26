@@ -481,7 +481,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         } else if clause.tantivy_slop && clause.slop > 0 {
             slop_counts(seg, term, clause.words, clause.positions, clause.slop)?
         } else {
-            phrase_counts_at(seg, term, clause.words, clause.positions, clause.slop)?
+            phrase_counts_at(seg, term, clause.words, clause.positions, clause.slop, stop)?
         }
         for hit in matches {
             if only is .Some(target) && hit.row != target { continue }
@@ -597,6 +597,10 @@ priv fn scan_page(index: Index, query: Query, sparse: bool, stop: std.sync.WaitF
         if stop.is_set() { return .None }
         return .Some(move page)
     }
+    if sparse && filter_search(index, query, plan, stop)? is .Some(page) {
+        if stop.is_set() { return .None }
+        return .Some(move page)
+    }
     if stop.is_set() { return .None }
     let json_work = JSON_QUERY_WORK
     let fields = ranking_stats(index, plan, mut json_work, stop)?
@@ -618,7 +622,7 @@ priv fn scan_page(index: Index, query: Query, sparse: bool, stop: std.sync.WaitF
             }
             if sparse && clause.lexical && clause.kind == "term" && clause.words.len() > 1 &&
                clause.variants.is_empty() && !(clause.tantivy_slop && clause.slop > 0) &&
-               single_phrase(seg, clause, query, plan, fields, mut heap)? is .Some(n) {
+               single_phrase(seg, clause, query, plan, fields, mut heap, stop)? is .Some(n) {
                 total += n
                 continue
             }

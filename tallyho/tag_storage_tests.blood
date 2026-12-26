@@ -181,6 +181,13 @@ test "projected tag blocks are bounded and checked on access and verification" {
         defer close(move projected)
         assert original_header(projected, batch.documents[127].id)?.tags.len() == 6
         assert (try original_header(projected, batch.documents[384].id)) is .Err(.Corrupt)
+        let tags: Vec<str> = [batch.documents[0].tags[5].name.clone()]
+        let visited: u64 = 0
+        assert (try visit_required_tags(projected, tags) { _, _ =>
+            visited += 1
+            true
+        }) is .Err(.Corrupt)
+        assert visited == 384
         assert (try verify(projected)) is .Err(.Corrupt)
     }
 }

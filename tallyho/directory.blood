@@ -435,7 +435,8 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
         if table.next != table.paths.len() { fail .Corrupt }
     }
     if r.at != bytes.len { fail .Corrupt }
-    Metadata { packed, generation, fst_length, fst_crc, record_blocks: move blocks, rows: move rows, terms: move terms,
+    Metadata { packed, patterns: (wire & PATTERN_FORMAT) != 0, generation, fst_length, fst_crc,
+               record_blocks: move blocks, rows: move rows, terms: move terms,
                extents: move extents, path_ids, json_rows: move json_rows,
                multi_text, value_order: move value_order, field_analyzers: move declarations, layout: move layout,
                deletes: move deletes, analyzer: move analyzer }
@@ -469,20 +470,21 @@ priv fn decode_record(bytes: [u8], info: Row) -> Document fails { Error } {
     read_record(bytes, info, [], [], Analyzer {}, [], false)?
 }
 
-priv fn unpack_record(bytes: [u8], meta: Metadata, row: u64) -> Document fails { Error } {
+priv fn unpack_record(bytes: [u8], meta: Metadata, row: u64, columns: Columns) -> Document fails { Error } {
     if meta.multi_text {
         return read_record(bytes, meta.rows[row], meta.extents[row], meta.value_order[row],
-                           meta.analyzer, meta.field_analyzers, !meta.layout.is_empty())?
+                           meta.analyzer, meta.field_analyzers, !meta.layout.is_empty(), columns, row)?
     }
     if !meta.extents.is_empty() {
         return read_record(bytes, meta.rows[row], meta.extents[row], [], meta.analyzer, meta.field_analyzers,
-                           !meta.layout.is_empty())?
+                           !meta.layout.is_empty(), columns, row)?
     }
-    decode_record(bytes, meta.rows[row])?
+    read_record(bytes, meta.rows[row], [], [], Analyzer {}, [], false, columns, row)?
 }
 
 priv fn read_record(bytes: [u8], info: Row, extents: Vec<u64>, order: Vec<u64>,
-                    analyzer: Analyzer, declarations: Vec<FieldAnalysis>, selective: bool) -> Document fails { Error } {
+                    analyzer: Analyzer, declarations: Vec<FieldAnalysis>, selective: bool,
+                    source: Columns = empty_columns(), row: u64 = 0) -> Document fails { Error } {
     let count = if order.is_empty() { info.lengths.len() } else { order.len() }
     if bytes.len < 2 || bytes.len > BUILDER_DOCUMENT_LIMIT || bytes[0] != (if selective { 2u8 } else { 1u8 }) {
         fail .Corrupt
@@ -534,7 +536,7 @@ priv fn read_record(bytes: [u8], info: Row, extents: Vec<u64>, order: Vec<u64>,
     }
     let stored: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
     if r.at != bytes.len { fail .Corrupt }
-    let doc = Document { id: info.id.clone(), text: move text, tags: info.tags.clone(),
+    let doc = Document { id: info.id.clone(), text: move text, tags: copy_tags(source, row, info.tags),
                          numbers: info.numbers.clone(), stored: move stored }
     if (selective || !order.is_empty()) && projected_size(doc, columns) > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
     move doc

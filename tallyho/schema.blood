@@ -104,6 +104,8 @@ priv fn snapshot_projection(schema: Option<Schema>) -> ProjectionPlan fails { Er
 
 // Repetition is explicit, and never authorizes mixing different field kinds.
 priv struct RepeatedFields {
+    // A non-indexed, single-valued byte column can own its whole value.
+    byte_columns: Set<str> = Set.new()
     numbers: Set<str> = Set.new()
     text: Set<str> = Set.new()
     // Text may have a raw string column in addition to its posting lists.
@@ -116,6 +118,9 @@ priv fn repeated_fields(schema: Option<Schema>) -> RepeatedFields {
         for field in s.fields {
             if field.kind is .Text && field.indexed && fast_enabled(field) {
                 let _ = names.fast_text.insert_str_view(field.name)
+            }
+            if field.kind is .Bytes && !field.multiple && !field.indexed && fast_enabled(field) {
+                let _ = names.byte_columns.insert_str_view(field.name)
             }
             if !field.multiple || !projected(field) { continue }
             match field.kind {

@@ -1,0 +1,272 @@
+namespace tallyho
+
+// A rectangular segment stores a different norm column for each field.
+// Cache complete contributions, retaining BM25's original multiplication
+// order. Long fields and high frequencies still use the ordinary scorer.
+priv struct TableScorer {
+    weight: Weight
+    boost: f64
+    values: [f64; 512] = [0.0; 512]
+    cached: bool = false
+}
+
+@inline(always)
+priv fn table_score(s: TableScorer, length: u64, count: u64) -> f64 fails { Error } {
+    if s.cached && length < 128 && count <= 4 {
+        return s.values[(count - 1) * 128 + length]
+    }
+    bm25_length(s.weight, length, count)? * s.boost
+}
+
+// A nonzero k means the segment has one unfiltered list, already in
+// ID order. Otherwise collect the lexical union and apply its filters
+// before offering any row.
+@overflow(wrap)
+priv fn table_matches(seg: Segment, info: TermInfo, field: str, scorer: TableScorer,
+                      range: u64, k: u64, mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64,
+                      mut words: Vec<u64>, mut scores: Vec<f64>, mut run: Execution,
+                      stop: std.sync.WaitFlag) fails { Error } {
+    let .Some(col) = seg.table.norms.get_view(field) else { fail .Corrupt }
+    let lengths = col.values.view_of()
+    let data = list_bytes(seg, info)?
+    let table = open_blocks(data, row_count(seg))?
+    if table.df != info.df || lengths.len != table.rows { fail .Corrupt }
+    let block = DenseBlock {}
+    for b in 0..table.blocks {
+        if stop.is_set() { return }
+        let f = block_frame(data, table, b)?
+        let width = ordered_width(data, f)?
+        run.decoded_blocks += 1
+        if width <= 8 && scorer.cached && f.bound.max_tf <= 4 {
+            ordered_walk(data, f, width, 0) { _, row, count, last =>
+                if row >= lengths.len { fail .Corrupt }
+                let length = lengths[row].to_u64()
+                if last >= length { fail .Corrupt }
+                let score = if length < 128 { scorer.values[(count - 1) * 128 + length] }
+                            else { bm25_length(scorer.weight, length, count)? * scorer.boost }
+                if k != 0 {
+                    if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+                } else {
+                    words[row / 64] |= 1u64 << (row % 64)
+                    scores[row] += score
+                }
+            }?
+            continue
+        }
+        if f.patterns && f.bound.max_tf == 1 && scorer.cached {
+            let done = table_positions(data, f, lengths) { row, length =>
+                let score = if length < 128 { scorer.values[length] }
+                            else { bm25_length(scorer.weight, length, 1)? * scorer.boost }
+                if k != 0 {
+                    if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
+                } else {
+                    words[row / 64] |= 1u64 << (row % 64)
+                    scores[row] += score
+                }
+            }?
+            if done { continue }
+        }
+        frame_counts(data, f, mut block.items)?
+        for i in 0..f.n {
+            let item = block.items[i]
+            let length = lengths[item.row].to_u64()
+            if item.last >= length { fail .Corrupt }
+            let score = table_score(scorer, length, item.count)?
+            if k != 0 {
+                if score > floor { ordered_offer(mut heap, k, range, item.row, score, mut floor)? }
+            } else {
+                words[item.row / 64] |= 1u64 << (item.row % 64)
+                scores[item.row] += score
+            }
+        }
+    }
+}
+
+// The bitmap already holds the lexical union. Narrow it by numeric
+// pages first, then probe only remaining rows for each exact tag.
+priv fn table_filters(seg: Segment, query: Query, mut words: Vec<u64>, stop: std.sync.WaitFlag) {
+    for r in query.ranges {
+        if stop.is_set() { return }
+        filter_range(seg, r, mut words, stop)
+    }
+    for tag in query.tags {
+        if stop.is_set() { return }
+        let .Some(col) = seg.columns.tags.get_view(tag.name) else { words = []; return }
+        let .Some(code) = col.dictionary.index_of_str_opt(tag.value) else { words = []; return }
+        for page in 0..words.len() {
+            if page % 32 == 0 && stop.is_set() { return }
+            let bits = words[page]
+            while bits != 0 {
+                let bit = bits.trailing_zeros()
+                bits &= bits - 1
+                let row = page * 64 + bit
+                let found = if col.rows.is_empty() {
+                    row < col.ordinals.len() && col.ordinals[row].to_u64() == code
+                } else {
+                    for ord in tag_ordinals(col, row) {
+                        if ord.to_u64() == code { break true }
+                    } else { false }
+                }
+                if !found { words[page] ^= 1u64 << bit }
+            }
+        }
+    }
+    for filter in query.tag_filters {
+        if stop.is_set() { return }
+        filter_tags(seg, filter, mut words, stop)
+    }
+}
+
+priv fn ordered_table(index: Index, plan: SearchPlan, query: Query, filtered: bool, exact: bool,
+                      mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
+    if plan.k == 0 || plan.clauses.len() > 8 || index.schema.is_some() { return false }
+    for clause in plan.clauses {
+        // Preserve storage-order error precedence if a score can overflow.
+        // For u64 populations IDF < 46, TF factor <= 2.2, and at most
+        // eight contributions sum to less than 1024 times the largest boost.
+        if !(clause.boost * 1024.0).is_finite() { return false }
+        if clause.field.is_empty() || clause.boost == 0.0 || !clause.variants.is_empty() ||
+           !clause.lexical || clause.kind != "term" || clause.words.len() != 1 || clause.basic { return false }
+    }
+    for seg in index.segments {
+        if stop.is_set() || !seg.all_live || seg.table.records.is_empty() || seg.version >= POSITION_FORMAT {
+            return false
+        }
+    }
+    // Resolve the FST and validate each mapped dictionary group once.
+    // The global DF includes rows rejected by any later filter.
+    let terms = Vec.with_capacity<TermInfo>(index.segments.len() * plan.clauses.len())
+    let df: [u64; 8] = [0; 8]
+    for seg in index.segments {
+        if stop.is_set() { return false }
+        for j in 0..plan.clauses.len() {
+            let clause = plan.clauses[j]
+            let hits = lookup_terms(seg, clause.field, clause.words[0], "term")?
+            if hits.is_empty() {
+                terms.push(TermInfo { offset: 0, length: 0, df: 0, crc: 0 })
+                continue
+            }
+            if hits.len() != 1 { fail .Corrupt }
+            let info = term_info(seg, hits[0])?
+            if info.df == 0 || info.df > row_count(seg) { fail .Corrupt }
+            terms.push(info)
+            df[j] += info.df
+        }
+    }
+    let scorers = Vec.with_capacity<TableScorer>(plan.clauses.len())
+    for j in 0..plan.clauses.len() {
+        let clause = plan.clauses[j]
+        let weight = Weight {}
+        if df[j] > 0 {
+            let .Some(info) = index.fields.get_view(clause.field) else { fail .Corrupt }
+            let stats = FieldStats { frequency: Map.new() }
+            add_population(mut stats, info, index.physical_rows, plan)?
+            stats.frequency.insert_str_view(clause.words[0], df[j])
+            weight = stats_weight(stats, clause.words.view_of())?
+        }
+        let scorer = TableScorer { weight, boost: clause.boost, cached: df[j] >= 1024 }
+        if scorer.cached {
+            for count in 1..=4u64 {
+                for length in 1..128u64 {
+                    scorer.values[(count - 1) * 128 + length] = bm25_length(weight, length, count)? * clause.boost
+                }
+            }
+        }
+        scorers.push(move scorer)
+    }
+    let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+    let floor: f64 = -1.0
+    for range in 0..index.segments.len() {
+        if stop.is_set() { return false }
+        let s = if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
+        let seg = index.segments[s]
+        let lists: u64 = 0
+        for j in 0..plan.clauses.len() {
+            if terms[s * plan.clauses.len() + j].df != 0 { lists += 1 }
+        }
+        if lists == 0 { continue }
+        let direct = !filtered && lists == 1
+        // Rectangular tables are bounded by TABLE_ROWS (65536).
+        let n = if direct { 0u64 } else { row_count(seg) }
+        let words = Vec.filled<u64>((n + 63) / 64, 0)
+        let scores = Vec.filled<f64>(n, 0.0)
+        for j in 0..plan.clauses.len() {
+            let info = terms[s * plan.clauses.len() + j]
+            if info.df == 0 { continue }
+            table_matches(seg, info, plan.clauses[j].field, scorers[j], range,
+                          if direct { plan.k } else { 0 }, mut heap, mut floor,
+                          mut words, mut scores, mut run, stop)?
+            if stop.is_set() { return false }
+            if direct {
+                if exact { run.page.total += info.df }
+                run.scored_rows += info.df
+            }
+        }
+        if direct { continue }
+        if filtered { table_filters(seg, query, mut words, stop) }
+        for page in 0..words.len() {
+            if page % 32 == 0 && stop.is_set() { return false }
+            let bits = words[page]
+            let count = bits.popcount()
+            if exact { run.page.total += count }
+            run.scored_rows += count
+            while bits != 0 {
+                let row = page * 64 + bits.trailing_zeros()
+                bits &= bits - 1
+                let score = scores[row]
+                if score > floor { ordered_offer(mut heap, plan.k, range, row, score, mut floor)? }
+            }
+        }
+    }
+    ordered_page(index, query.offset, move heap, mut run, stop)
+}
+
+// A dictionary of single positions needs no delta stream. For up to
+// sixteen entries, eight codes fit in one word (or are implicit zeros).
+// block_frame already checked 128 rows, u32 bounds and the stream spans.
+@inline(always)
+@overflow(wrap)
+priv fn table_positions(data: [u8], f: BlockFrame, lengths: [u32],
+                        visit: (u64, u64) -> () fails E) -> bool fails { Error, E } {
+    let width = data[f.start].to_u64() & 127
+    if width > 8 { return false }
+    let at = f.start + 1 + (127 * width + 7) / 8
+    if at >= f.pos { fail .Corrupt }
+    let n = data[at].to_u64()
+    if n > 16 { return false }
+    let codes = at + 1 + 3 * n
+    if n == 0 || codes + pattern_bytes(n) != f.pos || f.end != f.pos || f.occurrences != 128 { fail .Corrupt }
+    if width != 0 && width < 8 && data[at - 1].to_u64() >> (8 - width) != 0 { fail .Corrupt }
+    // An out-of-range code retains MAX and fails the length check.
+    let positions = [std.u64.MAX; 16]
+    for i in 0..n {
+        let entry = at + 1 + 3 * i
+        if data[entry] != 1 { fail .Corrupt }
+        positions[i] = std.bytes.load_u16_le(data, entry + 1).to_u64()
+    }
+    let mask = (1u64 << width) - 1
+    let row = f.bound.first
+    let used: u64 = 0
+    let next: u64 = 0
+    for g in 0..16u64 {
+        // Only four bytes follow the gaps for a singleton dictionary.
+        let gaps = if width <= 4 { std.bytes.load_u32_le(data, f.start + 1 + g * width).to_u64() }
+                   else { ordered_gaps(data, f, width, g) }
+        let packed = if n == 1 { 0u64 } else { std.bytes.load_u32_le(data, codes + 4 * g).to_u64() }
+        for _ in 0..8u64 {
+            let code = packed & 15
+            packed = packed >> 4
+            if row >= lengths.len || code > next { fail .Corrupt }
+            if code == next { next += 1 }
+            let length = lengths[row].to_u64()
+            if positions[code] >= length { fail .Corrupt }
+            visit(row, length)?
+            let gap = gaps & mask
+            gaps = gaps >> width
+            used |= gap
+            row += gap + 1
+        }
+    }
+    if next != n || row != f.bound.last + 1 || gap_width(used) != width { fail .Corrupt }
+    true
+}

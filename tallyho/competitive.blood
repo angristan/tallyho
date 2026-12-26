@@ -211,9 +211,8 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool,
                               stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Execution> fails { Error } {
     if stop.is_set() || !same_analysis(index.analyzer, Analyzer {}) ||
        query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
-       !query.tie_break.is_empty() || query.allowed_ids.is_some() || !query.tags.is_empty() ||
-       !query.tag_filters.is_empty() ||
-       query.weight_by_field.is_some() || !query.ranges.is_empty() || !query.decay.field.is_empty() || query.decay.now != 0 ||
+       !query.tie_break.is_empty() || query.allowed_ids.is_some() ||
+       query.weight_by_field.is_some() || !query.decay.field.is_empty() || query.decay.now != 0 ||
        query.decay.amplitude != 0.0 || query.decay.half_life != 1.0 { return .None }
     for clause in query.clauses {
         if clause.kind != "term" || clause.occur != "should" || clause.slop != 0 { return .None }
@@ -222,12 +221,18 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool,
         if stop.is_set() { return .None }
         if seg.version == 1 { return .None }
     }
+    let filtered = !query.tags.is_empty() || !query.tag_filters.is_empty() || !query.ranges.is_empty()
+    let table = index.direct_ids && !index.segments.is_empty() && !index.segments[0].table.records.is_empty()
+    if filtered && !table { return .None }
     let plan = plan_index(index, query, index.count)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let execution = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
-    let ordered = ordered_search(index, plan, query.offset, exact, mut execution, stop)?
+    let ordered = if table {
+        ordered_table(index, plan, query, filtered, exact, mut execution, stop)?
+    } else { ordered_search(index, plan, query.offset, exact, mut execution, stop)? }
     if stop.is_set() { return .None }
     if ordered { return .Some(move execution) }
+    if filtered { return .None }
     let fields = collect_stats(index, plan, stop)?
     for seg in index.segments {
         if stop.is_set() { return .None }

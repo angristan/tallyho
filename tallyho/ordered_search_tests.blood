@@ -126,3 +126,217 @@ test "mapped disjunctions retain MaxScore for highly selective mixed frequencies
         assert ranked.scored_rows == 1
     }
 }
+
+test "ordered full blocks match exhaustive ranking across holes and window edges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered-blocks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8321u64 {
+            let text = "pad "
+            if i % 4 != 0 { text.push("red ") }
+            if i % 3 == 1 { text.push("blue blue ") }
+            if i % 61 == 0 { text.push("rare ") }
+            if i % 89 == 0 { for _ in 0..65u64 { text.push("pad ") } }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids && index.segments[0].flat.norms != 0
+        let seg = index.segments[0]
+        let term = lookup_terms(seg, "body", "red", "term")?[0]
+        let weight = Weight { idf: 1.0, average: 2.0 }
+        let cursor = score_cursor(seg, term, weight, 1.0)?
+        let data = list_bytes(seg, cursor.info)?
+        let width = ordered_width(data, cursor.frame)?
+        assert width == 1 && cursor.frame.bound.max_tf == 1
+        let lengths = [0u8; 256]
+        let factors = OrderedFactors {}
+        ordered_factors(weight, cursor.table.df, mut factors)?
+        let scores: [f64; 4096] = [0.0; 4096]
+        let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+        let floor: f64 = -1.0
+        assert (try ordered_full(data, cursor.frame, lengths, width, 0, cursor, factors, mut scores)) is .Err(.Corrupt)
+        assert (try ordered_unit(data, cursor.frame, lengths, width, cursor, factors,
+                                 0, 20, mut heap, mut floor)) is .Err(.Corrupt)
+        for norms in [false, true] {
+            let q = Query { limit: 20, offset: 5, tantivy_norms: norms,
+                            clauses: [Clause { field: "body", text: "rare" }] }
+            assert check_competitive(index, q, true)?.decoded_blocks == 2
+            let _ = check_competitive(index, q, false)?
+            q.clauses = [Clause { field: "body", text: "red", boost: 1.7 },
+                         Clause { field: "body", text: "blue", boost: 0.3 }]
+            assert check_competitive(index, q, true)?.dense_windows == 2
+            let _ = check_competitive(index, q, false)?
+            let stop = std.sync.WaitFlag.new()
+            stop.notify_all()
+            assert competitive_execution(index, q, true, stop)?.is_none()
+            // Zero-score matches must still count and beat absent rows.
+            q.clauses[1].text = "red"
+            for c in mut q.clauses { c.boost = std.f64.from_bits(1) }
+            q.offset = 0
+            let zero = check_competitive(index, q, true)?
+            assert zero.page.hits[0].score == 0.0 && zero.page.hits[0].id == "id10001"
+            let _ = check_competitive(index, q, false)?
+        }
+    }
+}
+
+test "ordered full block decoder checks gaps, padding, frequency pairs and bounds" {
+    for width in 0..9u64 {
+        let postings: Vec<Posting> = []
+        let row: u64 = 0
+        let mask = (1u64 << width) - 1
+        for i in 0..128u64 {
+            postings.push(Posting { row, positions: [0, 127] })
+            row += 1 + ((i * 73 + mask) & mask)
+        }
+        let bytes = encode_blocks(postings)?
+        let table = open_blocks(bytes.view_of(), row)?
+        let f = block_frame(bytes.view_of(), table, 0)?
+        assert ordered_width(bytes.view_of(), f)? == width
+        let block = DenseBlock {}
+        ordered_buffer(bytes.view_of(), f, width, mut block.items)?
+        for i in 0..128u64 {
+            assert block.items[i].row == postings[i].row
+            assert block.items[i].count == 2 && block.items[i].last == 127
+        }
+        let wrong = f
+        wrong.bound.last += 1
+        assert (try ordered_buffer(bytes.view_of(), wrong, width, mut block.items)) is .Err(.Corrupt)
+        wrong = f
+        wrong.occurrences += 1
+        assert (try ordered_pairs(bytes.view_of(), wrong)) is .Err(.Corrupt)
+        wrong = f
+        wrong.bound.max_tf += 1
+        assert (try ordered_pairs(bytes.view_of(), wrong)) is .Err(.Corrupt)
+        if width > 0 && width < 8 {
+            bytes[f.pos - 257] |= 128
+            assert (try ordered_width(bytes.view_of(), f)) is .Err(.Corrupt)
+            bytes[f.pos - 257] ^= 128
+        }
+        for last in [0u8, 128, 255] {
+            bytes[f.pos - 1] = last
+            assert (try ordered_pairs(bytes.view_of(), f)) is .Err(.Corrupt)
+        }
+        bytes[f.pos - 1] = 127
+        bytes[f.pos - 2] = 0
+        assert (try ordered_pairs(bytes.view_of(), f)) is .Err(.Corrupt)
+        bytes[f.pos - 2] = 128
+        wrong.bound.max_tf = 128
+        wrong.occurrences += 126
+        assert (try ordered_pairs(bytes.view_of(), wrong)) is .Err(.Corrupt)
+    }
+}
+
+test "dense byte norms keep TF 16 distinct and ignore absent lanes in the final group" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-byte-norms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..16387u64 {
+            let text = if i < 16384 { "red " } else { "pad " }
+            if i % 2 == 0 { text.push("blue ") }
+            if i % 128 == 15 {
+                text.push(std.text.repeat("red ", 15))
+                text.push(std.text.repeat("pad ", 239))
+            }
+            if i == 127 { text.push(std.text.repeat("blue ", 17)) }
+            if i == 255 { text.push(std.text.repeat("pad ", 63)) }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[0]
+        assert index.direct_ids && seg.flat.norms != 0 && cached_length(seg, 143) == 255
+        let red = lookup_terms(seg, "body", "red", "term")?[0]
+        let data = term_bytes(seg, red)?
+        let table = open_blocks(data, row_count(seg))?
+        let frame = block_frame(data, table, 1)?
+        assert table.df == 16384 && frame.bound.max_tf == 16 && ordered_width(data, frame)? == 0
+        for norms in [false, true] {
+            let q = Query { tantivy_norms: norms, limit: 20, offset: 13,
+                            clauses: [Clause { field: "body", text: "red", boost: 1.7 },
+                                      Clause { field: "body", text: "blue", boost: 0.3 }] }
+            assert check_competitive(index, q, true)?.page.total == 16386
+            let _ = check_competitive(index, q, false)?
+            // Leave room in the heap for both the hole and the padding
+            // lane. Neither may be offered, even at a negative floor.
+            q.offset = 16384
+            assert check_competitive(index, q, true)?.page.hits.len() == 2
+            let stop = std.sync.WaitFlag.new()
+            stop.notify_all()
+            assert competitive_execution(index, q, false, stop)?.is_none()
+        }
+    }
+}
+
+test "unit frequency SIMD rejects malformed count and position bytes in every lane" {
+    let postings: Vec<Posting> = []
+    for row in 0..128u64 { postings.push(Posting { row, positions: [127] }) }
+    let bytes = encode_blocks(postings)?
+    let table = open_blocks(bytes.view_of(), 128)?
+    let f = block_frame(bytes.view_of(), table, 0)?
+    assert f.bound.max_tf == 1 && ordered_width(bytes.view_of(), f)? == 0
+    ordered_pairs(bytes.view_of(), f)?
+    for i in 0..128u64 {
+        let at = f.pos - 256 + i * 2
+        for count in [0u8, 2, 129] {
+            bytes[at] = count
+            assert (try ordered_pairs(bytes.view_of(), f)) is .Err(.Corrupt)
+        }
+        bytes[at] = 1
+        bytes[at + 1] = 128
+        assert (try ordered_pairs(bytes.view_of(), f)) is .Err(.Corrupt)
+        bytes[at + 1] = 127
+    }
+    let wrong = f
+    wrong.occurrences += 1
+    assert (try ordered_pairs(bytes.view_of(), wrong)) is .Err(.Corrupt)
+}
+
+test "dense OR ranks tied rows across every SIMD tail and rejects overflowing sums" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for tail in 0..4u64 {
+            let root = std.r#test.TempDir.join(temp, "idx$tail")?
+            let n = 8192 + tail
+            let batch = Batch {}
+            for i in 0..n {
+                let text = if i == n - 1 { "red blue" }
+                           else if i % 2 == 0 { "red pad" } else { "blue pad" }
+                batch.documents.push(competitive_doc("id${10000 + i}", text))
+            }
+            let _ = commit(root, batch)?
+            let index = open_index(root)?
+            defer close(move index)
+            assert index.direct_ids && index.segments[0].flat.norms != 0
+            let q = Query { limit: 3, clauses: [Clause { field: "body", text: "red" },
+                                               Clause { field: "body", text: "blue" }] }
+            let run = check_competitive(index, q, true)?
+            assert run.page.total == n && run.dense_windows == 2
+            assert run.page.hits[0].id == "id${10000 + n - 1}"
+            assert run.page.hits[1].score == run.page.hits[2].score
+            let _ = check_competitive(index, q, false)?
+            q.offset = n - 1
+            assert check_competitive(index, q, true)?.page.hits.len() == 1
+            q.offset = n
+            assert check_competitive(index, q, true)?.page.hits.is_empty()
+            let stop = std.sync.WaitFlag.new()
+            stop.notify_all()
+            let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+            assert !ordered_page(index, n, move heap, mut run, stop)
+            q.offset = 0
+            for c in mut q.clauses { c.boost = std.f64.from_bits(0x7fef_ffff_ffff_ffff) }
+            assert (try search_exhaustive(index, q)) is .Err(.Invalid)
+            for exact in [false, true] {
+                assert (try competitive_execution(index, q, exact)) is .Err(.Invalid)
+            }
+        }
+    }
+}

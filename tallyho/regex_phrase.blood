@@ -6,15 +6,16 @@ priv fn regex_phrase_matcher(pattern: str) -> regex.Matcher fails { Error } {
     }
 }
 
-// Charge each slot before opening posting lists, including repeated patterns.
+// Charge each slot before materializing posting lists, including repeated patterns.
 priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 = 16_777_216,
-                           word_bytes: u64 = POSTING_BYTES) -> Vec<Vec<u64>> fails { Error } {
+                           word_bytes: u64 = POSTING_BYTES, posting_units: u64 = POSTING_UNITS)
+    -> Vec<Vec<u64>> fails { Error } {
     let begin = term_bound(seg, clause.field, "", false)?
     let end = field_end(seg, begin, clause.field)
     let remaining = std.num.min(clause.max_expansions, 1024)
     let work = candidates
     let bytes = word_bytes
-    let units = POSTING_UNITS
+    let units = posting_units
     let slots: Vec<Vec<u64>> = []
     for pattern in clause.words {
         let matcher = regex_phrase_matcher(pattern)?
@@ -34,10 +35,7 @@ priv fn regex_phrase_terms(seg: Segment, clause: SearchClause, candidates: u64 =
             let term = term_info(seg, i)?
             if remaining == 0 { fail .Limit }
             remaining -= 1
-            // Each position except the last occupies at least one byte.
-            let cost = term.df * (POSTING_COST + 1) + term.length
-            if cost > units { fail .Limit }
-            units -= cost
+            charge_phrase_list(seg, term, mut units)?
             terms.push(i)
         }
         if terms.is_empty() { return [] }

@@ -1,0 +1,24 @@
+namespace tallyho
+
+test "opening more segments than the read-ahead window checks both ends of the manifest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-open")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for i in 1..=65u64 {
+            assert commit(root, Batch { documents: [Document { id: "doc$i" }] })? == i
+        }
+        assert pin_stats(root)?.documents == 65
+        for id in [1u64, 65] {
+            let path = "$root/seg-$id.th"
+            let raw = std.sys.Fs.read(path)?
+            let last = raw.len() - 1
+            raw[last] ^= 1
+            std.sys.Fs.write(path, raw)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            raw[last] ^= 1
+            std.sys.Fs.write(path, raw)?
+        }
+        assert pin_stats(root)?.documents == 65
+    }
+}
