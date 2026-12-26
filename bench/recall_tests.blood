@@ -12,6 +12,61 @@ priv fn recall_sample() -> RecallData {
     ] }
 }
 
+test "recall truncates only on request and excludes self before scoring both branches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = recall_sample()
+        data.queries[0].id = "lexical"
+        data.queries[0].exclude_self = true
+        data.queries[0].text = "train rail"
+        data.queries[0].term_limit = 1
+        for ef in [0u64, 100] {
+            let report = recall_study(data, RecallOptions { dimensions: 2, storage: .F32, ef })?
+            let row = report.queries[0]
+            assert row.lexical.is_empty() && recall_ids(row.vector) == ["semantic"]
+            assert row.hybrid == ["semantic"] && row.weighted == ["semantic"]
+        }
+        data.queries[0].term_limit = 0
+        assert recall_query(data, data.queries[0])?.clauses.len() == 2
+        data.queries[0].term_limit = 257
+        assert (try recall_query(data, data.queries[0])) is .Err(.Invalid)
+        data.queries[0].term_limit = 0
+        data.queries[0].text = "${std.text.repeat("train ", 255)}rail last"
+        assert (try recall_query(data, data.queries[0])) is .Err(.Invalid)
+        data.queries[0].term_limit = 256
+        let capped = recall_query(data, data.queries[0])?
+        assert capped.clauses.len() == 256 && capped.clauses[255].text == "rail"
+        data.queries[0].text = "train"
+        data.queries[0].id = "semantic"
+        assert (try recall_study(data, RecallOptions {})) is .Err(.Invalid)
+    }
+}
+
+test "optional evidence preserves a custom dense replay with blank questions or a large record" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = recall_sample()
+        data.documents.truncate(2)
+        data.documents[0].body = std.text.repeat("train ", 11000)
+        for doc in mut data.documents {
+            doc.scope = ""
+            data.batch.documents.push(tallyho.Document { id: doc.id.clone(), text: [
+                tallyho.Field { name: "title", value: doc.title.clone() },
+                tallyho.Field { name: "content", value: doc.body.clone() }
+            ] })
+        }
+        for q in mut data.queries {
+            q.scope = ""
+            q.lexical = .Some(tallyho.Query { clauses: [tallyho.Clause { field: "title", text: "train" }] })
+        }
+        data.queries[0].text = "   "
+        data.queries[1].text = "AB-23"
+        let report = recall_study(data, RecallOptions { dimensions: 2, storage: .F32 })?
+        assert report.queries[0].evidence_skipped == "blank" && report.queries[1].evidence_skipped == "limit"
+        for row in report.queries {
+            assert row.evidence == row.rrf6 && !row.evidence.is_empty() && row.evidence_ns == 0
+        }
+    }
+}
+
 test "recall replay checks both branches, keeps negatives and separates no-answer judgments" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let data = recall_sample()

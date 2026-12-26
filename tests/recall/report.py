@@ -14,7 +14,28 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ir import check_scores, metrics, require
 
-MODES = ("lexical", "vector", "hybrid", "weighted", "first")
+MODES = ("lexical", "vector", "hybrid", "weighted", "relative", "rrf6", "evidence", "first")
+LEGACY = ("lexical", "vector", "hybrid", "weighted", "first")
+
+
+def report_modes(report):
+    """The presence of even one new field requires the complete format.
+
+    >>> report_modes({"queries": [{}]}) == LEGACY
+    True
+    >>> report_modes({"queries": [{"rrf6_ns": 10}]})
+    Traceback (most recent call last):
+    ...
+    ValueError: incomplete fusion report
+    """
+    new = set(MODES) - set(LEGACY)
+    fields = new | {m + "_ns" for m in new}
+    markers = fields | {"promoted", "evidence_skipped"}
+    rows = report["queries"]
+    if markers.isdisjoint(report) and all(markers.isdisjoint(r) for r in rows):
+        return LEGACY
+    require(new <= report.keys() and all(fields <= r.keys() for r in rows), "incomplete fusion report")
+    return MODES
 
 
 def quality(samples, mode):
@@ -105,6 +126,8 @@ def eligible(q, doc, app):
     >>> eligible(q, {}, app)
     False
     """
+    if q.get("exclude_self") and doc["id"] == q["id"]:
+        return False
     if doc.get("scope", "") != q.get("scope", ""):
         return False
     lexical = q.get("lexical") or {}
@@ -133,7 +156,7 @@ def eligible(q, doc, app):
     return True
 
 
-def check_row(row, query, docs, app):
+def check_row(row, query, docs, app, modes):
     context = f"query {query['id']}"
     require(row["id"] == query["id"], context + ": missing or reordered topic")
     labels = query["judgments"]
@@ -143,7 +166,8 @@ def check_row(row, query, docs, app):
     lexical = [h["id"] for h in row["lexical"]]
     v = [h["id"] for h in row["vector"]]
     tie = [h["id"] for h in row.get("by_id", row["lexical"])]
-    orders = dict(lexical=lexical, by_id=tie, vector=v, hybrid=row["hybrid"], weighted=row["weighted"], first=row["first"])
+    orders = dict(lexical=lexical, by_id=tie, vector=v,
+                  **{k: row[k] for k in modes[2:]})
     for mode, ids in dict(orders, judgments=list(truth)).items():
         require(len(set(ids)) == len(ids) and (mode == "judgments" or len(ids) <= 100), context + ": duplicates/size")
         require(all(k in docs and eligible(query, docs[k], app.get(k)) for k in ids), context + ": scope violation")
@@ -170,17 +194,60 @@ def check_row(row, query, docs, app):
         require(lexical == sorted(pool, key=recency)[:100], context + ": application tie order")
     else:
         require(lexical == tie, context + ": unexpected tie change")
-    for mode, constant, weight in (("hybrid", 60, 1), ("weighted", 1, 2)):
+    for mode, constant, weight in (("hybrid", 60, 1), ("weighted", 1, 2), ("rrf6", 1, 6)):
+        if mode not in modes:
+            continue
         scores = collections.Counter()
         for branch, w in ((tie, 1), (v, weight)):
             for rank, key in enumerate(branch, 1):
                 scores[key] += w / (constant + rank)
         require(orders[mode] == sorted(scores, key=lambda k: (-scores[k], k))[:100], context + ": " + mode)
+    if "relative" in modes:
+        check_fusion(row, orders, query, docs, app, context)
     require(orders["first"] == list(dict.fromkeys(lexical[:1] + v + lexical))[:100], context + ": first keyword")
     if query.get("lexical") is not None:
         code = re.fullmatch(r"(?=.*[0-9])(?=.*[a-zA-Z])[a-zA-Z0-9]+", query["text"])
         orders["routed"] = orders["first"] if code or not v else v
     return query, truth, orders, row["vector"]
+
+
+def check_fusion(row, orders, query, docs, app, context):
+    scores = collections.Counter()
+    for hits, weight in ((row.get("by_id", row["lexical"]), 1), (row["vector"], 4)):
+        if hits:
+            low, high = hits[-1]["score"], hits[0]["score"]
+            for h in hits:
+                scores[h["id"]] += weight * ((h["score"] - low) / (high - low) if high > low else 1)
+    require(orders["relative"] == sorted(scores, key=lambda k: (-scores[k], k))[:100], context + ": relative")
+    # A preference may move just one candidate to the head before truncation.
+    # Even a lexical-only code at rank 8 can be outside the fused top 100.
+    base = orders["rrf6"]
+    pool = orders["by_id"][:8] + orders["vector"][:8]
+
+    def field(key):
+        doc = docs[key]
+        return doc["body"] if app else doc["title"] + "\n" + doc["body"]
+
+    if "evidence_skipped" in row:
+        blank = not query["text"].strip()
+        require(row["projected"] and "promoted" not in row and row["evidence_ns"] == 0
+                and row["evidence_skipped"] == ("blank" if blank else "limit")
+                and (blank or any(len(field(k).encode()) > 65536 for k in pool + base[:2])), context + ": skip")
+    if "promoted" in row:
+        require(row["projected"] and row["promoted"] in ("Literal", "Earlier", "Current")
+                and orders["evidence"] and base, context + ": reason")
+        key = orders["evidence"][0]
+        if row["promoted"] == "Literal":
+            # Independently check the entire connected token in both strings.
+            runs = re.compile(r"[^\W_]+(?:[._:/-][^\W_]+)*")
+            codes = {s for s in runs.findall(query["text"]) if s.isascii() and 3 <= len(s) <= 64
+                     and s[0].isalpha() and any(c.isdigit() for c in s)}
+            require(len(codes) == 1 and not codes.isdisjoint(runs.findall(field(key))), context + ": code")
+        else:
+            pool = base[1:2]
+        require(key in pool and key != base[0], context + ": promotion candidate")
+        base = [key] + [k for k in base if k != key]
+    require(orders["evidence"] == base[:100], context + ": promotion order")
 
 
 def percentiles(values):
@@ -199,22 +266,35 @@ def verify(data, report):
         require(report["model"] == f"{data['model']}/d{report['dimensions']}"
                 and report["dimensions"] <= data["dimensions"], "model mismatch")
     rows = report["queries"]
-    samples = [check_row(r, q, docs, app) for r, q in zip(rows, data["queries"], strict=True)]
+    methods = report_modes(report)
+    samples = [check_row(r, q, docs, app, methods) for r, q in zip(rows, data["queries"], strict=True)]
     for r in rows:
         if not report["fitted"]:
             require(r["projected"] == bool(report["dimensions"]), "wrong projection status")
         if not r["projected"]:
-            require(not r["vector"] and all(r[m + "_ns"] == 0 for m in MODES[1:-1]), "unexpected vector work")
+            require(not r["vector"] and all(r[m + "_ns"] == 0 for m in methods[1:-1]), "unexpected vector work")
     require(report["positives"] == sum(bool(s[1]) for s in samples), "positive count")
-    modes = MODES + ("routed",) if app else MODES
+    modes = methods + ("routed",) if app else methods
     for mode in modes:
         check_scores(report[mode], quality(samples, mode), mode)
     result = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted", "index_bytes", "graph_bytes")}
     result["unprojectable"] = sum(not r["projected"] for r in rows) if report["dimensions"] else None
-    result["timings"] = {k: percentiles(r[k + "_ns"] for r in rows if k == "lexical" or r["projected"])
-                         for k in MODES[:-1]}
-    test = [s for s in samples if s[0].get("split", "test") == "test"]
+    result["timings"] = {k: percentiles(r[k + "_ns"] for r in rows if k == "lexical" or
+                         r["projected"] and not (k == "evidence" and "evidence_skipped" in r)) for k in methods[:-1]}
+    if "evidence" in methods:
+        result["skipped"] = dict(collections.Counter(r["evidence_skipped"] for r in rows if "evidence_skipped" in r))
+        result["promotions"] = dict(collections.Counter(r["promoted"] for r in rows if "promoted" in r))
+    digest = hashlib.sha256()
+    for row in rows:
+        ranking = {k: v for k, v in row.items() if not k.endswith("_ns")}
+        digest.update(json.dumps(ranking, sort_keys=True, separators=(",", ":")).encode())
+    result["ranking_sha256"] = digest.hexdigest()
+    split = "dev" if all(s[0].get("split") == "dev" for s in samples) else "test"
+    result["split"] = split
+    test = [s for s in samples if s[0].get("split", "test") == split]
     result["quality"] = {m: quality(test, m) for m in modes}
+    result["negative_returns"] = {m: sum(not truth and bool(orders[m]) for _, truth, orders, _ in test)
+                                  for m in modes}
     if any((s[0].get("lexical") or {}).get("tie_break") for s in test):
         result["quality"]["by_id"] = quality(test, "by_id")
         result["different_ties"] = sum(s[2]["lexical"] != s[2]["by_id"] for s in test)
@@ -306,6 +386,9 @@ def summarize(path, reports, check_cosine=False):
     test = [q for q in data["queries"] if q.get("split", "test") == "test"]
     summary.update(test_positives=sum(bool(t["judgments"]) for t in test),
                    test_negatives=sum(not t["judgments"] for t in test))
+    dev = [q for q in data["queries"] if q.get("split") == "dev"]
+    summary.update(dev_positives=sum(bool(t["judgments"]) for t in dev),
+                   dev_negatives=sum(not t["judgments"] for t in dev))
     if "startup_ns" in data:
         summary["encoder"] = dict(startup_ms=data["startup_ns"] / 1e6, documents_s=data["documents_ns"] / 1e9,
                                   **percentiles(t["encode_ns"] for t in data["queries"]))

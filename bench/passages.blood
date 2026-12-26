@@ -20,13 +20,14 @@ priv struct PassageData {
     dimensions: u64 = 0
 }
 
-priv fn passage_input() -> PassageData needs { std.sys.Stdio } fails { tallyho.Error } {
+priv fn passage_input() -> (PassageData, str) needs { std.sys.Stdio } fails { tallyho.Error } {
     let buf = std.bytes.Bytes.new()
     while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
         if buf.len() > 96 * 1024 * 1024 { fail .Limit }
     }
     let raw = buf.to_str() catch { _ => fail tallyho.Error.Invalid }
-    std.json.decode<PassageData>(raw) catch { _ => fail tallyho.Error.Invalid }
+    let data = std.json.decode<PassageData>(raw) catch { _ => fail tallyho.Error.Invalid }
+    (move data, std.enc.hex_str(std.crypto.sha256(raw)))
 }
 
 priv fn check_conversation_id(id: str) fails { tallyho.Error } {
@@ -166,7 +167,7 @@ priv fn longer_conversations(mut data: PassageData, path: str) needs { std.sys.F
 
 priv fn passage_run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
     if (args.len() == 1 && args[0] == "export") || (args.len() == 2 && args[0] == "export-long") {
-        let data = passage_input()?
+        let (data, _digest) = passage_input()?
         // Never carry query vectors over to a freshly generated export.
         data.model = ""
         data.dimensions = 0
@@ -177,12 +178,12 @@ priv fn passage_run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.
         return std.json.encode(data)
     }
     let options = recall_options(args)?
-    let data = passage_input()?
+    let (data, digest) = passage_input()?
     let space = passage_space(data, options)?
     let queries = passage_requests(data, space)?
     let whole = passage_study(data, space, options, queries, true)?
     let passage = passage_study(data, space, options, queries, false)?
-    std.json.encode(PassageReport { model: space.model.clone(), dimensions: space.dimensions,
+    std.json.encode(PassageReport { input_sha256: move digest, model: space.model.clone(), dimensions: space.dimensions,
         storage: options.storage, fitted: space.fitted, ef: options.ef, whole: move whole, passage: move passage })
 }
 

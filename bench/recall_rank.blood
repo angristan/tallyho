@@ -7,6 +7,11 @@ priv struct RecallRanking {
     vector: Vec<tallyho.Hit> = []
     hybrid: Vec<str> = []
     weighted: Vec<str> = []
+    relative: Vec<str> = []
+    rrf6: Vec<str> = []
+    evidence: Vec<str> = []
+    @std.Json(omit_empty: true) promoted: Option<tallyho.EvidenceIntent> = .None
+    @std.Json(omit_empty: true) evidence_skipped: str = ""
     first: Vec<str> = []
     // With a custom timestamp tie-break, RRF uses a second lexical ordering.
     @std.Json(omit_empty: true) by_id: Vec<tallyho.Hit> = []
@@ -15,6 +20,9 @@ priv struct RecallRanking {
     vector_ns: u64 = 0
     hybrid_ns: u64 = 0
     weighted_ns: u64 = 0
+    relative_ns: u64 = 0
+    rrf6_ns: u64 = 0
+    evidence_ns: u64 = 0
 }
 
 @derive(Copy, std.Json)
@@ -45,6 +53,9 @@ priv struct RecallReport {
     vector: RecallQuality = RecallQuality {}
     hybrid: RecallQuality = RecallQuality {}
     weighted: RecallQuality = RecallQuality {}
+    relative: RecallQuality = RecallQuality {}
+    rrf6: RecallQuality = RecallQuality {}
+    evidence: RecallQuality = RecallQuality {}
     first: RecallQuality = RecallQuality {}
     @std.Json(omit_empty: true) routed: Option<RecallQuality> = .None
     queries: Vec<RecallRanking> = []
@@ -94,6 +105,7 @@ priv struct RecallProbe {
     row: RecallRanking
     query: tallyho.Query
     vector: Option<tallyho.Embedding>
+    evidence: tallyho.EvidenceQuery
 }
 
 priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace, topic: RecallTopic)
@@ -111,8 +123,13 @@ priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace,
     if !row.projected {
         row.hybrid = if row.by_id.is_empty() { recall_ids(row.lexical) } else { recall_ids(row.by_id) }
         row.weighted = row.hybrid.clone()
+        row.relative = row.hybrid.clone()
+        row.rrf6 = row.hybrid.clone()
+        row.evidence = row.hybrid.clone()
     }
-    RecallProbe { row: move row, query: move query, vector: move vector }
+    let field = if data.batch.documents.is_empty() { "body" } else { data.batch.documents[0].text[1].name.clone() }
+    RecallProbe { row: move row, query: move query, vector: move vector,
+                  evidence: tallyho.EvidenceQuery { text: topic.text.clone(), field: move field } }
 }
 
 priv fn recall_knn(q: tallyho.Query, embedding: tallyho.Embedding) -> tallyho.KnnQuery {
@@ -121,53 +138,77 @@ priv fn recall_knn(q: tallyho.Query, embedding: tallyho.Embedding) -> tallyho.Kn
                        ranges: q.ranges.clone(), allowed_ids: q.allowed_ids.clone() }
 }
 
-priv fn recall_hybrid(q: tallyho.Query, embedding: tallyho.Embedding, weighted: bool) -> tallyho.HybridQuery {
-    let request = tallyho.HybridQuery { lexical: q.clone(), embedding: embedding.clone(), k: 100, window: 100 }
-    if weighted {
-        request.rank_constant = 1
-        request.vector_weight = 2.0
+// The evidence run differs from rrf6 only in the preference. Keep all
+// judgments, groups, splits and source IDs out of the retrieval policy.
+priv fn recall_weights(method: str) -> (tallyho.FusionMethod, u64, f64) {
+    match method {
+        "relative" => (.Relative, 60, 4.0),
+        "rrf6" | "evidence" => (.Rrf, 1, 6.0),
+        "weighted" => (.Rrf, 1, 2.0),
+        _ => (.Rrf, 60, 1.0)
     }
+}
+
+priv fn recall_hybrid(probe: RecallProbe, embedding: tallyho.Embedding, method: str) -> tallyho.HybridQuery {
+    let (fusion, rank_constant, vector_weight) = recall_weights(method)
+    let request = tallyho.HybridQuery { lexical: probe.query.clone(), embedding: embedding.clone(),
+                                        k: 100, window: 100, fusion, rank_constant, vector_weight }
+    if method == "evidence" { request.evidence = .Some(probe.evidence.clone()) }
     move request
 }
 
-priv fn recall_fused(mut row: RecallRanking, page: tallyho.HybridPage, weighted: bool, elapsed: u64) {
-    if weighted {
-        row.weighted_ns = elapsed
-        for hit in page.hits { row.weighted.push(hit.id.clone()) }
-    } else {
-        row.hybrid_ns = elapsed
-        for hit in page.hits { row.hybrid.push(hit.id.clone()) }
+priv fn recall_fused(mut row: RecallRanking, page: tallyho.HybridPage, method: str, elapsed: u64) {
+    let ids: Vec<str> = []
+    for hit in page.hits { ids.push(hit.id.clone()) }
+    match method {
+        "relative" => { row.relative_ns = elapsed; row.relative = move ids },
+        "rrf6" => { row.rrf6_ns = elapsed; row.rrf6 = move ids },
+        "evidence" => {
+            if !page.hits.is_empty() { row.promoted = page.hits[0].promoted }
+            row.evidence_ns = elapsed
+            row.evidence = move ids
+        },
+        "weighted" => { row.weighted_ns = elapsed; row.weighted = move ids },
+        _ => { row.hybrid_ns = elapsed; row.hybrid = move ids }
     }
 }
 
-priv fn measure_exact(index: tallyho.Index, mut probe: RecallProbe) fails { tallyho.Error } {
-    let .Some(e) = probe.vector else { return }
-    let vector = recall_knn(probe.query, e)
-    let start = std.perf.now_ns()
-    let page = tallyho.knn(index, vector)?
-    probe.row.vector_ns = std.perf.now_ns() - start
-    probe.row.vector = move page.hits
-    for weighted in [false, true] {
-        let query = recall_hybrid(probe.query, e, weighted)
-        let before = std.perf.now_ns()
-        let result = tallyho.hybrid_search(index, query)?
-        recall_fused(mut probe.row, result, weighted, std.perf.now_ns() - before)
-    }
-}
-
-priv fn measure_graph(reader: tallyho.Ann, ef: u64, mut probe: RecallProbe) fails { tallyho.Error } {
+priv fn measure_recall(index: tallyho.Index, reader: Option<view tallyho.Ann>, ef: u64, mut probe: RecallProbe)
+    fails { tallyho.Error } {
     let .Some(e) = probe.vector else { return }
     let search = tallyho.AnnSearch { ef, rerank: true, adaptive: false }
     let vector = recall_knn(probe.query, e)
     let start = std.perf.now_ns()
-    let page = tallyho.ann_knn(reader, vector, search)?
+    probe.row.vector = match reader {
+        .Some(graph) => tallyho.ann_knn(graph, vector, search)?.hits,
+        .None => tallyho.knn(index, vector)?.hits
+    }
     probe.row.vector_ns = std.perf.now_ns() - start
-    probe.row.vector = move page.hits
-    for weighted in [false, true] {
-        let query = recall_hybrid(probe.query, e, weighted)
+    for method in ["hybrid", "weighted", "relative", "rrf6", "evidence"] {
+        // A custom application plan can supply only filter clauses, or
+        // match a record larger than the optional preference's byte cap.
+        // Preserve the measured RRF control and flag skipped preferences.
+        if method == "evidence" && probe.evidence.text.trim().is_empty() {
+            probe.row.evidence_skipped = "blank"
+            probe.row.evidence = probe.row.rrf6.clone()
+            continue
+        }
+        let query = recall_hybrid(probe, e, method)
         let before = std.perf.now_ns()
-        let result = tallyho.ann_hybrid(reader, query, search)?
-        recall_fused(mut probe.row, result, weighted, std.perf.now_ns() - before)
+        let attempt = match reader {
+            .Some(graph) => try tallyho.ann_hybrid(graph, query, search),
+            .None => try tallyho.hybrid_search(index, query)
+        }
+        let result = match move attempt {
+            .Ok(page) => move page,
+            .Err(.Limit) if method == "evidence" => {
+                probe.row.evidence_skipped = "limit"
+                probe.row.evidence = probe.row.rrf6.clone()
+                continue
+            },
+            .Err(e) => fail e
+        }
+        recall_fused(mut probe.row, result, method, std.perf.now_ns() - before)
     }
 }
 
@@ -205,6 +246,9 @@ priv fn recall_record(mut report: RecallReport, topic: RecallTopic, move row: Re
         recall_add(mut report.vector, truth, recall_ids(row.vector), ids)?
         recall_add(mut report.hybrid, truth, row.hybrid, ids)?
         recall_add(mut report.weighted, truth, row.weighted, ids)?
+        recall_add(mut report.relative, truth, row.relative, ids)?
+        recall_add(mut report.rrf6, truth, row.rrf6, ids)?
+        recall_add(mut report.evidence, truth, row.evidence, ids)?
         recall_add(mut report.first, truth, row.first, ids)?
         if topic.lexical.is_some() {
             let routed = report.routed ?? RecallQuality {}
@@ -222,7 +266,7 @@ priv fn recall_record(mut report: RecallReport, topic: RecallTopic, move row: Re
 priv fn recall_study(data: RecallData, options: RecallOptions)
     -> RecallReport needs { std.sys.Env, std.sys.Fs } fails { tallyho.Error } {
     if data.documents.is_empty() || data.queries.is_empty() { fail .Invalid }
-    if data.documents.len() > 10000 || data.queries.len() > 512 { fail .Limit }
+    if data.documents.len() > 10000 || data.queries.len() > 2048 { fail .Limit }
     // An empty scope omits the filter entirely. Never silently search across scopes.
     let unscoped = data.documents[0].scope.is_empty()
     let scopes = Map.new<str, str>()
@@ -232,10 +276,10 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     }
     let topics = Set.new<str>()
     for q in data.queries {
-        if q.id.is_empty() || q.id.len() > 128 || q.text.len() > 4096 || !topics.insert_str_view(q.id) { fail .Invalid }
+        if q.id.is_empty() || q.id.len() > 128 || q.text.len() > 8192 || !topics.insert_str_view(q.id) { fail .Invalid }
         if q.scope.is_empty() != unscoped { fail .Invalid }
         for j in q.judgments {
-            if scopes.get_cloned(j.id) != .Some(q.scope.clone()) { fail .Invalid }
+            if (q.exclude_self && j.id == q.id) || scopes.get_cloned(j.id) != .Some(q.scope.clone()) { fail .Invalid }
         }
     }
     let temp = std.r#test.TempDir.with_prefix("tallyho-recall") catch { _ => fail .Io }
@@ -259,7 +303,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
         report.index_bytes = segment_size(root, tallyho.stats(index).segments)? + file_size("$root/CURRENT")?
         for topic in data.queries {
             let probe = recall_probe(index, data, space, topic)?
-            measure_exact(index, mut probe)?
+            measure_recall(index, .None, 0, mut probe)?
             recall_record(mut report, topic, move probe.row, ids)?
         }
     } else {
@@ -276,7 +320,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
         report.graph_bytes = file_size(path)?
         for topic in data.queries {
             let probe = recall_probe(tallyho.ann_index(reader), data, space, topic)?
-            measure_graph(reader, options.ef, mut probe)?
+            measure_recall(tallyho.ann_index(reader), .Some(reader), options.ef, mut probe)?
             recall_record(mut report, topic, move probe.row, ids)?
         }
     }
@@ -285,6 +329,9 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     recall_mean(mut report.vector, n)
     recall_mean(mut report.hybrid, n)
     recall_mean(mut report.weighted, n)
+    recall_mean(mut report.relative, n)
+    recall_mean(mut report.rrf6, n)
+    recall_mean(mut report.evidence, n)
     recall_mean(mut report.first, n)
     if report.routed is .Some(routed) {
         let quality = routed

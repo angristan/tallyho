@@ -23,7 +23,7 @@ def main():
     if digest != "048e219d702d23cf19cb9a75e7595e61e320bc61a3919e0cbf1a30dfb5cc64f4":
         parser.error("expected the pinned EmbeddingGemma 2 Intel PTL text checkpoint")
     data = json.load(sys.stdin)
-    if not (1 <= len(data["documents"]) <= 10000 and 1 <= len(data["queries"]) <= 512):
+    if not (1 <= len(data["documents"]) <= 10000 and 1 <= len(data["queries"]) <= 2048):
         parser.error("invalid collection size")
     if args.single_title and any(not d["body"].startswith(d["title"] + "\n") for d in data["documents"]):
         parser.error("--single-title requires a repeated title on every document")

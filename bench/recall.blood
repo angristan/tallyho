@@ -18,6 +18,10 @@ priv struct RecallTopic {
     scope: str = ""
     judgments: Vec<Judgment>
     lexical: Option<tallyho.Query> = .None
+    // Exclude the query document in both branches of a self-retrieval task.
+    exclude_self: bool = false
+    // Only truncate a long lexical query when the input explicitly opts in.
+    term_limit: u64 = 0
     vector: str = ""
 }
 
@@ -142,17 +146,26 @@ priv fn recall_batch(data: RecallData, space: RecallSpace, storage: tallyho.Embe
 
 priv fn recall_query(data: RecallData, topic: RecallTopic) -> tallyho.Query fails { tallyho.Error } {
     if topic.lexical is .Some(lexical) {
-        if data.batch.documents.is_empty() || !topic.scope.is_empty() { fail .Invalid }
+        if data.batch.documents.is_empty() || !topic.scope.is_empty() || topic.exclude_self ||
+           topic.term_limit != 0 { fail .Invalid }
         let q = lexical.clone()
         q.limit = 100
         return move q
     }
-    if !data.batch.documents.is_empty() { fail .Invalid }
+    if !data.batch.documents.is_empty() || topic.term_limit > 256 { fail .Invalid }
     let q = tallyho.Query { limit: 100 }
     let terms = tallyho.analyze(topic.text, data.batch.analyzer)?
+    if topic.term_limit > 0 && terms.len() > topic.term_limit { terms.truncate(topic.term_limit) }
     if terms.is_empty() || terms.len() > 256 { fail .Invalid }
     for term in terms { q.clauses.push(tallyho.Clause { field: "body", kind: "raw_term", text: term.clone() }) }
     if !topic.scope.is_empty() { q.tags.push(tallyho.Field { name: "scope", value: topic.scope.clone() }) }
+    if topic.exclude_self {
+        let allowed: Vec<str> = []
+        for doc in data.documents {
+            if doc.id != topic.id { allowed.push(doc.id.clone()) }
+        }
+        q.allowed_ids = .Some(move allowed)
+    }
     move q
 }
 

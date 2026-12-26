@@ -13,6 +13,7 @@ priv struct PassageResult {
     ordinal: u64
     score: f64
     messages: Vec<str> = []
+    @std.Json(omit_empty: true) promoted: Option<tallyho.EvidenceIntent> = .None
     @std.Json(omit_empty: true) second: Option<SecondResult> = .None
     @std.Json(omit_empty: true) neighbors: Vec<str> = []
 }
@@ -60,6 +61,7 @@ priv struct PassageStudy {
 
 @derive(std.Json)
 priv struct PassageReport {
+    input_sha256: str
     model: str
     dimensions: u64
     storage: tallyho.EmbeddingStorage
@@ -86,14 +88,17 @@ priv fn passage_requests(data: PassageData, space: RecallSpace)
     move requests
 }
 
-priv fn passage_request(base: tallyho.PassageQuery, method: str, whole: bool) -> tallyho.PassageQuery {
+priv fn passage_request(base: tallyho.PassageQuery, text: str, method: str, whole: bool) -> tallyho.PassageQuery {
     let request = base.clone()
     if whole { request.context = 0 } else { request.second_match = true }
-    if method == "lexical" { request.embedding = .None }
+    if method == "lexical" || method == "lexical_evidence" { request.embedding = .None }
     if method == "vector" { request.lexical = tallyho.Query {} }
-    if method == "weighted" {
-        request.rank_constant = 1
-        request.vector_weight = 2.0
+    let (fusion, constant, weight) = recall_weights(method)
+    request.fusion = fusion
+    request.rank_constant = constant
+    request.vector_weight = weight
+    if method == "evidence" || method == "lexical_evidence" {
+        request.evidence = .Some(tallyho.EvidenceQuery { text: text.clone() })
     }
     move request
 }
@@ -113,7 +118,8 @@ priv fn passage_record(mut method: PassageMethod, topic: PassageTopic, page: tal
                                query_ns: .Some(elapsed), primary_ns: .Some(primary),
                                exact_fallback: page.exact_fallback, missing_embedding: missing }
     for hit in page.hits {
-        let result = PassageResult { source: hit.source.clone(), ordinal: hit.passage.ordinal, score: hit.score }
+        let result = PassageResult { source: hit.source.clone(), ordinal: hit.passage.ordinal,
+                                     score: hit.score, promoted: hit.promoted }
         let first = row.hits.is_empty()
         for part in hit.passage.parts { result.messages.push(part.message_id.clone()) }
         let other_answer = false
@@ -182,8 +188,9 @@ priv fn passage_measure(mut study: PassageStudy, topics: Vec<PassageTopic>, requ
                         whole: bool, index: tallyho.Index, reader: Option<view tallyho.Ann>, ef: u64,
                         dense: bool) fails { tallyho.Error } {
     let search = tallyho.AnnSearch { ef, rerank: true, adaptive: false }
-    for name in ["lexical", "vector", "hybrid", "weighted"] {
-        if !dense && name != "lexical" { break }
+    for name in ["lexical", "lexical_evidence", "vector", "hybrid", "weighted", "relative", "rrf6", "evidence"] {
+        let sparse = name == "lexical" || name == "lexical_evidence"
+        if !dense && !sparse { break }
         let method = PassageMethod { method: name.clone() }
         if !whole {
             method.answer = .Some(PassageCounts {})
@@ -191,8 +198,8 @@ priv fn passage_measure(mut study: PassageStudy, topics: Vec<PassageTopic>, requ
             method.with_second = .Some(PassageCounts {})
         }
         for i in 0..topics.len() {
-            let request = passage_request(requests[i], name, whole)
-            let missing = name != "lexical" && !request.embedding.is_some()
+            let request = passage_request(requests[i], topics[i].text, name, whole)
+            let missing = !sparse && !request.embedding.is_some()
             // LSA can have no projection for an out-of-vocabulary question.
             // Count a vector miss and let hybrids run the lexical branch alone.
             if missing && name == "vector" {

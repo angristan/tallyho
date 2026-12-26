@@ -40,25 +40,44 @@ def cranfield(raw):
     return docs, topics, labels
 
 
-def scifact(raw):
+def beir(raw, dataset, split="test"):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         def records(name):
-            with archive.open(f"scifact/{name}.jsonl") as stream:
+            with archive.open(f"{dataset}/{name}.jsonl") as stream:
                 yield from map(json.loads, stream)
 
+        def qrels(part):
+            rows = archive.read(f"{dataset}/qrels/{part}.tsv").decode().splitlines()
+            require(rows[0] == "query-id\tcorpus-id\tscore", "unexpected qrels header")
+            return [(q, d, int(g)) for q, d, g in (row.split("\t") for row in rows[1:])]
+
         docs = [dict(id=r["_id"], title=r["title"], body=r["text"]) for r in records("corpus")]
-        rows = archive.read("scifact/qrels/test.tsv").decode().splitlines()[1:]
-        labels = [(q, d, int(g)) for q, d, g in map(str.split, rows)]
-        test = {q for q, _, _ in labels}
-        topics = {r["_id"]: r["text"] for r in records("queries") if r["_id"] in test}
+        queries = {r["_id"]: r["text"] for r in records("queries")}
+        labels = qrels(split)
+        if split == "dev":
+            # NFCorpus reuses one question verbatim under different IDs.
+            reserved = {queries[q] for q, _, _ in qrels("test")}
+            labels = [r for r in labels if queries[r[0]] not in reserved]
+        if dataset == "arguana":
+            # Five single-positive topics have no target in this pinned archive.
+            ids = {doc["id"] for doc in docs}
+            require(len(labels) == len({q for q, _, _ in labels}) == 1406, "unexpected ArguAna topics")
+            labels = [r for r in labels if r[1] in ids]
+        selected = {q for q, _, _ in labels}
+        topics = {q: text for q, text in queries.items() if q in selected}
     return docs, topics, labels
 
 
+NFCORPUS = "efe5be03f8c5b86a5870102d0599d227c8c6e2484328e68c6522560385671b0b"
 SOURCES = {
     "cranfield": (cranfield, "8a1b4594aab4f49cf9227af4c1262c4c52c6a8969d019211736fd9c03963dea9",
                   (1400, 225, 1837, 1612)),
-    "scifact": (scifact, "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165",
+    "scifact": (lambda raw: beir(raw, "scifact"), "536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165",
                 (5183, 300, 339, 339)),
+    "nfcorpus-dev": (lambda raw: beir(raw, "nfcorpus", "dev"), NFCORPUS, (3633, 323, 11378, 11378)),
+    "nfcorpus": (lambda raw: beir(raw, "nfcorpus"), NFCORPUS, (3633, 323, 12334, 12334)),
+    "arguana": (lambda raw: beir(raw, "arguana"), "cfdf79adce27a401b3cd3ea267903134dbfab2c6afeb95d7fe5724a00bf7557b",
+                (8674, 1401, 1401, 1401)),
 }
 
 
@@ -78,6 +97,13 @@ def collection(name, path):
     require(all(any(row.values()) for row in truth.values()), "topic without positives")
     queries = [dict(id=q, text=text, judgments=[dict(id=d, grade=g) for d, g in truth[q].items()])
                for q, text in topics.items()]
+    if name == "nfcorpus-dev":
+        for q in queries:
+            q["split"] = "dev"
+    if name == "arguana":
+        for q in queries:
+            require(q["id"] not in truth[q["id"]], "self judgment")
+            q.update(exclude_self=True, term_limit=256)
     return dict(documents=docs, queries=queries), ids, truth
 
 
@@ -187,6 +213,8 @@ def main():
     args = parser.parse_args()
     if args.save and not args.bench:
         parser.error("--save requires --bench")
+    if args.dataset == "arguana" and not args.export:
+        parser.error("ArguAna needs --export and --recall for self exclusion and long queries")
     data, ids, truth = collection(args.dataset, args.archive)
     if args.export:
         with args.export.open("x", encoding="utf-8") as stream:
