@@ -417,6 +417,29 @@ test "deep table pages skip filtered edits and hidden physical unions" {
     }
 }
 
+test "unfiltered skewed top-k validates a losing block in a clean table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-skewed-positions")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, mapped_fixture(1025))?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { clauses: [Clause { field: "content", text: "token0" },
+                                  Clause { field: "content", text: "tea" }], limit: 1 }
+        let run = check_competitive(index, q, false)?
+        assert run.page.hits[0].id == "record:海:10000" && run.scored_rows == 1
+        let .Some(col) = index.segments[0].table.norms.index_of_str_opt("content") else { fail Error.Invalid }
+        {
+            let fields = index.segments[0].table.norms.values_view_mut()
+            fields[col].values[768] = 1
+        }
+        assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+        assert (try search(index, q)) is .Err(.Corrupt)
+        assert (try top_k(index, q)) is .Err(.Corrupt)
+    }
+}
+
 test "sparse filtered top-k validates positions in a losing table block" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-sparse-positions")?
@@ -438,6 +461,43 @@ test "sparse filtered top-k validates positions in a losing table block" {
         assert (try search(index, q)) is .Err(.Corrupt)
         assert (try top_k(index, q)) is .Err(.Corrupt)
     }
+}
+
+// A strong hit in the ordered base can rule out every row in the edit
+// before any score is needed. The old general scan checked them anyway.
+priv fn losing_edit(size: u64) needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho-filtered-edit")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "idx")?
+    let batch = mapped_fixture(1025)
+    let _ = commit(root, batch)?
+    let _ = commit(root, Batch { documents: batch.documents.slice(256, 256 + size) })?
+    let index = open_index(root)?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "content", text: "token0", boost: 100.0 },
+                              Clause { field: "content", text: "token256" }],
+                    tags: [Field { name: "topic", value: "group0" }], limit: 1 }
+    let run = check_competitive(index, q, false)?
+    assert run.page.hits[0].id == "record:海:10000" && run.pruned_windows == 1
+    assert index.segments[0].meta.rows[0].lengths[2].name == "content"
+    index.segments[0].meta.rows[0].lengths[2].value = 2
+    for tag in [Field { name: "topic", value: "group0" }, Field { name: "present", value: "" }] {
+        q.tags = [tag.clone()]
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+            assert (try search(index, q)) is .Err(.Corrupt)
+            assert (try top_k(index, q)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "filtered top-k validates a losing edit with a row probe" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } { losing_edit(32)? }
+}
+
+test "filtered top-k validates a losing edit with a column mask" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } { losing_edit(8)? }
 }
 
 test "ordered edits validate hidden postings even with a filter that excludes every row" {
