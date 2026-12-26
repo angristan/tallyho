@@ -56,8 +56,8 @@ use a 0.7 or newer query client even on older files. The 0.6 CLI ignores
 ## Try it
 
 Run this script from the repository root with Nix. The [default build](default.nix)
-uses [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
-from [grisetio/blood-nix 0.4.1](nix/blood.nix) with [pinned nixpkgs](pkgs.nix).
+uses [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
+from [grisetio/blood-nix 0.5.0](nix/blood.nix) with [pinned nixpkgs](pkgs.nix).
 It copies `regex` and `verify` from the compiler’s source, runs the native
 tests, checks and lint, then builds the CLI and benchmark in release mode.
 The output contains `bin/th` and the

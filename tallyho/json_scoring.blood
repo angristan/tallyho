@@ -45,9 +45,13 @@ priv fn finish_json_stats(plan: SearchPlan, mut fields: Map<str, FieldStats>, mu
         // sequence (including repeats), once across all segments.
         let words = json_scoring_words(json)
         for word in words { json_charge(mut work, 1 + word.len())? }
-        let weight = if stats[slot].documents == 0 { Weight {} } else { stats_weight(stats[slot], words)? }
-        stats[slot].json_weights.insert(clause.json_ordinal, weight)
+        add_json_weight(mut stats[slot], clause.json_ordinal, words)?
     }
+}
+
+priv fn add_json_weight(mut stats: FieldStats, ordinal: u64, words: [str]) fails { Error } {
+    let weight = if stats.documents == 0 { Weight {} } else { stats_weight(stats, words)? }
+    stats.json_weights.insert(ordinal, weight)
 }
 
 priv fn json_scoring_words(json: JsonPlan) -> [str] {

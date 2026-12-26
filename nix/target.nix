@@ -37,7 +37,7 @@ entry: output: ''
     ${if linux then ''
       export BLOOD_CC=${cc}/bin/clang BLOOD_MUSL_SYSROOT=${libc}
     '' else ''
-      # Use blood-nix's Clang and SDK. Blood 0.0.23 targets macOS 15+.
+      # Use blood-nix's Clang and SDK. Blood 0.0.24 targets macOS 15+.
       export MACOSX_DEPLOYMENT_TARGET=15.0
     ''}
     # Full LTO resolves cross-module subtractions before x86 Mach-O emission.

@@ -95,6 +95,11 @@ priv fn append_tag(mut col: TagColumn, row: u64, value: str) {
     append_ordinal(mut col, row, ordinal)
 }
 
+priv fn append_owned_tag(mut col: TagColumn, row: u64, move value: str) {
+    let ordinal = col.dictionary.ensure(move value, std.u64.MAX)
+    append_ordinal(mut col, row, ordinal)
+}
+
 priv fn append_ordinal(mut col: TagColumn, row: u64, ordinal: u64) {
     if col.dictionary.values_view()[ordinal] == row { return }
     let last = col.dictionary.values_view_mut()
@@ -145,8 +150,7 @@ priv fn read_columns(mut rows: Vec<Row>, names: Set<str>) -> Columns fails { Err
             if !names.contains(tag.name) { continue }
             let .Some(slot) = columns.tags.index_of_str_opt(tag.name) else { fail .Corrupt }
             let col = columns.tags.values_view_mut()
-            let ordinal = col[slot].dictionary.ensure(std.mem.take(mut tag.value), std.u64.MAX)
-            append_ordinal(mut col[slot], i, ordinal)
+            append_owned_tag(mut col[slot], i, std.mem.take(mut tag.value))
         }
     }
     for name in columns.indirect.items_view() {

@@ -206,16 +206,14 @@ priv fn measure_recall(index: tallyho.Index, reader: Option<view tallyho.Ann>, e
             .Some(graph) => try tallyho.ann_hybrid(graph, query, search),
             .None => try tallyho.hybrid_search(index, query)
         }
-        let result = match move attempt {
-            .Ok(page) => move page,
+        match move attempt {
+            .Ok(page) => recall_fused(mut probe.row, page, method, std.perf.now_ns() - before),
             .Err(.Limit) if method == "evidence" => {
                 probe.row.evidence_skipped = "limit"
                 probe.row.evidence = probe.row.rrf6.clone()
-                continue
             },
             .Err(e) => fail e
         }
-        recall_fused(mut probe.row, result, method, std.perf.now_ns() - before)
     }
 }
 
