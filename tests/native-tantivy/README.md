@@ -39,7 +39,7 @@ Wall time includes JSON decoding. A failed build can leave an index directory.
 
 `read` accepts the comparison driver's subset of `bench-th --json`. Supply
 1–100,000 repeats and a positive limit per query. Clauses use `body` and
-pre-tokenized terms. Multiple clauses are ORed. `term` matches one token,
+pre-tokenized lowercase terms. Multiple clauses are ORed. `term` matches one token,
 `phrase` splits on whitespace and requires at least two tokens, and
 `fuzzy_prefix` permits one edit, counting a transposition as one edit.
 Tantivy always uses its own field norms. Other Tallyho options are ignored.
@@ -66,3 +66,62 @@ and 1,000,000 reads. After one warm-up pass it times the same keys again,
 including raw ID lookup with an unscored term query, stored document retrieval,
 ID checks and CRC32 over consecutive ID and body bytes. Compare `digest` with
 the Blood run on the same corpus and schedule. The two native passes must agree.
+
+## Multi-field ticket replay
+
+From the repository root, use release builds of `th` and `bench-th` from
+the same revision. Run a small complete membership check first, then a
+fresh top-20 trial:
+
+```sh
+python3 -ISB tests/multifield.py ./th ./bench-th --native native-tantivy \
+  --size 511 --batch-size 64 --limit 511 --repeats 2 > tickets-check.json
+python3 -ISB tests/multifield.py ./th ./bench-th --native native-tantivy \
+  --size 100000 --batch-size 10000 --limit 20 --repeats 21 > tickets.json
+```
+
+The second command uses the [rectangular workload's](../../docs/benchmark.md#replay-the-rectangular-workload)
+commit schedule. Seed 173 varies title and body lengths and timeout
+frequency. Each body includes a unique ticket token. Both writers take the
+same JSON lines, commit once per line and store every field. The driver
+checks document and batch counts for both writers and the commit count
+for Tantivy. Tallyho reports the resulting index generation.
+
+`multi-stream ROOT` uses the `stream` writer settings. It expects `id`, `text` (title,
+body), `tags` (repo, owner) and `numbers` (stamp), in that array order.
+Tantivy indexes text with positions, indexes IDs and tags as raw strings
+and uses an i64 fast field for stamp. Automatic merges can leave different
+segment counts despite equal publication counts.
+
+`multi-read ROOT` takes the `queries` and `repeats` request used by
+`bench-th --json`. Supply already-tokenized lowercase terms for text
+clauses. The native reader splits phrases on whitespace and looks up
+tokens as supplied. The output of the Python driver includes each request
+under `cases`. The seven cases cover title and body terms, an exact body
+phrase, a cross-field OR, two exact tags together, an inclusive stamp
+range and the OR intersected with both tags and the range. Filters
+contribute zero score. Filter-only hits all tie; there is no recency sort.
+The driver enables Tallyho's `tantivy_norms`.
+
+`engines` reports process wall time, peak RSS, writer receipts, reader
+open time, segment counts and logical file bytes. `queries` gives first
+and warm exact and top-k timings as for `read`. Tallyho plans and returns
+IDs inside its timer. Tantivy builds queries before timing and resolves
+addresses to stored IDs afterward. Neither timer fetches full ticket
+payloads for display. Readers follow writers without flushing OS caches.
+
+The driver checks totals and returned IDs against the fixture and compares
+collectors. Tallyho must break ties by ascending ID, so filter-only pages
+must start with the first matching IDs. Tantivy may return different tied
+IDs in a different order. Text hits must score above zero and filter-only
+hits must score zero. The driver re-scores combined hits without filters.
+When the full OR fits on one page, it checks each engine's OR scores
+against the sum of its title and body scores within floating-point tolerance.
+
+The driver reports shared IDs, strict rank reversals and absolute score
+differences. When pages differ, `cutoff_audit` re-scores their union via
+`th search` and `score` outside the timers. A skipped higher score in that
+union fails the run, as does a skipped lower ID tied at Tallyho's cutoff.
+`all_tied` means every differing ID ties at each
+engine's own cutoff. The top-20 run cannot detect better hits omitted by
+both engines. Inspect score differences and reversals even on success.

@@ -1,3 +1,5 @@
+mod multifield;
+
 use std::io::{self, BufRead, Read};
 use std::time::Instant;
 
@@ -13,8 +15,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Hits = Vec<(Score, DocAddress)>;
 
 #[derive(serde::Deserialize)]
-struct Batch {
-    documents: Vec<Row>,
+struct Batch<R> {
+    documents: Vec<R>,
 }
 
 #[derive(serde::Deserialize)]
@@ -33,8 +35,23 @@ fn build(root: &str, publish_batches: bool) -> Result<Json> {
     let mut schema = Schema::builder();
     let body = schema.add_text_field("body", TEXT | STORED);
     let id = schema.add_text_field("id", STRING | STORED);
+    ingest(root, publish_batches, schema.build(), |row: Row| {
+        let [field] = row.text;
+        if field.name != "body" {
+            return Err("expected one body field".into());
+        }
+        Ok(doc!(id => row.id, body => field.value))
+    })
+}
+
+fn ingest<R: serde::de::DeserializeOwned>(
+    root: &str,
+    publish_batches: bool,
+    schema: Schema,
+    convert: impl Fn(R) -> Result<TantivyDocument>,
+) -> Result<Json> {
     std::fs::create_dir_all(root)?;
-    let index = Index::create_in_dir(root, schema.build())?;
+    let index = Index::create_in_dir(root, schema)?;
     let mut writer = index.writer_with_num_threads::<TantivyDocument>(1, 128_000_000)?;
 
     let mut documents = 0u64;
@@ -57,18 +74,14 @@ fn build(root: &str, publish_batches: bool) -> Result<Json> {
             return Err("oversized batch".into());
         }
         let start = Instant::now();
-        let batch: Batch = serde_json::from_slice(&line)?;
+        let batch: Batch<R> = serde_json::from_slice(&line)?;
         if batch.documents.is_empty() {
             return Err("empty batch".into());
         }
         decode_ns += start.elapsed().as_nanos();
         batches += 1;
         for row in batch.documents {
-            let [field] = row.text;
-            if field.name != "body" {
-                return Err("expected one body field".into());
-            }
-            writer.add_document(doc!(id => row.id, body => field.value))?;
+            writer.add_document(convert(row)?)?;
             documents += 1;
         }
         if publish_batches {
@@ -92,6 +105,10 @@ fn clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
     if input["field"] != "body" {
         return Err("only body queries are supported".into());
     }
+    text_clause(body, input)
+}
+
+fn text_clause(body: Field, input: &Json) -> Result<Box<dyn Query>> {
     let text = input["text"].as_str().ok_or("expected query text")?;
     let term = |word: &str| Term::from_field_text(body, word);
     match input["kind"].as_str() {
@@ -168,7 +185,7 @@ fn measure(
     }))
 }
 
-fn read(root: &str) -> Result<Json> {
+fn read(root: &str, multi: bool) -> Result<Json> {
     let request: Json = serde_json::from_reader(io::stdin().lock())?;
     let repeats = request["repeats"]
         .as_u64()
@@ -188,7 +205,11 @@ fn read(root: &str) -> Result<Json> {
     let mut exact = Vec::new();
     let mut top_k = Vec::new();
     for input in queries {
-        let q = query(body, input)?;
+        let q = if multi {
+            multifield::query(&schema, input)?
+        } else {
+            query(body, input)?
+        };
         let limit = input["limit"]
             .as_u64()
             .filter(|n| (1..=u32::MAX as u64).contains(n))
@@ -219,7 +240,16 @@ fn score(root: &str) -> Result<Json> {
     let searcher = reader.searcher();
     let id = index.schema().get_field("id")?;
     let body = index.schema().get_field("body")?;
-    let q = query(body, &request)?;
+    let q = if index.schema().get_field("title").is_ok() {
+        let mut input = request.clone();
+        input
+            .as_object_mut()
+            .ok_or("expected query")?
+            .remove("allowed_ids");
+        multifield::query(&index.schema(), &input)?
+    } else {
+        query(body, &request)?
+    };
     let weight = q.weight(EnableScoring::enabled_from_searcher(&searcher))?;
     let ids = request["allowed_ids"]
         .as_array()
@@ -307,12 +337,14 @@ fn main() -> Result<()> {
     let report = match args.as_slice() {
         [cmd, root] if cmd == "build" => build(root, false)?,
         [cmd, root] if cmd == "stream" => build(root, true)?,
-        [cmd, root] if cmd == "read" => read(root)?,
+        [cmd, root] if cmd == "read" => read(root, false)?,
+        [cmd, root] if cmd == "multi-stream" => multifield::stream(root)?,
+        [cmd, root] if cmd == "multi-read" => read(root, true)?,
         [cmd, root] if cmd == "score" => score(root)?,
         [cmd, root, count, seed] if cmd == "get" => get(root, count.parse()?, seed.parse()?)?,
         _ => {
             return Err(
-                "usage: native-tantivy {build|stream|read|score} ROOT or get ROOT COUNT SEED"
+                "usage: native-tantivy {build|stream|read|score|multi-stream|multi-read} ROOT or get ROOT COUNT SEED"
                     .into(),
             )
         }
