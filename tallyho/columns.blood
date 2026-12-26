@@ -136,6 +136,10 @@ priv fn read_columns(mut rows: Vec<Row>, names: Set<str>) -> Columns fails { Err
         if names.contains(name) { let _ = columns.indirect.insert_str_view(name) }
     }
     if columns.indirect.len() == 0 { return move columns }
+    if columns.indirect.len() == 1 && columns.tags.len() == 1 {
+        let fields = columns.tags.values_view_mut()
+        if pack_dense_bytes(mut rows, columns.indirect.items_view()[0], mut fields[0])? { return move columns }
+    }
     for i in 0..rows.len() {
         for tag in mut rows[i].tags {
             if !names.contains(tag.name) { continue }
@@ -153,6 +157,40 @@ priv fn read_columns(mut rows: Vec<Row>, names: Set<str>) -> Columns fails { Err
     move columns
 }
 
+// A distinct sample proves that the full keys differ. A collision, gap
+// or shape change leaves every value intact for ordinary interning.
+priv fn pack_dense_bytes(mut rows: Vec<Row>, name: str, mut col: TagColumn) -> bool fails { Error } {
+    if rows.len() < 64 || rows[0].tags.len() != 1 { return false }
+    let width = rows[0].tags[0].value.len()
+    if width < 256 || width > 65536 || width % 2 != 0 { return false }
+    let stride = width / 2
+    let seen: Set<u64> = Set.new()
+    for row in rows {
+        if row.tags.len() != 1 || row.tags[0].name != name { return false }
+        let key = row.tags[0].value
+        if key.len() != width { return false }
+        let sample = std.bytes.load_u64_le(key, stride) ^ std.bytes.load_u64_le(key, width - 8)
+        if !seen.insert(sample) { return false }
+    }
+    col.stride = stride
+    col.binary = Vec.filled(rows.len() * stride, 0)
+    col.ordinals.reserve(rows.len())
+    for i in 0..rows.len() {
+        let key = std.mem.take(mut rows[i].tags[0].value)
+        let out = col.binary.items.slice_mut(i * stride, (i + 1) * stride)
+        decode_byte_key(key, mut out)?
+        col.ordinals.push(i.to_u32())
+    }
+    true
+}
+
+// hex_decode also accepts uppercase. Check canonical keys before
+// discarding the original spelling, including keys on hidden rows.
+priv fn decode_byte_key(key: str, mut out: [u8]) fails { Error } {
+    check_typed_tag(.Bytes, key)?
+    let _ = std.enc.hex_decode(key, mut out) catch { _ => fail .Corrupt }
+}
+
 // Only non-indexed, single-valued FAST Bytes reach this point. Their
 // queries need ordinal -> key, never the inverse index. Keep small and
 // variable-width dictionaries on the ordinary path.
@@ -165,11 +203,8 @@ priv fn pack_byte_keys(mut col: TagColumn) fails { Error } {
     let stride = width / 2
     let data: Vec<u8> = Vec.filled(keys.len * stride, 0)
     for i in 0..keys.len {
-        // hex_decode also accepts uppercase. Check canonical keys before
-        // discarding the original spelling, including keys on hidden rows.
-        check_typed_tag(.Bytes, keys[i])?
         let out = data.items.slice_mut(i * stride, (i + 1) * stride)
-        let _ = std.enc.hex_decode(keys[i], mut out) catch { _ => fail .Corrupt }
+        decode_byte_key(keys[i], mut out)?
     }
     col.dictionary = Map.new()
     col.stride = stride
