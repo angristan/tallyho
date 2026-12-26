@@ -23,6 +23,8 @@ priv struct CompactOverlap {
 priv struct CompactSearch {
     ef: u64 = 0
     rerank: bool = false
+    adaptive: bool = false
+    fallbacks: u64 = 0
     probes: Vec<CompactProbe> = []
     vs_f64: CompactOverlap = CompactOverlap {}
     vs_i8: CompactOverlap = CompactOverlap {}
@@ -158,15 +160,19 @@ priv fn compact_graph(root: str, path: str, full: CompactIndex, compacted: Compa
        changes.unchanged != 0 || !tallyho.ann_options(reader).quantized { fail .Corrupt }
     let graph = CompactGraph { options: move options, documents: count, changes,
         open_ns: opened - start, build_ns: elapsed }
-    for ef in [100u64, 200, 500, 1000] {
-        let run = CompactSearch { ef, rerank: true }
-        let search = tallyho.AnnSearch { ef, rerank: true, adaptive: false }
+    for search in [tallyho.AnnSearch { ef: 100, adaptive: false }, tallyho.AnnSearch { ef: 200, adaptive: false },
+                   tallyho.AnnSearch { ef: 500, adaptive: false }, tallyho.AnnSearch { ef: 1000, adaptive: false },
+                   tallyho.AnnSearch {}] {
+        let run = CompactSearch { ef: search.ef, rerank: search.rerank, adaptive: search.adaptive }
         for i in 0..=full.exact.probes.len() {
             let query = compact_query(i)
             let begin = std.perf.now_ns()
             let page = tallyho.ann_knn(reader, query, search)?
             let ns = std.perf.now_ns() - begin
-            if i > 0 { run.probes.push(compact_probe(i, page.hits, ns)?) }
+            if i > 0 {
+                if page.exact_fallback { run.fallbacks += 1 }
+                run.probes.push(compact_probe(i, page.hits, ns)?)
+            }
         }
         compact_summary(mut run, full.exact.probes, compacted.exact.probes)
         graph.searches.push(move run)

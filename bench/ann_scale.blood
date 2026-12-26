@@ -1,0 +1,489 @@
+namespace measure
+
+// THG v1 charges 850 bytes per 384D byte vector with a nine-byte ID and
+// one layer, plus 16 per link. At M=5 the first million slots have 250615
+// upper layers. Even full lists cost 1,046,088,560 bytes (<1 GiB) and
+// fit in a 512 MiB frame. M=12 cannot guarantee a serializable graph.
+priv const LARGE_DIM: u64 = 384
+priv const LARGE_LIMIT: u64 = 1_000_000
+priv const LARGE_BATCH: u64 = 10000
+priv const LARGE_EDITS: u64 = 10
+// At most 3 * 1,000 arrays of ten quoted nine-byte IDs, plus metadata.
+priv const LARGE_TRUTH_BYTES: u64 = 512 * 1024
+
+priv fn large_options() -> tallyho.HnswOptions {
+    tallyho.HnswOptions { field: "dense", model: "synthetic/v1", dimensions: LARGE_DIM,
+        neighbors: 5, ef_construction: 80, quantized: true }
+}
+
+@derive(Copy, std.Json)
+priv struct LargeState {
+    original: u64
+    rounds: u64 = 0
+    uniform: bool = false
+}
+
+// No more than 10% deleted, 10% replaced, or one million physical
+// slots. Both the retirement threshold and the slot cap cause rebuilds.
+priv fn large_fits(n: u64, rounds: u64) -> bool {
+    n >= 1500 && n <= LARGE_LIMIT && rounds <= 100 &&
+    rounds * LARGE_EDITS * 10 <= n && n + rounds * LARGE_EDITS <= LARGE_LIMIT
+}
+
+@derive(std.Json)
+priv struct LargeTruth {
+    generation: u64
+    state: LargeState
+    queries: u64
+    winners: Vec<Vec<str>> = []
+    @std.Json(omit_empty: true) blake3: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct LargeStep {
+    commit_ns: u64
+    refresh_ns: u64
+    changes: tallyho.AnnChanges
+    reused: u64
+}
+
+@derive(std.Json)
+priv struct LargeTiming {
+    percent: u64
+    timing: AnnTiming
+    pages_blake3: str
+    sign_queries: u64 = 0
+    sign_seeds: u64 = 0
+    filtered_queries: u64 = 0
+    filtered_slots: u64 = 0
+}
+
+@derive(std.Json)
+priv struct LargeReport {
+    phase: str
+    options: tallyho.HnswOptions
+    k: u64 = ANN_K
+    state: LargeState
+    generation: u64 = 0
+    documents: u64 = 0
+    segments: u64 = 0
+    orphan_segments: u64 = 0
+    index_bytes: u64 = 0
+    sidecar_bytes: u64 = 0
+    graph_bytes: u64 = 0
+    @std.Json(omit_empty: true) sidecar_blake3: str = ""
+    ingest_ns: u64 = 0
+    open_ns: u64 = 0
+    build_ns: u64 = 0
+    load_ns: u64 = 0
+    sync_ns: u64 = 0
+    reused: u64 = 0
+    save_ns: u64 = 0
+    changes: tallyho.AnnChanges = tallyho.AnnChanges {}
+    steps: Vec<LargeStep> = []
+    queries: u64 = 0
+    first_ns: u64 = 0
+    runs: Vec<LargeTiming> = []
+    peak_rss_kib: Option<u64> = .None
+}
+
+priv fn large_schema() -> tallyho.Schema {
+    tallyho.Schema { fields: [
+        tallyho.SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
+        tallyho.SchemaField { name: "bucket", kind: .I64, stored: .Some(false) }
+    ] }
+}
+
+priv fn large_add(mut batch: tallyho.TypedBatch, id: u64, sample: u64, uniform: bool) fails { tallyho.Error } {
+    let doc = tallyho.TypedDocument { id: fixture_id(id) }
+    tallyho.add_embedding_as(batch.schema, mut doc, ann_vector(sample, !uniform, LARGE_DIM), .I8)?
+    doc.fields.push(tallyho.TypedField { name: "bucket", value: .I64((id % 100).to_i64()) })
+    batch.documents.push(move doc)
+}
+
+priv fn large_payload(n: u64, rounds: u64, uniform: bool) -> str {
+    if uniform { "ann-uniform/v1:$n:$rounds" } else { "ann-scale/v1:$n:$rounds" }
+}
+
+priv fn large_ingest(root: str, first: u64, n: u64, uniform: bool) needs { std.sys.Fs } fails { tallyho.Error } {
+    let at = first
+    while at < n {
+        let batch = tallyho.TypedBatch { schema: large_schema() }
+        let end = std.num.min(n, at + LARGE_BATCH)
+        for i in at..end { large_add(mut batch, i, i, uniform)? }
+        let checkpoint = if end == n { large_payload(n, 0, uniform) } else { "incomplete" }
+        let _ = tallyho.commit_typed_with_payload(root, batch, checkpoint)?
+        at = end
+    }
+}
+
+priv fn large_snapshot(index: tallyho.Index, root: str, mut report: LargeReport)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let stats = tallyho.stats(index)
+    let parts = tallyho.payload(index).split(":")
+    if parts.len() != 3 || (parts[0] != "ann-scale/v1" && parts[0] != "ann-uniform/v1") { fail .Invalid }
+    let n = std.num.parse_u64(parts[1]) catch { _ => fail .Corrupt }
+    let rounds = std.num.parse_u64(parts[2]) catch { _ => fail .Corrupt }
+    if !large_fits(n, rounds) || stats.documents != n - rounds * LARGE_EDITS { fail .Corrupt }
+    report.state = LargeState { original: n, rounds, uniform: parts[0] == "ann-uniform/v1" }
+    report.generation = stats.generation
+    report.documents = stats.documents
+    report.segments = stats.segments
+    // A crash before publishing CURRENT can leave a complete extra
+    // segment. Report it separately and never charge it to the snapshot.
+    let files = std.sys.Fs.list(root) catch { _ => fail .Io }
+    let count: u64 = 0
+    for file in files {
+        let name = file.name
+        if name.len() < 8 || name.len() > 27 || !name.starts_with("seg-") || !name.ends_with(".th") { continue }
+        let id = (try std.num.parse_u64(name[4..name.len() - 3])).ok() ?? 0
+        if id == 0 || name != "seg-$id.th" { continue }
+        let st = std.sys.Fs.lstat("$root/$name") catch { _ => fail .Io }
+        if st.kind is .File { count += 1 }
+    }
+    if count < stats.segments { fail .Corrupt }
+    report.orphan_segments = count - stats.segments
+    report.index_bytes = segment_size(root, stats.segments)? + file_size("$root/CURRENT")?
+}
+
+priv fn large_query(i: u64, percent: u64, uniform: bool = false) -> tallyho.KnnQuery {
+    let query = tallyho.KnnQuery { embedding: ann_vector(2_000_000 + i, !uniform, LARGE_DIM), k: ANN_K }
+    if percent < 100 {
+        let low = (i * 37) % (101 - percent)
+        query.ranges.push(tallyho.Range { name: "bucket", low: low.to_i64(), high: (low + percent - 1).to_i64() })
+    }
+    move query
+}
+
+priv fn large_check(ids: Vec<str>, state: LargeState, query: tallyho.KnnQuery) fails { tallyho.Error } {
+    if ids.len() > ANN_K { fail .Corrupt }
+    let seen = Set.new<str>()
+    for id in ids {
+        if id.len() != 9 || !id.starts_with("d") || !seen.insert_str_view(id) { fail .Corrupt }
+        let i = std.num.parse_u64(id[1..9]) catch { _ => fail .Corrupt }
+        if i >= state.original || fixture_id(i) != id || (i % 2 == 1 && i / 2 < state.rounds * LARGE_EDITS) {
+            fail .Corrupt
+        }
+        let bucket = (i % 100).to_i64()
+        for r in query.ranges { if bucket < r.low || bucket > r.high { fail .Corrupt } }
+    }
+}
+
+// Record page boundaries, fixed-width IDs and the exact binary64 scores
+// outside the timer. Equal recall alone does not imply equal rankings.
+priv fn large_page(mut pages: std.bytes.Bytes, hits: Vec<tallyho.Hit>) fails { tallyho.Error } {
+    pages.push_u64_le(hits.len())
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if hit.id.len() != 9 || !hit.score.is_finite() || hit.score < -1.0 || hit.score > 1.0 { fail .Corrupt }
+        if i != 0 {
+            let prev = hits[i - 1]
+            if prev.score < hit.score || (prev.score == hit.score && !(prev.id.cmp(hit.id) is .Less)) { fail .Corrupt }
+        }
+        pages.push_str(hit.id)
+        pages.push_u64_le(hit.score.to_bits())
+    }
+}
+
+priv fn large_timing(percent: u64, timing: AnnTiming, pages: std.bytes.Bytes) -> LargeTiming {
+    LargeTiming { percent, timing, pages_blake3: std.enc.hex_str(std.hash.blake3(pages.view_of())) }
+}
+
+// Each bucket is a residue class mod 100. Only odd IDs below twice
+// the number of replacements have been deleted.
+priv fn large_population(state: LargeState, query: tallyho.KnnQuery) -> u64 {
+    let removed = state.rounds * LARGE_EDITS
+    if query.ranges.is_empty() { return state.original - removed }
+    let range = query.ranges[0]
+    let count: u64 = 0
+    for i in range.low.to_u64()..=range.high.to_u64() {
+        count += (state.original + 99 - i) / 100
+        if i % 2 == 1 { count -= (2 * removed + 99 - i) / 100 }
+    }
+    count
+}
+
+// Hash the canonical JSON with the checksum field omitted.
+priv fn large_checksum(truth: LargeTruth) -> str {
+    std.enc.hex_str(std.hash.blake3(std.json.encode(truth)))
+}
+
+priv fn large_publish(path: str, truth: LargeTruth) needs { std.sys.Fs } fails { tallyho.Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => { if !(st.kind is .File) { fail .Io } },
+        .Err(e) => { if !(e.kind is .NotFound) { fail .Io } },
+    }
+    let file = std.sys.AtomicFile.create(path, 384) catch { _ => fail .Io }
+    file.write_all(std.json.encode(truth)) catch {
+        _ => { std.sys.AtomicFile.abort(move file); fail .Io }
+    }
+    std.sys.AtomicFile.commit_durable_staged(move file, .Stable) catch {
+        e => { if e.is_published() { fail .Uncertain }; fail .Io }
+    }
+}
+
+priv fn large_exact(index: tallyho.Index, dir: str, q: u64, mut report: LargeReport)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let truth = LargeTruth { generation: report.generation, state: report.state, queries: q }
+    report.queries = q
+    for percent in [100u64, 10, 1] {
+        let samples: Vec<u64> = []
+        let pages = std.bytes.Bytes.new()
+        for i in 0..q {
+            let query = large_query(i, percent, report.state.uniform)
+            let begin = std.perf.now_ns()
+            let page = tallyho.knn(index, query)?
+            samples.push(std.perf.now_ns() - begin)
+            if i == 0 && percent == 100 { report.first_ns = samples[0] }
+            if page.hits.len() != ANN_K || page.total != large_population(report.state, query) { fail .Corrupt }
+            large_page(mut pages, page.hits)?
+            let ids = recall_ids(page.hits)
+            large_check(ids, report.state, query)?
+            truth.winners.push(move ids)
+        }
+        let timing = ann_summary(mut samples, q * ANN_K, q * ANN_K, percent < 100, 0, false)
+        report.runs.push(large_timing(percent, timing, pages))
+    }
+    truth.blake3 = large_checksum(truth)
+    large_publish("$dir/truth.json", truth)?
+}
+
+priv fn large_search(reader: tallyho.Ann, dir: str, mut report: LargeReport)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/truth.json", LARGE_TRUTH_BYTES) catch { _ => fail .Io }
+    let truth = std.json.decode_bytes<LargeTruth>(raw.view_of()) catch { _ => fail .Corrupt }
+    let digest = std.mem.replace(mut truth.blake3, "")
+    if digest != large_checksum(truth) { fail .Corrupt }
+    let q = truth.queries
+    if truth.generation != report.generation || truth.state.original != report.state.original ||
+       truth.state.rounds != report.state.rounds || truth.state.uniform != report.state.uniform ||
+       q == 0 || q > 1000 || truth.winners.len() != 3 * q { fail .Corrupt }
+    report.queries = q
+    let offset: u64 = 0
+    for percent in [100u64, 10, 1] {
+        for search in [tallyho.AnnSearch { adaptive: false }, tallyho.AnnSearch {},
+                       tallyho.AnnSearch { ef: 1000, adaptive: false }] {
+            let samples: Vec<u64> = []
+            let pages = std.bytes.Bytes.new()
+            let overlap = CompactOverlap {}
+            let returned: u64 = 0
+            let fallbacks: u64 = 0
+            let sign_queries: u64 = 0
+            let sign_seeds: u64 = 0
+            let filtered_queries: u64 = 0
+            let filtered_slots: u64 = 0
+            let breadth: u64 = 0
+            for i in 0..q {
+                let query = large_query(i, percent, report.state.uniform)
+                let winners = truth.winners[offset + i]
+                if winners.len() != ANN_K { fail .Corrupt }
+                large_check(winners, report.state, query)?
+                let begin = std.perf.now_ns()
+                let page = tallyho.ann_knn(reader, query, search)?
+                samples.push(std.perf.now_ns() - begin)
+                if i == 0 && report.runs.is_empty() { report.first_ns = samples[0] }
+                large_page(mut pages, page.hits)?
+                let ids = recall_ids(page.hits)
+                large_check(ids, report.state, query)?
+                if search.adaptive && ids.len() != ANN_K { fail .Corrupt }
+                if page.exact_fallback {
+                    if ids != winners { fail .Corrupt }
+                    fallbacks += 1
+                }
+                returned += ids.len()
+                breadth += page.breadth
+                let _ = compact_overlap(ids, winners, mut overlap)
+            }
+            let timing = ann_summary(mut samples, overlap.matches, returned, percent < 100, search.ef, true)
+            timing.worst = overlap.worst
+            timing.adaptive = search.adaptive
+            timing.mean_breadth = breadth.to_f64() / q.to_f64()
+            timing.fallbacks = fallbacks
+            let run = large_timing(percent, timing, pages)
+            run.sign_queries = sign_queries
+            run.sign_seeds = sign_seeds
+            run.filtered_queries = filtered_queries
+            run.filtered_slots = filtered_slots
+            report.runs.push(move run)
+        }
+        offset += q
+    }
+}
+
+// One commit and one incremental refresh per step. Replacements retire
+// slots, so count physical insertions even though live count decreases.
+priv fn large_commit(root: str, state: LargeState, grow: u64) needs { std.sys.Fs } fails { tallyho.Error } {
+    let n = state.original
+    if grow != 0 { large_ingest(root, n, grow, state.uniform)?; return }
+    let batch = tallyho.TypedBatch { schema: large_schema() }
+    let start = state.rounds * LARGE_EDITS
+    for i in start..(start + LARGE_EDITS) {
+        large_add(mut batch, 2 * i, 1_000_000 + i, state.uniform)?
+        batch.deletes.push(fixture_id(2 * i + 1))
+    }
+    let _ = tallyho.commit_typed_with_payload(root, batch, large_payload(n, state.rounds + 1, state.uniform))?
+}
+
+priv fn large_refresh(root: str, move reader: tallyho.Ann, steps: u64, grow: u64, mut report: LargeReport)
+    -> tallyho.Ann needs { std.sys.Fs } fails { tallyho.Error } {
+    let n = report.state.original
+    let start = std.perf.now_ns()
+    large_commit(root, report.state, grow) catch { e => { tallyho.close_ann(move reader); fail e } }
+    let committed = std.perf.now_ns()
+    let next = tallyho.refresh_ann(root, move reader)?
+    let elapsed = std.perf.now_ns() - committed
+    let delta = tallyho.ann_changes(next)
+    let reused = tallyho.ann_reused(next)
+    let upserts = if grow == 0 { LARGE_EDITS } else { grow - n }
+    let deletes = if grow == 0 { LARGE_EDITS } else { 0u64 }
+    if grow == 0 { report.state.rounds += 1 } else { report.state.original = grow }
+    let live = report.state.original - report.state.rounds * LARGE_EDITS
+    if tallyho.ann_count(next) != live || delta.upserts != upserts || delta.deletes != deletes ||
+       delta.unchanged != live - upserts || reused != delta.unchanged {
+        tallyho.close_ann(move next)
+        fail .Corrupt
+    }
+    report.steps.push(LargeStep { commit_ns: committed - start, refresh_ns: elapsed, changes: delta, reused })
+    if steps == 1 { return move next }
+    large_refresh(root, move next, steps - 1, grow, mut report)?
+}
+
+priv fn large_reader(move index: tallyho.Index, path: str, mut report: LargeReport)
+    -> tallyho.Ann needs { std.sys.Fs } fails { tallyho.Error } {
+    let begin = std.perf.now_ns()
+    if report.phase == "build" {
+        let reader = tallyho.build_ann(move index, report.options)?
+        report.build_ns = std.perf.now_ns() - begin
+        return move reader
+    }
+    if report.phase == "owned" {
+        let cache = tallyho.load_ann(path) catch { e => { tallyho.close(move index); fail e } }
+        let loaded = std.perf.now_ns()
+        let reader = tallyho.sync_ann(move index, move cache)?
+        report.sync_ns = std.perf.now_ns() - loaded
+        report.load_ns = loaded - begin
+        return move reader
+    }
+    let cache = tallyho.map_ann(path) catch { e => { tallyho.close(move index); fail e } }
+    let loaded = std.perf.now_ns()
+    let reader = tallyho.sync_mapped_ann(move index, move cache)?
+    report.sync_ns = std.perf.now_ns() - loaded
+    report.load_ns = loaded - begin
+    move reader
+}
+
+// The engine's writer lock covers a single publication. A benchmark
+// phase must also protect the preceding state check, the sidecar and
+// the truth file. Keep this lock separate from the index's own LOCK.
+priv fn large_lease(dir: str, read_only: bool) -> std.os.Fd needs { std.sys.Fs } fails { tallyho.Error } {
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch { _ => fail .Io }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    if !(st.kind is .Dir) { fail .Invalid }
+    let mode = if read_only { std.os.FlockMode.SharedNonBlocking } else { std.os.FlockMode.ExclusiveNonBlocking }
+    std.sys.Fs.lock(fd, mode) catch { _ => fail .Io }
+    move fd
+}
+
+// Under the directory lease, read only the THA trailer just verified
+// by load/map or written by save. It binds the slots and graph together.
+priv fn large_sidecar(path: str, mut report: LargeReport) needs { std.sys.Fs } fails { tallyho.Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .Io }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    let overhead = ann_overhead(report.documents)
+    if !(st.kind is .File) || st.len < 37 || st.len > 1_073_741_824 || st.len <= overhead { fail .Corrupt }
+    let trailer = std.bytes.Bytes.with_capacity(32)
+    let n = std.sys.Fs.read_at(fd, st.len - 32, 32, mut trailer) catch { _ => fail .Io }
+    if n != 32 { fail .Io }
+    report.sidecar_bytes = st.len
+    report.graph_bytes = st.len - overhead
+    report.sidecar_blake3 = std.enc.hex_str(trailer.view_of())
+}
+
+priv fn large_run(phase: str, dir: str, value: u64)
+    -> LargeReport needs { std.sys.Fs } fails { tallyho.Error } {
+    let root = "$dir/index"
+    let path = "$dir/graph.ann"
+    let report = LargeReport { phase: phase.clone(), options: large_options(), state: LargeState { original: 0 } }
+    let creating = phase == "index" || phase == "uniform"
+    if creating { std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail .Io } }
+    let searching = phase == "search" || phase == "owned"
+    let lease = large_lease(dir, searching)?
+    defer std.sys.Fs.close_quiet(move lease)
+    if creating {
+        let start = std.perf.now_ns()
+        large_ingest(root, 0, value, phase == "uniform")?
+        report.ingest_ns = std.perf.now_ns() - start
+    }
+    let begin = std.perf.now_ns()
+    let index = tallyho.open_index(root)?
+    report.open_ns = std.perf.now_ns() - begin
+    {
+        errdefer tallyho.close(move index)
+        large_snapshot(index, root, mut report)?
+        let n = report.state.original
+        if creating && (report.documents != value || report.state.uniform != (phase == "uniform")) { fail .Corrupt }
+        if phase == "build" && (std.sys.Fs.exists(path) catch { _ => fail .Io }) { fail .Invalid }
+        if phase == "grow" && (report.state.rounds != 0 || value <= n || value - n > LARGE_BATCH) { fail .Invalid }
+        if phase == "churn" && !large_fits(n, report.state.rounds + value) { fail .Limit }
+    }
+    if creating || phase == "exact" {
+        defer tallyho.close(move index)
+        if phase == "exact" { large_exact(index, dir, value, mut report)? }
+    } else {
+        let reader = large_reader(move index, path, mut report)?
+        report.changes = tallyho.ann_changes(reader)
+        report.reused = tallyho.ann_reused(reader)
+        // A commit can reach disk before a grow/churn process saves the
+        // sidecar. Only an explicit sync may publish those pending changes.
+        let changed = report.changes.upserts != 0 || report.changes.deletes != 0
+        let expected = if phase == "build" { report.documents } else { 0u64 }
+        let reused = 0u64
+        if (phase != "sync" && (report.changes.upserts != expected || report.changes.deletes != 0)) ||
+           report.changes.unchanged + report.changes.upserts != report.documents ||
+           tallyho.ann_count(reader) != report.documents ||
+           report.reused != reused || tallyho.ann_mapped(reader) != (phase != "build" && phase != "owned" && !changed) ||
+           std.json.encode(tallyho.ann_options(reader)) != std.json.encode(report.options) {
+            tallyho.close_ann(move reader)
+            fail .Corrupt
+        }
+        let ready = if phase == "churn" {
+            large_refresh(root, move reader, value, 0, mut report)?
+        } else if phase == "grow" {
+            large_refresh(root, move reader, 1, value, mut report)?
+        } else { move reader }
+        defer tallyho.close_ann(move ready)
+        if searching {
+            large_search(ready, dir, mut report)?
+        } else {
+            if phase != "build" { large_snapshot(tallyho.ann_index(ready), root, mut report)? }
+            let start = std.perf.now_ns()
+            tallyho.save_ann(path, ready)?
+            report.save_ns = std.perf.now_ns() - start
+        }
+        large_sidecar(path, mut report)?
+    }
+    report.peak_rss_kib = memory("VmHWM:")
+    move report
+}
+
+pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2 || args.len() > 3 || args[1].is_empty() { return 2 }
+    let phase = args[0]
+    let value = if args.len() == 3 { (try std.num.parse_u64(args[2])).ok() ?? 0 } else { 0u64 }
+    let valid = match phase {
+        "index" | "uniform" => large_fits(value, 0),
+        "grow" => value >= 1501 && value <= LARGE_LIMIT,
+        "churn" => value >= 1 && value <= 100,
+        "exact" => value >= 1 && value <= 1000,
+        "build" | "search" | "owned" | "sync" => args.len() == 2,
+        _ => false,
+    }
+    if !valid { return 2 }
+    let report = large_run(phase, args[1], value) catch {
+        e => { std.sys.Stdio.eprintln("ann-scale $phase: ${benchmark_error(e)}"); return 1 }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
