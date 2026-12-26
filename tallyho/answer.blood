@@ -179,6 +179,11 @@ priv fn value_words(text: str) -> Vec<str> {
             word.push(words[i])
             i += 1
         }
+        // A padded hour does not supply a new answer. Check the original
+        // token first so an invalid three-digit hour stays invalid.
+        if word.len() >= 3 && word.byte(0) == '0' && std.text.is_ascii_digit(word.byte(1)) && clock_word(word) {
+            word = word[1..].clone()
+        }
         joined.push(move word)
     }
     move joined

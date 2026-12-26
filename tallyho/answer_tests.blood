@@ -116,7 +116,8 @@ test "identifiers cannot supply status or quantities and timestamps cannot displ
 
 test "clock support requires a new time with valid numeric bounds" {
     let plan = EvidencePlan { need: .Clock, asked: tokens_set_for_answer("7h30") }
-    for text in ["99h99", "42pm", "123:456", "99 heures", "24:01", "7:60", "00 am", "7:30", "7 h 30"] {
+    for text in ["99h99", "42pm", "123:456", "99 heures", "24:01", "7:60", "00 am",
+                 "7:30", "7 h 30", "07:30", "07 heures 30", "007:31"] {
         assert !supplies_value(text, value_words(text), plan)
     }
     for text in ["00:00", "23h59", "12pm", "1 am", "9 heures", "midi", "8 h 30", "8h 30"] {
@@ -125,6 +126,28 @@ test "clock support requires a new time with valid numeric bounds" {
     for text in ["7 h 30", "7h 30", "7 heures 30", "7:30", "7 am"] {
         assert !supplies_value(text, value_words(text), EvidencePlan { need: .Number })
     }
+}
+
+test "a repeated clock does not supply a new time when the hour padding changes" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "TR-21: 07:30.", 1.0, 0.0)?,
+        vector_doc("b", "TR-21: 7 h 30.", 1.0, 0.0)?,
+        vector_doc("c", "TR-21: 07:31.", 1.0, 0.0)?
+    ] })?
+    defer close(move index)
+    for question in ["What time after 7:30 for TR-21?", "À quelle heure après 07:30 pour TR-21 ?"] {
+        let q = answer_query(question)
+        for id in ["a", "b", "c"] {
+            q.lexical.allowed_ids = .Some([id.clone()])
+            let page = hybrid_search(index, q)?
+            assert page.hits.len() == 1 && page.hits[0].id == id
+            if id == "c" { assert page.answer is .Some(.Show) }
+            else { assert page.answer is .Some(.MissingValue) }
+        }
+    }
+    assert value_words("00:30") == value_words("0h30")
+    assert value_words("07 am") == value_words("7am")
+    assert value_words("007") != value_words("07")
 }
 
 test "an oversized assessment abstains without discarding the ranked page" {
@@ -138,6 +161,20 @@ test "an oversized assessment abstains without discarding the ranked page" {
     q.answer = .None
     page.answer = .None
     assert std.json.encode(page) == std.json.encode(hybrid_search(index, q)?)
+}
+
+test "a ranking read still enforces the evidence budget before assessment and trimming" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Train", 1.0, 0.0)?,
+        vector_doc("b", std.text.repeat("x ", 32769), 0.99, 0.1)?
+    ] })?
+    defer close(move index)
+    let q = answer_query("What did we agree?")
+    assert (try hybrid_search(index, q)) is .Err(.Limit)
+    q.answer = .None
+    assert (try hybrid_search(index, q)) is .Err(.Limit)
+    q.evidence = .Some(EvidenceQuery { text: "What did we agree?", intent: .Literal })
+    assert hybrid_search(index, q)?.hits[0].id == "a"
 }
 
 priv fn tokens_set_for_answer(text: str) -> Set<str> {
