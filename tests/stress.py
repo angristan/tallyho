@@ -320,22 +320,26 @@ def interruptions(tmp):
 
 
 def interrupt_small_commits(tmp):
-    # An empty publication breaks the run so the next edit seals a pack.
-    for point in ("inline", "spill", "after-spill"):
+    # Exercise both a generation gap and a full 24-frame compressed run.
+    for point in ("inline", "spill", "after-spill", "full-spill", "after-full-spill"):
         root = tmp / point
         live = {}
-        gen = 9 if point == "inline" else 10
+        full = "full" in point
+        stop_at_pack = point in ("spill", "full-spill")
+        gen = 32 if full else 9 if point == "inline" else 10
         for i in range(1, gen + 1):
-            seed = batch([] if i == 10 else [shipment(f"old-{i}", i, i)], "old")
+            seed = batch([] if i == 10 and not full else [shipment(f"old-{i}", i, i)], "old")
             assert run(root, COMMIT, seed) == dict(generation=i)
             apply(live, seed)
         current = root / "CURRENT"
         pack = root / "seg-9.th"
         assert not pack.exists()
         before = current.read_bytes()
+        if full:
+            assert int.from_bytes(before[4:8], "little") & 0xC0000 == 0xC0000
         change = batch([shipment("pending", gen, 0)], "new", ["old-9"])
-        crash(root, COMMIT, change, pack.exists if point == "spill" else lambda: current.read_bytes() != before)
-        if point == "spill":
+        crash(root, COMMIT, change, pack.exists if stop_at_pack else lambda: current.read_bytes() != before)
+        if stop_at_pack:
             assert current.read_bytes() == before
             verify(root, gen, live, "old")
             assert run(root, "gc")["removed"] == [9] and not pack.exists()
@@ -345,6 +349,8 @@ def interrupt_small_commits(tmp):
         assert not (root / f"seg-{gen + 1}.th").exists()
         assert run(root, "gc")["removed"] == []
         assert pack.exists() == (point != "inline")
+        if point == "inline":
+            assert int.from_bytes(current.read_bytes()[4:8], "little") & 0xC0000 == 0xC0000
         print(f"Passed: SIGKILL {point}, verified generation {gen + 1}", flush=True)
 
 
