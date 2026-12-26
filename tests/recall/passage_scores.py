@@ -1,0 +1,155 @@
+"""Optional independent score check for the exact F32 passage study (Python 3.12+)."""
+
+import collections
+import json
+import math
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+from ir import require
+from recall.report import identifiers
+
+
+def decode(row, width):
+    values = struct.unpack(f"<{width}f", bytes.fromhex(row["vector"]))
+    norm = math.hypot(*values)
+    require(0 < norm < math.inf, "invalid embedding")
+    return values, norm
+
+
+def neighbors(query, documents):
+    values, norm = query
+    best = {}
+    for source, vectors in documents.items():
+        pairs = [(min(1.0, max(-1.0, math.sumprod(values, v) / (norm * length))), i)
+                 for i, (v, length) in enumerate(vectors)]
+        best[source] = sorted(pairs, key=lambda p: (-p[0], p[1]))[:2]
+    return dict(sorted(best.items(), key=lambda item: (-item[1][0][0], item[0]))[:12])
+
+
+def fuse(lexical, vector, constant, weight):
+    """Keep the original top pair from the stronger branch. Vector wins equal votes."""
+    totals, strongest, selected = collections.Counter(), {}, {}
+    for kind, window, scale in (("lexical", lexical, 1), ("vector", vector, weight)):
+        if not window:
+            continue
+        scores = [p[0][0] for p in window.values()]
+        low, high = min(scores), max(scores)
+        for rank, (key, pair) in enumerate(window.items(), 1):
+            vote = pair[0][0]
+            if constant == 0:
+                vote = scale * ((vote - low) / (high - low) if high > low else 1)
+            elif constant is not None:
+                vote = scale / (constant + rank)
+            totals[key] += vote
+            if vote >= strongest.get(key, -math.inf):
+                strongest[key], selected[key] = vote, (kind, pair)
+    return totals, selected
+
+
+def literal_choices(text, codes, whole, lexical, vector, selected):
+    """Prefer a code in the winning pair to one in the other branch's best passage."""
+    wanted = identifiers(text)
+    if len(wanted) != 1:
+        return {}
+    choices = {}
+    for key in set(list(lexical)[:8] + list(vector)[:8]):
+        kind, pair = selected[key]
+        alternate = vector if kind == "lexical" else lexical
+        for candidates in (pair, alternate.get(key, [])[:1]):
+            found = {i for _, i in candidates if wanted <= codes[key, "whole" if whole else i]}
+            if found:
+                choices[key] = found
+                break
+    return choices
+
+
+def check_page(hits, totals, selected, context, counts, choices=None):
+    order = sorted(totals, key=lambda k: (-totals[k], k))
+    front = next((k for k in order if choices and k in choices), None)
+    moved = front is not None and front != order[0]
+    expected = [front] + [k for k in order if k != front] if moved else order
+    require([h["source"] for h in hits] == expected[:5], context + ": source order")
+    for h in hits:
+        key, pos = h["source"], h["ordinal"]
+        kind, pair = selected[key]
+        diff = abs(h["score"] - totals[key])
+        require(diff < 1e-12, context + ": source score")
+        counts["max_source_error"] = max(counts["max_source_error"], diff)
+        allowed = choices.get(key) if choices else None
+        require(not allowed or pos in allowed, context + ": required code match")
+        forced = allowed and pair[0][1] not in allowed
+        literal = bool(forced or (moved and key == front))
+        require((h.get("promoted") == "Literal") == literal, context + ": literal precedence")
+        if literal:
+            counts["literal"] += 1
+        elif "promoted" in h:
+            counts["temporal"] += 1
+        # A source promotion can mask a simultaneous change of citation.
+        if not forced and (pos != pair[0][1] or ("promoted" in h and not literal)):
+            floor = pair[0][0] * 0.5 if kind == "lexical" else pair[0][0] - 0.15
+            require(choices is not None and "promoted" in h and order.index(key) < 8 and len(pair) == 2
+                    and pos == pair[1][1] and pair[1][0] >= floor - 1e-12, context + ": temporal match")
+        other = pair[1:] if pos == pair[0][1] else pair[:1]
+        require(bool(other) == ("second" in h), context + ": runner-up presence")
+        if other:
+            score, ordinal = other[0]
+            require(h["second"]["ordinal"] == ordinal and abs(h["second"]["score"] - score) < 1e-12,
+                    context + ": runner-up")
+            if choices is None:
+                counts["second"] += 1
+        counts["primary" if choices is None else "preferred"] += 1
+
+
+def audit(data, report, th, codes):
+    """Use a separate CLI only for lexical windows. Rebuild dense rankings and fusion here."""
+    width = data["dimensions"]
+    require(0 < width <= 4096 and report["dimensions"] == width and report["storage"] == "F32"
+            and not report["ef"] and not report["fitted"], "expected exact full-width pretrained F32")
+    counts = collections.Counter()
+    sources, docs = data["sources"], data["documents"]
+    n = len(sources)
+
+    def cli(*command, **request):
+        return json.loads(subprocess.check_output([th, *command], input=json.dumps(request).encode()))
+
+    clauses = [[dict(field="body", kind="raw_term", text=t["text"])
+                for t in cli("analyze-tokens", text=q["text"])] for q in data["queries"]]
+    with tempfile.TemporaryDirectory() as tmp:
+        for layout in ("whole", "passage"):
+            index = Path(tmp) / layout
+            batch = dict(scope=data["scope"], sources=sources)
+            whole = layout == "whole"
+            if whole:
+                batch["options"] = dict(max_bytes=65536)
+                batch["sources"] = [dict(id=s["id"], messages=[dict(id="whole", text=docs[i]["body"])])
+                                    for i, s in enumerate(sources)]
+            cli("commit-passages", index, batch=batch)
+            vectors = collections.defaultdict(list)
+            for doc in docs[:n] if whole else docs[n:]:
+                source = sources[int(doc["id"].split(":")[1])]["id"]
+                vectors[source].append(decode(doc, width))
+            methods = {m["method"]: m["queries"] for m in report[layout]["methods"]}
+            require("evidence" in methods, "expected 0.10 methods")
+            for i, q in enumerate(data["queries"]):
+                page = cli("search-passages", index, scope=data["scope"], lexical=dict(clauses=clauses[i]),
+                           k=12, window=12, context=0, second_match=not whole)
+                lexical = {h["source"]: [(p["score"], p["passage"]["ordinal"])
+                                         for p in [h, h.get("second_match")] if p] for h in page["hits"]}
+                vector = neighbors(decode(q, width), vectors)
+                counts["cosines"] += report[layout]["documents"]
+                for name, constant, weight in (("lexical", None, 0), ("vector", None, 1), ("hybrid", 60, 1),
+                                               ("weighted", 1, 2), ("relative", 0, 4), ("rrf6", 1, 6)):
+                    words = {} if name == "vector" else lexical
+                    dense = vector if weight else {}
+                    scores, pairs = fuse(words, dense, constant, weight)
+                    where = f"{layout} {name} query {i}"
+                    check_page(methods[name][i]["hits"], scores, pairs, where, counts)
+                    if name in ("lexical", "rrf6"):
+                        choices = literal_choices(q["text"], codes, whole, words, dense, pairs)
+                        method = "lexical_evidence" if name == "lexical" else "evidence"
+                        check_page(methods[method][i]["hits"], scores, pairs, where + " preference", counts, choices)
+                        counts["pairs"] += 1
+    return dict(counts)

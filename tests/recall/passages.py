@@ -182,7 +182,7 @@ def verify(data, chunks, codes, report):
     return dict(**run, ranking_sha256=fingerprint.hexdigest())
 
 
-def summarize(path, reports):
+def summarize(path, reports, reference_th=None):
     raw = path.read_bytes()
     data = json.loads(raw)
     chunks, codes = citations(data)
@@ -193,13 +193,19 @@ def summarize(path, reports):
         current = any(m["method"] in BASE for m in report["whole"]["methods"])
         if current or "input_sha256" in report:
             require(report.get("input_sha256") == digest, f"{path}: mismatched input bytes")
-        runs.append(verify(data, chunks, codes, report))
+        run = verify(data, chunks, codes, report)
+        if reference_th is not None:
+            from recall.passage_scores import audit
+            run["oracle"] = audit(data, report, reference_th, codes)
+        runs.append(run)
     return dict(input_sha256=digest, queries=len(data["queries"]), runs=runs)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference-th", type=Path, help="check full-width F32 scores with a trusted reference CLI")
     parser.add_argument("fixture", type=Path)
     parser.add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()
-    print(json.dumps(summarize(args.fixture, args.reports), indent=2, allow_nan=False))
+    reference = args.reference_th.resolve(strict=True) if args.reference_th else None
+    print(json.dumps(summarize(args.fixture, args.reports, reference), indent=2, allow_nan=False))
