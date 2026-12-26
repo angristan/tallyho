@@ -126,7 +126,12 @@ done
 - `search` maps and synchronizes the sidecar. `owned` loads it into
   memory. `checkpoint` performs ordinary sync and saves a verified pair;
   `reopen` requires the matching [trusted receipt](ann.md#reuse-a-verified-pair)
-  on stdin. All three search phases run fixed `ef=100`, adaptive `ef=100`
+  on stdin. These three phases open the index first to time `open_ns`,
+  `load_ns` and `sync_ns` separately. For a direct measurement, run
+  `open` or pass the same receipt on stdin to `open-receipt`. Both time
+  the entire `open_ann` call in `open_ann_ns`, including the graph map
+  before the index open. Those runs leave the three separate timers at zero.
+  All five search phases run fixed `ef=100`, adaptive `ef=100`
   and fixed `ef=1000`, in that order, with reranking. `first_ns` is
   the first fixed query. Compare `pages_blake3` across processes: it
   covers each page's length followed by ordered IDs and binary64 scores.

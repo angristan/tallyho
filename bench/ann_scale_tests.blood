@@ -16,6 +16,8 @@ test "ann-scale rejects invalid phases, sizes and extra arguments" {
         assert ann_scale(["owned", "unused", "1"]) == 2
         assert ann_scale(["checkpoint", "unused", "1"]) == 2
         assert ann_scale(["reopen", "unused", "1"]) == 2
+        assert ann_scale(["open", "unused", "1"]) == 2
+        assert ann_scale(["open-receipt", "unused", "1"]) == 2
         assert ann_scale(["sync", "unused", "1"]) == 2
         for q in ["0", "1001", "bad"] { assert ann_scale(["exact", "unused", q.clone()]) == 2 }
     }
@@ -160,11 +162,19 @@ test "ann-scale reuses one graph across growth, mixed commits and mapped replays
         assert saved.reused == 0 && saved.changes.unchanged == 1600
         let opened = large_run("reopen", dir, 0, saved.checkpoint)?
         assert opened.reused == 1600 && opened.runs.len() == before.runs.len()
+        assert (try large_run("open-receipt", dir, 0)) is .Err(.Invalid)
+        assert (try large_run("open", dir, 0, saved.checkpoint)) is .Err(.Invalid)
+        let ordinary = large_run("open", dir, 0)?
+        let trusted = large_run("open-receipt", dir, 0, saved.checkpoint)?
+        assert ordinary.open_ann_ns.is_some() && trusted.open_ann_ns.is_some() && opened.open_ann_ns.is_none()
+        assert ordinary.reused == 0 && trusted.reused == 1600
         let owned = large_run("owned", dir, 0)?
         assert saved.sidecar_blake3 == grown.sidecar_blake3 && before.sidecar_blake3 == grown.sidecar_blake3
         assert opened.sidecar_blake3 == saved.sidecar_blake3 && owned.sidecar_blake3 == saved.sidecar_blake3
         assert owned.reused == 0 && owned.runs.len() == before.runs.len()
         for i in 0..opened.runs.len() {
+            assert ordinary.runs[i].pages_blake3 == before.runs[i].pages_blake3
+            assert trusted.runs[i].pages_blake3 == before.runs[i].pages_blake3
             assert opened.runs[i].pages_blake3 == before.runs[i].pages_blake3
             assert owned.runs[i].pages_blake3 == before.runs[i].pages_blake3
         }
@@ -182,6 +192,7 @@ test "ann-scale reuses one graph across growth, mixed commits and mapped replays
         assert (try large_run("search", dir, 0)) is .Err(.Corrupt)
         let _ = large_run("exact", dir, 2)?
         assert (try large_run("reopen", dir, 0, saved.checkpoint)) is .Err(.Corrupt)
+        assert (try large_run("open-receipt", dir, 0, saved.checkpoint)) is .Err(.Corrupt)
         let replay = large_run("search", dir, 0)?
         assert replay.sidecar_blake3.len() == 64 && replay.sidecar_blake3 == edited.sidecar_blake3
         assert replay.changes.unchanged == 1570 && replay.state.rounds == 3

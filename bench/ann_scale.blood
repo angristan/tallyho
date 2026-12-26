@@ -88,6 +88,7 @@ priv struct LargeReport {
     @std.Json(omit_empty: true) sidecar_blake3: str = ""
     ingest_ns: u64 = 0
     open_ns: u64 = 0
+    @std.Json(omit_empty: true) open_ann_ns: Option<u64> = .None
     build_ns: u64 = 0
     load_ns: u64 = 0
     sync_ns: u64 = 0
@@ -475,15 +476,31 @@ priv fn large_sidecar(path: str, mut report: LargeReport) needs { std.sys.Fs } f
     report.sidecar_blake3 = std.enc.hex_str(trailer.view_of())
 }
 
+priv fn large_check_reader(reader: tallyho.Ann, mut report: LargeReport) fails { tallyho.Error } {
+    let phase = report.phase
+    report.changes = tallyho.ann_changes(reader)
+    report.reused = tallyho.ann_reused(reader)
+    // Only an explicit sync may publish pending edits from a lagging graph.
+    let changed = report.changes.upserts != 0 || report.changes.deletes != 0
+    let expected = if phase == "build" { report.documents } else { 0u64 }
+    let reused = if phase == "reopen" || phase == "open-receipt" { report.documents } else { 0u64 }
+    if (phase != "sync" && (report.changes.upserts != expected || report.changes.deletes != 0)) ||
+       report.changes.unchanged + report.changes.upserts != report.documents ||
+       tallyho.ann_count(reader) != report.documents ||
+       report.reused != reused || tallyho.ann_mapped(reader) != (phase != "build" && phase != "owned" && !changed) ||
+       std.json.encode(tallyho.ann_options(reader)) != std.json.encode(report.options) { fail .Corrupt }
+}
+
 priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnCheckpoint> = .None)
     -> LargeReport needs { std.sys.Fs } fails { tallyho.Error } {
-    if (phase == "reopen") != receipt.is_some() { fail .Invalid }
+    if (phase == "reopen" || phase == "open-receipt") != receipt.is_some() { fail .Invalid }
     let root = "$dir/index"
     let path = "$dir/graph.ann"
     let report = LargeReport { phase: phase.clone(), options: large_options(), state: LargeState { original: 0 } }
     let creating = phase == "index" || phase == "uniform"
     if creating { std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail .Io } }
-    let searching = phase == "search" || phase == "owned" || phase == "reopen"
+    let public_open = phase == "open" || phase == "open-receipt"
+    let searching = phase == "search" || phase == "owned" || phase == "reopen" || public_open
     let lease = large_lease(dir, searching)?
     defer std.sys.Fs.close_quiet(move lease)
     if creating {
@@ -492,6 +509,20 @@ priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnC
         report.ingest_ns = std.perf.now_ns() - start
     }
     let begin = std.perf.now_ns()
+    // The public API maps the graph first. Measure it intact, without
+    // directory accounting or timing calls between the two opens.
+    if public_open {
+        let reader = tallyho.open_ann(root, path, receipt)?
+        defer tallyho.close_ann(move reader)
+        report.open_ann_ns = .Some(std.perf.now_ns() - begin)
+        large_snapshot(tallyho.ann_index(reader), root, mut report)?
+        large_check_reader(reader, mut report)?
+        large_search(reader, dir, mut report)?
+        large_sidecar(path, mut report)?
+        large_memory(mut report)
+        report.peak_rss_kib = memory("VmHWM:")
+        return move report
+    }
     let index = tallyho.open_index(root)?
     report.open_ns = std.perf.now_ns() - begin
     {
@@ -513,21 +544,7 @@ priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnC
         large_memory(mut report)
     } else {
         let reader = large_reader(move index, path, receipt, mut report)?
-        report.changes = tallyho.ann_changes(reader)
-        report.reused = tallyho.ann_reused(reader)
-        // A commit can reach disk before an editing process saves the
-        // sidecar. Only an explicit sync may publish those pending changes.
-        let changed = report.changes.upserts != 0 || report.changes.deletes != 0
-        let expected = if phase == "build" { report.documents } else { 0u64 }
-        let reused = if phase == "reopen" { report.documents } else { 0u64 }
-        if (phase != "sync" && (report.changes.upserts != expected || report.changes.deletes != 0)) ||
-           report.changes.unchanged + report.changes.upserts != report.documents ||
-           tallyho.ann_count(reader) != report.documents ||
-           report.reused != reused || tallyho.ann_mapped(reader) != (phase != "build" && phase != "owned" && !changed) ||
-           std.json.encode(tallyho.ann_options(reader)) != std.json.encode(report.options) {
-            tallyho.close_ann(move reader)
-            fail .Corrupt
-        }
+        large_check_reader(reader, mut report) catch { e => { tallyho.close_ann(move reader); fail e } }
         let ready = if phase == "churn" {
             large_refresh(root, move reader, value, 0, mut report)?
         } else if phase == "grow" || phase == "prune" {
@@ -563,12 +580,12 @@ pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         "prune" => large_percent(value),
         "churn" => value >= 1 && value <= 100,
         "exact" => value >= 1 && value <= 1000,
-        "build" | "search" | "owned" | "checkpoint" | "reopen" | "sync" => args.len() == 2,
+        "build" | "search" | "owned" | "checkpoint" | "reopen" | "sync" | "open" | "open-receipt" => args.len() == 2,
         _ => false,
     }
     if !valid { return 2 }
     // Keep the receipt with the caller. Never pick up a file next to the graph.
-    let receipt: Option<tallyho.AnnCheckpoint> = if phase == "reopen" {
+    let receipt: Option<tallyho.AnnCheckpoint> = if phase == "reopen" || phase == "open-receipt" {
         let bytes = std.sys.Stdio.read_all_bytes(4096) catch { std.sys.IoError { .. } => return 2 }
         .Some(std.json.decode_bytes<tallyho.AnnCheckpoint>(bytes.view_of()) catch { std.json.Bad { .. } => return 2 })
     } else { .None }
