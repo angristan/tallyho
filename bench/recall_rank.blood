@@ -11,6 +11,7 @@ priv struct RecallRanking {
     rrf6: Vec<str> = []
     evidence: Vec<str> = []
     @std.Json(omit_empty: true) promoted: Option<tallyho.EvidenceIntent> = .None
+    @std.Json(omit_empty: true) answer: Option<tallyho.AnswerDecision> = .None
     @std.Json(omit_empty: true) evidence_skipped: str = ""
     first: Vec<str> = []
     // With a custom timestamp tie-break, RRF uses a second lexical ordering.
@@ -37,6 +38,8 @@ priv struct RecallQuality {
 @derive(std.Json)
 priv struct RecallReport {
     input_sha256: str = ""
+    // Distinguish an all-skipped run from a report predating the policy.
+    assess_answers: bool
     model: str
     dimensions: u64
     storage: tallyho.EmbeddingStorage
@@ -153,7 +156,10 @@ priv fn recall_hybrid(probe: RecallProbe, embedding: tallyho.Embedding, method: 
     let (fusion, rank_constant, vector_weight) = recall_weights(method)
     let request = tallyho.HybridQuery { lexical: probe.query.clone(), embedding: embedding.clone(),
                                         k: 100, window: 100, fusion, rank_constant, vector_weight }
-    if method == "evidence" { request.evidence = .Some(probe.evidence.clone()) }
+    if method == "evidence" {
+        request.evidence = .Some(probe.evidence.clone())
+        request.answer = .Some(tallyho.AnswerPolicy {})
+    }
     move request
 }
 
@@ -165,6 +171,7 @@ priv fn recall_fused(mut row: RecallRanking, page: tallyho.HybridPage, method: s
         "rrf6" => { row.rrf6_ns = elapsed; row.rrf6 = move ids },
         "evidence" => {
             if !page.hits.is_empty() { row.promoted = page.hits[0].promoted }
+            row.answer = page.answer
             row.evidence_ns = elapsed
             row.evidence = move ids
         },
@@ -289,6 +296,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     let ids = Set.new<str>()
     let batch = recall_batch(data, space, options.storage, mut ids)?
     let report = RecallReport { model: space.model.clone(), dimensions: space.dimensions, storage: options.storage,
+                                assess_answers: space.dimensions > 0,
                                 fitted: space.fitted, ef: options.ef, documents: ids.len() }
     if !data.batch.documents.is_empty() { report.routed = .Some(RecallQuality {}) }
     let before = std.perf.now_ns()

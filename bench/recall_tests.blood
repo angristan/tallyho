@@ -60,8 +60,10 @@ test "optional evidence preserves a custom dense replay with blank questions or 
         data.queries[0].text = "   "
         data.queries[1].text = "AB-23"
         let report = recall_study(data, RecallOptions { dimensions: 2, storage: .F32 })?
+        assert report.assess_answers
         assert report.queries[0].evidence_skipped == "blank" && report.queries[1].evidence_skipped == "limit"
         for row in report.queries {
+            assert row.answer.is_none()
             assert row.evidence == row.rrf6 && !row.evidence.is_empty() && row.evidence_ns == 0
         }
     }
@@ -84,6 +86,7 @@ test "recall replay checks both branches, keeps negatives and separates no-answe
             assert report.queries[1].lexical.is_empty() && report.queries[1].vector.len() == 2
         }
         let plain = recall_study(data, recall_options(["lexical"])?)?
+        assert !plain.assess_answers
         assert plain.queries[0].hybrid == ["lexical"] && plain.vector.hit5 == 0
         let lsa = recall_study(data, recall_options(["lsa"])?)?
         assert lsa.fitted == 3 && lsa.queries[1].vector.is_empty() && !lsa.queries[1].projected

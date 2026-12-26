@@ -30,7 +30,7 @@ def report_modes(report):
     """
     new = set(MODES) - set(LEGACY)
     fields = new | {m + "_ns" for m in new}
-    markers = fields | {"promoted", "evidence_skipped"}
+    markers = fields | {"promoted", "evidence_skipped", "answer"}
     rows = report["queries"]
     if markers.isdisjoint(report) and all(markers.isdisjoint(r) for r in rows):
         return LEGACY
@@ -173,7 +173,7 @@ def check_row(row, query, docs, app, modes):
         require(all(k in docs and eligible(query, docs[k], app.get(k)) for k in ids), context + ": scope violation")
     for kind in ("lexical", "vector"):
         scores = [h["score"] for h in row[kind]]
-        require(all(math.isfinite(x) and (kind != "vector" or -1 <= x <= 1) for x in scores)
+        require(all(type(x) in (int, float) and math.isfinite(x) and (kind != "vector" or -1 <= x <= 1) for x in scores)
                 and scores == sorted(scores, reverse=True), context + ": bad score order")
     require(v == [h["id"] for h in sorted(row["vector"], key=lambda h: (-h["score"], h["id"]))],
             context + ": vector ties")
@@ -265,6 +265,114 @@ def check_fusion(row, orders, query, docs, app, context):
         require(key in pool and key != base[0], context + ": promotion candidate")
         base = [key] + [k for k in base if k != key]
     require(orders["evidence"] == base[:100], context + ": promotion order")
+    if "answer" in row:
+        check_answer(row, query["text"], field(base[0]) if base else "", context)
+
+
+def check_answer(row, question, text, context):
+    """Check observable constraints in native decision order. Status and value
+    recognition stay native: a matching status can waive the rank-one gap.
+
+    >>> row = dict(evidence=["b", "a"], answer="Show",
+    ...            vector=[dict(id="a", score=.9), dict(id="b", score=.85)])
+    >>> check_answer(row, "AB2", "AB2", "example")
+    Traceback (most recent call last):
+    ...
+    ValueError: example: inconsistent answer
+    >>> check_answer(dict(row, promoted="Literal"), "AB2", "AB2", "example")
+    >>> check_answer(dict(row, evidence=["a", "b"], answer="Ambiguous"), "123", "456", "example")
+    Traceback (most recent call last):
+    ...
+    ValueError: example: inconsistent answer
+    """
+    decision = row["answer"]
+    error = context + ": inconsistent answer"
+    require(isinstance(decision, str) and bool(question.strip()), error)
+    if not row["evidence"]:
+        return require(decision == "NoMatch", error)
+    codes = identifiers(question)
+    if len(codes) > 1:
+        return require(decision == "Ambiguous", error)
+    key = row["evidence"][0]
+    hits = row["vector"]
+    rank = next((i for i, h in enumerate(hits, 1) if h["id"] == key), None)
+    if rank is None:
+        return require(decision == "NoVector", error)
+    score = hits[rank - 1]["score"]
+    if score < 0.72:
+        return require(decision == "Weak", error)
+    if len(text.encode()) > 65536:
+        return require(decision == "TooLong", error)
+    if not text.strip():
+        return require(decision == "MissingText", error)
+    if codes and codes.isdisjoint(identifiers(text)):
+        return require(decision == "MissingCode", error)
+    # Status support needs words in both fields. The report does not say
+    # which words triggered the native exception, even for an unpromoted hit.
+    possible_status = any(map(str.isalpha, question)) and any(map(str.isalpha, text))
+    if decision == "MissingValue" or (decision == "ConflictingStatus" and possible_status):
+        return
+    separated = rank == 1 and len(hits) >= 2 and score - hits[1]["score"] >= 0.03
+    supported = rank == 1 or ("promoted" in row and score >= hits[0]["score"] - 0.08)
+    if decision == "Show":
+        require(separated or (supported and (bool(codes) or possible_status)), error)
+    else:
+        require(decision == "Ambiguous" and not separated and not (codes and supported), error)
+
+
+def answer_controls(orders, hits, decision):
+    """Use cosine statistics to decide whether to show the evidence winner.
+
+    >>> orders = dict(evidence=["b"], by_id=["a"], vector=["a"])
+    >>> answer_controls(orders, [{"score": .86742982268012}], "Weak")
+    {'always': True, 'agreement': False, 'score': False, 'gap': False, 'native': False}
+    >>> hits = [{"score": .9}, {"score": .7}]
+    >>> sample = ({"group": "example"}, {"b": 1}, orders, hits)
+    >>> answer_metrics([sample], [{"answer": "Weak"}])["gap"]["correct"]
+    1
+    """
+    first = orders["evidence"][:1]
+    present = bool(first)
+    # The hybrid branches use ID tie-breaking even for timestamp-sorted applications.
+    return dict(always=present, agreement=present and first == orders["by_id"][:1] == orders["vector"][:1],
+                score=present and bool(hits) and hits[0]["score"] > 0.86742982268012,
+                gap=present and len(hits) >= 2 and hits[0]["score"] - hits[1]["score"] > 0.11822813605538607,
+                native=decision == "Show")
+
+
+def answer_metrics(samples, rows):
+    """Report each rule overall and by group, retaining skipped rows as native abstentions.
+
+    >>> sample = ({}, {}, dict(evidence=["a"], by_id=[], vector=["a"]), [{"score": .9}])
+    >>> answer_metrics([sample], [{"evidence_skipped": "limit"}])["native"]["abstained"]
+    1
+    """
+    totals = collections.defaultdict(collections.Counter)
+    groups = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+    for (query, truth, orders, hits), row in zip(samples, rows, strict=True):
+        controls = answer_controls(orders, hits, row.get("answer"))
+        group = query.get("group", "ungrouped")
+        for rule, show in controls.items():
+            outcome = "abstained"
+            if show:
+                if truth:
+                    outcome = "correct" if truth.get(orders["evidence"][0]) else "wrong_target"
+                else:
+                    outcome = "false_positive"
+            for counts in (totals[rule], groups[group][rule]):
+                counts[outcome] += 1
+                counts["positives"] += bool(truth)
+
+    def measures(c):
+        shown = c["correct"] + c["wrong_target"] + c["false_positive"]
+        return dict(returned=shown, correct=c["correct"], wrong_target=c["wrong_target"],
+                    false_positive=c["false_positive"], abstained=c["abstained"],
+                    precision=c["correct"] / shown if shown else None,
+                    correct_per_positive=c["correct"] / c["positives"] if c["positives"] else None)
+
+    result = {rule: measures(c) for rule, c in totals.items()}
+    result["groups"] = {g: {rule: measures(c) for rule, c in rules.items()} for g, rules in sorted(groups.items())}
+    return result
 
 
 def percentiles(values):
@@ -284,6 +392,16 @@ def verify(data, report):
                 and report["dimensions"] <= data["dimensions"], "model mismatch")
     rows = report["queries"]
     methods = report_modes(report)
+    answers = report.get("assess_answers", any("answer" in r for r in rows))
+    if "assess_answers" in report:
+        require(answers is bool(report["dimensions"]) and "evidence" in methods, "bad answer policy marker")
+    if not answers:
+        require(all("answer" not in r for r in rows), "unexpected answer decision")
+    if answers:
+        for r in rows:
+            require(type(r["projected"]) is bool and
+                    ("answer" in r) == (r["projected"] and "evidence_skipped" not in r),
+                    f"query {r['id']}: inconsistent answer presence")
     samples = [check_row(r, q, docs, app, methods) for r, q in zip(rows, data["queries"], strict=True)]
     for r in rows:
         if not report["fitted"]:
@@ -303,12 +421,15 @@ def verify(data, report):
         result["promotions"] = dict(collections.Counter(r["promoted"] for r in rows if "promoted" in r))
     digest = hashlib.sha256()
     for row in rows:
-        ranking = {k: v for k, v in row.items() if not k.endswith("_ns")}
+        ranking = {k: v for k, v in row.items() if not k.endswith("_ns") and k != "answer"}
         digest.update(json.dumps(ranking, sort_keys=True, separators=(",", ":")).encode())
     result["ranking_sha256"] = digest.hexdigest()
     split = "dev" if all(s[0].get("split") == "dev" for s in samples) else "test"
     result["split"] = split
     test = [s for s in samples if s[0].get("split", "test") == split]
+    if answers:
+        selected = [r for s, r in zip(samples, rows) if s[0].get("split", "test") == split]
+        result["answers"] = answer_metrics(test, selected)
     result["quality"] = {m: quality(test, m) for m in modes}
     result["negative_returns"] = {m: sum(not truth and bool(orders[m]) for _, truth, orders, _ in test)
                                   for m in modes}
