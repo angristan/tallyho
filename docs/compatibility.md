@@ -154,8 +154,8 @@ are strings; omitting them selects the host and release optimization `3`.
 | Build host | `target` | Status |
 | --- | --- | --- |
 | Linux x86-64 or ARM64 | `x86_64-linux`, `aarch64-linux` | Static musl. Built both on x86-64 Linux. |
-| Apple Silicon, macOS 15+ | `aarch64-darwin` | Experimental. Verified arm64 Mach-O object generation. |
-| Same Apple Silicon host | `x86_64-darwin` | Experimental. Uses full LTO as a workaround. No Intel Mac compiler package. |
+| Apple Silicon, macOS 15+ | `aarch64-darwin` | Experimental. Verified a diagnostic arm64 Mach-O library link. |
+| Same Apple Silicon host | `x86_64-darwin` | Experimental. Diagnostic x86-64 library link required full LTO. No Intel Mac compiler package. |
 
 ```sh
 x86=$(nix-build --no-out-link --argstr target x86_64-linux)
@@ -173,7 +173,7 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.9 platform checks](benchmarks/performance-09.md#platform-checks)
+See the [0.10 platform checks](benchmarks/performance-010.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).

@@ -9,18 +9,23 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 
-The 0.9 measurements cover three workloads:
+Two 0.10 studies cover search quality and speed:
 
-- [Search after updates](docs/benchmarks/performance-09.md) compares Tallyho
-  and native Tantivy through ten million documents, including writes,
-  compaction and ranking checks.
-- [Cold reads](docs/benchmarks/cold-09.md) shows how long it takes to open
-  an index and run the first query, with and without a stored-document read.
-- [Vector retrieval](docs/benchmarks/ann-09.md) compares recall, latency
-  and reader memory on quantized graphs with up to a million vectors.
+- [Choosing a source and an exchange](docs/benchmarks/retrieval-010.md)
+  compares BM25, local LSA, pretrained cosine and hybrid ranking on
+  public collections and fictional bilingual histories. On 60 conversation
+  questions, cosine found 53 answers in the top-ranked exchange and
+  all 60 when readers could also see the second match.
+- [Search after updates](docs/benchmarks/performance-010.md) compares
+  Tallyho and native Tantivy through ten million documents. On 100,000
+  tickets, a filtered search after one edit took 190 µs, down from
+  244 µs in 0.9. The study also covers slower cases, durable writes,
+  compaction and score checks.
 
-See the 0.8 studies for [static lexical workloads](docs/benchmarks/performance-08.md)
-and [full and quantized graphs](docs/benchmarks/ann-08.md).
+Earlier studies cover [0.9 updates](docs/benchmarks/performance-09.md),
+[cold reads](docs/benchmarks/cold-09.md), [million-vector search](docs/benchmarks/ann-09.md),
+[static lexical workloads](docs/benchmarks/performance-08.md) and
+[full and quantized graphs](docs/benchmarks/ann-08.md).
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.

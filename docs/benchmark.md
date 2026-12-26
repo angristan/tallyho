@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [0.9 mixed updates and compaction through ten million documents](benchmarks/performance-09.md),
+See [0.10 filtered search, updates and score checks](benchmarks/performance-010.md),
+[0.9 mixed updates and compaction through ten million documents](benchmarks/performance-09.md),
 [cold first queries](benchmarks/cold-09.md),
 [0.8 search, cold opening and native Tantivy comparisons](benchmarks/performance-08.md),
 [0.7 reader, filter and fuzzy search measurements](benchmarks/performance-07.md),
