@@ -2,10 +2,14 @@ namespace tallyho
 
 // A selective filter can leave fewer rows than a wide graph traversal
 // would visit. Check the real population before scoring any coordinates.
-// Bound the temporary masks to two rows per live vector, plus one final
-// partial word per segment. An empty mask denotes the entire segment.
+// After pruning a vector-only index, old row numbers can outlive the
+// graph slots. Allow up to the sign-distance scratch size (16 bits per
+// live vector) for mask bits, retaining the two-million-row ceiling.
+// Each segment can add a final partial word; an empty mask means all rows.
 priv fn ann_filter_masks(index: Index, filter: Query, n: u64) -> Option<Vec<Vec<u64>>> {
-    if !vector_masks(filter) || index.physical_rows > n * 2 { return .None }
+    if !vector_masks(filter) { return .None }
+    let limit = if index.count == n { std.num.min(n * 16, HNSW_SLOTS * 2) } else { n * 2 }
+    if index.physical_rows > limit { return .None }
     let masks = Vec.with_capacity<Vec<u64>>(index.segments.len())
     let stop = std.sync.WaitFlag.new()
     let count: u64 = 0

@@ -8,7 +8,10 @@ namespace tallyho
 priv fn note_vacancy(mut g: Hnsw, slot: u64) {
     let word = slot >> 6
     if g.count == g.nodes.len() || word < g.first_vacant { g.first_vacant = word }
-    while g.vacancies.len() <= word { g.vacancies.push(0) }
+    if g.vacancies.len() <= word {
+        g.vacancies.reserve(word + 1 - g.vacancies.len())
+        while g.vacancies.len() <= word { g.vacancies.push(0) }
+    }
     g.vacancies[word] |= 1u64 << (slot & 63)
 }
 

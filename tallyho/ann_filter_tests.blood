@@ -151,3 +151,52 @@ test "removed embeddings and changed models cannot take selective reranking slot
         assert std.json.encode(page) == std.json.encode(ann_knn(again, query, AnnSearch { ef: 2 })?)
     }
 }
+
+test "selective filters after pruning respect live rows, the mask budget and mixed indexes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-pruned-filter")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let source = TypedBatch { schema: vector_schema(true, false) }
+        let edit = TypedBatch { schema: source.schema.clone() }
+        for i in 0..512u64 {
+            source.documents.push(sign_document(i, i)?)
+            if i % 16 != 0 { edit.deletes.push("s-$i") }
+        }
+        let _ = commit_typed(root, source)?
+        let options = ann_example()
+        options.dimensions = 129
+        let before = build_ann(open_index(root)?, options)?
+        sign_test_enable(mut before)
+        let after = sign_test_append(root, move before, edit, true)?
+        defer close_ann(move after)
+        assert ann_count(after) == 32 && after.index.physical_rows == 512
+        let query = KnnQuery { k: 3, embedding: sign_vector(80),
+                               ranges: [Range { name: "year", low: 49, high: 112 }] }
+        let exact = knn(ann_index(after), query)?
+        assert exact.total == 4 && exact.hits[0].id == "s-80"
+        let page = ann_knn(after, query, AnnSearch { ef: 4 })?
+        assert page.filtered_slots == .Some(4) && !page.exact_fallback
+        assert std.json.encode(page.hits) == std.json.encode(exact.hits)
+        // Five survivors exceed one eighth even though the row budget fits.
+        query.ranges[0].low = 48
+        assert ann_knn(after, query, AnnSearch { ef: 4 })?.filtered_slots.is_none()
+        query.ranges[0].low = 49
+        let filter = knn_filter(query)
+        // Replacing a vector adds a physical row without changing the count.
+        let replace = TypedBatch { schema: source.schema.clone(), documents: [sign_document(0, 3)?] }
+        let _ = commit_typed(root, replace)?
+        let over = open_index(root)?
+        defer close(move over)
+        assert over.count == 32 && over.physical_rows == 513
+        assert ann_filter_masks(over, filter, 32).is_none()
+        // An index with lexical-only rows keeps the two-row allowance.
+        let other = vector_doc("lexical", "note", 0.0, 0.0)?
+        let _ = commit_typed(root, TypedBatch { schema: source.schema.clone(),
+            documents: [move other, sign_document(512, 512)?] })?
+        let mixed = open_index(root)?
+        defer close(move mixed)
+        assert mixed.count == 34 && mixed.physical_rows == 515
+        assert ann_filter_masks(mixed, filter, 33).is_none()
+    }
+}
