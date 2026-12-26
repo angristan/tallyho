@@ -78,6 +78,10 @@ SOURCES = {
     "nfcorpus": (lambda raw: beir(raw, "nfcorpus"), NFCORPUS, (3633, 323, 12334, 12334)),
     "arguana": (lambda raw: beir(raw, "arguana"), "cfdf79adce27a401b3cd3ea267903134dbfab2c6afeb95d7fe5724a00bf7557b",
                 (8674, 1401, 1401, 1401)),
+    "fiqa": (lambda raw: beir(raw, "fiqa"), "32c7df99ed21252fdfb2cf3f5673502a8d245ee0c44c4a133570d92ce2b3ad02",
+             (57638, 648, 1706, 1706)),
+    "scidocs": (lambda raw: beir(raw, "scidocs"), "96640201687767c9b1fcc5af7a80b90fb325b37fa25329c2586c25edcfa17ef1",
+                (25657, 1000, 29928, 4928)),
 }
 
 
@@ -215,6 +219,8 @@ def main():
         parser.error("--save requires --bench")
     if args.dataset == "arguana" and not args.export:
         parser.error("ArguAna needs --export and --recall for self exclusion and long queries")
+    if args.dataset in ("fiqa", "scidocs") and not args.export:
+        parser.error("use --export and --recall for collections above the --relevance limits")
     data, ids, truth = collection(args.dataset, args.archive)
     if args.export:
         with args.export.open("x", encoding="utf-8") as stream:

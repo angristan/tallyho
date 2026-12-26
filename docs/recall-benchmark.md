@@ -40,8 +40,9 @@ LSA fits one shared projection over the corpus; use separate indexes
 and encoders for independent security domains.
 
 For [Cranfield and SciFact](relevance.md#check-two-public-collections),
-[BEIR NFCorpus](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip)
-and [BEIR ArguAna](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/arguana.zip),
+[BEIR NFCorpus](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip),
+[ArguAna](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/arguana.zip),
+[FiQA and SciDocs](benchmarks/retrieval-012-plan.md#freeze-and-inputs),
 set `data` to a directory containing the [pinned archives](../tests/ir.py). `--export`
 checks hashes, record counts and judgments, then creates a new file.
 If the Cranfield download is gzip-compressed, decompress it to the
@@ -53,6 +54,8 @@ python3 -ISB tests/ir.py scifact "$data/scifact.zip" --export "$work/scifact.jso
 python3 -ISB tests/ir.py nfcorpus-dev "$data/nfcorpus.zip" --export "$work/nfcorpus-dev.json"
 python3 -ISB tests/ir.py nfcorpus "$data/nfcorpus.zip" --export "$work/nfcorpus.json"
 python3 -ISB tests/ir.py arguana "$data/arguana.zip" --export "$work/arguana.json"
+python3 -ISB tests/ir.py fiqa "$data/fiqa.zip" --export "$work/fiqa.json"
+python3 -ISB tests/ir.py scidocs "$data/scidocs.zip" --export "$work/scidocs.json"
 ```
 
 NFCorpus development drops the question duplicated in test. ArguAna
@@ -62,6 +65,11 @@ for the encoder. The archive lacks the sole target of five questions.
 For a full-set mean multiply the reachable mean by 1,401 / 1,406.
 See the [evaluation plan](benchmarks/retrieval-010-plan.md) for the
 independently authored [bilingual notes](../tests/recall/notes-blind.json).
+
+FiQA and SciDocs need `--recall` because both exceed the smaller
+`--relevance` limits. Keep all documents, including FiQA's 38 blank
+texts. One has a positive judgment. FiQA reuses numbers in separate
+query and document ID spaces, so leave self exclusion off.
 
 The two session collections come from fast-resume's separate `blood`
 branch. Its `blood/docs/hybrid-study.md` explains how to export the
@@ -144,7 +152,7 @@ model ID. Every retained prefix must have a nonzero norm. Storage
 precision affects documents. Query vectors remain unquantized and
 cosine normalizes both sides.
 
-Limits: 96 MiB of JSON, 1–10,000 documents, 1–2,048 queries, 1–4,096
+Limits: 448 MiB of JSON, 1–60,000 documents, 1–2,048 queries, 1–4,096
 input dimensions, 128 bytes per ID and 8,192 bytes per query.
 The complete projected frame must fit 32,768 bytes; for example, 4,096
 binary64 coordinates already consume that budget before the header.
