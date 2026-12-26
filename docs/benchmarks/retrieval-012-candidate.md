@@ -80,3 +80,20 @@ public vector fingerprints after encoding and before scoring them.
 | Long coordinates | `0a075e1a0302e79036077a11b16d09b2fc71146c541b0cdd42795ea254edbec0` |
 | FiQA export | `30cc1da72064c6e9a13a5a774aab1ae358ac7630997c5bb812699012bc72b787` |
 | SciDocs export | `08c33d1fc8a7b56c340ae4a0562998788273a192b3dd2861007e38abc5377741` |
+
+### Public vectors, recorded before pretrained scoring
+
+The public lexical and LSA runs and the fictional comparisons were
+complete when these fingerprints became available. Both pretrained
+public inputs still await scoring. Every document and question kept
+its exported nonvector fields and received 768 finite coordinates with
+nonzero norm. The model identifier is `eg2-ptl-048e219d702d23cf/search-v1`.
+Use the two frozen binaries above for the comparison. Check the subsequent
+packed cosine implementation separately against the candidate.
+
+| Input | SHA-256 |
+| --- | --- |
+| FiQA encoded | `fc6235f4fc55474ad609a350ed58d24ae7ad05d24f6921034ffbc074299ce487` |
+| FiQA coordinates | `37c5c648cb6ab8a0d8523bd997bd989b67eee5bc64625d4a84af90e590ad8e51` |
+| SciDocs encoded | `36261a217e22355c0a8022491a60146f325407f96b39ff5769c660c19d9527c2` |
+| SciDocs coordinates | `3748b0393ba22d60472611f8cede1ca1f6dcf5389b4e0b6d21a5aa5b28218a40` |
