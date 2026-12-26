@@ -101,3 +101,57 @@ test "full transaction target and single oversized document" {
         verify(last)?
     }
 }
+
+test "selective vector masks stop above two million physical rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("mask-cap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = Schema { fields: [
+            SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
+            SchemaField { name: "even", kind: .Keyword },
+            SchemaField { name: "fifth", kind: .Keyword },
+        ] }
+        let query = KnnQuery { k: 3, embedding: sign_vector(1), tags: [
+            Field { name: "even", value: "yes" }, Field { name: "fifth", value: "yes" },
+        ] }
+        let field = embedding_field_as(query.embedding, .I8)?
+        // Keep one matching ID unique to each segment. Otherwise a fully
+        // hidden segment stops contributing to the physical row count.
+        for group in 0..20u64 {
+            let batch = TypedBatch { schema: schema.clone() }
+            for row in 0..10_000u64 {
+                let doc = TypedDocument { id: "$group-$row", fields: [field.clone()] }
+                if row % 2 == 0 { doc.fields.push(TypedField { name: "even", value: .Keyword("yes") }) }
+                if row % 5 == 0 { doc.fields.push(TypedField { name: "fifth", value: .Keyword("yes") }) }
+                batch.documents.push(move doc)
+            }
+            for version in 0..10u64 {
+                batch.documents[9990].id = "keep-$group-$version"
+                let _ = commit_typed(root, batch)?
+            }
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.count == 200_180 && index.physical_rows == 2_000_000
+        let filter = knn_filter(query)
+        let .Some(masks) = ann_filter_masks(index, filter, index.count) else { fail Error.Corrupt }
+        let stop = std.sync.WaitFlag.new()
+        let matched: u64 = 0
+        assert masks.len() == 200
+        for i in 0..masks.len() {
+            // Two sparse tags intersect in 1,000 rows, before visibility.
+            let count = mask_count(masks[i], stop)
+            assert masks[i].len() == 157 && count == (if i % 10 == 0 { 1_000u64 } else { 1u64 })
+            matched += count
+        }
+        assert matched == 20_180 && knn(index, query)?.total == matched
+        // Replace a nonmatching row. Only the physical count increases.
+        let replacement = TypedDocument { id: "0-1", fields: [move field] }
+        let _ = commit_typed(root, TypedBatch { schema, documents: [move replacement] })?
+        assert reload_if_changed(root, mut index)?
+        assert index.count == 200_180 && index.physical_rows == 2_000_001
+        assert ann_filter_masks(index, filter, index.count).is_none()
+        assert knn(index, query)?.total == matched
+    }
+}
