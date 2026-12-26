@@ -1,0 +1,143 @@
+namespace measure
+
+// Optional exact reference for the million-vector benchmark. Reconstruct
+// each stored I8 vector without opening an index or calling Tallyho. Share
+// a dot product across snapshots only when the source vector is the same.
+
+priv const D: u64 = 384
+priv const P: u64 = 2147483647
+priv const Q: u64 = 100
+priv const K: u64 = 10
+
+// Generate a row from its source number, without reading any index.
+priv fn vector(n: u64, noise_only: bool, doc: bool, mut out: Vec<f64>) -> f64 {
+    let v = 1 + n
+    let r: u64 = 1
+    for _ in 0..5 { r = (r * v) % P }
+    let label = std.hash.crc32("class:$n").to_u64() & 63
+    let c = 1 + std.hash.crc32("center:$label").to_u64() % (P - 1)
+    let start = out.len()
+    let max = 0.0
+    for _ in 0..D {
+        r = (r * 48271) % P
+        c = (c * 48271) % P
+        let e = (r.to_f64() - 1073741824.0) / 1073741824.0
+        let x = if noise_only { e } else { (c.to_f64() - 1073741824.0) / 1073741824.0 + e * 1.2 }
+        if x.abs() > max { max = x.abs() }
+        out.push(x)
+    }
+    let norm = 0.0
+    for j in start..out.len() {
+        let x = out[j] / max
+        if doc {
+            let code = std.f64.round(x.abs() * 127.0)
+            let stored = (code / 127.0) * max
+            x = if x < 0.0 { -stored / max } else { stored / max }
+        }
+        norm += x * x
+        out[j] = x
+    }
+    norm
+}
+
+@derive(Copy)
+priv struct Hit { id: u64, score: f64 }
+
+priv fn record(mut table: Vec<Hit>, offset: u64, hit: Hit) {
+    let k = offset + K
+    while k > offset {
+        let h = table[k - 1]
+        if h.score > hit.score || (h.score == hit.score && h.id < hit.id) { break }
+        if k != offset + K { table[k] = h }
+        k -= 1
+    }
+    if k != offset + K { table[k] = hit }
+}
+
+priv fn document_id(id: u64) -> str {
+    let text = "$id"
+    "d${"00000000"[0..8 - text.len()]}$text"
+}
+
+priv fn run(uniform: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let queries = Vec.with_capacity<f64>(D * Q)
+    let norms: Vec<f64> = []
+    for q in 2_000_000..2_000_000 + Q { norms.push(vector(q, uniform, false, mut queries)) }
+    let names: Vec<str> = if uniform { ["uniform"] } else {
+        ["full", "edited", "peak", "prune25", "prune50", "prune75", "prune90"]
+    }
+    let pages = Vec.filled<Hit>(names.len() * 3 * Q * K, Hit { id: 0, score: -2.0 })
+    let row = Vec.with_capacity<f64>(D)
+    let states: Vec<u64> = []
+    let probes: Vec<u64> = []
+    let count = if uniform { 1_000_000u64 } else { 1_001_000u64 }
+    let eligible: u64 = 0
+    for n in 0..count {
+        // Each churn replaces one even ID and removes the next odd ID.
+        // Replacement samples start at one million in either churn run.
+        let id = if n < 1_000_000 { n } else { 2 * (n - 1_000_000) }
+        let bucket = id % 100
+        states.clear()
+        if n < 1_000_000 { states.push(0) }
+        if !uniform {
+            if n >= 2_000 {
+                if n < 999_000 || n >= 1_000_000 { states.push(1) }
+                states.push(2)
+            }
+            if n < 1_000_000 {
+                let residue = (37 * ((n % 10_000) / 100) + bucket) % 100
+                if residue >= 25 { states.push(3) }
+                if residue >= 50 { states.push(4) }
+                if residue >= 75 { states.push(5) }
+                if residue >= 90 { states.push(6) }
+            }
+        }
+        row.clear()
+        let square = vector(n, uniform, true, mut row)
+        for q in 0..Q {
+            let dot = 0.0
+            let i = q * D
+            for j in 0..D { dot += row[j] * queries[i + j] }
+            let hit = Hit { id, score: dot / std.f64.sqrt(square * norms[q]) }
+            probes.clear()
+            // The three blocks follow the order of the exact benchmark:
+            // unfiltered, ten consecutive buckets and a single bucket.
+            probes.push(q)
+            let low = (q * 37) % 91
+            if bucket >= low && bucket < low + 10 { probes.push(q + Q) }
+            if bucket == (q * 37) % 100 { probes.push(q + Q + Q) }
+            eligible += states.len() * probes.len()
+            for s in states {
+                for p in probes {
+                    let k = (s * 3 * Q + p) * K
+                    if hit.score >= pages[k + K - 1].score { record(mut pages, k, hit) }
+                }
+            }
+        }
+    }
+    assert eligible == (if uniform { 111_000_000u64 } else { 510_267_000u64 })
+    std.sys.Stdio.write_out("eligible $eligible\n")?
+    for s in 0..names.len() {
+        for setting in 0..3 {
+            let bytes = std.bytes.Bytes.new()
+            for q in 0..Q {
+                bytes.push_u64_le(K)
+                for k in 0..K {
+                    let h = pages[((s * 3 + setting) * Q + q) * K + k]
+                    bytes.push_str(document_id(h.id))
+                    bytes.push_u64_le(h.score.to_bits())
+                }
+            }
+            let digest = std.enc.hex_str(std.hash.blake3(bytes.view_of()))
+            std.sys.Stdio.write_out("${names[s]} $setting $digest\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        run(false)?
+        run(true)?
+        0
+    }
+}
