@@ -19,6 +19,14 @@ callers against the new types. Opt-in `Auto` can select different
 hits and citations, especially around decisions and `+` suffixes in
 identifiers. The default fusion and scoring settings are unchanged.
 
+An `Auto` question such as “What did we agree?” can now trigger a
+comparison of the first two hits. If either inspected field exceeds
+65,536 bytes, ranking returns `Limit` even at `k: 1`. A 0.11 request
+that never read those fields could succeed. Use `Literal` for code
+matching alone or omit `evidence` to skip these reads. The
+[assessment](hybrid.md#decide-whether-to-show-an-answer) can return
+`TooLong` with a ranked page only after ranking succeeds.
+
 Tallyho 0.11 reads 0.10 indexes without rewriting them. Once an index
 has eight segments, a [small commit](transactions.md#small-commits)
 can set `0x40000` on `CURRENT`. The manifest then stores inline segments,
@@ -97,7 +105,8 @@ documents when moving from another engine such as Tantivy.
 - [Boolean parsing and wildcard scores](boolean-compatibility.md) require
   `ParseOptions.tantivy_boolean`. Keep the resulting query and all its
   nodes together. `tantivy_stats`, `tantivy_norms`, `tantivy_slop` and
-  `tantivy_json_positions` remain independent.
+  `tantivy_json_positions` remain independent. [Single-precision BM25](scoring.md#tantivy-comparisons)
+  accepts only flat term and phrase queries.
 - [String term filters, unused buckets and empty metrics](aggregation-compatibility.md)
   have separate switches. In particular, `tantivy_metrics: true` now
   emits empty metric rows; check their counts and handle nulls. A client
@@ -209,7 +218,7 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.11 platform checks](benchmarks/performance-011.md#compatibility-and-recovery)
+See the [0.12 platform checks](benchmarks/performance-012.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).

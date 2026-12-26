@@ -4,7 +4,8 @@ The [passage search API](conversations.md) returns a conversation and
 the exchange that matched. The first benchmark asks how often each is
 correct. The second measures the cost and recall of grouped search as
 the index grows. Both use a native Blood executable and disposable
-indexes. See [0.10 answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
+indexes. See [0.12 reply selection](benchmarks/retrieval-012.md#which-exchange-answers-the-question),
+[0.10 answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
 the [earlier passage study](benchmarks/passages.md) and
 [retained graph measurements](benchmarks/portable.md#refreshing-one-exchange).
 
@@ -12,21 +13,23 @@ the [earlier passage study](benchmarks/passages.md) and
 
 Build `bench-th` as in [Prepare the workspace](benchmark.md#prepare-the-workspace).
 Run the examples from the root of that disposable checkout, with a
-private temporary directory. All three fixtures are fictional:
+private temporary directory. All four fixtures are fictional:
 
 | Input | Conversations | Exchanges | Questions |
 | --- | ---: | ---: | ---: |
 | [Development](../tests/recall/passages.json) | 12 | 104 | 24 |
 | [Earlier evaluation](../tests/recall/passages-heldout.json) | 8 | 64 | 16 |
 | [0.10 evaluation](../tests/recall/conversations-blind.json) | 20 | 122 | 60 |
+| [0.12 evaluation](../tests/recall/conversations-012.json) | 24 | 167 | 96 |
 
 Each question identifies one source and one complete assistant reply.
 The first two fixtures cover identifiers, paraphrases, French–English
-retrieval and decisions. The [0.10 plan](benchmarks/retrieval-010-plan.md)
-reserves the third fixture for a separate evaluation. The long version interleaves
+retrieval and decisions. The [0.10](benchmarks/retrieval-010-plan.md)
+and [0.12](benchmarks/retrieval-012-plan.md) studies each reserved a fresh
+fixture for evaluation. The long version interleaves
 64 extra exchanges per source. It preserves the original questions,
 replies and relative order. The extra exchanges come from the same
-[81 fictional notes](../tests/recall/memory.json) for all three fixtures.
+[81 fictional notes](../tests/recall/memory.json) for all four fixtures.
 They are distinct within each conversation and recur across sources.
 This isolates the effect of extra material. Count each question once
 when reporting the number of independent judgments.
@@ -40,7 +43,7 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
-for set in passages passages-heldout conversations-blind; do
+for set in passages passages-heldout conversations-blind conversations-012; do
   input="tests/recall/$set.json"
   ./bench-th --passages export < "$input" > "$work/$set.json"
   ./bench-th --passages export-long tests/recall/memory.json \
@@ -60,7 +63,7 @@ with your own trusted runtime, model and dispatch directory. Set
 itself has no model or inference runtime dependency.
 
 ```bash
-for name in {passages,passages-heldout,conversations-blind}{,-long}; do
+for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long}; do
   encoded="$work/$name-encoded.json"
   "$python" -BsP tests/recall/encode.py "$model" "$dispatch" \
     < "$work/$name.json" > "$encoded"
@@ -181,15 +184,16 @@ conversation; it can still have multiple matching passages.
 
 ### Check the source scores
 
-For the [0.10 study](benchmarks/retrieval-010.md), we checked the
-exhaustive F32 runs against a separate `th` built from 0.9 (`b7e2892`).
+For the [0.12 study](benchmarks/retrieval-012.md), we checked the
+exhaustive F32 runs against a separate `th` built from 0.11 (`57146fa`).
+The [0.10 study](benchmarks/retrieval-010.md) used 0.9 (`b7e2892`).
 Set `reference` to the path of that trusted executable. Use Python
 3.12+ in the same shell as the pretrained replay. Run the command
 from the checkout containing the checker (`d69581f` or later).
 The benchmark revisions `4cc5c0c` and `77fd193` predate `--reference-th`.
 
 ```bash
-for name in {passages,passages-heldout,conversations-blind}{,-long}; do
+for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long}; do
   python3 -ISB tests/recall/passages.py --reference-th "$reference" \
     "$work/$name-encoded.json" "$work/$name-768-F32.json" \
     > "$work/$name-checked.json"

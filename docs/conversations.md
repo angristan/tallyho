@@ -234,7 +234,8 @@ applies to document queries. A selection change sets `promoted`. The source keep
 its score and branch maxima. If the primary citation changes, requesting
 `second_match` also returns the original winner. Context follows the new
 primary. The engine considers the alternative even if `second_match` is
-false.
+false. See [the 0.12 comparison](benchmarks/retrieval-012.md#which-exchange-answers-the-question)
+for how often a second match or adjacent context supplied the answer.
 
 New passage indexes use catalog version 2. A message part with
 `continues: true` ends inside a longer message. The preference ignores

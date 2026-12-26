@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [0.11 compaction, durable writes and ranking checks](benchmarks/performance-011.md),
+See [0.12 search, reopening and single-precision BM25](benchmarks/performance-012.md),
+[0.11 compaction, durable writes and ranking checks](benchmarks/performance-011.md),
 [0.10 filtered search, updates and score checks](benchmarks/performance-010.md),
 [0.9 mixed updates and compaction through ten million documents](benchmarks/performance-09.md),
 [cold first queries](benchmarks/cold-09.md),

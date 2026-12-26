@@ -61,6 +61,14 @@ Tantivy's buffered union can reorder terms as scorers finish. Its
 top-only collector can also accumulate in a different order from its
 counted collector. Tallyho keeps stable-ID tie breaking in every mode.
 
+For an unfiltered union of optional terms in named fields, the
+[single-precision collector](../tallyho/precision_union.blood) visits
+every posting. It can reuse complete BM25 contributions for common
+lengths and frequencies. Multiple terms need a score and one membership
+bit per row in the current segment. A single term goes straight to the
+heap. See [cost and ranking differences](benchmarks/performance-012.md#where-tantivy-rankings-differ)
+before enabling this mode.
+
 Tantivy stores a one-byte fieldnorm. Its 256 decoded lengths start at zero
 and advance by one through 40. The step then doubles every eight entries.
 Round down to the largest representable length: 1,024 and 1,047 both score

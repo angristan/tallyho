@@ -9,26 +9,25 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 
-Two 0.11 studies compare Tallyho with 0.10 on synthetic data:
+Two studies compare 0.12 with 0.11:
 
-- [Updating and searching a million vectors](docs/benchmarks/ann-011.md).
-  After adding one ID and deleting another at capacity, syncing the
-  graph in a fresh CLI process took 9.25 seconds, down from 469 seconds.
-  Searching the same saved graph with a mapped reader used 1,410 MiB
-  at peak, down from 3,004 MiB.
-- [Compaction, durable writes and ranking](docs/benchmarks/performance-011.md).
-  Compacting ten million ordered documents took 36 seconds, down from
-  70 seconds. Native Tantivy took 32 seconds. Small commits usually
-  finished sooner, but wrote more bytes. Some searches and reloads
-  took longer.
+- [Finding an answer](docs/benchmarks/retrieval-012.md). With pretrained
+  vectors, the optional `Auto` preference put the answering exchange
+  first on 73 of 96 fictional questions, up from 69. Returning a second
+  match covered 79 in both versions. On short notes, 64 of the 71 answers
+  that passed the new confidence check were correct. The study also
+  compares ranking methods on FiQA and SciDocs.
+- [Search, updates and reopening](docs/benchmarks/performance-012.md).
+  On ten million documents, 100 small commits wrote 621 KB, down from
+  3.18 MB. With four queries between commits, the 99th percentile
+  of commit time rose from 52 to 249 ms. The study also measures how
+  long it takes to open a million-vector index and where single-precision
+  BM25 agrees with Tantivy.
 
-For retrieval quality, [the 0.10 study](docs/benchmarks/retrieval-010.md)
-compares BM25, local LSA, pretrained cosine and hybrid ranking on public
-collections and fictional bilingual histories. On 60 conversation
-questions, cosine found 53 answers in the top-ranked exchange and all
-60 when readers could also see the second match.
-
-Earlier studies cover [0.10 filtered search](docs/benchmarks/performance-010.md),
+Earlier studies cover [0.11 graph updates](docs/benchmarks/ann-011.md),
+[0.11 compaction and writes](docs/benchmarks/performance-011.md),
+[0.10 retrieval](docs/benchmarks/retrieval-010.md),
+[0.10 filtered search](docs/benchmarks/performance-010.md),
 [0.9 updates](docs/benchmarks/performance-09.md),
 [cold reads](docs/benchmarks/cold-09.md), [million-vector search](docs/benchmarks/ann-09.md),
 [static lexical workloads](docs/benchmarks/performance-08.md) and
@@ -36,9 +35,10 @@ Earlier studies cover [0.10 filtered search](docs/benchmarks/performance-010.md)
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
-In 0.11 a [small commit](docs/transactions.md#small-commits) can put
-segments inside `CURRENT` or an immutable pack. Upgrade all readers
-and writers first. Older builds refuse these indexes.
+Upgrade all readers and writers first. Since 0.11 a
+[small commit](docs/transactions.md#small-commits) can put segments
+inside `CURRENT` or an immutable pack. Version 0.12 can compress
+inline segments. A 0.11 reader refuses a compressed manifest.
 An ordinary commit or compaction can select an [ordered](docs/flat.md)
 or [packed multi-field](docs/packed.md) layout that older builds reject.
 Eligible multi-field segments with at least 1,024 rows can use a
@@ -188,14 +188,15 @@ for a persistent example, failure handling and limits.
   corpus or supply your own [dense embeddings](docs/hybrid.md). Search
   by exact cosine similarity, use a [full or quantized HNSW graph](docs/ann.md)
   for approximate neighbors, or [combine ranks or normalized scores](docs/hybrid.md#ranking-and-filters).
-  Optionally [prefer an exact code or decision](docs/hybrid.md#prefer-a-code-or-decision).
+  Optionally [prefer an exact code or decision](docs/hybrid.md#prefer-a-code-or-decision)
+  and [assess the first answer](docs/hybrid.md#decide-whether-to-show-an-answer).
   Choose [F64, F32 or scaled I8 storage](docs/hybrid.md#coordinate-precision)
   independently of the graph. Compare [pretrained embeddings, lexical
   and hybrid search](docs/benchmarks/recall.md) and
   [ANN recall, latency and reader memory](docs/ann-benchmark.md).
 - **Long conversations:** [index and search individual exchanges](docs/conversations.md).
   Return one hit per conversation with original message IDs, byte ranges
-  and nearby context. [Compare whole conversations with passages](docs/benchmarks/passages.md)
+  and nearby context. [Compare whole conversations with passages](docs/benchmarks/retrieval-012.md#which-exchange-answers-the-question)
   on synthetic bilingual histories.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)

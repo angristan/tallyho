@@ -4,7 +4,8 @@
 it, runs the queries and writes one JSON report. Search, fusion and
 metrics run in Blood. Start with lexical search and a locally trained
 encoder. Pretrained runs also need document and query vectors.
-See the [0.10 ranking comparisons](benchmarks/retrieval-010.md),
+See [0.12 answer assessment, FiQA and SciDocs](benchmarks/retrieval-012.md),
+the [0.10 ranking comparisons](benchmarks/retrieval-010.md),
 [earlier measurements](benchmarks/recall.md) and
 [coordinate formats](hybrid.md#coordinate-precision).
 Use the [passage benchmark](passage-benchmark.md) to compare a single
@@ -65,6 +66,9 @@ for the encoder. The archive lacks the sole target of five questions.
 For a full-set mean multiply the reachable mean by 1,401 / 1,406.
 See the [evaluation plan](benchmarks/retrieval-010-plan.md) for the
 independently authored [bilingual notes](../tests/recall/notes-blind.json).
+For [the 0.12 evaluation](benchmarks/retrieval-012-plan.md), use
+[`notes-012.json`](../tests/recall/notes-012.json) with 80 positive
+questions and 48 negatives across four scopes.
 
 FiQA and SciDocs need `--recall` because both exceed the smaller
 `--relevance` limits. Keep all documents, including FiQA's 38 blank
@@ -174,6 +178,18 @@ Normal indexing, query and LSA training limits still apply. Exit code
   A blank application question or an inspected field above 65,536 bytes
   keeps the `rrf6` order and records `evidence_skipped`. The verifier
   counts these cases and excludes them from evidence timing.
+- In 0.12, `assess_answers: true` marks runs with a vector space.
+  A projected query whose preference ran carries the native
+  [answer decision](hybrid.md#decide-whether-to-show-an-answer).
+  For each assessed vector run, `runs[i].answers` in the verifier
+  output compares five rules for showing the same `evidence` winner:
+  always, first in both branches,
+  each of the two [transferred cutoffs](#replay-the-transferred-cutoffs)
+  separately, and the native decision. The last rule counts skipped or
+  unprojectable queries as abstentions. Precision is `null` when the
+  rule shows nothing. Runs follow command-line order, so the first
+  run in the examples above is lexical and has no `answers` field.
+  Evaluate false returns on a set with negatives.
 - Native means cover all positive topics. The verifier rechecks those
   means and reports `quality` for the test split when present. A
   development-only run reports `split: "dev"`. `hit1`

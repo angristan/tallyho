@@ -1,6 +1,8 @@
 # Measure ANN recall, latency and storage
 
-See [0.11 results](benchmarks/ann-011.md) for updates at capacity,
+See [0.12 opening times](benchmarks/performance-012.md#opening-a-million-vector-index)
+for the public reader with and without a save receipt, and
+[0.11 results](benchmarks/ann-011.md) for updates at capacity,
 large deletions, memory use and recall. See
 [0.9 results](benchmarks/ann-09.md) for million-vector search,
 selective filters and verified reopen, and
@@ -93,6 +95,9 @@ for name in full edited uniform; do
   run checkpoint "$dir" > "$name-checkpoint.json"
   jq -c '.checkpoint' "$name-checkpoint.json" |
     run reopen "$dir" > "$name-reopen.json"
+  run open "$dir" > "$name-open.json"
+  jq -c '.checkpoint' "$name-checkpoint.json" |
+    run open-receipt "$dir" > "$name-open-receipt.json"
 done
 )
 ```
@@ -126,8 +131,9 @@ done
 - `search` maps and synchronizes the sidecar. `owned` loads it into
   memory. `checkpoint` performs ordinary sync and saves a verified pair;
   `reopen` requires the matching [trusted receipt](ann.md#reuse-a-verified-pair)
-  on stdin. These three phases open the index first to time `open_ns`,
-  `load_ns` and `sync_ns` separately. For a direct measurement, run
+  on stdin. The `search`, `owned` and `reopen` phases open the index
+  first to time `open_ns`, `load_ns` and `sync_ns` separately.
+  For a direct measurement, run
   `open` or pass the same receipt on stdin to `open-receipt`. Both time
   the entire `open_ann` call in `open_ann_ns`, including the graph map
   before the index open. Those runs leave the three separate timers at zero.

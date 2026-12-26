@@ -30,6 +30,8 @@ The nearest hit is `b`; fusion ranks `a` first. The last command reports
 two unchanged vectors. `build-ann` and `sync-ann` replace the cache.
 Query commands map, verify and sync the cache without saving.
 Each invocation pays those costs. Use the library for repeated queries.
+See [opening a million-vector index](benchmarks/performance-012.md#opening-a-million-vector-index)
+for measurements with and without a trusted receipt.
 
 ## Reuse a reader in Blood
 

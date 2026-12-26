@@ -107,7 +107,10 @@ Both paths use the same exclusive lease and `.Stable` publication.
 On Linux, expect two `fsync` calls for an inline commit and four when
 it seals a pack. Storage stalls can still delay either path. For a
 workload dominated by small writes, measure bytes written, reload cost
-and spill latency as well as median commit time.
+and spill latency as well as median commit time. The
+[0.12 study](benchmarks/performance-012.md#what-a-small-commit-costs)
+includes separate traces and untraced runs with both cheap and expensive
+queries between commits.
 
 ## Publication and recovery
 

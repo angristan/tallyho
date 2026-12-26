@@ -9,8 +9,9 @@ To learn a projection from local examples, see [Train a local text encoder](lsa.
 For approximate retrieval on the same typed index, see
 [HNSW with optional exact reranking](ann.md) and the
 [recall and memory comparison](ann-benchmark.md).
-See [ranking comparisons on held-out questions](benchmarks/retrieval-010.md)
-and [pretrained retrieval and storage costs](benchmarks/recall.md).
+See [answer selection and confidence](benchmarks/retrieval-012.md),
+[earlier ranking comparisons](benchmarks/retrieval-010.md) and
+[pretrained retrieval and storage costs](benchmarks/recall.md).
 For [conversation search](conversations.md), Tallyho can index one
 vector per exchange, group the results by source and return citations.
 
@@ -307,6 +308,9 @@ to `hybrid`, `ann-hybrid` (inside `query`) or `search-text`. Supply
 JSON
 ```
 
+The example returns `a` with `answer: "MissingValue"`. The text
+“kitten” matches the topic but gives no quantity.
+
 In Blood, set `HybridQuery.answer` or `TextSearch.answer` to
 `.Some(AnswerPolicy {})`. On a successful page, present the first hit
 as an answer only for `.Some(.Show)`. Every other decision recommends
@@ -342,8 +346,11 @@ of the best competing cosine. The cosine floor still applies.
 The check recognizes a limited set of English and French requests for
 numbers, dates, times, colors and names. It looks for a value beyond
 the question's own words. For example, `GX-21 at 07:30` supplies a
-time but gives no seat count. A capitalized place can look like a
-person, and an unrelated quantity can pass. Tune thresholds on held-out
-examples for your encoder and workload. `Show` is a heuristic: verify
-the cited text before relying on it. If ranking itself needs an oversized
-field, the existing `Limit` error still applies.
+time but gives no seat count. If the question mentions `7:30`,
+`07:30` and `7 h 30` repeat the same time. A capitalized place can look
+like a person, and an unrelated quantity can pass. Tune thresholds on
+held-out examples for your encoder and workload. See the [0.12 results
+and false returns](benchmarks/retrieval-012.md#when-to-show-a-note-as-an-answer).
+`Show` is a heuristic: verify the cited text before relying on it. If
+ranking itself needs an oversized field, the existing `Limit` error
+still applies.
