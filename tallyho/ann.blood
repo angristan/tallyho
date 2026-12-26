@@ -23,12 +23,15 @@ pub struct AnnCache {
     priv slots: Map<str, u64> = Map.new()
     priv digests: Vec<u8> = []
     priv signs: AnnSigns = AnnSigns {}
+    priv modified: bool = false
 }
 
 pub fn ann_index(reader: Ann) -> view Index { reader.index }
 pub fn ann_options(reader: Ann) -> view HnswOptions { hnsw_options(reader.cache.graph) }
 pub fn ann_count(reader: Ann) -> u64 { hnsw_count(reader.cache.graph) }
-pub fn ann_mapped(reader: Ann) -> bool { reader.backing.len() != 0 }
+/// True when the complete, unchanged graph can be reused from its sidecar.
+/// After edits the reader can still pin the original file for unchanged nodes.
+pub fn ann_mapped(reader: Ann) -> bool { reader.backing.len() != 0 && !reader.cache.modified }
 pub fn ann_changes(reader: Ann) -> AnnChanges { reader.changes }
 
 /// Unchanged vectors retained without decoding by refresh or a matching save receipt.
@@ -71,19 +74,19 @@ priv fn ann_node(graph: Hnsw, id: str) -> view HnswNode from { graph } fails { E
 
 priv fn ann_check_vector(graph: Hnsw, bytes: [u8], id: str, values: [f64], scale: f64) fails { Error } {
     let node = ann_node(graph, id)?
-    let size = if bytes.len != 0 { graph.options.dimensions }
+    let size = if node.position != 0 { graph.options.dimensions }
                else if graph.options.quantized { node.vector.codes.len() } else { node.vector.values.len() }
     if size != values.len { fail .Corrupt }
     let norm = 0.0
     for i in 0..size {
         let x = values[i] / scale
         if graph.options.quantized {
-            let code = if bytes.len == 0 { node.vector.codes[i] } else { bytes[node.position + i] }
+            let code = if node.position == 0 { node.vector.codes[i] } else { bytes[node.position + i] }
             if code != hnsw_code(x) { fail .Corrupt }
             let q = code.to_f64() - 127.0
             norm += q * q
         } else {
-            let value = if bytes.len == 0 { node.vector.values[i] }
+            let value = if node.position == 0 { node.vector.values[i] }
                         else { std.f64.from_bits(std.bytes.load_u64_le(bytes, node.position + 8 * i)) }
             if value != x { fail .Corrupt }
             norm += x * x
@@ -131,7 +134,7 @@ priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.Re
                 if item.value.model != options.model { continue }
                 if item.value.values.len() != options.dimensions { fail .Invalid }
                 if cache.slots.len() >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
-                ann_insert(mut cache, id, item, mut scan.scratch)?
+                ann_insert(mut cache, [], id, item, mut scan.scratch)?
                 changes.upserts += 1
                 continue
             }

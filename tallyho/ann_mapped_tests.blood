@@ -73,7 +73,7 @@ test "mapped ANN searches both precisions and stays pinned across atomic replace
     }
 }
 
-test "mapped ANN retains unchanged vectors and materializes on the first change" {
+test "mapped ANN retains unchanged coordinates and copies only edited links" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-ann-promote")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -99,7 +99,16 @@ test "mapped ANN retains unchanged vectors and materializes on the first change"
         defer close_ann(move from_stale)
         assert !ann_mapped(from_stale)
         check_mapped_pages(now, from_stale)?
-        assert std.bytes.eq(encode_hnsw(now.cache.graph)?.view_of(), encode_hnsw(from_stale.cache.graph)?.view_of())
+        assert now.backing.len() != 0 && from_stale.backing.len() != 0
+        let changed: u64 = 0
+        for i in 0..300 {
+            let node = now.cache.graph.nodes[i]
+            assert node.position != 0 && node.vector.codes.is_empty()
+            if !node.layers.is_empty() { changed += 1 }
+        }
+        assert changed > 0 && changed < 300
+        assert std.bytes.eq(graph_bytes(now.cache.graph, now.backing.view_of())?.view_of(),
+                            graph_bytes(from_stale.cache.graph, from_stale.backing.view_of())?.view_of())
         save_ann(path, now)?
         let reloaded = open_ann(root, path)?
         defer close_ann(move reloaded)
@@ -254,7 +263,7 @@ test "mapped compaction preserves a checked graph until insertion and rejects a 
         assert kept && !ann_mapped(after)
         let other = sync_ann(open_index(root)?, move owned)?
         defer close_ann(move other)
-        assert std.bytes.eq(encode_hnsw(after.cache.graph)?.view_of(), encode_hnsw(other.cache.graph)?.view_of())
+        assert std.bytes.eq(graph_bytes(after.cache.graph, after.backing.view_of())?.view_of(), encode_hnsw(other.cache.graph)?.view_of())
         check_mapped_pages(after, other)?
         save_ann(path, after)?
         let bytes = std.sys.Fs.read(path)?
@@ -272,5 +281,51 @@ test "mapped compaction preserves a checked graph until insertion and rejects a 
         }
         close_ann(move unexpected)
         assert false
+    }
+}
+
+test "repeated refresh and full synchronization keep edits on a partly mapped graph in both precisions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-map-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for quantized in [true, false] {
+            let root = std.r#test.TempDir.join(temp, "idx-$quantized")?
+            let path = std.r#test.TempDir.join(temp, "graph-$quantized.ann")?
+            let source = mapped_ann_docs(320)?
+            let _ = commit_typed(root, source)?
+            let options = ann_example()
+            options.quantized = quantized
+            mapped_ann_write(root, path, options)?
+            let initial = open_ann(root, path)?
+            defer close_ann(move initial)
+            let one = TypedBatch { schema: source.schema.clone(), deletes: ["vec-δ-3"],
+                documents: [vector_doc("vec-δ-47", "one", 0.3, -1.0)?, vector_doc("new", "one", -0.5, 1.0)?] }
+            let two = TypedBatch { schema: source.schema.clone(), deletes: ["vec-δ-4"],
+                documents: [vector_doc("vec-δ-47", "two", -0.5, -1.0)?, vector_doc("new", "two", -0.5, 1.0)?] }
+            let first = ann_commit_refresh(root, open_ann(root, path)?, [move one])?
+            let second = ann_commit_refresh(root, move first, [move two])?
+            let same = refresh_ann(root, move second)?
+            defer close_ann(move same)
+            assert same.backing.len() != 0 && !ann_mapped(same)
+            assert ann_reused(same) == 319 && ann_changes(same).unchanged == 319
+            assert same.cache.graph.nodes[0].position != 0 && same.cache.graph.nodes[320].position == 0
+            assert ann_count(initial) == 320 && ann_mapped(initial)
+            // A no-op refresh must never make the untouched-file shortcut
+            // eligible again. The old inode may be unlinked before saving.
+            std.sys.Fs.remove(path)?
+            let saved = save_ann_checkpoint(path, same)?
+            let mapped = open_ann(root, path, .Some(saved))?
+            defer close_ann(move mapped)
+            assert ann_mapped(mapped) && ann_reused(mapped) == 319
+            check_mapped_pages(mapped, same)?
+            let bytes = std.sys.Fs.read(path)?
+            let detached = detach_ann(open_ann(root, path)?)
+            assert std.bytes.eq(bytes.view_of(), encode_ann(detached)?.view_of())
+            assert std.bytes.eq(bytes.view_of(), ann_bytes(same.cache, same.backing.view_of())?.view_of())
+            let owned = sync_ann(open_index(root)?, move detached)?
+            defer close_ann(move owned)
+            check_mapped_pages(same, owned)?
+            assert same.cache.graph.charge == owned.cache.graph.charge
+        }
     }
 }

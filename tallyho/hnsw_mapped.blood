@@ -38,7 +38,7 @@ priv fn graph_uint(bytes: [u8], mut at: u64) -> u64 {
 
 priv fn hnsw_neighbors(g: Hnsw, bytes: [u8], slot: u64, level: u64, visit: u64 -> ()) {
     let node = g.nodes[slot]
-    if bytes.len == 0 {
+    if !node.layers.is_empty() {
         for edge in node.layers[level] { visit(edge.slot) }
         return
     }
@@ -51,16 +51,56 @@ priv fn hnsw_neighbors(g: Hnsw, bytes: [u8], slot: u64, level: u64, visit: u64 -
     for _ in 0..n { visit(graph_uint(bytes, mut at)) }
 }
 
-// Detachment and mutation need an independent graph. Reuse the validated
-// IDs, norms, entry point and order. The mapped bytes stay pinned through
-// the last read and no pointer into the file survives this call.
+// Search and insertion can touch mapped and owned nodes in the same
+// traversal. A changed backlink owns only the node's adjacency lists.
+priv fn hnsw_pair(g: Hnsw, bytes: [u8], left: u64, right: u64) -> f64 {
+    let a = g.nodes[left]
+    let b = g.nodes[right]
+    if a.position == 0 {
+        if b.position == 0 { return hnsw_similarity(a.vector, b.vector) }
+        return mapped_similarity(g.options, bytes, a.vector, b)
+    }
+    if b.position == 0 { return mapped_similarity(g.options, bytes, b.vector, a) }
+    let n = g.options.dimensions
+    let dot = 0.0
+    if g.options.quantized {
+        dot = hnsw_code_dot(bytes[a.position..a.position + n], bytes[b.position..b.position + n]).to_f64()
+    } else {
+        for i in 0..n {
+            let x = std.f64.from_bits(std.bytes.load_u64_le(bytes, a.position + i * 8))
+            let y = std.f64.from_bits(std.bytes.load_u64_le(bytes, b.position + i * 8))
+            dot += x * y
+        }
+    }
+    std.num.max(-1.0, std.num.min(1.0, dot * (a.vector.inverse * b.vector.inverse)))
+}
+
+priv fn own_links(mut g: Hnsw, bytes: [u8], slot: u64) {
+    if !g.nodes[slot].layers.is_empty() { return }
+    let at = g.nodes[slot].position + hnsw_width(g.options)
+    let height = hnsw_levels(slot, g.options.neighbors)
+    let layers = Vec.with_capacity<Vec<HnswEdge>>(height)
+    for _ in 0..height {
+        let n = graph_uint(bytes, mut at)
+        let links = Vec.with_capacity<HnswEdge>(n)
+        for _ in 0..n {
+            links.push(HnswEdge { slot: graph_uint(bytes, mut at), score: UNSCORED_LINK })
+        }
+        layers.push(move links)
+    }
+    g.nodes[slot].layers = move layers
+}
+
+// Detachment needs an independent graph. Keep any links and coordinates
+// already owned. No pointer into the file survives this call.
 priv fn thaw_graph(mut g: Hnsw, bytes: [u8]) {
     if bytes.len == 0 { return }
     for slot in 0..g.nodes.len() {
         let at = g.nodes[slot].position
+        if at == 0 { continue }
+        own_links(mut g, bytes, slot)
         if g.options.quantized {
             g.nodes[slot].vector.codes.push_bytes(bytes[at..at + g.options.dimensions])
-            at += g.options.dimensions
         } else {
             let values = Vec.with_capacity<f64>(g.options.dimensions)
             for _ in 0..g.options.dimensions {
@@ -69,17 +109,8 @@ priv fn thaw_graph(mut g: Hnsw, bytes: [u8]) {
             }
             g.nodes[slot].vector.values = move values
         }
-        let height = hnsw_levels(slot, g.options.neighbors)
-        let layers = Vec.with_capacity<Vec<HnswEdge>>(height)
-        for _ in 0..height {
-            let n = graph_uint(bytes, mut at)
-            let links = Vec.with_capacity<HnswEdge>(n)
-            for _ in 0..n {
-                links.push(HnswEdge { slot: graph_uint(bytes, mut at), score: UNSCORED_LINK })
-            }
-            layers.push(move links)
-        }
-        g.nodes[slot].layers = move layers
         g.nodes[slot].position = 0
+        g.nodes[slot].end = 0
+        g.nodes[slot].links = 0
     }
 }

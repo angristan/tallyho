@@ -161,7 +161,7 @@ priv fn hnsw_similarity(a: HnswVector, b: HnswVector) -> f64 {
 @inline
 priv fn hnsw_edge(g: Hnsw, bytes: [u8], q: HnswVector, slot: u64) -> HnswEdge {
     let node = g.nodes[slot]
-    let score = if bytes.len == 0 { hnsw_similarity(q, node.vector) }
+    let score = if node.position == 0 { hnsw_similarity(q, node.vector) }
                 else { mapped_similarity(g.options, bytes, q, node) }
     HnswEdge { slot, score }
 }
@@ -327,13 +327,13 @@ priv fn hnsw_degree(options: HnswOptions, level: u64) -> u64 {
 }
 
 // Prefer distinct directions; fill unused slots with the nearest rejects.
-priv fn hnsw_choose(g: Hnsw, candidates: Vec<HnswEdge>) -> Vec<HnswEdge> {
+priv fn hnsw_choose(g: Hnsw, bytes: [u8], candidates: Vec<HnswEdge>) -> Vec<HnswEdge> {
     let m = g.options.neighbors
     let selected: Vec<HnswEdge> = []
     let rejected: Vec<HnswEdge> = []
     for edge in candidates {
         let distinct = for other in selected {
-            if hnsw_similarity(g.nodes[edge.slot].vector, g.nodes[other.slot].vector) > edge.score {
+            if hnsw_pair(g, bytes, edge.slot, other.slot) > edge.score {
                 break false
             }
         } else { true }
@@ -349,7 +349,8 @@ priv fn hnsw_choose(g: Hnsw, candidates: Vec<HnswEdge>) -> Vec<HnswEdge> {
     move selected
 }
 
-priv fn hnsw_backlink(mut g: Hnsw, slot: u64, level: u64, edge: HnswEdge) {
+priv fn hnsw_backlink(mut g: Hnsw, bytes: [u8], slot: u64, level: u64, edge: HnswEdge) {
+    if g.nodes[slot].layers.is_empty() { own_links(mut g, bytes, slot) }
     let limit = hnsw_degree(g.options, level)
     if g.nodes[slot].layers[level].len() < limit {
         g.nodes[slot].layers[level].push(edge)
@@ -366,7 +367,7 @@ priv fn hnsw_backlink(mut g: Hnsw, slot: u64, level: u64, edge: HnswEdge) {
         // Link weights are needed only to evict a neighbor on insertion.
         // Frames store the targets alone. Recover each missing weight once.
         if old.score == UNSCORED_LINK {
-            let score = hnsw_similarity(g.nodes[slot].vector, g.nodes[old.slot].vector)
+            let score = hnsw_pair(g, bytes, slot, old.slot)
             g.nodes[slot].layers[level][i].score = score
         }
         if hnsw_better(g, g.nodes[slot].layers[level][worst], g.nodes[slot].layers[level][i]) { worst = i }
@@ -376,20 +377,20 @@ priv fn hnsw_backlink(mut g: Hnsw, slot: u64, level: u64, edge: HnswEdge) {
     }
 }
 
-priv fn hnsw_insert(mut g: Hnsw, move id: str, move vector: HnswVector) {
+priv fn hnsw_insert(mut g: Hnsw, bytes: [u8], move id: str, move vector: HnswVector) {
     let slot = g.nodes.len()
     let height = hnsw_levels(slot, g.options.neighbors)
     let old = hnsw_height(g)
     let layers: Vec<Vec<HnswEdge>> = []
     for _ in 0..height { layers.push([]) }
     if old > 0 {
-        let start = hnsw_descend(g, [], vector, height)
+        let start = hnsw_descend(g, bytes, vector, height)
         let level = std.num.min(old, height)
         while level > 0 {
             level -= 1
-            let candidates = hnsw_layer(g, [], vector, start, level, g.options.ef_construction, g.options.neighbors * 4)
+            let candidates = hnsw_layer(g, bytes, vector, start, level, g.options.ef_construction, g.options.neighbors * 4)
             if !candidates.is_empty() { start = candidates[0].slot }
-            layers[level] = hnsw_choose(g, candidates)
+            layers[level] = hnsw_choose(g, bytes, candidates)
         }
     }
     g.charge += hnsw_node_cost(g.options, id, height)
@@ -402,7 +403,7 @@ priv fn hnsw_insert(mut g: Hnsw, move id: str, move vector: HnswVector) {
         g.charge += n * 16
         for i in 0..n {
             let edge = g.nodes[slot].layers[level][i]
-            hnsw_backlink(mut g, edge.slot, level, HnswEdge { slot, score: edge.score })
+            hnsw_backlink(mut g, bytes, edge.slot, level, HnswEdge { slot, score: edge.score })
         }
     }
 }
@@ -416,7 +417,7 @@ pub fn compact_hnsw(mut graph: Hnsw) {
     graph.charge = 0
     graph.entry = 0
     for node in move old {
-        if node.live { hnsw_insert(mut graph, move node.id, move node.vector) }
+        if node.live { hnsw_insert(mut graph, [], move node.id, move node.vector) }
     }
 }
 
@@ -444,5 +445,5 @@ pub fn hnsw_upsert(mut graph: Hnsw, id: str, embedding: Embedding) fails { Error
     }
     let _ = hnsw_delete(mut graph, id)
     if graph.nodes.len() == HNSW_SLOTS { compact_hnsw(mut graph) }
-    hnsw_insert(mut graph, id.clone(), move v)
+    hnsw_insert(mut graph, [], id.clone(), move v)
 }

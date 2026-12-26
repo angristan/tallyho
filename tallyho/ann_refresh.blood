@@ -89,22 +89,23 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: s
     ann_apply(index, schema, projection, column, pending, changes, mut cache, mut backing, mut scratch)?
 }
 
-priv fn ann_insert(mut cache: AnnCache, id: str, item: DecodedEmbedding, mut scratch: Vec<u8>) fails { Error } {
+priv fn ann_insert(mut cache: AnnCache, bytes: [u8], id: str, item: DecodedEmbedding, mut scratch: Vec<u8>) fails { Error } {
     let slot = cache.slots.len()
     if cache.slots.ensure_str(id, slot) != slot { fail .Corrupt }
     cache.digests.push_bytes(ann_digest(item, mut scratch))
-    hnsw_upsert(mut cache.graph, id, item.value)?
+    let vector = hnsw_vector(cache.graph.options, item.value, cache.graph.options.quantized)?
+    hnsw_insert(mut cache.graph, bytes, id.clone(), move vector)
 }
 
 priv fn ann_apply(index: Index, schema: Schema, projection: ProjectionPlan, column: bool,
                   pending: Vec<Address>, changes: AnnChanges, mut cache: AnnCache,
                   mut backing: std.ReadMap, mut scratch: Vec<u8>) fails { Error } {
-    if backing.len() != 0 && (changes.upserts != 0 || changes.deletes != 0) {
+    if changes.upserts != 0 || changes.deletes != 0 { cache.modified = true }
+    // Retire the entire batch before inserting, including at capacity.
+    if !cache.graph.nodes.is_empty() && (cache.graph.count * 4 <= cache.graph.nodes.len() * 3 ||
+                                        cache.graph.nodes.len() + pending.len() > HNSW_SLOTS) {
         thaw_graph(mut cache.graph, backing.view_of())
         unmap(std.mem.replace(mut backing, std.ReadMap.empty()))
-    }
-    // Retire the entire batch before inserting, including at capacity.
-    if cache.graph.count * 4 <= cache.graph.nodes.len() * 3 || cache.graph.nodes.len() + pending.len() > HNSW_SLOTS {
         cache.signs = AnnSigns {}
         compact_hnsw(mut cache.graph)
     }
@@ -112,7 +113,7 @@ priv fn ann_apply(index: Index, schema: Schema, projection: ProjectionPlan, colu
         let seg = index.segments[at.segment]
         let id = seg.meta.rows[at.row].id
         let .Some(item) = row_embedding(seg, at.row, schema, projection, cache.graph.options.field, column)? else { fail .Corrupt }
-        ann_insert(mut cache, id, item, mut scratch)?
+        ann_insert(mut cache, backing.view_of(), id, item, mut scratch)?
     }
     if cache.graph.count != cache.slots.len() || cache.digests.len() != cache.slots.len() * 32 { fail .Corrupt }
 }
