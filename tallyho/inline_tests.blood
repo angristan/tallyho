@@ -440,6 +440,19 @@ test "inline compression bounds expansion and requires exactly one complete stre
     assert compress_tail(noise).is_empty()
 }
 
+test "maximum inline runs alternate noisy and repeated regions within the block budget" {
+    let run = TailLayout { count: TAIL_FRAMES, bytes: Vec.filled<u8>(TAIL_BYTES, 0) }
+    let seed: u64 = 247
+    for span in [257u64, 4096, 32768] {
+        for i in 0..TAIL_BYTES {
+            seed = (seed * 1664525 + 1013904223) & 0xffff_ffff
+            run.bytes[i] = if (i / span) % 2 == 0 { (seed >> 24).to_u8() } else { 65 }
+        }
+        let encoded = compress_tail(run)
+        assert !encoded.is_empty() && expand_tail(encoded.view_of(), run.count)? == run.bytes
+    }
+}
+
 test "legacy inline runs migrate on append and keep pinned readers across recompression" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-tail-migration")?

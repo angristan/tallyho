@@ -62,10 +62,14 @@ test "single precision BM25 matches native term, phrase and ordered sums" {
 }
 
 test "a common term still matches when its single-precision IDF rounds to zero" {
-    let index = in_memory(Batch { documents: [competitive_doc("0", "common")] })?
+    let index = in_memory(Batch { documents: [competitive_doc("z", "common"), competitive_doc("a", "common common"),
+                                               competitive_doc("m", "common"), competitive_doc("b", "absent")] })?
     defer close(move index)
-    let q = Query { clauses: [Clause { field: "body", text: "common" }], tantivy_f32: .Some(true) }
-    let plan = plan_index(index, q, 1)?
+    let q = Query { clauses: [Clause { field: "body", text: "common" }], limit: 2 }
+    for counted in [false, true] { assert competitive_execution(index, q, counted)?.is_some() }
+    q.tantivy_f32 = .Some(true)
+    for counted in [false, true] { assert competitive_execution(index, q, counted)?.is_none() }
+    let plan = plan_index(index, q, index.count)?
     // Supply large-corpus statistics without allocating ten million rows.
     let stats = FieldStats { documents: 10_000_000, length: 10_000_000, frequency: Map.new(), tantivy_f32: true }
     stats.frequency.insert("common", stats.documents)
@@ -74,6 +78,18 @@ test "a common term still matches when its single-precision IDF rounds to zero" 
     let work = std.u64.MAX
     let result = explain_segment(index.segments[0], 0, q, plan, fields, 1, mut work)?
     assert result.matched && result.score == 0.0 && result.clauses[0].matched
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let count = single_list(index.segments[0], plan.clauses[0], q, plan, fields, mut heap, std.sync.WaitFlag.new())?
+    assert count is .Some(3)
+    let hits = page_hits(move heap, 0)
+    assert hits.len() == 2 && hits[0].id == "a" && hits[1].id == "m"
+    assert hits[0].score == 0.0 && hits[1].score == 0.0
+    q.clauses.push(Clause { field: "body", text: "missing" })
+    let either = plan_index(index, q, index.count)?
+    let rows = match_rows(index.segments[0], q, either, fields, mut work)?
+    for i in 0..rows.len() {
+        assert rows[i].blocked == (row_id(index.segments[0], i) == "b") && rows[i].score == 0.0
+    }
 }
 
 test "f32 scoring uses global shard statistics and rounds every required contribution" {
