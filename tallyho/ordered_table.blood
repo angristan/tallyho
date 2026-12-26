@@ -175,6 +175,9 @@ priv fn ordered_table(index: Index, plan: SearchPlan, query: Query, filtered: bo
         scorers.push(move scorer)
     }
     let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+    // Reuse the largest score buffer across segments. Reset every used
+    // row, including those filtered out of the preceding segment.
+    let scores: Vec<f64> = []
     let floor: f64 = -1.0
     for range in 0..index.segments.len() {
         if stop.is_set() { return false }
@@ -189,7 +192,11 @@ priv fn ordered_table(index: Index, plan: SearchPlan, query: Query, filtered: bo
         // Rectangular tables are bounded by TABLE_ROWS (65536).
         let n = if direct { 0u64 } else { row_count(seg) }
         let words = Vec.filled<u64>((n + 63) / 64, 0)
-        let scores = Vec.filled<f64>(n, 0.0)
+        if scores.len() < n {
+            scores = Vec.filled(n, 0.0)
+        } else {
+            for i in 0..n { scores[i] = 0.0 }
+        }
         for j in 0..plan.clauses.len() {
             let info = terms[s * plan.clauses.len() + j]
             if info.df == 0 { continue }

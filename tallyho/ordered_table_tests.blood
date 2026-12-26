@@ -220,3 +220,63 @@ test "ordered table visits irregular dictionary rows in frame order" {
         }
     }
 }
+
+test "table unions reset scores across shorter, direct, empty and larger segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-score-reuse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let sizes = [1279u64, 1024, 1400, 1101, 1200, 1500]
+        for j in 0..sizes.len() {
+            let docs: Vec<Document> = []
+            for i in 0..sizes[j] {
+                let title = if j == 2 || j == 3 { "hold" } else { "deploy" }
+                let body = if j == 3 || i % 2 == 0 { "other" } else { "system ready" }
+                docs.push(Document {
+                    id: "s$j:${10000 + i}",
+                    text: [Field { name: "title", value: title }, Field { name: "body", value: body }],
+                    tags: [Field { name: "repo", value: if j == 1 { "web" } else { "db" } }]
+                })
+            }
+            let _ = commit(root, Batch { documents: move docs })?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids
+        for seg in index.segments { assert seg.meta.mapped_table && seg.all_live }
+        let q = Query { clauses: [Clause { field: "title", text: "deploy" },
+                                  Clause { field: "body", text: "ready" }], limit: 9000 }
+        for exact in [true, false] { let _ = check_competitive(index, q, exact)? }
+        q.tags = [Field { name: "repo", value: "db" }]
+        for exact in [true, false] { let _ = check_competitive(index, q, exact)? }
+    }
+}
+
+test "table phrases validate every final position against its own field" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-phrase-norm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        for i in 0..1025 {
+            batch.documents[i].text[0].value = "blue"
+            batch.documents[i].text[2].value = if i % 2 == 0 { "blue sky blue sky" } else { "blue sky" }
+        }
+        let _ = commit(root, batch)?
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.segments[0].meta.mapped_table
+        let q = Query { clauses: [Clause { kind: "phrase", field: "content", text: "blue sky" }], limit: 50 }
+        let page = search(index, q)?
+        assert page.total == 1025 && std.json.encode(page) == std.json.encode(search_exhaustive(index, q)?)
+        assert std.json.encode(top_k(index, q)?) == std.json.encode(page.hits)
+        q.allowed_ids = .Some([page.hits[0].id.clone()])
+        let .Some(col) = index.segments[0].table.norms.index_of_str_opt("content") else { fail Error.Invalid }
+        {
+            let fields = index.segments[0].table.norms.values_view_mut()
+            fields[col].values[1024] = 3
+        }
+        assert (try search(index, q)) is .Err(.Corrupt)
+        assert (try top_k(index, q)) is .Err(.Corrupt)
+    }
+}

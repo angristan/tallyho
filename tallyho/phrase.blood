@@ -30,6 +30,17 @@ priv fn phrase_length(seg: Segment, norms: [u8], row: u64) -> u64 {
     if norms.len == 0 { seg.lengths[row].to_u64() } else { norms[row].to_u64() }
 }
 
+// Compact multi-field segments store one length column per field. Resolve
+// the column once per frame. Formats with independent position extents
+// still need the complete check_last validation.
+@inline
+priv fn phrase_column(seg: Segment, field: str) -> [u32] {
+    if seg.version < POSITION_FORMAT && !seg.table.records.is_empty() {
+        if seg.table.norms.get_view(field) is .Some(col) { return col.values.view_of() }
+    }
+    seg.lengths.view_of()[0..0]
+}
+
 priv fn phrase_block(seg: Segment, mut c: PhraseCursor) fails { Error } {
     if c.block == c.table.blocks {
         c.row = c.table.rows
@@ -40,13 +51,17 @@ priv fn phrase_block(seg: Segment, mut c: PhraseCursor) fails { Error } {
     let data = segment_bytes(seg)[t.offset..t.offset + t.length]
     let f = block_frame(data, c.table, c.block)?
     position_counts(data, f, mut c.values, mut c.deltas)?
-    let cached = cached_lengths(seg) && term_field(seg, c.term) == term_field(seg, 0)
+    let field = term_field(seg, c.term)
+    let column = phrase_column(seg, field)
+    let cached = cached_lengths(seg) && field == term_field(seg, 0)
     let norms = phrase_norms(seg)
     for i in 0..f.n {
         let v = c.values[i]
         if cached {
             if v.last >= phrase_length(seg, norms, v.row) { fail .Corrupt }
-        } else { check_last(seg, v.row, term_field(seg, c.term), v.last, v.count)? }
+        } else if column.len != 0 {
+            if v.row >= column.len || v.last >= column[v.row].to_u64() { fail .Corrupt }
+        } else { check_last(seg, v.row, field, v.last, v.count)? }
         if v.last >= BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
     }
     c.block += 1
@@ -431,6 +446,7 @@ priv fn single_phrase(seg: Segment, clause: SearchClause, query: Query, plan: Se
     let count: u64 = 0
     let unfiltered = seg.all_live && query.allowed_ids.is_none() && query.ranges.is_empty() &&
                      query.tags.is_empty() && query.tag_filters.is_empty()
+    let column = phrase_column(seg, field)
     let matches = phrase_counts_at(seg, terms[0], clause.words, clause.positions, clause.slop, stop)?
     let norms = phrase_norms(seg)
     for j in 0..matches.len() {
@@ -442,6 +458,7 @@ priv fn single_phrase(seg: Segment, clause: SearchClause, query: Query, plan: Se
         if plan.k == 0 { continue }
         let score = if clause.boost == 0.0 { 0.0 }
             else if cached { bm25_length(weight, phrase_length(seg, norms, i), hit.count)? * clause.boost }
+            else if column.len != 0 { bm25_length(weight, column[i].to_u64(), hit.count)? * clause.boost }
             else { bm25(weight, seg, i, field, hit.count)? * clause.boost }
         if plain { dense_hit(mut heap, plan.k, seg, i, score)? }
         else { offer_row(mut heap, plan, seg, i, query, score)? }
