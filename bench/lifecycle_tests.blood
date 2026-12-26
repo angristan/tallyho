@@ -50,3 +50,40 @@ test "lifecycle accounts for partial patch batches and refreshes the pinned snap
         assert rate(50, 250000000) == 200
     }
 }
+
+test "external size excludes inline frames, counts a pack once and rejects orphans" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-size")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let base: u64 = 0
+        for id in 1..=8u64 {
+            let _ = timed_commit(root, id, 1, false, false)?
+            base += file_size("$root/seg-$id.th")?
+        }
+        let _ = timed_commit(root, 9, 1, false, false)?
+        let _ = timed_commit(root, 10, 1, false, false)?
+        let index = tallyho.open_index(root)?
+        defer tallyho.close(move index)
+        assert tallyho.stats(index).segments == 10 && segment_size(root, index)? == base
+        // An ordinary commit breaks the inline run. The next small edit spills both frames.
+        let _ = tallyho.commit(root, tallyho.Batch {})?
+        let _ = timed_commit(root, 12, 1, false, false)?
+        let packed = tallyho.open_index(root)?
+        defer tallyho.close(move packed)
+        let expected = base + file_size("$root/seg-9.th")? + file_size("$root/seg-11.th")?
+        assert tallyho.stats(packed).segments == 12 && segment_size(root, packed)? == expected
+        std.sys.Fs.write("$root/seg-99.th", [])?
+        assert (try segment_size(root, packed)) is .Err(.Corrupt)
+    }
+}
+
+test "lifecycle charges an inline patch only to the replacement manifest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let report = temporary_cycle("short", 7001, 1)?
+        assert report.append_batches == 8 && report.patched.segments == 9
+        assert report.patch_segment_bytes == 0 && report.patch_manifest_bytes > 0
+        assert report.patch_bytes == report.patch_manifest_bytes
+        assert report.compacted.segments == 1 && report.pinned_matches == 0
+    }
+}

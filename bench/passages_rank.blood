@@ -241,7 +241,7 @@ priv fn passage_study(data: PassageData, space: RecallSpace, options: RecallOpti
     if options.ef == 0 {
         defer tallyho.close(move index)
         tallyho.verify(index)?
-        study.index_bytes = segment_size(root, tallyho.stats(index).segments)? + file_size("$root/CURRENT")?
+        study.index_bytes = segment_size(root, index)? + file_size("$root/CURRENT")?
         passage_measure(mut study, data.queries, requests, whole, index, .None, 0, space.dimensions > 0)?
     } else {
         let begin = std.perf.now_ns()
@@ -251,7 +251,7 @@ priv fn passage_study(data: PassageData, space: RecallSpace, options: RecallOpti
         defer tallyho.close_ann(move reader)
         study.graph_ns = std.perf.now_ns() - begin
         tallyho.verify(tallyho.ann_index(reader))?
-        study.index_bytes = segment_size(root, tallyho.stats(tallyho.ann_index(reader)).segments)? + file_size("$root/CURRENT")?
+        study.index_bytes = segment_size(root, tallyho.ann_index(reader))? + file_size("$root/CURRENT")?
         let path = std.r#test.TempDir.join(temp, "graph.ann") catch { _ => fail .Io }
         tallyho.save_ann(path, reader)?
         study.graph_bytes = file_size(path)?

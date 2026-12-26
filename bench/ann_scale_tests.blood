@@ -9,6 +9,8 @@ test "ann-scale rejects invalid phases, sizes and extra arguments" {
         assert ann_scale(["uniform", "unused", "1000001"]) == 2
         assert ann_scale(["grow", "unused", "1000001"]) == 2
         assert ann_scale(["churn", "unused", "101"]) == 2
+        assert ann_scale(["prune", "unused"]) == 2
+        for p in ["0", "24", "26", "100", "bad"] { assert ann_scale(["prune", "unused", p.clone()]) == 2 }
         assert ann_scale(["build", "unused", "1"]) == 2
         assert ann_scale(["search", "unused", "1"]) == 2
         assert ann_scale(["owned", "unused", "1"]) == 2
@@ -44,6 +46,7 @@ test "ann-scale recovers a lagging graph without repeating growth or churn" {
         let dir = std.r#test.TempDir.join(temp, "study")?
         let initial = large_run("uniform", dir, 1500)?
         assert initial.state.uniform
+        assert (try large_run("prune", dir, 50)) is .Err(.Invalid)
         assert initial.index_bytes == file_size("$dir/index/seg-1.th")? + file_size("$dir/index/CURRENT")?
         let _ = large_run("build", dir, 0)?
         {
@@ -201,5 +204,79 @@ test "ann-scale reuses one graph across growth, mixed commits and mapped replays
         assert repaired.changes.upserts == 30 && repaired.changes.deletes == 30
         assert repaired.sidecar_blake3 != edited.sidecar_blake3
         assert large_run("search", dir, 0)?.sidecar_blake3 == repaired.sidecar_blake3
+    }
+}
+
+test "ann-scale pruning preserves legacy JSON and balances every bucket" {
+    let legacy = large_state("ann-scale/v1:10000:0", 10000)?
+    assert std.json.encode(legacy) == "{\"original\":10000,\"rounds\":0,\"uniform\":false}"
+    assert large_state("ann-uniform/v1:10000:1", 9990)?.uniform
+    for bad in ["ann-scale/v2:9999:90", "ann-scale/v2:10000:090", "ann-scale/v2:10000:0",
+                "ann-uniform/v2:10000:89", "ann-scale/v2:10000:75", "ann-scale/v2:10000:90:1"] {
+        assert (try large_state(bad, 1000)).is_err()
+    }
+    for p in [25u64, 50, 75, 90] {
+        let state = large_state(large_prune_payload(20000, p, true), 200 * (100 - p))?
+        assert state.uniform && state.prune_percent == .Some(p)
+        let buckets = Vec.filled<u64>(100, 0)
+        for id in 0..20000 {
+            if !large_pruned(id, p) { buckets[id % 100] += 1 }
+        }
+        for count in buckets { assert count == 2 * (100 - p) }
+        for width in [100u64, 10, 1] {
+            let query = large_query(0, width, true)
+            assert large_population(state, query) == 2 * (100 - p) * width
+            assert (try large_check([fixture_id(0)], state, query)) is .Err(.Corrupt)
+            large_check([fixture_id(2700)], state, query)?
+        }
+    }
+}
+
+test "ann-scale prunes once, recovers a stale sidecar and rebuilds on survivors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-scale-prune")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "study")?
+        let _ = large_run("index", dir, 10000)?
+        let _ = large_run("build", dir, 0)?
+        let old = large_run("checkpoint", dir, 0)?
+        let prior = std.sys.Fs.read("$dir/graph.ann")?
+        let _ = large_run("exact", dir, 1)?
+        assert (try large_run("prune", dir, 30)) is .Err(.Invalid)
+        let edited = large_run("prune", dir, 90)?
+        assert edited.documents == 1000 && edited.state.prune_percent == .Some(90)
+        assert edited.steps.len() == 1 && edited.steps[0].reused == 1000
+        let delta = edited.steps[0].changes
+        assert delta.upserts == 0 && delta.deletes == 9000 && delta.unchanged == 1000
+        assert (try large_run("grow", dir, 10100)) is .Err(.Invalid)
+        assert (try large_run("churn", dir, 1)) is .Err(.Invalid)
+        assert (try large_run("prune", dir, 25)) is .Err(.Invalid)
+        assert (try large_run("search", dir, 0)) is .Err(.Corrupt)
+        let _ = large_run("exact", dir, 2)?
+        assert (try large_run("reopen", dir, 0, old.checkpoint)) is .Err(.Corrupt)
+        let mapped = large_run("search", dir, 0)?
+        let owned = large_run("owned", dir, 0)?
+        let saved = large_run("checkpoint", dir, 0)?
+        let reopened = large_run("reopen", dir, 0, saved.checkpoint)?
+        assert reopened.reused == 1000 && mapped.runs.len() == 9
+        for i in 0..mapped.runs.len() {
+            assert mapped.runs[i].pages_blake3 == owned.runs[i].pages_blake3
+            assert mapped.runs[i].pages_blake3 == reopened.runs[i].pages_blake3
+        }
+        std.sys.Fs.write("$dir/graph.ann", prior)?
+        assert (try large_run("checkpoint", dir, 0)) is .Err(.Corrupt)
+        let repaired = large_run("sync", dir, 0)?
+        assert repaired.changes.deletes == 9000 && repaired.changes.unchanged == 1000
+        assert repaired.reused == 0 && repaired.changes.upserts == 0
+        assert large_run("search", dir, 0)?.queries == 2
+        std.sys.Fs.remove("$dir/graph.ann")?
+        assert large_run("build", dir, 0)?.changes.upserts == 1000
+        assert large_run("search", dir, 0)?.queries == 2
+        let truth = std.json.decode<LargeTruth>(std.sys.Fs.read_text("$dir/truth.json")?)?
+        truth.state.prune_percent = .Some(75)
+        truth.blake3 = ""
+        truth.blake3 = large_checksum(truth)
+        large_publish("$dir/truth.json", truth)?
+        assert (try large_run("search", dir, 0)) is .Err(.Corrupt)
     }
 }

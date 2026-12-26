@@ -73,7 +73,7 @@ priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { tallyho.Error }
     st.len
 }
 
-priv fn segment_size(root: str, expected: u64) -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
+priv fn segment_size(root: str, index: tallyho.Index) -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
     let files = std.sys.Fs.list(root) catch { e => fail .Io }
     let size: u64 = 0
     let count: u64 = 0
@@ -84,7 +84,7 @@ priv fn segment_size(root: str, expected: u64) -> u64 needs { std.sys.Fs } fails
         }
     }
     // A successful merge can still leave retired files if unlink failed.
-    if count != expected { fail .Corrupt }
+    if count != tallyho.segment_file_count(index) { fail .Corrupt }
     size
 }
 
@@ -125,7 +125,7 @@ priv fn probe(root: str, n: u64, repeats: u64) -> Phase needs { std.sys.Fs } fai
     let revised = tallyho.parse("revised")?
     if tallyho.search(index, revised)?.total != (n + 99) / 100 { fail .Corrupt }
     Phase {
-        segments: stats.segments, bytes: segment_size(root, stats.segments)? + file_size("$root/CURRENT")?,
+        segments: stats.segments, bytes: segment_size(root, index)? + file_size("$root/CURRENT")?,
         open_ns: opened - begin, first_query_ns: elapsed, matches: first.total,
         p50_ns: nearest_rank(samples, 50),
         p95_ns: nearest_rank(samples, 95),
@@ -152,13 +152,15 @@ priv fn cycle(root: str, profile: str, n: u64, repeats: u64)
     let manifest = file_size("$root/CURRENT")?
     let reader = tallyho.open_index(root)?
     defer tallyho.close(move reader)
-    let initial = segment_size(root, tallyho.stats(reader).segments)?
+    let initial = segment_size(root, reader)?
     let changes = (n + 99) / 100
     let patch = timed_commit(root, 0, changes, extended, true)?
     let patched = probe(root, n, repeats)?
     let current = file_size("$root/CURRENT")?
     let updated = patched.bytes - current
-    if updated <= initial { fail .Corrupt }
+    // Appends preserve existing files. An inline patch without a spill writes only CURRENT.
+    if updated < initial { fail .Corrupt }
+    let added = updated - initial
     let start = std.perf.now_ns()
     let generation = tallyho.compact(root)?
     let compact = std.perf.now_ns() - start
@@ -178,8 +180,8 @@ priv fn cycle(root: str, profile: str, n: u64, repeats: u64)
         profile: profile.clone(), documents: n, repeats, append_batches: batches,
         append_ns: elapsed, append_docs_per_s: rate(n, elapsed), append_bytes: initial + manifest,
         patch_documents: changes, patch_ns: patch, patch_docs_per_s: rate(changes, patch),
-        patch_segment_bytes: updated - initial, patch_manifest_bytes: current,
-        patch_bytes: updated - initial + current,
+        patch_segment_bytes: added, patch_manifest_bytes: current,
+        patch_bytes: added + current,
         patched: move patched, compact_ns: compact, reclaimed_bytes: reclaimed, compacted: move compacted,
         pinned_matches: pinned, refresh_ns: refresh, pinned_rss_kib: rss,
         refreshed_rss_kib: memory("VmRSS:"), peak_rss_kib: memory("VmHWM:")

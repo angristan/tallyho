@@ -300,7 +300,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     if options.ef == 0 {
         defer tallyho.close(move index)
         tallyho.verify(index)?
-        report.index_bytes = segment_size(root, tallyho.stats(index).segments)? + file_size("$root/CURRENT")?
+        report.index_bytes = segment_size(root, index)? + file_size("$root/CURRENT")?
         for topic in data.queries {
             let probe = recall_probe(index, data, space, topic)?
             measure_recall(index, .None, 0, mut probe)?
@@ -314,7 +314,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
         defer tallyho.close_ann(move reader)
         report.graph_ns = std.perf.now_ns() - begin
         tallyho.verify(tallyho.ann_index(reader))?
-        report.index_bytes = segment_size(root, tallyho.stats(tallyho.ann_index(reader)).segments)? + file_size("$root/CURRENT")?
+        report.index_bytes = segment_size(root, tallyho.ann_index(reader))? + file_size("$root/CURRENT")?
         let path = std.r#test.TempDir.join(temp, "graph.ann") catch { _ => fail .Io }
         tallyho.save_ann(path, reader)?
         report.graph_bytes = file_size(path)?
