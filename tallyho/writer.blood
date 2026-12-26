@@ -166,6 +166,59 @@ pub fn publish_prepared(move tx: Prepared) -> Option<u64> needs { std.sys.Fs } f
 
 priv fn writer_publish(mut writer: Writer, checkpoint: Option<str>) -> Option<u64>
     needs { std.sys.Fs } fails { Error } {
+    if !writer.reset && writer.base.segments.len() >= TAIL_BASE && writer.base.tail.packs.len() < MAX_PACKS &&
+       !writer.changes.is_empty() &&
+       writer.used <= std.num.min(SMALL_FRAME, writer.limits.target_segment_bytes) {
+        return inline_writer(mut writer, checkpoint)?
+    }
+    staged_writer(mut writer, checkpoint)?
+}
+
+// A synchronous buffered commit has no Prepared handle to preserve.
+// Build only when the charged input fits one chunk, then check the
+// original base under the same exclusive lease as staged installation.
+priv fn inline_writer(mut writer: Writer, checkpoint: Option<str>) -> Option<u64>
+    needs { std.sys.Fs } fails { Error } {
+    let base = last_id(writer.base)
+    if base == std.u64.MAX { fail .Limit }
+    preflight_manifest(writer.base, 0, base + 1, checkpoint)?
+    let batch = Batch { analyzer: writer.base.analyzer.clone() }
+    for i in 0..writer.changes.len() {
+        let change = writer.changes.values_view()[i]
+        if change.document is .Some(doc) { batch.documents.push(doc.clone()) }
+        else { batch.deletes.push(writer.changes.keys_view()[i].clone()) }
+    }
+    let plans = compile_analysis(batch.analyzer, field_declarations(writer.base.schema))?
+    let sizes = builder_validate(batch, writer.base.schema)?
+    let seg = build_validated_segment(batch.analyzer, batch.documents.view_of(), batch.deletes.clone(),
+                                      sizes.view_of(), plans, 0, writer.base.schema,
+                                      .Some(writer.limits.target_segment_bytes), true) catch {
+        e => {
+            if e is .Limit { return staged_writer(mut writer, checkpoint)? }
+            fail e
+        }
+    }
+    if 16 + seg.directory.len() + segment_bytes(seg).len > SMALL_FRAME {
+        close_segment(move seg)
+        return staged_writer(mut writer, checkpoint)?
+    }
+    defer close_segment(move seg)
+    let lock = lease(writer.root, .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let list = manifest(writer.root)?
+    if last_id(list) != base { return .None }
+    if !same_publication(list, writer.base) { fail .Corrupt }
+    if !same_analysis(list.analyzer, writer.base.analyzer) || !same_schema(list.schema, writer.base.schema) { fail .Invalid }
+    extend_manifest(mut list, 0, base + 1, checkpoint)
+    list.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
+    install_inline(writer.root, mut list, mut seg)?
+    rollback(mut writer)
+    writer.base = move list
+    .Some(base + 1)
+}
+
+priv fn staged_writer(mut writer: Writer, checkpoint: Option<str>) -> Option<u64>
+    needs { std.sys.Fs } fails { Error } {
     let tx = prepare(writer, checkpoint)?
     defer abort_prepared(move tx)
     let .Some(list) = install_manifest(tx.root, tx.out, tx.replace, tx.checkpoint)? else { return .None }

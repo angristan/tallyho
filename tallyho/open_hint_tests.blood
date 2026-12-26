@@ -5,8 +5,13 @@ test "opening more segments than the read-ahead window checks both ends of the m
         let temp = std.r#test.TempDir.with_prefix("tallyho-open")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.join(temp, "idx")?
+        // Prepared writes keep one external file per segment even for
+        // tiny documents. Exceed the window in actual file mappings.
+        let writer = open_writer(root, Analyzer {})?
         for i in 1..=65u64 {
-            assert commit(root, Batch { documents: [Document { id: "doc$i" }] })? == i
+            upsert(mut writer, Document { id: "doc$i" })?
+            assert publish_prepared(prepare(writer, .None)?)? is .Some(g) && g == i
+            assert rollback_and_reload(mut writer)? == i
         }
         assert pin_stats(root)?.documents == 65
         for id in [1u64, 65] {

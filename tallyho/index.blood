@@ -289,13 +289,20 @@ pub fn stats(index: Index) -> Stats {
     }
 }
 
-/// Total length of the segment files pinned by this snapshot, including
-/// their headers and checksums. Excludes CURRENT and any uncommitted
-/// files. An in-memory index has no mapped files.
+/// Total length of referenced segment files, including headers and
+/// checksums. Counts each pack once. Excludes CURRENT (including inline
+/// frames) and uncommitted files. An in-memory index has no mapped files.
 pub fn mapped_segment_bytes(index: Index) -> u64 {
     let bytes: u64 = 0
     for stamp in index.stamps { bytes += stamp.len }
     bytes
+}
+
+/// Number of external files included in mapped_segment_bytes.
+pub fn segment_file_count(index: Index) -> u64 {
+    let count: u64 = 0
+    for stamp in index.stamps { if stamp.len != 0 { count += 1 } }
+    count
 }
 
 /// Read from the same snapshot used for scoring, even after compaction.

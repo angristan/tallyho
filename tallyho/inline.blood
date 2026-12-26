@@ -1,0 +1,185 @@
+namespace tallyho
+
+priv const PACK_MAGIC: u32 = 0x4b504854
+// Limit write amplification for tiny edits as well as the largest tail.
+// In a full run each frame is written to CURRENT 12.5 times on average.
+priv const TAIL_BYTES: u64 = 192 * 1024
+priv const TAIL_FRAMES: u64 = 24
+priv const SMALL_FRAME: u64 = 32768
+priv const TAIL_BASE: u64 = 8
+priv const MAX_CURRENT: u64 = MAX_LIST + MAX_LIST + TAIL_BYTES
+// Use a different checksum from the enclosed segment directories. In
+// particular the CRC of a delete-only frame followed by its CRC trailer
+// cannot distinguish same-length substitutions.
+priv const TAIL_DIGEST: u64 = 32
+priv const PACK_HEADER: u64 = 16
+priv const PACK_OVERHEAD: u64 = PACK_HEADER + TAIL_DIGEST
+priv const PACK_DESCRIPTOR: u64 = 8 + TAIL_DIGEST
+priv const MAX_PACKS: u64 = (MAX_LIST - 12 - (TAIL_DIGEST - 4)) / PACK_DESCRIPTOR
+
+// Each pack owns seg-<first generation>.th. A suffix merge may shorten
+// the visible prefix without changing the immutable file or its checksum.
+@derive(std.Json, std.Eq)
+priv struct FramePack { first: u64, count: u64, digest: Vec<u8> }
+
+@derive(std.Json, std.Eq)
+priv struct TailLayout {
+    packs: Vec<FramePack> = []
+    first: u64 = 0
+    count: u64 = 0
+    bytes: Vec<u8> = []
+}
+
+priv fn has_tail(layout: TailLayout) -> bool {
+    layout.count != 0 || !layout.packs.is_empty()
+}
+
+priv fn manifest_version(wire: u32) -> u32 fails { Error } {
+    let version = base_format(wire & ~TAIL_FORMAT)?
+    if (wire & TAIL_FORMAT) != 0 && version < FORMAT { fail .Unsupported }
+    version
+}
+
+// Check every embedded header, including the generation, before allowing
+// a writer to copy the tail forward.
+priv fn next_frame(raw: [u8], mut at: u64, id: u64) -> [u8] from { raw } fails { Error } {
+    if raw.len - at < 4 { fail .Corrupt }
+    let size = std.bytes.load_u32_le(raw, at).to_u64()
+    at += 4
+    if size < 16 + DIRECTORY_BYTES || size > SMALL_FRAME || size > raw.len - at { fail .Corrupt }
+    let frame = raw[at..at + size]
+    at += size
+    if check_frame(frame, SEG_MAGIC)? < 12 + DIRECTORY_BYTES || std.bytes.load_u64_le(frame, 12) != id ||
+       segment_format(std.bytes.load_u32_le(frame, 4))? < FORMAT { fail .Corrupt }
+    frame
+}
+
+priv fn check_range(ids: Vec<u64>, first: u64, count: u64) fails { Error } {
+    if count == 0 || count > TAIL_FRAMES || first >= ids.len() || count > ids.len() - first ||
+       ids[first + count - 1] - ids[first] != count - 1 { fail .Corrupt }
+}
+
+priv fn read_tail(raw: [u8], ids: Vec<u64>, guards: u32) -> TailLayout fails { Error } {
+    if raw.len < 12 { fail .Corrupt }
+    let n = std.bytes.load_u32_le(raw, 0).to_u64()
+    let first = std.bytes.load_u32_le(raw, 4).to_u64()
+    let count = std.bytes.load_u32_le(raw, 8).to_u64()
+    let end = 12 + n * PACK_DESCRIPTOR
+    if n > ids.len() || n > MAX_PACKS || end > raw.len || raw.len - end > TAIL_BYTES { fail .Corrupt }
+    let layout = TailLayout { first, count }
+    let last: u64 = 0
+    for i in 0..n {
+        let at = 12 + i * PACK_DESCRIPTOR
+        let pack = FramePack { first: std.bytes.load_u32_le(raw, at).to_u64(),
+            count: std.bytes.load_u32_le(raw, at + 4).to_u64(), digest: std.slice.to_vec(raw[at + 8..at + PACK_DESCRIPTOR]) }
+        if pack.first < last { fail .Corrupt }
+        check_range(ids, pack.first, pack.count)?
+        last = pack.first + pack.count
+        layout.packs.push(move pack)
+    }
+    if count == 0 {
+        if first != 0 || n == 0 || end != raw.len { fail .Corrupt }
+    } else {
+        if first < last { fail .Corrupt }
+        check_range(ids, first, count)?
+        let at = end
+        for i in first..first + count {
+            let frame = next_frame(raw, mut at, ids[i])?
+            if (std.bytes.load_u32_le(frame, 4) & SEGMENT_GUARDS & ~guards) != 0 { fail .Corrupt }
+        }
+        if at != raw.len { fail .Corrupt }
+        layout.bytes.push_bytes(raw[end..])
+    }
+    move layout
+}
+
+priv fn seal_manifest(list: Manifest, wire: u32, header: [u8]) -> Vec<u8> fails { Error } {
+    if header.len + 16 > MAX_LIST { fail .Limit }
+    let layout = list.tail
+    if !has_tail(layout) { return seal_version(LIST_MAGIC, wire, header, "", MAX_LIST)? }
+    if layout.packs.len() > MAX_PACKS || layout.bytes.len() > TAIL_BYTES { fail .Limit }
+    let extra = 12 + layout.packs.len() * PACK_DESCRIPTOR
+    let size = 12 + header.len() + extra + layout.bytes.len() + TAIL_DIGEST
+    let out = frame_prefix(LIST_MAGIC, wire | TAIL_FORMAT, header.len(), size)
+    out.push_bytes(header)
+    out.push_u32_le(layout.packs.len().to_u32())
+    out.push_u32_le(layout.first.to_u32())
+    out.push_u32_le(layout.count.to_u32())
+    for pack in layout.packs {
+        out.push_u32_le(pack.first.to_u32())
+        out.push_u32_le(pack.count.to_u32())
+        if pack.digest.len() != TAIL_DIGEST { fail .Corrupt }
+        out.push_bytes(pack.digest.view_of())
+    }
+    out.push_bytes(layout.bytes.view_of())
+    let digest = std.hash.blake3(out.view_of())
+    out.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Ordinary appends can follow an inline range. Spill only when the next
+// small frame is discontiguous or would exceed the bounded rewrite budget.
+priv fn extend_tail(mut list: Manifest, frame: [u8]) -> Vec<u8> {
+    let pos = list.segments.len() - 1
+    let spill: Vec<u8> = []
+    if list.tail.count != 0 && (list.tail.first + list.tail.count != pos || list.tail.count == TAIL_FRAMES ||
+                                list.tail.bytes.len() + 4 + frame.len > TAIL_BYTES) {
+        spill.push_u32_le(PACK_MAGIC)
+        spill.push_u32_le(list.tail.count.to_u32())
+        spill.push_u64_le(list.segments[list.tail.first])
+        spill.push_bytes(list.tail.bytes.view_of())
+        let digest = std.hash.blake3(spill.view_of())
+        spill.push_bytes(digest)
+        let pack = FramePack { first: list.tail.first, count: list.tail.count, digest: std.slice.to_vec(digest) }
+        list.tail.packs.push(move pack)
+        list.tail.bytes.clear()
+        list.tail.count = 0
+    }
+    if list.tail.count == 0 { list.tail.first = pos }
+    list.tail.bytes.push_u32_le(frame.len.to_u32())
+    list.tail.bytes.push_bytes(frame)
+    list.tail.count += 1
+    move spill
+}
+
+priv fn trim_tail(mut list: Manifest, keep: u64) fails { Error } {
+    if list.tail.count != 0 && list.tail.first + list.tail.count > keep {
+        if keep <= list.tail.first {
+            list.tail.first = 0
+            list.tail.count = 0
+            list.tail.bytes = []
+        } else {
+            let at: u64 = 0
+            for i in list.tail.first..keep {
+                let _ = next_frame(list.tail.bytes.view_of(), mut at, list.segments[i])?
+            }
+            list.tail.count = keep - list.tail.first
+            list.tail.bytes.truncate(at)
+        }
+    }
+    let n = list.tail.packs.len()
+    while n > 0 && list.tail.packs[n - 1].first >= keep { n -= 1 }
+    list.tail.packs.truncate(n)
+    if n != 0 {
+        let count = std.num.min(list.tail.packs[n - 1].count, keep - list.tail.packs[n - 1].first)
+        list.tail.packs[n - 1].count = count
+    }
+}
+
+priv fn small_update(list: Manifest, seg: Segment, batch: Batch) -> bool {
+    if list.segments.len() <= TAIL_BASE || list.tail.packs.len() >= MAX_PACKS ||
+       16 + seg.directory.len() + segment_bytes(seg).len > SMALL_FRAME { return false }
+    !batch.deletes.is_empty() || !batch.documents.is_empty()
+}
+
+priv fn install_inline(root: str, mut list: Manifest, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+    set_generation(last_id(list), mut seg)?
+    let frame = seal_version(SEG_MAGIC, directory_format(seg.meta), seg.directory, segment_bytes(seg), SMALL_FRAME)?
+    let spill = extend_tail(mut list, frame.view_of())
+    let raw = encode_manifest(list)?
+    if !spill.is_empty() {
+        let first = std.bytes.load_u64_le(spill.view_of(), 8)
+        publish("$root/seg-$first.th", spill.view_of(), false)?
+    }
+    publish("$root/CURRENT", raw.view_of(), true)?
+}

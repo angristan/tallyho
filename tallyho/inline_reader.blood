@@ -1,0 +1,98 @@
+namespace tallyho
+
+priv fn in_tail(tail: TailLayout, i: u64) -> bool {
+    i >= tail.first && i < tail.first + tail.count
+}
+
+// Binary search avoids scanning old packs when pinning a short suffix.
+priv fn pack_at(tail: TailLayout, i: u64) -> Option<view FramePack> {
+    let lo: u64 = 0
+    let hi = tail.packs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pack = tail.packs[mid]
+        if i < pack.first { hi = mid }
+        else if i >= pack.first + pack.count { lo = mid + 1 }
+        else { return tail.packs.get_view(mid) }
+    }
+    .None
+}
+
+priv fn owns_file(tail: TailLayout, i: u64) -> bool {
+    if in_tail(tail, i) { return false }
+    if pack_at(tail, i) is .Some(pack) { return pack.first == i }
+    true
+}
+
+priv fn frame_stamp() -> std.sys.Stat {
+    std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+}
+
+priv fn checked_pack(raw: [u8], id: u64) -> FramePack fails { Error } {
+    if raw.len < PACK_OVERHEAD || raw.len > TAIL_BYTES + PACK_OVERHEAD || std.bytes.load_u32_le(raw, 0) != PACK_MAGIC ||
+       std.bytes.load_u64_le(raw, 8) != id { fail .Corrupt }
+    let count = std.bytes.load_u32_le(raw, 4).to_u64()
+    let end = raw.len - TAIL_DIGEST
+    let digest = raw[end..]
+    if count == 0 || count > TAIL_FRAMES || count - 1 > std.u64.MAX - id ||
+       !std.bytes.eq(std.hash.blake3(raw[0..end]), digest) { fail .Corrupt }
+    let at = PACK_HEADER
+    for i in 0..count { let _ = next_frame(raw[0..end], mut at, id + i)? }
+    if at != end { fail .Corrupt }
+    FramePack { first: 0, count, digest: std.slice.to_vec(digest) }
+}
+
+priv fn read_pack(root: str, id: u64, pack: FramePack)
+    -> (Vec<u8>, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open("$root/seg-$id.th", .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { fail .Corrupt }
+            fail .Io
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    if !(st.kind is .File) || st.len < PACK_OVERHEAD || st.len > TAIL_BYTES + PACK_OVERHEAD { fail .Corrupt }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, st.len) catch { _ => fail .Io }
+    let actual = checked_pack(bytes.view_of(), id)?
+    if actual.count < pack.count || actual.digest != pack.digest { fail .Corrupt }
+    (move bytes, st)
+}
+
+// ReadMap owns its whole allocation. Copy each small frame once; never
+// retain one complete pack per frame. Charge each physical file once.
+priv fn pin_frames(mut pinned: Mapped, first: u64, count: u64, raw: [u8], st: Option<std.sys.Stat>)
+    fails { Error } {
+    let at: u64 = 0
+    for i in first..first + count {
+        let frame = next_frame(raw, mut at, pinned.list.segments[i])?
+        if i < pinned.stamps.len() { continue }
+        let bytes = std.bytes.Bytes.with_capacity(frame.len)
+        bytes.push_bytes(frame)
+        pinned.maps.push_linear(std.ReadMap.from_bytes(move bytes))
+        if st is .Some(stat) {
+            pinned.stamps.push(if i == first { stat } else { frame_stamp() })
+        } else { pinned.stamps.push(frame_stamp()) }
+    }
+}
+
+priv fn pin_mixed(root: str, mut pinned: Mapped, mut budget: u64) needs { std.sys.Fs } fails { Error } {
+    while pinned.stamps.len() < pinned.list.segments.len() {
+        let i = pinned.stamps.len()
+        if in_tail(pinned.list.tail, i) {
+            let first = pinned.list.tail.first
+            let count = pinned.list.tail.count
+            let bytes = std.mem.take(mut pinned.list.tail.bytes)
+            pin_frames(mut pinned, first, count, bytes.view_of(), .None)?
+            pinned.list.tail.bytes = move bytes
+        } else if pack_at(pinned.list.tail, i) is .Some(pack) {
+            let (bytes, st) = read_pack(root, pinned.list.segments[pack.first], pack)?
+            let first = pack.first
+            let count = pack.count
+            pin_frames(mut pinned, first, count, bytes.view_of()[PACK_HEADER..bytes.len() - TAIL_DIGEST], .Some(st))?
+        } else {
+            let backing = map_file(root, pinned.list, i, mut pinned.stamps, mut budget)?
+            pinned.maps.push_linear(move backing)
+        }
+    }
+}

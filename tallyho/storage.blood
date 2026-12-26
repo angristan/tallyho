@@ -25,6 +25,7 @@ priv fn schema_version(schema: Schema) -> u32 {
 
 @derive(std.Json)
 priv struct Manifest {
+    tail: TailLayout = TailLayout {}
     guards: u32 = 0
     segments: Vec<u64>
     payload: str = ""
@@ -79,9 +80,15 @@ priv fn seal_version(magic: u32, version: u32, header: [u8], data: [u8], cap: u6
 priv fn check_frame(raw: [u8], magic: u32) -> u64 fails { Error } {
     if raw.len() < 16 || std.bytes.load_u32_le(raw, 0) != magic { fail .Corrupt }
     let wire = std.bytes.load_u32_le(raw, 4)
-    let version = if magic == SEG_MAGIC { segment_format(wire)? } else { base_format(wire)? }
-    let end = raw.len() - 4
+    let version = if magic == SEG_MAGIC { segment_format(wire)? } else { manifest_version(wire)? }
     let start = 12 + std.bytes.load_u32_le(raw, 8).to_u64()
+    if magic == LIST_MAGIC && (wire & TAIL_FORMAT) != 0 {
+        if start + TAIL_DIGEST > raw.len() { fail .Corrupt }
+        let end = raw.len() - TAIL_DIGEST
+        if !std.bytes.eq(std.hash.blake3(raw[0..end]), raw[end..]) { fail .Corrupt }
+        return start
+    }
+    let end = raw.len() - 4
     let covered = if version == 1 { end } else { start }
     if start > end || std.hash.crc32(raw[0..covered]) != std.bytes.load_u32_le(raw, end) { fail .Corrupt }
     if magic == SEG_MAGIC && (wire & RECORD_FORMAT) != 0 && start == end { fail .Corrupt }
@@ -131,7 +138,7 @@ priv fn last_id(list: Manifest) -> u64 {
 // Analysis and schema compatibility are checked separately so either
 // declaration can be compared using its normalized form.
 priv fn same_publication(a: Manifest, b: Manifest) -> bool {
-    a.guards == b.guards && a.payload == b.payload && a.segments == b.segments
+    a.guards == b.guards && a.payload == b.payload && a.segments == b.segments && a.tail == b.tail
 }
 
 priv fn manifest_format(list: Manifest) -> u32 {
@@ -161,14 +168,15 @@ priv fn manifest_format(list: Manifest) -> u32 {
 }
 
 priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
-    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/CURRENT", MAX_LIST) catch {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/CURRENT", MAX_CURRENT) catch {
         e => {
             if e.kind is .NotFound { fail .Missing }
             fail .Io
         }
     }
     let start = check_frame(raw.view_of(), LIST_MAGIC)?
-    if start != raw.len() - 4 { fail .Corrupt }
+    let full = std.bytes.load_u32_le(raw.view_of(), 4)
+    if start + 4 > MAX_LIST || ((full & TAIL_FORMAT) == 0 && start != raw.len() - 4) { fail .Corrupt }
     let bytes = raw.view_of()[12..start]
     let list = if std.bytes.load_u32_le(raw.view_of(), 4) == 1 {
         let ids = std.json.decode_bytes<Vec<u64>>(bytes) catch { e => fail .Corrupt }
@@ -178,7 +186,7 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
         Manifest { segments: move header.segments, payload: move header.payload,
                    analyzer: move header.analyzer, schema: move header.schema }
     }
-    let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+    let wire = full & ~TAIL_FORMAT
     let version = base_format(wire)?
     list.guards = wire & SEGMENT_GUARDS
     if version < ANALYSIS_FORMAT { legacy_analysis(mut list.analyzer) }
@@ -194,11 +202,11 @@ priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
         if id <= prev { fail .Corrupt }
         prev = id
     }
+    if full != wire { list.tail = read_tail(raw.view_of()[start..raw.len() - TAIL_DIGEST], list.segments, list.guards)? }
     move list
 }
 
 priv fn encode_manifest(list: Manifest) -> Vec<u8> fails { Error } {
-    let empty: Vec<u8> = []
     let wire = manifest_format(list)
     let modern = base_format(wire)? >= ANALYSIS_FORMAT
     if list.schema.is_some() || modern {
@@ -206,15 +214,15 @@ priv fn encode_manifest(list: Manifest) -> Vec<u8> fails { Error } {
             else { legacy_declaration(list.analyzer) }
         let encoded = ManifestHeader { segments: list.segments.clone(), payload: list.payload.clone(),
             schema: list.schema.clone(), analyzer: move analyzer }
-        seal_version(LIST_MAGIC, wire, std.json.encode(encoded), empty.view_of(), MAX_LIST)?
+        seal_manifest(list, wire, std.json.encode(encoded))?
     } else if list.analyzer.tokenizer.is_some() {
         let positioned = PositionManifest { segments: list.segments.clone(), payload: list.payload.clone(),
             analyzer: legacy_declaration(list.analyzer) }
-        seal_version(LIST_MAGIC, wire, std.json.encode(positioned), empty.view_of(), MAX_LIST)?
+        seal_manifest(list, wire, std.json.encode(positioned))?
     } else {
         let basic = BasicManifest { segments: list.segments.clone(), payload: list.payload.clone(),
             analyzer: BasicAnalyzer { language: list.analyzer.language.clone(), synonyms: list.analyzer.synonyms.clone() } }
-        seal_version(LIST_MAGIC, wire, std.json.encode(basic), empty.view_of(), MAX_LIST)?
+        seal_manifest(list, wire, std.json.encode(basic))?
     }
 }
 
@@ -452,6 +460,11 @@ priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps:
     let prefix = pinned.stamps.len()
     let end = pinned.list.segments.len()
     let budget = PREFETCH_CALLS
+    if has_tail(pinned.list.tail) {
+        pin_mixed(root, mut pinned, mut budget)?
+        check_lease(root, lock)?
+        return move pinned
+    }
     // Only long paged suffixes can exhaust the budget. Give priority to
     // the newest files, which are the first ones parsed after the lease.
     let reverse = (pinned.list.guards & PAGED_FORMAT) != 0 && end - prefix > PREFETCH_CALLS / 2
@@ -483,6 +496,7 @@ priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix:
     let index = empty()
     errdefer close(move index)
     index.stamps = std.mem.take(mut pinned.stamps)
+    index.tail = std.mem.replace(mut pinned.list.tail, TailLayout {})
     index.selected_tags = selected.clone()
     index.generation = last_id(pinned.list)
     index.guards = pinned.list.guards
@@ -572,10 +586,14 @@ priv fn write_frame_parts(file: std.sys.AtomicFile, wire: u32, directory: [u8], 
     file.write_all(edge.view_of()[12..16])?
 }
 
-priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+priv fn set_generation(id: u64, mut seg: Segment) fails { Error } {
     if seg.version != storage_version(seg.meta) || seg.directory.len() < DIRECTORY_BYTES { fail .Corrupt }
     seg.meta.generation = id
     seg.directory.put_u64_le(0, id)
+}
+
+priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+    set_generation(id, mut seg)?
     let path = "$root/seg-$id.th"
     let wire = directory_format(seg.meta)
     let header = seg.directory.view_of()

@@ -4,18 +4,60 @@ namespace tallyho
 // require matching device, file number, type, length, mode, modification
 // and change times on every retained file. Missing identity means reopen.
 priv fn matching_files(root: str, index: Index, list: Manifest) -> bool needs { std.sys.Fs } fails { Error } {
+    let stamps = index.stamps.clone()
+    retained_files(root, index, list, mut stamps)?
+}
+
+// A spill changes the backing but keeps each frame byte-for-byte.
+// Unlike an ordinary mmap, a copied pack does not pin the original inode.
+priv fn retained_files(root: str, index: Index, list: Manifest, mut stamps: Vec<std.sys.Stat>)
+    -> bool needs { std.sys.Fs } fails { Error } {
     let n = index.segments.len()
-    if index.stamps.len() != n || list.segments.len() < n { return false }
+    if stamps.len() != n || list.segments.len() < n { return false }
+    // At the same generation there is no suffix to install replacement
+    // stamps. Reopen even a byte-identical run if its backing changed.
+    if list.segments.len() == n && index.tail != list.tail { return false }
     for i in 0..n {
+        if index.segments[n - 1 - i].meta.generation != list.segments[i] { return false }
+    }
+    let i: u64 = 0
+    while i < n {
         let id = list.segments[i]
-        if index.segments[n - 1 - i].meta.generation != id { return false }
+        if in_tail(index.tail, i) {
+            let bytes = index.tail.bytes.view_of()
+            if in_tail(list.tail, i) {
+                if list.tail.first != i || bytes.len > list.tail.bytes.len() ||
+                   !std.bytes.eq(bytes, list.tail.bytes.view_of()[0..bytes.len]) { return false }
+            } else {
+                let .Some(pack) = pack_at(list.tail, i) else { return false }
+                if pack.first != i || pack.count < index.tail.count { return false }
+                let (raw, st) = read_pack(root, id, pack)?
+                if bytes.len > raw.len() - PACK_OVERHEAD ||
+                   !std.bytes.eq(bytes, raw.view_of()[PACK_HEADER..PACK_HEADER + bytes.len]) { return false }
+                stamps[i] = st
+                for j in i + 1..i + index.tail.count { stamps[j] = frame_stamp() }
+            }
+            i += index.tail.count
+            continue
+        }
+        if in_tail(list.tail, i) { return false }
+        let old = pack_at(index.tail, i)
+        let next = pack_at(list.tail, i)
+        if old != next { return false }
+        if old is .Some(pack) {
+            let (_, st) = read_pack(root, id, pack)?
+            if !same_segment_file(st, stamps[i]) { return false }
+            i += pack.count
+            continue
+        }
         let st = std.sys.Fs.lstat("$root/seg-$id.th") catch {
             e => {
                 if e.kind is .NotFound { fail .Corrupt }
                 fail .Io
             }
         }
-        if !same_segment_file(st, index.stamps[i]) { return false }
+        if !same_segment_file(st, stamps[i]) { return false }
+        i += 1
     }
     true
 }
@@ -33,11 +75,12 @@ priv fn reload_segments(root: str, mut index: Index) -> Option<u64> needs { std.
         defer std.sys.Fs.close_quiet(move lock)
         let list = manifest(root)?
         let current = snapshot_current(index, list)?
-        if matching_files(root, index, list)? {
+        let stamps = index.stamps.clone()
+        if retained_files(root, index, list, mut stamps)? {
             if current { check_lease(root, lock)?; return .None }
             if reusable_directory(index, list) { prefix = index.stamps.len() }
         }
-        let stamps = if prefix == 0 { [] } else { index.stamps.clone() }
+        if prefix == 0 { stamps.clear() }
         pin_suffix(root, lock, move list, move stamps)?
     }
     let fresh = finish_index(snapshot_suffix(move pinned, index.selected_tags, prefix)?)?

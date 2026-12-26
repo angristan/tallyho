@@ -1,0 +1,411 @@
+namespace tallyho
+
+priv fn tail_seed(root: str) needs { std.sys.Fs } fails { Error } {
+    for i in 1..=8u64 {
+        assert commit(root, Batch { documents: [Document { id: "base$i" }] })? == i
+    }
+}
+
+priv fn tail_edit(value: str) -> Batch {
+    Batch { documents: [Document { id: "hit", stored: value.clone(),
+            text: [Field { name: "body", value: "red apple" }] }], deletes: ["base1"] }
+}
+
+test "inline and spilled frames reload incrementally across ordinary appends and partial merges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert commit_with_payload(root, tail_edit("first"), "old")? == 9
+        assert !std.sys.Fs.exists("$root/seg-9.th")?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        let held = open_index(root)?
+        defer close(move held)
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "buffer", stored: "once" })?
+        assert commit(root, tail_edit("second"))? == 10
+        assert commit_writer(mut writer)? is .None && writer_stats(writer).dirty
+        let ordinary = open_writer(root, Analyzer {})?
+        upsert(mut ordinary, Document { id: "plain" })?
+        assert publish_prepared(prepare(ordinary, .None)?)? is .Some(11)
+        assert commit_with_payload(root, tail_edit("third"), "new")? == 12
+        assert reload_segments(root, mut reader)? is .Some(3)
+        assert !reload_if_changed(root, mut reader)?
+        assert payload(reader) == "new" && get(reader, "hit")?.stored == "third"
+        assert std.sys.Fs.exists("$root/seg-9.th")? && !std.sys.Fs.exists("$root/seg-10.th")?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert fresh.stamps == reader.stamps && mapped_segment_bytes(fresh) == mapped_segment_bytes(reader)
+        let files: u64 = 0
+        let external: u64 = 0
+        for id in 1..=12u64 {
+            if std.sys.Fs.exists("$root/seg-$id.th")? {
+                files += 1
+                external += std.sys.Fs.lstat("$root/seg-$id.th")?.len
+            }
+        }
+        assert files == 10 && segment_file_count(reader) == files && mapped_segment_bytes(reader) == external
+        delta_compare(reader, fresh)?
+        assert garbage_collect_files(root)?.removed.is_empty()
+        for id in [1u64, 9, 11] {
+            let path = "$root/seg-$id.th"
+            std.sys.Fs.rename(path, "$root/saved")?
+            assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            assert (try garbage_collect_files(root)) is .Err(.Corrupt)
+            assert get(reader, "hit")?.stored == "third"
+            std.sys.Fs.rename("$root/saved", path)?
+        }
+        let pack = std.sys.Fs.read("$root/seg-9.th")?
+        let bad = pack.clone()
+        bad[bad.len() - 9] ^= 1
+        std.sys.Fs.write("$root/seg-9.th", bad)?
+        assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        std.sys.Fs.write("$root/seg-9.th", pack)?
+        assert merge_latest(root, 3)? is .Some(13)
+        assert manifest(root)?.tail.packs[0].count == 1
+        assert std.sys.Fs.exists("$root/seg-9.th")?
+        assert reload_segments(root, mut reader)? is .Some(0)
+        verify(reader)?
+        assert commit(root, tail_edit("fourth"))? == 14
+        assert commit(root, tail_edit("fifth"))? == 15
+        assert merge_latest(root, 1)? is .Some(16)
+        assert manifest(root)?.tail.count == 1
+        assert compact(root)? == 17 && !has_tail(manifest(root)?.tail)
+        assert !std.sys.Fs.exists("$root/seg-9.th")?
+        assert get(held, "hit")?.stored == "first" && payload(held) == "old"
+        assert get(fresh, "hit")?.stored == "third"
+        assert reload_segments(root, mut reader)? is .Some(0)
+        assert get(reader, "hit")?.stored == "fifth" && get(reader, "plain")?.id == "plain"
+        verify(reader)?
+    }
+}
+
+test "guarded CURRENT checksums the whole tail and checks bounds even with a recomputed checksum" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail-wire")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let _ = commit(root, tail_edit("first"))?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let raw = std.sys.Fs.read("$root/CURRENT")?
+        let wire = std.bytes.load_u32_le(raw.view_of(), 4)
+        assert (wire & TAIL_FORMAT) != 0 && (try base_format(wire)) is .Err(.Unsupported)
+        assert (try segment_format(wire)) is .Err(.Unsupported)
+        let start = check_frame(raw.view_of(), LIST_MAGIC)?
+        let end = raw.len() - TAIL_DIGEST
+        for pos in [8u64, 15, start, start + 4, start + 8, start + 12, start + 28, end - 7, end] {
+            let bad = raw.clone()
+            bad[pos] ^= 1
+            std.sys.Fs.write("$root/CURRENT", bad)?
+            assert (try committed_generation(root)) is .Err(.Corrupt)
+            assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+        }
+        for pos in [start, start + 4, start + 8, start + 12, start + 28] {
+            let bad = raw.clone()
+            bad.put_u32_le(pos, std.u32.MAX)
+            let digest = std.hash.blake3(bad.view_of()[0..end])
+            bad.copy_from_slice(end, digest, 0, TAIL_DIGEST)
+            std.sys.Fs.write("$root/CURRENT", bad)?
+            assert (try pin_stats(root)) is .Err(.Corrupt)
+            assert (try commit(root, tail_edit("bad"))) is .Err(.Corrupt)
+        }
+        std.sys.Fs.write("$root/CURRENT", raw)?
+        assert get(reader, "hit")?.stored == "first" && !reload_if_changed(root, mut reader)?
+    }
+}
+
+// SimDisk counts writes and syncs. Initial direct install: ten. Each
+// subsequent ordinary direct commit: six. Inline: three. Spill: six.
+test "stable inline and spill barriers leave either checkpoint complete after a crash" {
+    for spill in [false, true] {
+        let steps = if spill { 6u64 } else { 3u64 }
+        for op in 1..=steps + 1 {
+            for seed in 0..3u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    let root = "/idx"
+                    tail_seed(root)?
+                    let _ = commit_with_payload(root, tail_edit("before"), "old")?
+                    if spill { let _ = commit(root, Batch {})? }
+                    let prior = if spill { 10u64 } else { 9u64 }
+                    let before = if spill { 61u64 } else { 55u64 }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: before + op, space: 0 })
+                    let result = try commit_with_payload(root, tail_edit("after"), "new")
+                    if op < steps { assert result is .Err(.Io) }
+                    else if op == steps { assert result is .Err(.Uncertain) }
+                    else { assert result is .Ok(id) && id == prior + 1 }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    std.sim.Disk.crash(seed)
+                    let reader = open_index(root)?
+                    defer close(move reader)
+                    verify(reader)?
+                    if reader.generation == prior {
+                        assert op <= steps && payload(reader) == "old" && get(reader, "hit")?.stored == "before"
+                        let gc = garbage_collect_files(root)?
+                        assert gc.skipped.is_empty() && gc.failed.is_empty()
+                        assert !std.sys.Fs.exists("$root/seg-9.th")?
+                        assert commit(root, tail_edit("retry"))? == prior + 1
+                    } else {
+                        assert op >= steps && reader.generation == prior + 1
+                        assert payload(reader) == "new" && get(reader, "hit")?.stored == "after"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "buffered inline commits retain pending changes on uncertainty and reject stale Prepared" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let root = "/writer"
+        tail_seed(root)?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "y", stored: "buffer" })?
+        assert commit_checkpoint(mut writer, "a")? is .Some(9)
+        assert !std.sys.Fs.exists("$root/seg-9.th")? && !writer_stats(writer).dirty
+        delete_id(mut writer, "y")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 58, space: 0 })
+        assert (try commit_checkpoint(mut writer, "b")) is .Err(.Uncertain)
+        assert writer_payload(writer) == "a" && writer_stats(writer).pending_deletes == 1
+        assert commit_if_dirty(mut writer)? is .Stale
+        assert rollback_and_reload(mut writer)? == 10 && writer_payload(writer) == "b"
+        upsert(mut writer, Document { id: "z" })?
+        let tx = prepare(writer, .None)?
+        let result = try commit(root, tail_edit("winner"))
+        assert publish_prepared(move tx)? is .None && result is .Ok(11)
+        assert rollback_and_reload(mut writer)? == 11
+        upsert(mut writer, Document { id: "next" })?
+        assert publish_prepared(prepare(writer, .None)?)? is .Some(12)
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert get(fresh, "hit")?.stored == "winner" && get(fresh, "next")?.id == "next"
+        assert (try get(fresh, "y")) is .Err(.Missing)
+        verify(fresh)?
+    }
+}
+
+test "repeated capacity spills preserve lagging readers and detect pack substitution" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-spill")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let _ = commit(root, tail_edit("zero"))?
+        let reader = open_index(root)?
+        defer close(move reader)
+        for i in 1..=TAIL_FRAMES * 2 {
+            assert commit(root, tail_edit("$i"))? == 9 + i
+        }
+        let list = manifest(root)?
+        assert list.tail.packs.len() == 2 && list.tail.count == 1
+        assert reload_segments(root, mut reader)? is .Some(k) && k == 2 * TAIL_FRAMES
+        assert !reload_if_changed(root, mut reader)?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert fresh.stamps == reader.stamps
+        delta_compare(reader, fresh)?
+        let raw = std.sys.Fs.read("$root/seg-9.th")?
+        let bad = raw.clone()
+        let end = bad.len() - TAIL_DIGEST
+        bad[end - 5] ^= 1
+        let digest = std.hash.blake3(bad.view_of()[0..end])
+        bad.copy_from_slice(end, digest, 0, TAIL_DIGEST)
+        std.sys.Fs.write("$root/seg-9.th", bad)?
+        reader.stamps[8] = std.sys.Fs.lstat("$root/seg-9.th")?
+        assert (try pin_stats(root)) is .Err(.Corrupt)
+        assert (try reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+        std.sys.Fs.write("$root/seg-9.th", raw)?
+        assert pin_stats(root)?.segments == list.segments.len()
+        let damaged = list.clone()
+        damaged.tail.packs[1].first = damaged.tail.packs[0].first
+        save_manifest(root, damaged)?
+        assert (try committed_generation(root)) is .Err(.Corrupt)
+        save_manifest(root, list)?
+        let _ = compact(root)?
+        assert !std.sys.Fs.exists("$root/seg-9.th")? && !std.sys.Fs.exists("$root/seg-${9 + TAIL_FRAMES}.th")?
+        assert get(reader, "hit")?.stored == "${2 * TAIL_FRAMES}"
+        verify(reader)?
+    }
+}
+
+test "same-size delete-only substitutions fail on fresh and repeated-stamp reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-delete-pack")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        tail_seed(a)?
+        tail_seed(b)?
+        let _ = commit(a, Batch { deletes: ["base1"] })?
+        let _ = commit(b, Batch { deletes: ["base2"] })?
+        let before = std.sys.Fs.read("$a/CURRENT")?
+        let other = std.sys.Fs.read("$b/CURRENT")?
+        let end = before.len() - TAIL_DIGEST
+        assert before.len() == other.len()
+        assert !std.bytes.eq(before.view_of()[end..], other.view_of()[end..])
+        let patched = before.clone()
+        patched.copy_from_slice(0, other.view_of(), 0, end)
+        std.sys.Fs.write("$a/CURRENT", patched)?
+        assert (try committed_generation(a)) is .Err(.Corrupt)
+        std.sys.Fs.write("$a/CURRENT", before)?
+        for root in [a.clone(), b.clone()] {
+            let _ = commit(root, Batch {})?
+            let _ = commit(root, Batch { deletes: ["base7"] })?
+        }
+        let reader = open_index(a)?
+        defer close(move reader)
+        let good = std.sys.Fs.read("$a/seg-9.th")?
+        let wrong = std.sys.Fs.read("$b/seg-9.th")?
+        assert good.len() == wrong.len() && checked_pack(wrong.view_of(), 9)?.count == 1
+        std.sys.Fs.write("$a/seg-9.th", wrong)?
+        // A pack no longer holds the source inode open. Simulate an exact
+        // repeat of its stat tuple on a filesystem with coarse timestamps.
+        reader.stamps[8] = std.sys.Fs.lstat("$a/seg-9.th")?
+        for advance in [false, true] {
+            if advance { let _ = commit(a, Batch { deletes: ["base6"] })? }
+            assert (try pin_stats(a)) is .Err(.Corrupt)
+            assert (try reload_if_changed(a, mut reader)) is .Err(.Corrupt)
+            assert reader.generation == 11 && (try get(reader, "base1")) is .Err(.Missing)
+            assert get(reader, "base2")?.id == "base2" && get(reader, "base6")?.id == "base6"
+        }
+        std.sys.Fs.write("$a/seg-9.th", good)?
+        assert reload_if_changed(a, mut reader)? && reader.generation == 12
+        assert (try get(reader, "base6")) is .Err(.Missing)
+        verify(reader)?
+    }
+}
+
+test "same-generation replacement of valid inline bytes rejects stale writers and reopens readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail-base")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = std.r#test.TempDir.join(temp, "a")?
+        let b = std.r#test.TempDir.join(temp, "b")?
+        tail_seed(a)?
+        tail_seed(b)?
+        let _ = commit(a, tail_edit("left"))?
+        let _ = commit(b, tail_edit("right"))?
+        let reader = open_index(a)?
+        defer close(move reader)
+        let writer = open_writer(a, Analyzer {})?
+        upsert(mut writer, Document { id: "buffer", stored: "pending" })?
+        let raw = std.sys.Fs.read("$b/CURRENT")?
+        let tx = prepare(writer, .None)?
+        let replacement = try std.sys.Fs.write("$a/CURRENT", raw)
+        let installed = try publish_prepared(move tx)
+        assert replacement.is_ok() && installed is .Err(.Corrupt)
+        assert (try commit_writer(mut writer)) is .Err(.Corrupt)
+        assert writer_stats(writer).dirty
+        assert get(reader, "hit")?.stored == "left"
+        assert reload_segments(a, mut reader)? is .Some(0)
+        assert get(reader, "hit")?.stored == "right"
+    }
+}
+
+test "size rollover bounds CURRENT independently of frame count and resumes after a large segment" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail-size")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let edit = Batch {}
+        for i in 0..48u64 {
+            edit.documents.push(Document { id: "document-$i", stored: std.text.repeat("v", 385) })
+        }
+        let payload = std.text.repeat("\"", MAX_LIST / 2 - 2048)
+        let _ = commit_with_payload(root, edit, payload)?
+        let initial = manifest(root)?
+        assert initial.tail.count == 1
+        let extended = std.sys.Fs.lstat("$root/CURRENT")?.len
+        assert extended > MAX_LIST && extended <= MAX_CURRENT && initial.payload == payload
+        let oversized = std.text.repeat("\"", MAX_LIST / 2)
+        assert (try commit_with_payload(root, edit, oversized)) is .Err(.Limit)
+        assert committed_generation(root)? == 9
+        let capacity = std.num.min(TAIL_FRAMES, TAIL_BYTES / initial.tail.bytes.len())
+        assert capacity > 0 && capacity < TAIL_FRAMES
+        for i in 1..=capacity { let _ = commit_with_payload(root, edit, "")? }
+        let spilled = manifest(root)?
+        assert spilled.tail.count == 1 && spilled.tail.packs.len() == 1 && spilled.tail.packs[0].count == capacity
+        let reader = open_index(root)?
+        defer close(move reader)
+        let large = Batch { documents: [] }
+        for i in 0..1024u64 {
+            large.documents.push(Document { id: "large$i", stored: std.text.repeat("z", 200) })
+        }
+        let ordinary = commit(root, large)?
+        assert std.sys.Fs.exists("$root/seg-$ordinary.th")?
+        let last = commit(root, tail_edit("again"))?
+        assert !std.sys.Fs.exists("$root/seg-$last.th")?
+        assert reload_segments(root, mut reader)? is .Some(2)
+        assert get(reader, "hit")?.stored == "again"
+        verify(reader)?
+    }
+}
+
+test "reloading an equivalent generation with a different layout replaces the file accounting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail-repack")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let _ = commit(root, tail_edit("value"))?
+        let _ = commit(root, Batch {})?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let prior = mapped_segment_bytes(reader)
+        assert segment_file_count(reader) == 9
+        let same = manifest(root)?
+        let _ = commit(root, tail_edit("spill"))?
+        let spilled = manifest(root)?
+        same.tail = TailLayout { packs: spilled.tail.packs.clone() }
+        save_manifest(root, same)?
+        assert reload_segments(root, mut reader)? is .Some(0)
+        assert reader.generation == 10 && get(reader, "hit")?.stored == "value"
+        assert segment_file_count(reader) == 10
+        assert mapped_segment_bytes(reader) == prior + std.sys.Fs.lstat("$root/seg-9.th")?.len
+        assert !reload_if_changed(root, mut reader)?
+        verify(reader)?
+    }
+}
+
+test "pack descriptors and the legacy JSON header have independent hard bounds" {
+    let list = Manifest { segments: [] }
+    let digest = Vec.filled<u8>(TAIL_DIGEST, 0)
+    for i in 0..MAX_PACKS {
+        list.segments.push(i + 1)
+        list.tail.packs.push(FramePack { first: i, count: 1, digest: digest.clone() })
+    }
+    let header = Vec.filled<u8>(MAX_LIST - 16, 32)
+    let bytes = seal_manifest(list, FORMAT, header.view_of())?
+    let start = check_frame(bytes.view_of(), LIST_MAGIC)?
+    assert bytes.len() <= MAX_CURRENT - TAIL_BYTES
+    let tail = bytes.view_of()[start..bytes.len() - TAIL_DIGEST]
+    assert read_tail(tail, list.segments, 0)? == list.tail
+    header.push(32)
+    assert (try seal_manifest(list, FORMAT, header.view_of())) is .Err(.Limit)
+    list.tail.packs.push(FramePack { first: MAX_PACKS, count: 1, digest: move digest })
+    assert (try encode_manifest(list)) is .Err(.Limit)
+}
+
+test "a small ID-only replacement uses the same tail as a direct deletion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-tail-id")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        assert commit(root, Batch { documents: [Document { id: "base4" }] })? == 9
+        assert commit(root, Batch { deletes: ["base5"] })? == 10
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.tail.count == 2 && segment_file_count(index) == 8
+        assert stats(index).documents == 7 && get(index, "base4")?.id == "base4"
+        assert (try get(index, "base5")) is .Err(.Missing)
+        verify(index)?
+    }
+}

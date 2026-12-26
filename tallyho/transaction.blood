@@ -123,6 +123,8 @@ priv fn extend_manifest(mut list: Manifest, replace: u64, last: u64, checkpoint:
 // segments again after a split, and revalidate the winning manifest on install.
 priv fn preflight_manifest(base: Manifest, replace: u64, last: u64, checkpoint: Option<str>) fails { Error } {
     let list = base.clone()
+    if replace > list.segments.len() { fail .Corrupt }
+    if replace != 0 { trim_tail(mut list, list.segments.len() - replace)? }
     extend_manifest(mut list, replace, last, checkpoint)
     let _ = encode_manifest(list)?
 }
@@ -146,7 +148,11 @@ priv fn install_manifest(root: str, out: Chunks, replace: u64, checkpoint: Optio
     if replace > list.segments.len() || out.last <= base { fail .Corrupt }
     if !same_analysis(list.analyzer, out.batch.analyzer) || !same_schema(list.schema, out.base.schema) { fail .Invalid }
     let first = list.segments.len() - replace
-    let retired = list.segments.slice(first, list.segments.len())
+    let retired: Vec<u64> = []
+    for i in first..list.segments.len() {
+        if owns_file(list.tail, i) { retired.push(list.segments[i]) }
+    }
+    trim_tail(mut list, first)?
     // Keep every guard until a full replacement drops all older segments.
     if first == 0 { list.guards = 0 }
     list.guards |= out.guards
@@ -185,6 +191,10 @@ priv fn append_one(root: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlan
     let id = last + 1
     list.segments.push(id)
     list.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
+    if !fresh && small_update(list, seg, batch) {
+        install_inline(root, mut list, mut seg)?
+        return .Some(id)
+    }
     let raw = prepare_manifest(root, list, fresh)?
     write_segment(root, id, mut seg)?
     publish("$root/CURRENT", raw.view_of(), true)?

@@ -49,7 +49,9 @@ pub fn garbage_collect_files(root: str) -> GarbageCollection needs { std.sys.Fs 
     let list = manifest(root)?
     let report = GarbageCollection { generation: last_id(list) }
     let live = Set.new<u64>()
-    for id in list.segments {
+    for i in 0..list.segments.len() {
+        if !owns_file(list.tail, i) { continue }
+        let id = list.segments[i]
         collection_stat("$root/seg-$id.th", false) catch {
             e => {
                 if e is .Missing { fail .Corrupt }
@@ -81,9 +83,7 @@ pub fn garbage_collect_files(root: str) -> GarbageCollection needs { std.sys.Fs 
         if bytes > 4_294_967_296 { fail .Limit }
         // Verify the generation, declarations and contents, not just magic.
         // An unpublished candidate can use extensions absent from CURRENT.
-        let single = Manifest { segments: [id], guards: SEGMENT_GUARDS,
-                                analyzer: list.analyzer.clone(), schema: list.schema.clone() }
-        verify_locked(root, lock, move single) catch {
+        verify_candidate(root, lock, list, id, st.len) catch {
             e => {
                 if e is .Io { fail .Io }
                 report.skipped.push(id)
@@ -109,4 +109,24 @@ pub fn garbage_collect_files(root: str) -> GarbageCollection needs { std.sys.Fs 
         report.synced = (try std.sys.Fs.sync_dir_os(dir)).is_ok()
     }
     move report
+}
+
+// An interrupted spill is collectible under its first generation, even
+// while CURRENT still embeds those same frames. Verify the entire pack.
+priv fn verify_candidate(root: str, lock: std.os.Fd, list: Manifest, id: u64, size: u64)
+    needs { std.sys.Fs } fails { Error } {
+    let single = Manifest { segments: [id], guards: SEGMENT_GUARDS,
+                            analyzer: list.analyzer.clone(), schema: list.schema.clone() }
+    if size <= TAIL_BYTES + PACK_OVERHEAD {
+        let fd = std.sys.Fs.open("$root/seg-$id.th", .ReadNonBlockNoFollow) catch { _ => fail .Io }
+        defer std.sys.Fs.close_quiet(move fd)
+        let header = std.sys.Fs.read_exact_at(fd, 0, 4) catch { _ => fail .Io }
+        if std.bytes.load_u32_le(header.view_of(), 0) == PACK_MAGIC {
+            let raw = std.sys.Fs.read_exact_at(fd, 0, size) catch { _ => fail .Io }
+            let pack = checked_pack(raw.view_of(), id)?
+            for i in 1..pack.count { single.segments.push(id + i) }
+            single.tail.packs.push(pack)
+        }
+    }
+    verify_locked(root, lock, move single)?
 }
