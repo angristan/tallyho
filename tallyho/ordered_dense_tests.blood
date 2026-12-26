@@ -1,0 +1,30 @@
+namespace tallyho
+
+test "packed gap width requires a high bit in a real lane" {
+    for width in 1..=8u64 {
+        for lane in 0..8u64 {
+            let peak = 1u64 << (width - 1)
+            let postings: Vec<Posting> = []
+            let row: u64 = 0
+            for i in 0..128u64 {
+                postings.push(Posting { row, positions: [127] })
+                row += 1
+                if i == 112 + lane { row += peak }
+            }
+            let bytes = encode_blocks(postings)?
+            let table = open_blocks(bytes.view_of(), row)?
+            let frame = block_frame(bytes.view_of(), table, 0)?
+            assert ordered_width(bytes.view_of(), frame)? == width
+            let block = DenseBlock {}
+            ordered_buffer(bytes.view_of(), frame, width, mut block.items)?
+            assert block.items[127].row == row - 1
+
+            // Remove the only gap and fix the endpoint. Neither the
+            // neighboring count nor the position can justify this width.
+            let bit = (112 + lane) * width + width - 1
+            bytes[frame.start + 1 + bit / 8] = 0
+            frame.bound.last -= peak
+            assert (try ordered_buffer(bytes.view_of(), frame, width, mut block.items)) is .Err(.Corrupt)
+        }
+    }
+}

@@ -129,14 +129,20 @@ priv fn ordered_walk(data: [u8], f: BlockFrame, width: u64, start: u64,
     let used: u64 = 0
     for g in 0..16u64 {
         let gaps = ordered_gaps(data, f, width, g)
+        used |= gaps
         for j in 0..8u64 {
             let at = g * 16 + j * 2
             visit(g * 8 + j, row, pairs[at].to_u64(), pairs[at + 1].to_u64())?
             let gap = gaps & mask
             gaps = gaps >> width
-            used |= gap
             row += gap + 1
         }
     }
-    if row + start != f.bound.last + 1 || gap_width(used) != width { fail .Corrupt }
+    // Fold the eight packed gaps once per block. The largest combined
+    // shift is seven widths, so bits loaded beyond the group never
+    // reach the masked low field. Width zero leaves an empty mask.
+    used |= used >> (4 * width)
+    used |= used >> (2 * width)
+    used |= used >> width
+    if row + start != f.bound.last + 1 || gap_width(used & mask) != width { fail .Corrupt }
 }
