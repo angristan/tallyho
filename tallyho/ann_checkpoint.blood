@@ -40,9 +40,6 @@ priv fn ann_binding(index: Index, file: [u8], longest_id: u64) -> Option<AnnChec
 /// disk snapshot. The graph remains an ordinary THA v1 file.
 pub fn save_ann_checkpoint(path: str, reader: Ann) -> AnnCheckpoint needs { std.sys.Fs } fails { Error } {
     if path.is_empty() || reader.index.stamps.is_empty() { fail .Invalid }
-    let data: Vec<u8> = if ann_mapped(reader) { [] } else { encode_ann(reader.cache)? }
-    let file = if ann_mapped(reader) { reader.backing.view_of() } else { data.view_of() }
-    let .Some(receipt) = ann_binding(reader.index, file, reader.longest_id) else { fail .Invalid }
-    publish(path, file, true)?
+    let .Some(receipt) = publish_ann(path, reader, true)? else { fail .Invalid }
     move receipt
 }

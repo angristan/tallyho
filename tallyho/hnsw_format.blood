@@ -13,38 +13,75 @@ priv fn hnsw_node_cost(o: HnswOptions, id: str, levels: u64) -> u64 {
     384 + 2 * id.len() + hnsw_width(o) + 64 * levels
 }
 
-/// THG v1. Preserve even retired routing nodes and edge order, so a reload
-/// doesn't change the search path or the next insertion's promotion.
-pub fn encode_hnsw(graph: Hnsw) -> Vec<u8> fails { Error } {
+// THG v1. A page ends between nodes. CRC and the two independent budget
+// checks span pages, including when a single large ID exceeds the target.
+priv const GRAPH_CHUNK: u64 = 256 * 1024
+
+priv struct GraphEncoder {
+    slot: u64 = 0
+    written: u64 = 0
+    budget: u64 = HNSW_BUDGET
+    crc: u32 = 0
+}
+
+priv fn graph_chunk(graph: Hnsw, bytes: [u8], mut state: GraphEncoder, mut out: Vec<u8>) -> bool fails { Error } {
     let o = graph.options
-    let out: Vec<u8> = [84, 72, 71, 1]
-    bind.Pack.pack(o.field, mut out.items)
-    bind.Pack.pack(o.model, mut out.items)
-    bind.Pack.pack(o.dimensions, mut out.items)
-    bind.Pack.pack(o.neighbors, mut out.items)
-    bind.Pack.pack(o.ef_construction, mut out.items)
-    out.push(if o.quantized { 1 } else { 0 })
-    bind.Pack.pack(graph.nodes.len(), mut out.items)
-    let budget = HNSW_BUDGET
-    for node in graph.nodes {
-        if node.position != 0 { fail .Invalid }
-        let cost = hnsw_node_cost(o, node.id, node.layers.len())
-        if cost > budget { fail .Limit }
-        budget -= cost
+    let start = out.len()
+    if state.written == 0 {
+        out.push_bytes([84, 72, 71, 1])
+        bind.Pack.pack(o.field, mut out.items)
+        bind.Pack.pack(o.model, mut out.items)
+        bind.Pack.pack(o.dimensions, mut out.items)
+        bind.Pack.pack(o.neighbors, mut out.items)
+        bind.Pack.pack(o.ef_construction, mut out.items)
+        out.push(if o.quantized { 1 } else { 0 })
+        bind.Pack.pack(graph.nodes.len(), mut out.items)
+    }
+    while state.slot < graph.nodes.len() && out.len() - start < GRAPH_CHUNK {
+        let node = graph.nodes[state.slot]
+        let levels = if node.position == 0 { node.layers.len() } else { hnsw_levels(state.slot, o.neighbors) }
+        let cost = hnsw_node_cost(o, node.id, levels)
+        if cost > state.budget { fail .Limit }
+        state.budget -= cost
         bind.Pack.pack(node.id, mut out.items)
         out.push(if node.live { 1 } else { 0 })
-        for code in node.vector.codes { out.push(code) }
-        for value in node.vector.values { out.push_u64_le(value.to_bits()) }
+        if node.position == 0 {
+            out.push_bytes(node.vector.codes.view_of())
+            for value in node.vector.values { out.push_u64_le(value.to_bits()) }
+        } else {
+            // The mapping is pinned and was checked by read_hnsw. Copy
+            // untouched lists verbatim. Modified lists follow below.
+            if bytes.len == 0 { fail .Invalid }
+            let end = if node.layers.is_empty() { node.end.to_u64() } else { node.position + hnsw_width(o) }
+            out.push_bytes(bytes[node.position..end])
+            if node.layers.is_empty() {
+                let links = node.links.to_u64() * 16
+                if links > state.budget { fail .Limit }
+                state.budget -= links
+            }
+        }
         for layer in node.layers {
-            if layer.len() > budget / 16 { fail .Limit }
-            budget -= layer.len() * 16
+            if layer.len() > state.budget / 16 { fail .Limit }
+            state.budget -= layer.len() * 16
             bind.Pack.pack(layer.len(), mut out.items)
             for edge in layer { bind.Pack.pack(edge.slot, mut out.items) }
         }
-        if out.len() > HNSW_FRAME - 4 { fail .Limit }
+        state.slot += 1
     }
-    let crc = std.hash.crc32(out.view_of())
-    out.push_u32_le(crc)
+    state.written += out.len() - start
+    if state.written > HNSW_FRAME - 4 { fail .Limit }
+    state.crc = std.hash.crc32_from(state.crc, out.view_of()[start..])
+    if state.slot != graph.nodes.len() { return false }
+    out.push_u32_le(state.crc)
+    true
+}
+
+/// THG v1. Preserve retired routing nodes and edge order so a reload
+/// keeps the search path and the next insertion's promotion.
+pub fn encode_hnsw(graph: Hnsw) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let state = GraphEncoder {}
+    while !graph_chunk(graph, [], mut state, mut out)? {}
     move out
 }
 
@@ -149,6 +186,7 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
         let vector = hnsw_read_vector(data, mut r, o, owned)?
         let layers: Vec<Vec<HnswEdge>> = []
         if owned { layers.reserve(height) }
+        let before = budget
         for level in 0..height {
             let links = hnsw_read_layer(data, mut r, o, level, slot, mut seen, mut budget, owned)?
             if owned { layers.push(move links) }
@@ -156,7 +194,10 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
         if height > tallest { g.entry = slot; tallest = height }
         if live { g.count += 1 }
         g.latest.insert_str_view(id, slot)
-        g.nodes.push(HnswNode { id: move id, live, vector: move vector, layers: move layers, position })
+        // At most 128 + 23 * 64 links. Absolute offsets are bounded by ANN_BYTES.
+        let end = if owned { 0u32 } else { (origin + r.at).to_u32() }
+        let links = if owned { 0u16 } else { ((before - budget) / 16).to_u16() }
+        g.nodes.push(HnswNode { id: move id, live, vector: move vector, layers: move layers, position, end, links })
     }
     if r.at != data.len || (n > 0 && g.count * 4 <= n * 3) { fail .Corrupt }
     g.charge = HNSW_BUDGET - budget

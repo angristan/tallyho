@@ -4,21 +4,40 @@ priv const ANN_BYTES: u64 = 1_073_741_824
 
 // THA v1: count, length-prefixed stable IDs and 32-byte coordinate digests,
 // then the complete graph frame. The outer checksum binds both parts together.
-priv fn encode_ann(cache: AnnCache) -> Vec<u8> fails { Error } {
-    let data: Vec<u8> = [84, 72, 65, 1]
-    bind.Pack.pack(cache.slots.len(), mut data.items)
-    for i in 0..cache.slots.len() {
-        let id = cache.slots.keys_view()[i]
-        let slot = cache.slots.values_view()[i]
+priv struct AnnEncoder {
+    entry: u64 = 0
+    written: u64 = 0
+    graph: GraphEncoder = GraphEncoder {}
+    hash: std.hash.Blake3 = std.hash.Blake3.new()
+}
+
+// Append to the caller's buffer. File writers recycle it after each chunk;
+// in-memory encoding retains exactly the same bytes, including both checksums.
+priv fn ann_chunk(cache: AnnCache, bytes: [u8], mut state: AnnEncoder, mut data: Vec<u8>) -> bool fails { Error } {
+    let start = data.len()
+    if state.written == 0 {
+        data.push_bytes([84, 72, 65, 1])
+        bind.Pack.pack(cache.slots.len(), mut data.items)
+    }
+    while state.entry < cache.slots.len() && data.len() - start < GRAPH_CHUNK {
+        let id = cache.slots.keys_view()[state.entry]
+        let slot = cache.slots.values_view()[state.entry]
         bind.Pack.pack(id, mut data.items)
         data.push_bytes(cache.digests.view_of()[slot * 32..slot * 32 + 32])
-        if data.len() > ANN_BYTES - 32 { fail .Limit }
+        state.entry += 1
     }
-    let frame = encode_hnsw(cache.graph)?
-    if frame.len() > ANN_BYTES - 32 - data.len() { fail .Limit }
-    data.push_bytes(frame.view_of())
-    let digest = std.hash.blake3(data.view_of())
-    data.push_bytes(digest)
+    let done = data.len() - start < GRAPH_CHUNK && graph_chunk(cache.graph, bytes, mut state.graph, mut data)?
+    state.written += data.len() - start
+    if state.written > ANN_BYTES - 32 { fail .Limit }
+    state.hash.update(data.view_of()[start..])
+    if done { data.push_bytes(state.hash.finish()) }
+    done
+}
+
+priv fn encode_ann(cache: AnnCache) -> Vec<u8> fails { Error } {
+    let data: Vec<u8> = []
+    let state = AnnEncoder {}
+    while !ann_chunk(cache, [], mut state, mut data)? {}
     move data
 }
 
@@ -51,17 +70,45 @@ priv fn read_ann(bytes: [u8], mapped: bool) -> AnnCache fails { Error } {
     AnnCache { graph: move graph, slots: move slots, digests: move digests }
 }
 
-/// Atomically replace an explicit cache path separate from all index files.
-pub fn save_ann(path: str, reader: Ann) needs { std.sys.Fs } fails { Error } {
+// A receipt is computed from the exact digest we wrote, before publication.
+// Never reread the path: another publisher could have replaced it.
+priv fn stage_ann(file: std.sys.AtomicFile, reader: Ann, checkpoint: bool)
+    -> Option<AnnCheckpoint> needs { std.sys.Fs } fails { Error } {
+    let state = AnnEncoder {}
+    let data: Vec<u8> = []
+    loop {
+        data.clear()
+        let done = ann_chunk(reader.cache, reader.backing.view_of(), mut state, mut data)?
+        file.write_all(data.view_of()) catch { _ => fail .Io }
+        if done { break }
+    }
+    if !checkpoint { return .None }
+    let .Some(receipt) = ann_binding(reader.index, data.view_of(), reader.longest_id) else { fail .Invalid }
+    .Some(move receipt)
+}
+
+priv fn publish_ann(path: str, reader: Ann, checkpoint: bool)
+    -> Option<AnnCheckpoint> needs { std.sys.Fs } fails { Error } {
     if path.is_empty() { fail .Invalid }
     if ann_mapped(reader) {
-        // A mapped graph is still byte-for-byte valid for this snapshot.
         // Atomic replacement leaves this mapping on the old inode.
-        publish(path, reader.backing.view_of(), true)?
-        return
+        let bytes = reader.backing.view_of()
+        let receipt: Option<AnnCheckpoint> = if checkpoint { ann_binding(reader.index, bytes, reader.longest_id) } else { .None }
+        if checkpoint && receipt.is_none() { fail .Invalid }
+        publish(path, bytes, true)?
+        return move receipt
     }
-    let data = encode_ann(reader.cache)?
-    publish(path, data.view_of(), true)?
+    let file = std.sys.AtomicFile.create(path, 384) catch { _ => fail .Io }
+    let receipt = stage_ann(file, reader, checkpoint) catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e }
+    }
+    commit_file(move file, true)?
+    move receipt
+}
+
+/// Atomically replace an explicit cache path separate from all index files.
+pub fn save_ann(path: str, reader: Ann) needs { std.sys.Fs } fails { Error } {
+    let _ = publish_ann(path, reader, false)?
 }
 
 /// A loaded cache still requires sync_ann before it can serve queries.

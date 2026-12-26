@@ -1,0 +1,59 @@
+namespace tallyho
+
+// Large stable IDs force separate digest-table and graph pages without a
+// large or expensive graph. The last row of a page may cross its target.
+priv fn ann_many_pages() -> Ann fails { Error } {
+    let source = TypedBatch { schema: vector_schema(true, false) }
+    let suffix = std.text.repeat("v", 49152)
+    for i in 0..15 {
+        source.documents.push(vector_doc("$i-$suffix", "same", 1.0, i.to_f64())?)
+    }
+    build_ann(in_memory_typed(source)?, ann_example())?
+}
+
+test "ANN page boundaries preserve both frame checksums, including when reusing the output buffer" {
+    let reader = ann_many_pages()?
+    defer close_ann(move reader)
+    let encoded = encode_ann(reader.cache)?
+    let pages = AnnEncoder {}
+    let raw: Vec<u8> = []
+    let at: u64 = 0
+    let chunks: u64 = 0
+    loop {
+        raw.clear()
+        let done = ann_chunk(reader.cache, [], mut pages, mut raw)?
+        assert raw.len() <= 2 * (GRAPH_CHUNK + HNSW_ID)
+        assert std.bytes.eq(raw.view_of(), encoded.view_of()[at..at + raw.len()])
+        at += raw.len()
+        chunks += 1
+        if done { break }
+    }
+    assert at == encoded.len() && chunks >= 4
+    let again = decode_ann(encoded.view_of())?
+    assert again.graph.count == 15 && again.graph.charge == reader.cache.graph.charge
+    assert std.bytes.eq(encode_ann(again)?.view_of(), encoded.view_of())
+    let budget = GraphEncoder { budget: 1 }
+    assert (try graph_chunk(reader.cache.graph, [], mut budget, mut raw)) is .Err(.Limit)
+    let frame = GraphEncoder { written: HNSW_FRAME - 4 }
+    assert (try graph_chunk(reader.cache.graph, [], mut frame, mut raw)) is .Err(.Limit)
+    let sidecar = AnnEncoder { written: ANN_BYTES - 32 }
+    assert (try ann_chunk(reader.cache, [], mut sidecar, mut raw)) is .Err(.Limit)
+}
+
+test "a middle-page ANN write failure aborts the staged file and preserves the previous cache" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let path = "/graph.ann"
+        let old = build_ann(in_memory_typed(mapped_ann_docs(8)?)?, ann_example())?
+        defer close_ann(move old)
+        save_ann(path, old)?
+        let next = ann_many_pages()?
+        defer close_ann(move next)
+        // The small file used a single write and two syncs.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 5, space: 0 })
+        assert (try save_ann(path, next)) is .Err(.Io)
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert load_ann(path)?.graph.count == 8
+        save_ann(path, next)?
+        assert load_ann(path)?.graph.count == 15
+    }
+}
