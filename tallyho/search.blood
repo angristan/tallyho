@@ -623,8 +623,13 @@ priv fn scan_page(index: Index, query: Query, sparse: bool, stop: std.sync.WaitF
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let total: u64 = 0
     let single = query.nodes.is_empty() && plan.clauses.len() == 1 && !(plan.clauses[0].occur is .Prohibited)
+    let precise = sparse && precision_union(query, plan)
     for seg in index.segments {
         if stop.is_set() { return .None }
+        if precise {
+            total += collect_precision(seg, plan, fields, mut heap, stop)?
+            continue
+        }
         if sparse && plan.k > 0 && !query.nodes.is_empty() &&
            sparse_nested(seg, query, plan, fields, mut heap, stop)? is .Some(matches) {
             total += matches

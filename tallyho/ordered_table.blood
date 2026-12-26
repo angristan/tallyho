@@ -142,20 +142,22 @@ priv fn table_filters(seg: Segment, query: Query, mut words: Vec<u64>, stop: std
     }
 }
 
+priv fn table_scorer(weight: Weight, boost: f64, cached: bool) -> TableScorer fails { Error } {
+    let scorer = TableScorer { weight, boost, cached }
+    if cached {
+        for count in 1..=4u64 {
+            for length in 1..128u64 {
+                scorer.values[(count - 1) * 128 + length] = bm25_length(weight, length, count)? * boost
+            }
+        }
+    }
+    move scorer
+}
+
 priv fn table_scorers(plan: SearchPlan, weights: [Weight; 8], df: [u64; 8]) -> Vec<TableScorer> fails { Error } {
     let scorers = Vec.with_capacity<TableScorer>(plan.clauses.len())
     for j in 0..plan.clauses.len() {
-        let clause = plan.clauses[j]
-        let weight = weights[j]
-        let scorer = TableScorer { weight, boost: clause.boost, cached: df[j] >= 1024 }
-        if scorer.cached {
-            for count in 1..=4u64 {
-                for length in 1..128u64 {
-                    scorer.values[(count - 1) * 128 + length] = bm25_length(weight, length, count)? * clause.boost
-                }
-            }
-        }
-        scorers.push(move scorer)
+        scorers.push(table_scorer(weights[j], plan.clauses[j].boost, df[j] >= 1024)?)
     }
     move scorers
 }

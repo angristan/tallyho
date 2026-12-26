@@ -102,6 +102,11 @@ def flat(writer, reader, index):
     for hit in rounded["hits"]:
         assert hit["score"] == struct.unpack("<f", struct.pack("<f", hit["score"]))[0]
     assert rounded["hits"] != writer("search", index, **dict(precision, tantivy_f32=False))["hits"]
+    terms = [dict(field="body", text=t) for t in ("green", "teal", "blue", "teal")]
+    union = dict(precision, clauses=terms, offset=13)
+    counted = writer("search", index, **union)
+    assert counted == reader("search", index, **union) and counted["hits"]
+    assert counted["hits"] == reader("top", index, **union)
     # Repeated dense scorers, missing lanes and unequal ID spans. Even
     # when every contribution underflows, zero-score hits must survive.
     for boost in (0.25, 5e-324):

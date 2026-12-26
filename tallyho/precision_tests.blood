@@ -86,10 +86,168 @@ test "a common term still matches when its single-precision IDF rounds to zero" 
     assert hits[0].score == 0.0 && hits[1].score == 0.0
     q.clauses.push(Clause { field: "body", text: "missing" })
     let either = plan_index(index, q, index.count)?
+    assert precision_union(q, either)
+    let union: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    assert collect_precision(index.segments[0], either, fields, mut union, std.sync.WaitFlag.new())? == 3
+    assert std.json.encode(page_hits(move union, 0)) == std.json.encode(hits)
     let rows = match_rows(index.segments[0], q, either, fields, mut work)?
     for i in 0..rows.len() {
         assert rows[i].blocked == (row_id(index.segments[0], i) == "b") && rows[i].score == 0.0
     }
+}
+
+priv fn compare_precision_union(index: Index, query: Query, supported: bool) fails { Error } {
+    let plan = plan_index(index, query, index.count)?
+    assert precision_union(query, plan) == supported
+    let reference = search_exhaustive(index, query)?
+    assert std.json.encode(search(index, query)?) == std.json.encode(reference)
+    assert std.json.encode(top_k(index, query)?) == std.json.encode(reference.hits)
+}
+
+test "single precision disjunctions scan complete lists in input order across edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-f32")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..4096u64 {
+            let words = if i % 7 == 0 { "red red " } else { "gray " }
+            if i % 13 == 0 { words.push("blue ") }
+            if i % 179 == 0 { words.push(std.text.repeat("pad ", 135)) }
+            words.push("common")
+            batch.documents.push(competitive_doc("id${10000 + i}", words))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10080"],
+                                    documents: [competitive_doc("id10000", "new red blue")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { tantivy_f32: .Some(true), limit: 37, offset: 61 }
+        for word in ["missing", "common", "red", "blue", "red", "new"] {
+            q.clauses.push(Clause { field: "body", text: word.clone() })
+        }
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            for norms in [false, true] {
+                q.tantivy_norms = norms
+                compare_precision_union(index, q, true)?
+            }
+        }
+        q.limit = 0
+        compare_precision_union(index, q, false)?
+        q.limit = 1
+        q.offset = 0
+        // Even a hidden posting in a physical-statistics search must
+        // fail validation. No live-DF pass visits this row first.
+        index.segments[1].lengths[80] = 1
+        assert (try search(index, q)) is .Err(.Corrupt)
+        assert (try top_k(index, q)) is .Err(.Corrupt)
+        assert (try search_exhaustive(index, q)) is .Err(.Corrupt)
+    }
+}
+
+test "single precision packed terms include short tails and check masked rows before scoring" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-f32-paged")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8321u64 {
+            let words = if i % 4 != 0 { "red " } else { "gray " }
+            if i % 31 == 0 { words.push(std.text.repeat("red ", 6)) }
+            if i % 257 == 0 { words.push(std.text.repeat("pad ", 131)) }
+            words.push("common")
+            batch.documents.push(competitive_doc("id${10000 + i}", words))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10080", "id10192", "id18320"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[1]
+        assert seg.flat.norms != 0
+        let term = lookup_terms(seg, "body", "red", "term")?[0]
+        let data = term_bytes(seg, term)?
+        let table = open_blocks(data, row_count(seg))?
+        assert table.df >= 4096 && ordered_width(data, block_frame(data, table, 0)?)? <= 8
+        let common = term_bytes(seg, lookup_terms(seg, "body", "common", "term")?[0])?
+        let blocks = open_blocks(common, row_count(seg))?
+        // Row 80 shares a block with a long position. Row 192 takes
+        // the packed path and row 8320 occupies the one-row tail.
+        assert blocks.df == 8321
+        assert ordered_width(common, block_frame(common, blocks, 0)?)? > 8
+        assert ordered_width(common, block_frame(common, blocks, 1)?)? <= 8
+        let q = Query { tantivy_f32: .Some(true), limit: 35, offset: 61,
+                        clauses: [Clause { field: "body", text: "common" }] }
+        compare_precision_union(index, q, true)?
+        q.clauses.push(Clause { field: "body", text: "red" })
+        q.clauses.push(Clause { field: "body", text: "common" })
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            for norms in [false, true] {
+                q.tantivy_norms = norms
+                compare_precision_union(index, q, true)?
+            }
+        }
+        q.clauses[1].index_option = .Some("basic")
+        compare_precision_union(index, q, true)?
+        let stop = std.sync.WaitFlag.new()
+        let seen: u64 = 0
+        precision_list(seg, term, Weight { idf: 1.0, average: 2.0, tantivy_f32: true }, stop) { _, _ =>
+            seen += 1
+            stop.notify_all()
+        }?
+        assert seen == 128
+        let path = "$root/seg-1.th"
+        let original = std.sys.Fs.read(path)?
+        for row in [80u64, 192, 8320] {
+            let bytes = original.clone()
+            bytes[seg.flat.norms + row] = 1
+            let crc = std.hash.crc32(bytes.view_of()[0..seg.start])
+            bytes.put_u32_le(bytes.len() - 4, crc)
+            publish(path, bytes.view_of(), false)?
+            let bad = open_index(root)?
+            defer close(move bad)
+            assert (try search(bad, q)) is .Err(.Corrupt)
+            assert (try top_k(bad, q)) is .Err(.Corrupt)
+            assert (try search_exhaustive(bad, q)) is .Err(.Corrupt)
+        }
+        assert search(index, q)?.total == 8318
+    }
+}
+
+test "single precision unions respect field boundaries and fall back for other shapes" {
+    let batch = mapped_fixture(1537)
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query { tantivy_f32: .Some(true), limit: 13, clauses: [
+        Clause { field: "title", text: "café" }, Clause { field: "content", text: "green" }
+    ] }
+    assert search(index, q)?.total == 1537
+    compare_precision_union(index, q, true)?
+    q.allowed_ids = .Some([batch.documents[0].id.clone()])
+    compare_precision_union(index, q, false)?
+    q.allowed_ids = .None
+    q.ranges = [Range { name: "price", low: 0, high: 12 }]
+    compare_precision_union(index, q, false)?
+    q.ranges = []
+    q.tags = [Field { name: "topic", value: "group1" }]
+    compare_precision_union(index, q, false)?
+    q.tags = []
+    q.sort = "price"
+    compare_precision_union(index, q, false)?
+    q.sort = ""
+    q.tie_break = "price"
+    compare_precision_union(index, q, false)?
+    q.tie_break = ""
+    q.clauses[0].occur = "must"
+    compare_precision_union(index, q, false)?
+    q.clauses[0].occur = "not"
+    compare_precision_union(index, q, false)?
+    q.clauses[0].occur = "should"
+    q.clauses[0].field = ""
+    compare_precision_union(index, q, false)?
+    q.clauses[0] = Clause { field: "content", text: "green tea", kind: "phrase" }
+    compare_precision_union(index, q, false)?
 }
 
 test "f32 scoring uses global shard statistics and rounds every required contribution" {

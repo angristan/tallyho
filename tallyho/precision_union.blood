@@ -1,0 +1,103 @@
+namespace tallyho
+
+// Each explicitly named term has one list per segment. With only optional
+// clauses we need neither per-row clause counts nor field deduplication.
+priv fn precision_union(query: Query, plan: SearchPlan) -> bool {
+    if !plan.tantivy_f32 || plan.k == 0 || plan.clauses.is_empty() ||
+       !plain_rank(query) || query.allowed_ids.is_some() || column_filters(query) { return false }
+    for c in plan.clauses {
+        if !(c.occur is .Optional) || !c.lexical || c.kind != "term" || c.words.len() != 1 ||
+           !c.variants.is_empty() || c.field.is_empty() || c.json.is_some() { return false }
+    }
+    true
+}
+
+// Reuse the packed gap decoder and cache full contributions, including
+// IDF. Factoring IDF out of the table would change the rounding order.
+@overflow(wrap)
+priv fn precision_list(seg: Segment, term: u64, weight: Weight, stop: std.sync.WaitFlag,
+                       visit: (u64, f32) -> () fails E) fails { Error, E } {
+    if stop.is_set() { return }
+    let packed: Option<TermInfo> = .None
+    if seg.flat.norms != 0 && weight.average > 0.0 {
+        let info = term_info(seg, term)?
+        if info.df >= 4096 { packed = .Some(info) }
+    }
+    let .Some(list) = packed else {
+        let _ = scan_until(seg, term, .None, stop) { item =>
+            if row_live(seg, item.row) {
+                visit(item.row, bm25_length(weight, item.length, item.count)?.to_f32())?
+            }
+            true
+        }?
+        return
+    }
+    let data = list_bytes(seg, list)?
+    let table = open_blocks_mode(data, row_count(seg), term_mode(seg, term))?
+    if table.df != list.df { fail .Corrupt }
+    let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + table.rows]
+    let scorer = table_scorer(weight, 1.0, true)?
+    let block = DenseBlock {}
+    for b in 0..table.blocks {
+        if stop.is_set() { return }
+        let f = block_frame(data, table, b)?
+        let width = ordered_width(data, f)?
+        if width <= 8 {
+            ordered_walk(data, f, width, 0) { _, row, count, last =>
+                if row >= norms.len { fail .Corrupt }
+                let length = norms[row].to_u64()
+                if last >= length { fail .Corrupt }
+                if row_live(seg, row) { visit(row, table_score(scorer, length, count)?.to_f32())? }
+            }?
+            continue
+        }
+        frame_counts(data, f, mut block.items)?
+        for i in 0..f.n {
+            let item = block.items[i]
+            let length = norms[item.row].to_u64()
+            if item.last >= length { fail .Corrupt }
+            if row_live(seg, item.row) { visit(item.row, table_score(scorer, length, item.count)?.to_f32())? }
+        }
+    }
+}
+
+// Validate every posting, including hidden rows. A zero IDF can leave a
+// real match with score zero, so track membership separately from the sum.
+priv fn collect_precision(seg: Segment, plan: SearchPlan, fields: Map<str, FieldStats>,
+                          mut heap: std.BinaryHeap<Ranked>, stop: std.sync.WaitFlag) -> u64 fails { Error } {
+    let total: u64 = 0
+    if plan.clauses.len() == 1 {
+        let clause = plan.clauses[0]
+        for term in clause_terms(seg, clause)? {
+            let weight = clause_weight(fields, term_field(seg, term), clause)?
+            precision_list(seg, term, weight, stop) { i, score =>
+                total += 1
+                dense_hit(mut heap, plan.k, seg, i, score.to_f64())?
+            }?
+        }
+        return total
+    }
+    let scores = Vec.filled<f32>(row_count(seg), 0.0)
+    let members = Vec.filled<u64>((row_count(seg) + 63) / 64, 0)
+    for clause in plan.clauses {
+        if stop.is_set() { return 0 }
+        for term in clause_terms(seg, clause)? {
+            let weight = clause_weight(fields, term_field(seg, term), clause)?
+            precision_list(seg, term, weight, stop) { i, score =>
+                members[i / 64] |= 1u64 << (i % 64)
+                scores[i] += score
+            }?
+        }
+    }
+    for page in 0..members.len() {
+        if page % 32 == 0 && stop.is_set() { return 0 }
+        let bits = members[page]
+        total += bits.popcount()
+        while bits != 0 {
+            let i = page * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            dense_hit(mut heap, plan.k, seg, i, scores[i].to_f64())?
+        }
+    }
+    total
+}
