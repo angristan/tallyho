@@ -64,7 +64,12 @@ pub fn build_ann(move index: Index, options: HnswOptions) -> Ann fails { Error }
 
 // Validate a cache's vector as well as its digest. An intact table alone
 // cannot establish the graph's association between IDs and coordinates.
-priv fn ann_node(graph: Hnsw, id: str) -> view HnswNode from { graph } fails { Error } {
+priv fn ann_node(graph: Hnsw, id: str, hint: u64) -> view HnswNode from { graph } fails { Error } {
+    // Digest order often follows insertion order. Recycling, compaction
+    // and reordered sidecars can break that correspondence.
+    if hint < graph.nodes.len() && graph.nodes[hint].live && graph.nodes[hint].id == id {
+        return graph.nodes[hint]
+    }
     let .Some(slot) = graph.latest.lookup(id) else { fail .Corrupt }
     if slot >= graph.nodes.len() { fail .Corrupt }
     let node = graph.nodes[slot]
@@ -72,8 +77,9 @@ priv fn ann_node(graph: Hnsw, id: str) -> view HnswNode from { graph } fails { E
     node
 }
 
-priv fn ann_check_vector(graph: Hnsw, bytes: [u8], id: str, values: [f64], scale: f64) fails { Error } {
-    let node = ann_node(graph, id)?
+priv fn ann_check_vector(graph: Hnsw, bytes: [u8], id: str, values: [f64], scale: f64,
+                         hint: u64 = std.u64.MAX) fails { Error } {
+    let node = ann_node(graph, id, hint)?
     let size = if node.position != 0 { graph.options.dimensions }
                else if graph.options.quantized { node.vector.codes.len() } else { node.vector.values.len() }
     if size != values.len { fail .Corrupt }

@@ -47,6 +47,10 @@ test "ANN validation accepts reordered live IDs and rejects missing IDs with val
     for mapped in [true, false] {
         let decoded = read_ann(valid.view_of(), mapped)?
         assert decoded.graph.latest.lookup(decoded.slots.keys_view()[0]) == .Some(7)
+        let id = decoded.slots.keys_view()[0]
+        assert ann_node(decoded.graph, id, 0)?.id == id
+        assert ann_node(decoded.graph, id, 7)?.id == id
+        assert (try ann_node(decoded.graph, "missing", 7)) is .Err(.Corrupt)
         assert (try read_ann(bad.view_of(), mapped)) is .Err(.Corrupt)
     }
 }
@@ -62,6 +66,10 @@ test "graph validation follows the last retired occurrence before a live duplica
     let bytes = encode_hnsw(g)?
     let decoded = decode_hnsw(bytes.view_of())?
     assert decoded.latest.lookup("0") == .Some(2)
+    for hint in 0..3 {
+        let current = ann_node(decoded, "0", hint)?
+        assert current.live && current.id == "0"
+    }
     assert decoded.latest.lookup("9") == .Some(9)
     g.nodes[3].id = "0"
     assert hnsw_corrupt(g)?

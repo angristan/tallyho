@@ -1,5 +1,33 @@
 namespace tallyho
 
+test "projected signed codes reconstruct exact coordinate bytes and reject the reserved byte in every lane" {
+    let options = ann_example()
+    options.quantized = true
+    for width in [1u64, 2, 15, 16, 17, 33, 384, 16384] {
+        options.dimensions = width
+        let scan = ann_sync_buffers(options, true)
+        let scale = 1.7
+        let expected: Vec<u8> = []
+        let norm: i32 = 0
+        scan.codes.put_u64_le(0, scale.to_bits())
+        for i in 0..width {
+            let q = ((i * 41) % 255).to_i32() - 127
+            norm += q * q
+            scan.codes[8 + i] = ((q + 256) % 256).to_u8()
+            expected.push_u64_le((q.to_f64() / 127.0 * scale).to_bits())
+        }
+        let raw = scan.codes.clone()
+        assert decoded_ann_codes(mut scan)? is .Some(.Codes(inverse)) && inverse == 1.0 / std.f64.sqrt(norm.to_f64())
+        assert scan.coordinates == expected
+        for i in 0..width { assert scan.codes[i + 8].to_u64() == (i * 41) % 255 }
+        for i in 0..std.num.min(width, 33u64) {
+            scan.codes = raw.clone()
+            scan.codes[8 + i] = 128
+            assert (try decoded_ann_codes(mut scan)) is .Err(.Corrupt)
+        }
+    }
+}
+
 test "ANN projected sync validates the last F64 payload even after spotting a replacement" {
     let source = TypedBatch { schema: vector_schema(true, false) }
     for i in 0..32 { source.documents.push(vector_doc("doc-$i", "note", 1.0, i.to_f64())?) }
@@ -72,6 +100,53 @@ test "ANN saved slots survive mixed rows and equal generation replacements with 
             defer close_ann(move same)
             assert ann_mapped(same) && ann_changes(same).unchanged == 47 && ann_reused(same) == 0
             check_mapped_pages(same, owned)?
+        }
+    }
+}
+
+priv fn inspect_damaged_column(root: str, path: str, mapped: bool) needs { std.sys.Fs } fails { Error } {
+    let index = open_index(root)?
+    let columns = index.segments[0].columns.tags.values_view_mut()
+    assert columns.len == 1 && columns[0].binary.len() == columns[0].stride * 65 && columns[0].stride > 0
+    let end = columns[0].binary.len() - 1
+    columns[0].binary[end] = 128
+    if mapped {
+        let file = map_ann(path) catch { e => { close(move index); fail e } }
+        close_ann(sync_mapped_ann(move index, move file)?)
+    } else {
+        let cache = load_ann(path) catch { e => { close(move index); fail e } }
+        close_ann(sync_ann(move index, move cache)?)
+    }
+}
+
+test "mapped and owned ANN validate the last packed byte before reusing a dense column" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-packed-i8")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph")?
+        let source = TypedBatch { schema: vector_schema(true, false) }
+        let options = ann_example()
+        options.dimensions = 129
+        for i in 0..65 {
+            let doc = TypedDocument { id: "v-$i" }
+            let e = sample_embedding(0.0, 0.0)
+            e.values = Vec.filled(129, 0.0)
+            e.values[0] = 127.0
+            e.values[128] = i.to_f64()
+            add_embedding_as(source.schema, mut doc, e, .I8)?
+            source.documents.push(move doc)
+        }
+        let _ = commit_typed(root, source)?
+        mapped_ann_write(root, path, options)?
+        let mapped = open_ann(root, path)?
+        defer close_ann(move mapped)
+        assert ann_mapped(mapped) && ann_changes(mapped).unchanged == 65
+        let owned = sync_ann(open_index(root)?, load_ann(path)?)?
+        defer close_ann(move owned)
+        assert ann_changes(owned).unchanged == 65
+        for mapped_cache in [false, true] {
+            assert (try inspect_damaged_column(root, path, mapped_cache)) is .Err(.Corrupt)
         }
     }
 }

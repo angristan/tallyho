@@ -1,12 +1,5 @@
 namespace tallyho
 
-@derive(Copy)
-priv struct AnnCode {
-    fraction: f64
-    square: i32
-    graph: u8
-}
-
 priv struct AnnSync {
     prefix: str = ""
     compact: str = ""
@@ -14,7 +7,7 @@ priv struct AnnSync {
     coordinates: Vec<u8> = []
     values: Vec<f64> = []
     codes: Vec<u8> = []
-    table: Vec<AnnCode> = []
+    fractions: Vec<f64> = []
     scratch: Vec<u8> = []
 }
 
@@ -34,14 +27,9 @@ priv fn ann_sync_buffers(options: HnswOptions, projected: bool) -> AnnSync {
         scan.binary_prefix = move header
         scan.codes = Vec.filled<u8>(options.dimensions + 8, 0)
         // Round the division before multiplying by each row's scale,
-        // exactly as embedding_values does. Index by the raw THV byte.
-        scan.table = Vec.with_capacity(256)
-        for i in 0..256 {
-            let biased = i.to_u8() ^ 128
-            let q = biased.to_i32() - 128
-            scan.table.push(AnnCode { fraction: q.to_f64() / 127.0, square: q * q,
-                                      graph: if biased == 0 { 255 } else { biased - 1 } })
-        }
+        // exactly as embedding_values does. Index by the validated THG code.
+        scan.fractions = Vec.with_capacity(255)
+        for i in 0..255 { scan.fractions.push((i.to_f64() - 127.0) / 127.0) }
     }
     move scan
 }
@@ -60,26 +48,41 @@ priv fn ann_codes(text: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Er
     decoded_ann_codes(mut scan)?
 }
 
+// Rebase two's complement to graph codes in place. The forbidden -128
+// becomes 255 and is rejected by the same norm check used on graph load.
+@overflow(wrap)
+priv fn ann_bias_codes(mut codes: [u8]) {
+    let bias = std.simd.u8x16.splat(127)
+    let i: u64 = 0
+    while i + 16 <= codes.len {
+        let next = std.simd.u8x16.load(codes, i) + bias
+        std.simd.u8x16.store(next, mut codes, i)
+        i += 16
+    }
+    while i < codes.len { codes[i] += 127; i += 1 }
+}
+
 priv fn decoded_ann_codes(mut scan: AnnSync) -> Option<AnnPayload> fails { Error } {
     let size = scan.codes.len()
     let scale = std.f64.from_bits(std.bytes.load_u64_le(scan.codes.view_of(), 0))
     if !scale.is_finite() || scale <= 0.0 { fail .Corrupt }
     if scale < std.f64.MIN_POSITIVE * 128.0 { return .None }
-    // Even 16384 reserved codes sum to only 16384 * 128².
-    let peak: i32 = 0
-    let norm: i32 = 0
-    let table = scan.table.view_of()
+    let codes = scan.codes.items.slice_mut(8, size)
+    ann_bias_codes(mut codes)
+    let norm = hnsw_code_norm(codes)?
+    let table = scan.fractions.view_of()
     let coords = scan.coordinates.items.slice_mut(0, scan.coordinates.len())
-    for i in 8..size {
-        let entry = table[scan.codes[i].to_u64()]
-        peak = std.num.max(peak, entry.square)
-        norm += entry.square
-        std.bytes.store_u64_le_slice(mut coords, (i - 8) * 8, (entry.fraction * scale).to_bits())
-        scan.codes[i] = entry.graph
+    let factor = std.simd.f64x2.splat(scale)
+    let i: u64 = 0
+    while i + 2 <= codes.len {
+        let pair = std.simd.f64x2.from_array([table[codes[i].to_u64()], table[codes[i + 1].to_u64()]])
+        std.simd.f64x2.store(pair * factor, mut coords, i * 8)
+        i += 2
     }
-    // A reserved -128 outranks either valid peak, even in a mixed row.
-    if peak != 127 * 127 { fail .Corrupt }
-    .Some(.Codes(1.0 / std.f64.sqrt(norm.to_f64())))
+    if i < codes.len {
+        std.bytes.store_u64_le_slice(mut coords, i * 8, (table[codes[i].to_u64()] * scale).to_bits())
+    }
+    .Some(.Codes(1.0 / std.f64.sqrt(norm)))
 }
 
 priv fn ann_projected(seg: Segment, row: u64, field: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Error } {
@@ -127,9 +130,9 @@ priv fn ann_match_row(cache: AnnCache, bytes: [u8], seg: Segment, row: u64, sche
         let digest = std.hash.blake3(scan.coordinates.view_of())
         if !ann_match_digest(cache, slot, digest, mut seen)? { return .Some(false) }
         match payload {
-            .Floats(scale) => ann_check_vector(cache.graph, bytes, id, scan.values.view_of(), scale)?,
+            .Floats(scale) => ann_check_vector(cache.graph, bytes, id, scan.values.view_of(), scale, slot)?,
             .Codes(inverse) => {
-                let node = ann_node(cache.graph, id)?
+                let node = ann_node(cache.graph, id, slot)?
                 let codes = if node.position == 0 { node.vector.codes.view_of() }
                             else { bytes[node.position..node.position + o.dimensions] }
                 if inverse != node.vector.inverse || !std.bytes.eq(codes, scan.codes.view_of()[8..]) { fail .Corrupt }
@@ -143,7 +146,7 @@ priv fn ann_match_row(cache: AnnCache, bytes: [u8], seg: Segment, row: u64, sche
     let .Some(slot) = ann_match_slot(cache, id, count)? else { return .Some(false) }
     let digest = ann_digest(item, mut scan.scratch)
     if !ann_match_digest(cache, slot, digest, mut seen)? { return .Some(false) }
-    ann_check_vector(cache.graph, bytes, id, item.value.values.view_of(), item.scale)?
+    ann_check_vector(cache.graph, bytes, id, item.value.values.view_of(), item.scale, slot)?
     .Some(true)
 }
 
