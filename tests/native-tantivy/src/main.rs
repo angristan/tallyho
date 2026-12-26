@@ -1,4 +1,5 @@
 mod multifield;
+mod ranking;
 
 use std::io::{self, BufRead, Read};
 use std::time::Instant;
@@ -341,10 +342,11 @@ fn main() -> Result<()> {
         [cmd, root] if cmd == "multi-stream" => multifield::stream(root)?,
         [cmd, root] if cmd == "multi-read" => read(root, true)?,
         [cmd, root] if cmd == "score" => score(root)?,
+        [cmd, root, scores] if cmd == "audit" => ranking::audit(root, scores)?,
         [cmd, root, count, seed] if cmd == "get" => get(root, count.parse()?, seed.parse()?)?,
         _ => {
             return Err(
-                "usage: native-tantivy {build|stream|read|score|multi-stream|multi-read} ROOT or get ROOT COUNT SEED"
+                "usage: native-tantivy {build|stream|read|score|multi-stream|multi-read} ROOT, audit ROOT SCORES or get ROOT COUNT SEED"
                     .into(),
             )
         }

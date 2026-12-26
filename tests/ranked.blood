@@ -1,0 +1,93 @@
+namespace measure
+
+@derive(std.Json)
+priv struct Request {
+    queries: Vec<tallyho.Query>
+    repeats: u64
+}
+
+priv fn ordinal(id: str) -> u64 fails { tallyho.Error } {
+    if id.len() != 9 || !id.starts_with("d") { fail .Invalid }
+    let row: u64 = 0
+    for j in 1..9 {
+        let digit = id.byte(j).to_u64()
+        if digit < 48 || digit > 57 { fail .Invalid }
+        row = row * 10 + digit - 48
+    }
+    row
+}
+
+priv fn check_page(index: tallyho.Index, q: tallyho.Query, count: u64, values: Vec<f64>) fails { tallyho.Error } {
+    let page = tallyho.search(index, q)?
+    let top = tallyho.top_k(index, q)?
+    if page.total != count || page.hits.len() != std.num.min(count, q.limit) || top.len() != page.hits.len() {
+        fail .Corrupt
+    }
+    if top.is_empty() { return }
+    let shown = Set.new<u64>()
+    let last: u64 = 0
+    for i in 0..top.len() {
+        let row = ordinal(top[i].id)?
+        if row >= values.len() || values[row] < 0.0 || values[row] != top[i].score ||
+           page.hits[i].id != top[i].id || page.hits[i].score != top[i].score || !shown.insert(row) { fail .Corrupt }
+        if i > 0 && (values[last] < values[row] || (values[last] == values[row] && last > row)) { fail .Corrupt }
+        last = row
+    }
+    for i in 0..values.len() {
+        if (values[i] > values[last] || (values[i] == values[last] && i < last)) && !shown.contains(i) { fail .Corrupt }
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+    if args.len() < 3 { fail .Invalid }
+    let raw = std.sys.Fs.read_text(args[1]) catch { e => fail .Io }
+    let request = std.json.decode<Request>(raw) catch { e => fail .Invalid }
+    if request.queries.len() + 2 != args.len() { fail .Invalid }
+    let index = tallyho.open_index(args[0])?
+    defer tallyho.close(move index)
+    let n = tallyho.stats(index).documents
+    if n == 0 || n > 2000000 { fail .Limit }
+    for i in 0..request.queries.len() {
+        let q = request.queries[i]
+        if q.offset != 0 || q.limit == 0 || q.limit > 10000 { fail .Invalid }
+        let expected = std.sys.Fs.read(args[i + 2]) catch { e => fail .Io }
+        if expected.len() != n { fail .Invalid }
+        let values = Vec.filled(n, -1.0f64)
+        let text = !q.clauses.is_empty()
+        let count = tallyho.visit_ranked(index, q) { id, score =>
+            if !score.is_finite() || score < 0.0 || (score > 0.0) != text { fail tallyho.Error.Corrupt }
+            let row = ordinal(id)?
+            if row >= n || expected[row] != 1 { fail tallyho.Error.Corrupt }
+            expected[row] = 0
+            values[row] = score
+            true
+        }?
+        for bit in expected { if bit != 0 { fail .Corrupt } }
+        check_page(index, q, count, values)?
+        // Little-endian u64 count, followed by one f64 per fixture ID.
+        let out = std.bytes.Bytes.with_capacity(n * 8 + 8)
+        out.push_u64_le(count)
+        for v in values { out.push_u64_le(v.to_bits()) }
+        std.sys.Stdio.write_out(out) catch { e => fail .Io }
+    }
+}
+
+// Use as the only source with bench/package.blood. Each membership
+// file has one byte per ID (0 or 1) in d00000000, d00000001, ... order.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            e => {
+                let reason = match e {
+                    .Invalid => "expected index, request and one membership file per query",
+                    .Limit => "expected 1 to 2000000 documents",
+                    .Corrupt => "corrupt index, membership, score or page mismatch",
+                    _ => "index or file error",
+                }
+                std.sys.Stdio.eprintln("ranked: $reason")
+                return 1
+            }
+        }
+        0
+    }
+}
