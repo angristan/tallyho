@@ -91,6 +91,17 @@ def flat(writer, reader, index):
     full = page(writer, reader, "search", index, clauses=clauses, limit=33)
     assert full["total"] == total and len(full["hits"]) == 33
     compare(broad["hits"], full["hits"][:32])
+    # Require exactly the same binary32 values, including the phrase
+    # contribution and the accumulation order of the disjunction.
+    precision = dict(tantivy_stats=True, tantivy_norms=True, tantivy_f32=True, limit=20,
+                     clauses=clauses + [dict(field="body", text="blue green", kind="phrase"),
+                                        dict(field="body", text="teal")])
+    rounded = writer("search", index, **precision)
+    assert rounded == reader("search", index, **precision) and rounded["total"] == total
+    assert rounded["hits"] == reader("top", index, **precision)
+    for hit in rounded["hits"]:
+        assert hit["score"] == struct.unpack("<f", struct.pack("<f", hit["score"]))[0]
+    assert rounded["hits"] != writer("search", index, **dict(precision, tantivy_f32=False))["hits"]
     # Repeated dense scorers, missing lanes and unequal ID spans. Even
     # when every contribution underflows, zero-score hits must survive.
     for boost in (0.25, 5e-324):
@@ -358,6 +369,16 @@ def vectors(writer, reader, index):
     compare([h["score"] for h in ranked["hits"]], [2.35, 1.5, 0.])
     preferred = dict(relative, k=1, evidence=dict(text="Find AX-23"))
     compare(hybrid(**preferred)["hits"], [dict(ranked["hits"][2], promoted="Literal")])
+    check = hybrid(**preferred, answer={})
+    assert check.pop("answer") == "Weak"
+    compare(check, hybrid(**preferred))
+    for question, decision in (("Find AX-23", "Show"), ("What time for AX-23?", "MissingValue"),
+                               ("Find AX-23+", "MissingCode"), ("Find AX-23 or AX-23+", "Ambiguous")):
+        request = dict(preferred, embedding=vector(-1, 0), evidence=dict(text=question), lexical_weight=0)
+        assessed = hybrid(**request, answer={})
+        assert ids(assessed) == ["stone"] and assessed.pop("answer") == decision
+        compare(assessed, hybrid(**request))
+    reader("hybrid", index, **relative, answer={}, reject=True)
     filtered = hybrid(**dict(preferred, lexical=dict(lexical, allowed_ids=["cat", "kitten"])))
     assert filtered["candidates"] == 2 and ids(filtered) == ["cat"]
     compare(filtered["hits"], [ranked["hits"][1]])
@@ -375,6 +396,26 @@ def vectors(writer, reader, index):
     nearest = page(writer, reader, "knn", index, **cutoff)
     assert ids(nearest) == ["stone", "puma"] and nearest["total"] == 2
     compare(page(writer, reader, "ann-knn", index, graph, query=cutoff)["hits"], nearest["hits"])
+
+
+def packed_cosines(writer, reader, index, previous):
+    # Keep cancellation-sensitive rounding identical to the decoded scorer,
+    # including a final coordinate outside a complete block.
+    def vector(values):
+        return dict(field="dense", model="precise", values=values)
+
+    query = dict(embedding=vector([1] * 129), k=65)
+    index.mkdir()
+    for mode in ("F32", "F64"):
+        path = index / mode
+        docs = [dict(document(f"v{i}"), embeddings=[vector([1, 1e-17, -1, 1e-17] * 32 + [i * 1e-18])])
+                for i in range(65)]
+        writer("commit-vectors", path, schema=SCHEMA, storage=mode, documents=docs)
+        expected = writer("knn", path, **query)
+        assert expected["total"] == 65 and len(expected["hits"]) == 65
+        assert expected == reader("knn", path, **query)
+        if previous:
+            assert expected == previous("knn", path, **query)
 
 
 def wide_vectors(writer, reader, index, previous):
@@ -587,6 +628,7 @@ def main():
                 check(writer, reader, Path(root) / check.__name__)
             for check in (wide_vectors, small_commits):
                 check(writer, reader, Path(root) / check.__name__, cli(args.previous_010) if args.previous_010 else None)
+            packed_cosines(writer, reader, Path(root) / "cosines", cli(args.previous_011) if args.previous_011 else None)
             compressed_commits(writer, reader, Path(root) / "compressed", cli(args.previous_011) if args.previous_011 else None)
             mapped_columns(writer, reader, Path(root) / "mapped", cli(args.previous) if args.previous else None)
             if args.previous_07:
