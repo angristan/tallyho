@@ -114,6 +114,47 @@ test "sparse paged reads check postings before and after stored document reads" 
     }
 }
 
+test "broad phrase and completion expansions reset sparse advice even with only short lists" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cold-words")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        let letters = "abcdefghijklmnop"
+        for i in 0..8192u64 {
+            let a = i % 16
+            let b = i / 16 % 16
+            let value = "once abcd${letters[a..a + 1]}${letters[b..b + 1]}xy"
+            let doc = competitive_doc("id${10000 + i}", value)
+            doc.stored = std.text.repeat("x", 128)
+            batch.documents.push(move doc)
+        }
+        let _ = commit(root, batch)?
+        for mode in ["phrase_prefix", "regex_phrase", "suggest", "fuzzy", "spelling"] {
+            let index = open_index(root)?
+            defer close(move index)
+            let seg = index.segments[0]
+            assert seg.meta.paged && seg.flat.words == 257 && seg.map.len() >= 1024 * 1024
+            let advised = sparse_advised(seg)
+            let narrow = Query { clauses: [Clause { kind: "phrase_prefix", field: "body", text: "once abcda" }] }
+            assert count(index, narrow)? == 512 && sparse_advised(seg) == advised
+            if mode == "spelling" {
+                let query = spelling_query(index, SpellingQuery { field: "body", text: "abcdzzxy", max_edits: 2 })?
+                assert query.clauses.len() == 2
+            } else if mode == "suggest" || mode == "fuzzy" {
+                let request = SuggestQuery { field: "body", text: "abcd", max_edits: if mode == "suggest" { 0 } else { 1 } }
+                assert typo_search(index, request)?.total == 8192
+            } else {
+                let c = if mode == "phrase_prefix" {
+                    Clause { kind: "phrase_prefix", field: "body", text: "once abcd" }
+                } else { Clause { kind: "regex_phrase", field: "body", terms: ["once", "abcd.*"] } }
+                assert count(index, Query { clauses: [move c] })? == 8192
+            }
+            assert !sparse_advised(seg)
+        }
+    }
+}
+
 test "a speculative read-ahead probe cannot make a range depend on prior reads" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-cold-hint")?
