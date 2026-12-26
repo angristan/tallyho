@@ -66,12 +66,12 @@ priv fn multi_values(mut state: MultiInput, columns: Columns, row: u64,
         if codes.len() > limit || codes.len() > state.inputs { fail .Limit }
         state.inputs -= codes.len()
         // Tag ordinals are distinct per row but local to a segment.
-        let keys = col.dictionary.keys_view()
         for code in codes {
-            let i = code.to_u64()
-            if keys[i].len() > state.bytes { fail .Limit }
-            state.bytes -= keys[i].len()
-            values.push(state.tags.ensure_str(keys[i], 0).to_i64())
+            let scratch = ""
+            let key = tag_key(col, code.to_u64(), mut scratch)
+            if key.len() > state.bytes { fail .Limit }
+            state.bytes -= key.len()
+            values.push(state.tags.ensure_str(key, 0).to_i64())
         }
     }
     move values

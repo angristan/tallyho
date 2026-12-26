@@ -109,7 +109,13 @@ priv fn read_fast(columns: Columns, row: u64, plan: FastPlan, mut values: Vec<Ty
         }
     } else if columns.tags.get_view(plan.name) is .Some(col) {
         for code in tag_ordinals(col, row) {
-            values.push(fast_tag(plan.kind, col.dictionary.keys_view()[code.to_u64()])?)
+            if col.stride == 0 {
+                values.push(fast_tag(plan.kind, col.dictionary.keys_view()[code.to_u64()])?)
+            } else if plan.kind is .Bytes {
+                values.push(.Bytes(byte_key(col, code.to_u64()).to_vec()))
+            } else {
+                values.push(fast_tag(plan.kind, std.enc.hex_str(byte_key(col, code.to_u64())))?)
+            }
         }
     }
 }
@@ -132,7 +138,10 @@ priv fn fast_tag_matches(columns: Columns, row: u64, tag: Field, name: str, mut 
     json_charge(mut budget.work, 1)?
     json_charge(mut budget.bytes, tag.name.len())?
     if tag.name != name { return false }
-    json_charge(mut budget.bytes, tag_value(columns, row, tag).len())?
+    if columns.indirect.contains(name) {
+        let .Some(col) = columns.tags.get_view(name) else { fail .Corrupt }
+        json_charge(mut budget.bytes, tag_size(col, tag_ordinals(col, row)[0].to_u64()))?
+    } else { json_charge(mut budget.bytes, tag.value.len())? }
     true
 }
 
@@ -241,7 +250,8 @@ pub fn fast_stats(index: Index, field: FastField) -> FastStats fails { Error } {
                 result.count += count
                 result.missing -= 1
                 for code in codes {
-                    let key = col.dictionary.keys_view()[code.to_u64()]
+                    let scratch = ""
+                    let key = tag_key(col, code.to_u64(), mut scratch)
                     if tags.contains(key) { continue }
                     if tags.len() >= AGG_BUCKET_LIMIT || key.len() > bytes { fail .Limit }
                     bytes -= key.len()

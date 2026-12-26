@@ -1,0 +1,134 @@
+namespace tallyho
+
+test "packed byte keys preserve FAST, grouping, filters and mixed segment order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("packed-bytes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = TypedBatch { schema: Schema { fields: [
+            SchemaField { name: "dense", kind: .Bytes, indexed: false, fast: .Some(true), stored: .Some(true) },
+            SchemaField { name: "data", kind: .Bytes, indexed: false, fast: .Some(true), stored: .Some(false) },
+            SchemaField { name: "cat", kind: .Facet },
+            SchemaField { name: "label", kind: .Keyword }
+        ] } }
+        let v = Embedding { field: "dense", model: "test", values: Vec.filled(384, 1.0) }
+        for i in 0..96 {
+            let doc = TypedDocument { id: "doc$i", stored: "source:$i" }
+            v.values[i] = -1.0
+            add_embedding_as(batch.schema, mut doc, v, .I8)?
+            v.values[i] = 1.0
+            if i != 5 {
+                doc.fields.push(TypedField { name: "data", value: .Bytes(Vec.filled(128, (i % 80).to_u8())) })
+            }
+            doc.fields.push(TypedField { name: "cat", value: .Facet("/a/b${i % 3}") })
+            doc.fields.push(TypedField { name: "label", value: .Keyword("k${i % 2}") })
+            batch.documents.push(move doc)
+        }
+        let _ = commit_typed(root, batch)?
+        let tail = TypedDocument { id: "extra", fields: [TypedField { name: "data", value: .Bytes([3, 5]) }] }
+        let _ = commit_typed(root, TypedBatch { schema: batch.schema.clone(), documents: [tail.clone()] })?
+        batch.documents.push(move tail)
+        let expected = in_memory_typed(batch)?
+        defer close(move expected)
+        let actual = open_index(root)?
+        defer close(move actual)
+        verify(actual)?
+        let seg = actual.segments[1]
+        for field in ["data", "dense"] {
+            let .Some(col) = seg.columns.tags.get_view(field) else { fail Error.Invalid }
+            assert col.stride >= 128 && col.dictionary.len() == 0
+            for id in ["doc5", "doc12", "extra"] {
+                assert std.json.encode(header(actual, id)?) == std.json.encode(header(expected, id)?)
+                assert std.json.encode(get_typed(actual, id)?) == std.json.encode(get_typed(expected, id)?)
+                for selector in [FastField.Typed(field.clone()), FastField.Keyword(field.clone())] {
+                    assert std.json.encode(fast_values(actual, id, selector)?) == std.json.encode(fast_values(expected, id, selector)?)
+                    assert std.json.encode(fast_stats(actual, selector)?) == std.json.encode(fast_stats(expected, selector)?)
+                }
+            }
+            let q = Query { limit: 100 }
+            for ascending in [true, false] {
+                let keys: Vec<SortKey> = [SortKey { field: field.clone(), kind: "keyword", ascending }]
+                assert sorted_ids(actual, q, keys)? == sorted_ids(expected, q, keys)?
+            }
+            let by = CollapseBy.Keyword(field.clone())
+            assert collapse(actual, q, by)?.groups == collapse(expected, q, by)?.groups
+            assert std.json.encode(top_hits(actual, q, field, 10, 2)?) == std.json.encode(top_hits(expected, q, field, 10, 2)?)
+            for level in [Level { kind: "terms", field: field.clone(), zero_terms: .Some(true), min_doc_count: .Some(0), order: "key_asc" },
+                          Level { kind: "cardinality", field: field.clone() }, occurrence_metric(field)] {
+                let request = Aggregation { levels: [level.clone()] }
+                assert std.json.encode(aggregate(actual, q, request)?) == std.json.encode(aggregate(expected, q, request)?)
+                if level.kind == "terms" {
+                    let none = Query { allowed_ids: .Some([]) }
+                    let empty = aggregate(actual, none, request)?
+                    assert !empty.is_empty() && empty[0].count == 0
+                    assert std.json.encode(empty) == std.json.encode(aggregate(expected, none, request)?)
+                }
+            }
+            let tree = AggregationTree { specs: [AggSpec { name: "best", level: Level { kind: "top_hits", size: 3 },
+                hit_sort: [SortKey { field: field.clone(), kind: "keyword" }], docvalue_fields: ["dense", "data"] }] }
+            assert std.json.encode(aggregate_tree(actual, q, tree)?) == std.json.encode(aggregate_tree(expected, q, tree)?)
+            for invalid in [Query { tags: [Field { name: field.clone(), value: "00" }] },
+                            Query { tag_filters: [TagFilter { name: field.clone(), include: ["00"] }] },
+                            Query { clauses: [Clause { field: field.clone(), kind: "tag", text: "00" }] },
+                            Query { clauses: [Clause { field: field.clone(), kind: "tag_range", lower: .Some("00") }] }] {
+                assert (try search(actual, invalid)) is .Err(.Invalid)
+            }
+            let bad = FacetRequest { field: field.clone(), roots: ["/"] }
+            assert (try collect_facets(actual, q, bad)) is .Err(.Invalid)
+            let exists = Query { clauses: [Clause { field: field.clone(), kind: "fast_exists" }] }
+            assert count(actual, exists)? == 96
+        }
+        let q = Query { tag_filters: [TagFilter { name: "label", include: ["k0"] }] }
+        let facets = FacetRequest { field: "cat", roots: ["/a"] }
+        assert std.json.encode(collect_facets(actual, q, facets)?) == std.json.encode(collect_facets(expected, q, facets)?)
+        let terms = MultiTerms { fields: ["data", "dense"] }
+        assert std.json.encode(multi_terms(actual, q, terms)?) == std.json.encode(multi_terms(expected, q, terms)?)
+        let query = KnnQuery { embedding: move v, tag_filters: q.tag_filters.clone() }
+        assert std.json.encode(knn(actual, query)?.hits) == std.json.encode(knn(expected, query)?.hits)
+    }
+}
+
+test "packed byte keys reject noncanonical hex before folding spelling" {
+    for tail in ["AF", "fg", "a"] {
+        let col = TagColumn { dictionary: Map.new() }
+        for i in 0..64 {
+            let key = std.enc.hex_str(Vec.filled(128, i.to_u8()).view_of())
+            if i == 63 { key.push(tail) } else { key.push(std.text.repeat("0", tail.len())) }
+            append_tag(mut col, i, key)
+        }
+        assert (try pack_byte_keys(mut col)) is .Err(.Corrupt)
+    }
+}
+
+test "packed I8 sync ignores a foreign model and rejects a reserved code in the last row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("packed-ann")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let bad = std.r#test.TempDir.join(temp, "bad")?
+        let path = std.r#test.TempDir.join(temp, "graph")?
+        let batch = TypedBatch { schema: vector_schema(true, false) }
+        let options = ann_example()
+        options.dimensions = 128
+        options.quantized = true
+        for i in 0..65 {
+            let v = Embedding { field: "dense", model: "example/v1", values: Vec.filled(128, 1.0) }
+            if i == 0 { v.model = "foreign/v1" }
+            v.values[i] = -1.0
+            let doc = TypedDocument { id: "doc$i" }
+            add_embedding_as(batch.schema, mut doc, v, .I8)?
+            batch.documents.push(move doc)
+        }
+        let _ = commit_typed(root, batch)?
+        mapped_ann_write(root, path, options)?
+        let reader = open_ann(root, path)?
+        defer close_ann(move reader)
+        assert ann_mapped(reader) && ann_changes(reader).unchanged == 64
+        let .Bytes(frame) = batch.documents[64].fields[0].value else { fail Error.Invalid }
+        let bytes = frame.clone()
+        bytes[bytes.len() - 1] = 128
+        batch.documents[64].fields[0].value = .Bytes(move bytes)
+        let _ = commit_typed(bad, batch)?
+        assert (try inspect_mapped_pair(bad, path)) is .Err(.Corrupt)
+    }
+}

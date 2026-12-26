@@ -10,6 +10,7 @@ priv struct AnnCode {
 priv struct AnnSync {
     prefix: str = ""
     compact: str = ""
+    binary_prefix: Vec<u8> = []
     coordinates: Vec<u8> = []
     values: Vec<f64> = []
     codes: Vec<u8> = []
@@ -30,6 +31,7 @@ priv fn ann_sync_buffers(options: HnswOptions, projected: bool) -> AnnSync {
     if options.quantized {
         header[3] = 3
         scan.compact = std.enc.hex_str(header.view_of())
+        scan.binary_prefix = move header
         scan.codes = Vec.filled<u8>(options.dimensions + 8, 0)
         // Round the division before multiplying by each row's scale,
         // exactly as embedding_values does. Index by the raw THV byte.
@@ -55,6 +57,11 @@ priv fn ann_codes(text: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Er
     let size = scan.codes.len()
     let out = scan.codes.items.slice_mut(0, size)
     let _ = std.enc.hex_decode(text[scan.compact.len()..], mut out) catch { _ => fail .Corrupt }
+    decoded_ann_codes(mut scan)?
+}
+
+priv fn decoded_ann_codes(mut scan: AnnSync) -> Option<AnnPayload> fails { Error } {
+    let size = scan.codes.len()
     let scale = std.f64.from_bits(std.bytes.load_u64_le(scan.codes.view_of(), 0))
     if !scale.is_finite() || scale <= 0.0 { fail .Corrupt }
     if scale < std.f64.MIN_POSITIVE * 128.0 { return .None }
@@ -78,7 +85,17 @@ priv fn ann_codes(text: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Er
 priv fn ann_projected(seg: Segment, row: u64, field: str, mut scan: AnnSync) -> Option<AnnPayload> fails { Error } {
     for tag in seg.meta.rows[row].tags {
         if tag.name != field { continue }
-        let text = tag_value(seg.columns, row, tag)
+        let raw = packed_tag(seg.columns, row, field)
+        if raw.len != 0 && !scan.codes.is_empty() {
+            let at = scan.binary_prefix.len()
+            if raw.len == at + scan.codes.len() && std.bytes.eq(raw[0..at], scan.binary_prefix.view_of()) {
+                let out = scan.codes.items.slice_mut(0, scan.codes.len())
+                let _ = std.slice.copy_from(mut out, raw[at..])
+                return decoded_ann_codes(mut scan)?
+            }
+        }
+        let scratch = ""
+        let text = tag_value(seg.columns, row, tag, mut scratch)
         if !scan.codes.is_empty() && text.len() == scan.compact.len() + 2 * scan.codes.len() &&
            text.starts_with(scan.compact) { return ann_codes(text, mut scan)? }
         // The THV v1 payload is already the little-endian input to ann_digest.

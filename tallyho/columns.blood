@@ -18,6 +18,10 @@ priv struct NumericColumn {
 priv struct TagColumn {
     // The map slot is the ordinal; its value is the last row that used it.
     dictionary: Map<str, u64>
+    // A wide, fixed-width, non-indexed Bytes dictionary can store its
+    // canonical keys in binary, in the same ordinal order.
+    stride: u64 = 0
+    binary: Vec<u8> = []
     rows: Vec<u64> = []
     starts: Vec<u64> = []
     ordinals: Vec<u32> = []
@@ -141,20 +145,75 @@ priv fn read_columns(mut rows: Vec<Row>, names: Set<str>) -> Columns fails { Err
             append_ordinal(mut col[slot], i, ordinal)
         }
     }
+    for name in columns.indirect.items_view() {
+        let .Some(slot) = columns.tags.index_of_str_opt(name) else { fail .Corrupt }
+        let fields = columns.tags.values_view_mut()
+        pack_byte_keys(mut fields[slot])?
+    }
     move columns
 }
 
-priv fn tag_key(col: TagColumn, i: u64) -> view str from { col } {
-    col.dictionary.keys_view()[i]
+// Only non-indexed, single-valued FAST Bytes reach this point. Their
+// queries need ordinal -> key, never the inverse index. Keep small and
+// variable-width dictionaries on the ordinary path.
+priv fn pack_byte_keys(mut col: TagColumn) fails { Error } {
+    let keys = col.dictionary.keys_view()
+    if keys.len < 64 || keys[0].len() < 256 { return }
+    let width = keys[0].len()
+    if width > 65536 { fail .Corrupt }
+    for key in keys { if key.len() != width { return } }
+    let stride = width / 2
+    let data: Vec<u8> = Vec.filled(keys.len * stride, 0)
+    for i in 0..keys.len {
+        // hex_decode also accepts uppercase. Check canonical keys before
+        // discarding the original spelling, including keys on hidden rows.
+        check_typed_tag(.Bytes, keys[i])?
+        let out = data.items.slice_mut(i * stride, (i + 1) * stride)
+        let _ = std.enc.hex_decode(keys[i], mut out) catch { _ => fail .Corrupt }
+    }
+    col.dictionary = Map.new()
+    col.stride = stride
+    col.binary = move data
 }
 
-priv fn tag_value(columns: Columns, row: u64, tag: Field) -> view str from { columns, tag } {
+priv fn byte_key(col: TagColumn, i: u64) -> [u8] {
+    col.binary.view_of()[i * col.stride..(i + 1) * col.stride]
+}
+
+priv fn packed_tag(columns: Columns, row: u64, name: str) -> [u8] from { columns } {
+    let .Some(col) = columns.tags.get_view(name) else { return "" }
+    if col.stride == 0 { return "" }
+    let codes = tag_ordinals(col, row)
+    if codes.len == 0 { return "" }
+    byte_key(col, codes[0].to_u64())
+}
+
+priv fn tag_size(col: TagColumn, i: u64) -> u64 {
+    if col.stride != 0 { return 2 * col.stride }
+    col.dictionary.keys_view()[i].len()
+}
+
+priv fn tag_key(col: TagColumn, i: u64, mut scratch: str) -> view str from { col, scratch } {
+    if col.stride == 0 { return col.dictionary.keys_view()[i] }
+    scratch = std.enc.hex_str(byte_key(col, i))
+    scratch
+}
+
+priv fn tag_value(columns: Columns, row: u64, tag: Field, mut scratch: str) -> view str from { columns, tag, scratch } {
     if columns.indirect.len() == 0 || !columns.indirect.contains(tag.name) { return tag.value }
     // read_columns creates an ordinal for every present field, including
     // the empty byte string. Schema validation rejects a second occurrence.
     let .Some(slot) = columns.tags.index_of_str_opt(tag.name) else { return tag.value }
     let codes = tag_ordinals(columns.tags.values_view()[slot], row)
-    tag_key(columns.tags.values_view()[slot], codes[0].to_u64())
+    tag_key(columns.tags.values_view()[slot], codes[0].to_u64(), mut scratch)
+}
+
+priv fn owned_tag(columns: Columns, row: u64, tag: Field) -> str {
+    if columns.indirect.len() == 0 || !columns.indirect.contains(tag.name) { return tag.value.clone() }
+    let .Some(col) = columns.tags.get_view(tag.name) else { return tag.value.clone() }
+    let code = tag_ordinals(col, row)[0].to_u64()
+    if col.stride != 0 { return std.enc.hex_str(byte_key(col, code)) }
+    col.dictionary.keys_view()[code].clone()
 }
 
 priv fn copy_tags(columns: Columns, row: u64, tags: Vec<Field>) -> Vec<Field> {
@@ -162,7 +221,7 @@ priv fn copy_tags(columns: Columns, row: u64, tags: Vec<Field>) -> Vec<Field> {
     if columns.indirect.len() != 0 {
         for i in 0..tags.len() {
             if columns.indirect.contains(tags[i].name) {
-                copy[i].value = tag_value(columns, row, tags[i]).to_owned()
+                copy[i].value = owned_tag(columns, row, tags[i])
             }
         }
     }

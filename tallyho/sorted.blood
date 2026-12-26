@@ -52,10 +52,11 @@ priv struct SortBoundary {
     values: Vec<JsonSortValue> = []
 }
 
-priv fn sort_keyword(columns: Columns, row: u64, key: SortKey) -> Option<view str> {
+priv fn sort_keyword(columns: Columns, row: u64, key: SortKey, mut scratch: str) -> Option<view str> from { columns, scratch } {
     let .Some(col) = columns.tags.get_view(key.field) else { return .None }
     let codes = tag_ordinals(col, row)
     if codes.len() == 0 { return .None }
+    if col.stride != 0 { return .Some(tag_key(col, codes[0].to_u64(), mut scratch)) }
     let values = col.dictionary.keys_view()
     let best = codes[0].to_u64()
     // The column keeps the first occurrence of each distinct value.
@@ -131,8 +132,19 @@ priv fn sort_order(index: Index, a: SortRow, b: SortRow, key: SortKey) -> Orderi
         return missing_order(x.is_none(), y.is_none(), key.missing_first)
     }
     if key.kind == "keyword" {
-        let x = sort_keyword(left.columns, a.row, key)
-        let y = sort_keyword(right.columns, b.row, key)
+        // Binary and lowercase hex have identical lexical order. Mixed
+        // segments fall through to the canonical spelling comparison.
+        if left.columns.indirect.len() != 0 && right.columns.indirect.len() != 0 {
+            let m = packed_tag(left.columns, a.row, key.field)
+            let n = packed_tag(right.columns, b.row, key.field)
+            if m.len != 0 && n.len != 0 {
+                return if key.ascending { std.bytes.cmp(m, n) } else { std.bytes.cmp(n, m) }
+            }
+        }
+        let first = ""
+        let second = ""
+        let x = sort_keyword(left.columns, a.row, key, mut first)
+        let y = sort_keyword(right.columns, b.row, key, mut second)
         if x is .Some(m) && y is .Some(n) { return if key.ascending { m.cmp(n) } else { n.cmp(m) } }
         return missing_order(x.is_none(), y.is_none(), key.missing_first)
     }

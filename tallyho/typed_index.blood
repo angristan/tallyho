@@ -247,7 +247,10 @@ priv fn check_schema_rows(index: Index, schema: Schema) fails { Error } {
                     if !fast_enabled(schema.fields[i]) || field.value.len() > BUILDER_DOCUMENT_LIMIT {
                         fail .Corrupt
                     }
-                } else { check_typed_tag(schema.fields[i].kind, tag_value(seg.columns, r, field))? }
+                } else if !(schema.fields[i].kind is .Bytes) || packed_tag(seg.columns, r, field.name).len == 0 {
+                    let text = ""
+                    check_typed_tag(schema.fields[i].kind, tag_value(seg.columns, r, field, mut text))?
+                }
             }
             for i in required { if seen[i] != stamp { fail .Corrupt } }
         }

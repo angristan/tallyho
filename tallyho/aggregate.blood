@@ -358,9 +358,12 @@ priv fn collect_level(mut state: Collector, level: Level, source: LevelSource, p
             if codes.len() != 0 {
                 let slot = metric_group(mut state, parent, name, level.field)?
                 for code in codes {
-                    let key = col.dictionary.keys_view()[code.to_u64()]
-                    charge_group(mut state, key.len())?
-                    remember_distinct(mut state, slot, key, level)?
+                    charge_group(mut state, tag_size(col, code.to_u64()))?
+                    if col.stride == 0 {
+                        remember_distinct(mut state, slot, col.dictionary.keys_view()[code.to_u64()], level)?
+                    } else {
+                        remember_distinct(mut state, slot, std.enc.hex_str(byte_key(col, code.to_u64())), level)?
+                    }
                 }
                 return
             }
@@ -372,8 +375,12 @@ priv fn collect_level(mut state: Collector, level: Level, source: LevelSource, p
         if columns.tags.get_view(level.field) is .Some(col) {
             let codes = tag_ordinals(col, row)
             for code in codes {
-                let key = col.dictionary.keys_view()[code.to_u64()]
-                let .Some(slot) = tag_bucket(mut state, level, source, parent, name, key)? else { continue }
+                let bucket = if col.stride == 0 {
+                    tag_bucket(mut state, level, source, parent, name, col.dictionary.keys_view()[code.to_u64()])?
+                } else {
+                    tag_bucket(mut state, level, source, parent, name, std.enc.hex_str(byte_key(col, code.to_u64())))?
+                }
+                let .Some(slot) = bucket else { continue }
                 if enter_bucket(mut state.groups[slot], visit) && children { state.pending.push(slot) }
             }
             if codes.len() != 0 { return }

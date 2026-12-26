@@ -151,6 +151,11 @@ priv fn gather_terms(mut state: Collector, i: u64, level: Level, source: LevelSo
             }
         } else if seg.columns.tags.get_view(level.field) is .Some(col) {
             for key in col.dictionary.keys_view() { dictionary_term(mut state, i, source, key)? }
+            if col.stride != 0 {
+                for ordinal in 0..col.binary.len() / col.stride {
+                    dictionary_term(mut state, i, source, std.enc.hex_str(byte_key(col, ordinal)))?
+                }
+            }
         }
     }
 }

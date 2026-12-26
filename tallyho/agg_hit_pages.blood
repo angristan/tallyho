@@ -60,10 +60,11 @@ priv fn tree_hit_keys(mut state: Collector, keys: Vec<SortKey>, columns: Columns
             charge_aggregation(mut state, 0, key.field.len())?
             if columns.tags.get_view(key.field) is .Some(col) {
                 for code in tag_ordinals(col, row) {
-                    charge_group(mut state, col.dictionary.keys_view()[code.to_u64()].len())?
+                    charge_group(mut state, tag_size(col, code.to_u64()))?
                 }
             }
-            if sort_keyword(columns, row, key) is .Some(text) {
+            let scratch = ""
+            if sort_keyword(columns, row, key, mut scratch) is .Some(text) {
                 charge_aggregation(mut state, 0, text.len())?
                 bytes += text.len()
                 value.text = text.to_owned()
