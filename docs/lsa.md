@@ -102,6 +102,10 @@ blood test tallyho/semantic_tests.blood --engine native --release
   vector matches before fusion. The bound is validated even for a query
   with no usable projection. Cosine search visits
   every eligible live document; `k` and `window` bound the retained hits.
+  Set `fusion: "Relative"` for within-window normalization. Optional
+  `evidence: "Auto"` (or `"Literal"`, `"Current"`, `"Earlier"`) uses
+  `text` and the stored `source` field for the
+  [identifier and decision checks](hybrid.md#prefer-a-code-or-decision).
 
 In Blood, call `train_text_model(documents, options)`, then
 `embed_batch(model, move batch, source, field)` to obtain a new typed batch

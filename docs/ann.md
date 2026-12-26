@@ -104,8 +104,8 @@ selective scan with no eligible vectors.
 counts qualifying hits from the final path before trimming to `k`; it
 can exceed `ef` after fallback. Breadth does not measure nodes visited.
 
-`ann_hybrid` uses the same [weighted reciprocal rank fusion](hybrid.md)
-and evidence as `hybrid_search`. Put shared filters in `lexical`. Lexical
+`ann_hybrid` uses the same [rank or score fusion](hybrid.md#ranking-and-filters)
+and optional preferences as `hybrid_search`. Put shared filters in `lexical`. Lexical
 clauses and nodes apply only to text. A document without a matching vector
 can still win on lexical evidence. `HybridPage.candidates` counts the union
 of the two windows. Each branch has a 16 MiB budget for retained IDs.
@@ -163,12 +163,13 @@ For [conversation retrieval](conversations.md#read-the-evidence), an active
 `1 <= k <= ef <= 10000`. Only adaptive reranking can skip traversal
 for short explicit allow-lists.
 The initial budget counts passages. The target counts distinct sources:
-`k` for vector-only search or `window` for hybrid. Scope and shared filters
+`k` for vector-only search or `window` for hybrid. An exact-code preference
+raises the vector-only target to at least `min(8, window)`. Scope and shared filters
 also apply to refinement, fallback and context.
 
 In **both** adaptive and fixed modes, a partial scan with too few sources
 triggers an exact vector scan. If the partial scan meets the target,
-Tallyho rescores all eligible vectors in the top `k` or `window` sources
+Tallyho rescores all eligible vectors in the shortlisted sources
 to find each source's best passage and optional `second_match`.
 Refinement can recover a missed exchange within a source, but cannot
 add a missed source.

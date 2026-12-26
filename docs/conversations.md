@@ -183,6 +183,8 @@ the graph's field, model and width.
 | `context` | 1 | Up to eight passages **per side**, in chronological order |
 | `second_match` | false | Include a second eligible match from the winning branch when available |
 | `min_cosine` | absent | Inclusive floor for vector scores only |
+| `fusion` | `"Rrf"` | Combine source ranks or use `"Relative"` scores |
+| `evidence` | absent | Original question and optional intent for citation selection |
 | `rank_constant` | 60 | Reciprocal rank offset, 1–1,000,000 |
 | `lexical_weight`, `vector_weight` | 1 each | Finite nonnegative weights. Zero disables a branch. |
 
@@ -198,14 +200,44 @@ can also appear as a neighbor. Use its ordinal to deduplicate display.
 
 Each branch ranks a source by its maximum eligible score. Ties within
 a source favor earlier ordinals. Source ties use ascending source IDs.
-A single active branch returns raw scores. When both are active, a
-branch contributes `weight / (rank_constant + rank)` using the one-based
-**source** rank. Each hit retains both available evidence records
+A single active branch returns raw scores. When both are active, the
+[fusion rule](hybrid.md#ranking-and-filters) uses the one-based **source**
+rank for `Rrf` or normalizes the source maxima for `Relative`.
+Each hit retains both available evidence records
 (`ordinal`, `rank`, `score`, `contribution`). The larger contribution
 selects `passage`; a tie selects the vector branch. `second_match` has
 its own raw `score`, `id` and `passage` and contributes no extra weight.
 The page's `candidates` counts the union of the bounded source windows.
 `lexical.limit` is ignored. Leave offset, sort and tie-break unset.
+
+To prefer an exact identifier or a decision, add for example
+`"evidence":{"text":"Which time did we decide on?","intent":"Current"}`.
+The [same intents and code rules](hybrid.md#prefer-a-code-or-decision)
+work with lexical, vector and combined search. Only user, assistant
+and unlabelled text can identify an exchange. Only assistant or
+unlabelled text supplies decision cues. Other roles still participate
+in ordinary search.
+
+An exact code can promote one source to the front. Within a source the
+engine checks the leading passage, its eligible runner-up and, for codes,
+the other branch's best passage. For a time preference it compares close
+matches in the first eight sources, favoring a stronger cue. When cues
+tie, chronology breaks a close tie (within 0.08 cosine or at least 80%
+of the best lexical score). Earlier ordinals win for `Earlier`, later
+ones for `Current`. A selection change sets `promoted`. The source keeps
+its score and branch maxima. If the primary citation changes, requesting
+`second_match` also returns the original winner. Context follows the new
+primary. The engine considers the alternative even if `second_match` is
+false.
+
+New passage indexes use catalog version 2. A message part with
+`continues: true` ends inside a longer message. The preference ignores
+ambiguous words at split boundaries without opening a denied neighbor.
+Tallyho 0.10 also reads and updates version 1 in place, preserving its
+original encoding. Since that catalog lacks the end marker, the preference
+conservatively ignores the trailing run of a single-part passage. Rebuild
+from the original messages to get version 2. Use a 0.10 reader for a new
+catalog; the underlying segment format is unchanged.
 
 For ANN, [build or sync](ann.md) a matching graph and use `rerank: true`.
 `ef` budgets eligible passages. Set `1 <= k <= ef <= 10000`. By default,
@@ -218,6 +250,8 @@ breadth without this shortcut.
 Tallyho groups the candidates, then scores the eligible vectors of the
 shortlisted conversations against the stored coordinates. It checks up
 to `k` sources for vector-only results and `window` for hybrid results.
+For a literal code, vector-only search also refines up to the first
+eight sources within `window`, even when `k` is smaller.
 This can recover a distant second match. A conversation missed by the
 graph can still be absent. If the scan examined only part of the index
 and failed to fill that shortlist, Tallyho scans all eligible vectors and

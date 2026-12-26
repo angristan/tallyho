@@ -210,19 +210,76 @@ with `window` and rejects nonzero offset, explicit sort and tie-break fields.
 | --- | ---: | --- |
 | `k` | 10 | Number returned, 1 through `window` (up to 10,000 for `knn`) |
 | `window` | 100 | Candidates per branch, maximum 10,000 |
+| `fusion` | `"Rrf"` | Reciprocal ranks or `"Relative"` scores |
 | `rank_constant` | 60 | Integer from 1 through 1,000,000 |
 | `lexical_weight`, `vector_weight` | 1 each | Finite nonnegative weights; at least one must be positive |
 | `min_cosine` | absent | Minimum vector score before fusion; a lexical match remains eligible |
+| `evidence` | absent | Optional [identifier or decision preference](#prefer-a-code-or-decision) |
 
-Each enabled branch contributes `weight / (rank_constant + rank)` for an ID
-in its window, starting at rank 1. Zero weight disables that branch; both
-inputs still require valid declarations. A contribution that underflows to
-zero is rejected. Scores sum across branches. Ties use ascending stable ID.
-Each branch has a 16 MiB budget for retained IDs.
+`Rrf` gives each ID in the branch window `weight / (rank_constant + rank)`,
+starting at rank 1. Even a negative cosine receives a positive vote.
+The engine rejects a rank vote that underflows to zero.
+
+`Relative` uses `weight × (score − low) / (high − low)`, with the minimum
+and maximum taken separately over each branch's eligible window. For
+example, cosines 0.9, 0.8 and 0.5 at weight 4 contribute 4, 3 and 0.
+When every score is equal, even in a one-hit window, each receives the
+full weight. A zero vote retains the candidate and its branch evidence.
+`rank_constant` still needs to be valid. Increasing `window` or changing
+filters can change contributions even for IDs whose rank stays the same.
+
+Zero weight disables a branch; both inputs still require valid declarations.
+The engine adds the votes and rejects nonfinite sums. Ties use ascending
+stable ID. Each branch has a 16 MiB budget for retained IDs.
 
 `HybridPage.candidates` counts unique IDs across the two windows before
 trimming. Each hit includes its fused score and `lexical` and `vector`
 evidence (`rank`, raw `score`, `contribution`), or `null` for an absent
-branch. The vector window can include zero and negative cosines; they still receive
-a positive contribution by rank. Candidates below both cutoffs cannot win. Increase `window` to admit
+branch. Candidates below both cutoffs cannot win. Increase `window` to admit
 more candidates; fusion holds at most twice that many IDs.
+
+## Prefer a code or decision
+
+For short notes, add the user's original question and the name of a
+stored text field to a `hybrid` request. `ann-hybrid` accepts the same
+fields inside `query`. For example, with the demo index above:
+
+```sh
+./th hybrid demo <<'JSON'
+{"lexical":{"clauses":[{"field":"body","text":"kitten"}]},
+ "embedding":{"field":"dense","model":"example/v1","values":[1,0]},
+ "k":2,"fusion":"Relative","vector_weight":4,
+ "evidence":{"field":"body","text":"Which kitten did we choose?","intent":"Auto"}}
+JSON
+```
+
+In this example neither document states a decision. `b` stays first.
+The preference reads only eligible hits. It can move **one** ID to the
+front before trimming to `k`. Use the returned order: a promoted hit
+has `promoted` set to the reason and keeps its original score and votes.
+An application that sorts the page again by score loses this preference.
+
+- `Literal` looks for one distinct ASCII identifier, 3–64 bytes, starting
+  with a letter and containing a digit. The separators `-`, `_`, `.`, `/`
+  and `:` can join alphanumeric runs. `AB-23` matches `AB-23.` but
+  misses `ab-23`, `AB-230` and `AB-23/R`. The first eight eligible IDs
+  in **each** branch can supply a literal match. Multiple distinct codes
+  in the question disable this part of the rule.
+- `Current` prefers confirmed or corrected wording; `Earlier` prefers
+  proposals and superseded wording. Both keep the literal check. Only
+  the top two fused IDs compete on wording, with a cosine difference
+  of at most 0.15 if both have vector scores, otherwise a shared lexical
+  score at least half the stronger one. Conflicting cues are neutral.
+- `Auto` (default when `evidence` is present) infers one of these intents
+  using [English and French words](../tallyho/evidence.blood). Ambiguous
+  questions use `Literal`. This rule can misread negation or a quoted
+  decision. Check the cited text before using it as an answer.
+
+`text` must be nonblank and at most 8,192 UTF-8 bytes. `field` defaults
+to `body` and must name a stored `Text` field (name up to 1,024 bytes).
+The selected values in each inspected document may total at most 65,536
+bytes. Exceeding a byte limit returns `Limit`. Omitting `evidence` skips
+these reads. [`search-text`](lsa.md#index-and-query) uses the fitted
+model's input field and query text, so its `evidence` takes the intent
+string directly. [Passage search](conversations.md#read-the-evidence)
+can also choose another exchange in the same conversation.

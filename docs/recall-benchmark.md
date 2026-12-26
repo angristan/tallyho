@@ -38,8 +38,10 @@ evaluation metadata. Only title and body enter each document embedding.
 LSA fits one shared projection over the corpus; use separate indexes
 and encoders for independent security domains.
 
-For the [two public collections](relevance.md#check-two-public-collections),
-set `data` to a directory containing the pinned archives. `--export`
+For [Cranfield and SciFact](relevance.md#check-two-public-collections),
+[BEIR NFCorpus](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip)
+and [BEIR ArguAna](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/arguana.zip),
+set `data` to a directory containing the [pinned archives](../tests/ir.py). `--export`
 checks hashes, record counts and judgments, then creates a new file.
 If the Cranfield download is gzip-compressed, decompress it to the
 specified plain tar before checking the pinned hash.
@@ -47,7 +49,18 @@ specified plain tar before checking the pinned hash.
 ```bash
 python3 -ISB tests/ir.py cranfield "$data/cran.tar.gz" --export "$work/cranfield.json"
 python3 -ISB tests/ir.py scifact "$data/scifact.zip" --export "$work/scifact.json"
+python3 -ISB tests/ir.py nfcorpus-dev "$data/nfcorpus.zip" --export "$work/nfcorpus-dev.json"
+python3 -ISB tests/ir.py nfcorpus "$data/nfcorpus.zip" --export "$work/nfcorpus.json"
+python3 -ISB tests/ir.py arguana "$data/arguana.zip" --export "$work/arguana.json"
 ```
+
+NFCorpus development drops the question duplicated in test. ArguAna
+requires `--recall`: remove the question's own ID in both branches
+and use the first 256 analyzed lexical terms. Keep the entire query
+for the encoder. The archive lacks the sole target of five questions.
+For a full-set mean multiply the reachable mean by 1,401 / 1,406.
+See the [evaluation plan](benchmarks/retrieval-010-plan.md) for the
+independently authored [bilingual notes](../tests/recall/notes-blind.json).
 
 The two session collections come from fast-resume's separate `blood`
 branch. Its `blood/docs/hybrid-study.md` explains how to export the
@@ -81,7 +94,7 @@ lexical and LSA controls, so one verifier invocation can check them.
 ```bash
 reports=()
 for form in lexical lsa 768-F64 768-F32 768-I8 512-I8 256-F32 256-I8 128-I8 \
-            256-I8-200 512-I8-200 768-I8-200; do
+            256-I8-200 512-I8-200 768-I8-200 768-F32-200; do
   IFS=- read -ra args <<< "$form"
   out="$work/run-$form.json"
   ./bench-th --recall "${args[@]}" < "$work/encoded.json" > "$out"
@@ -108,7 +121,10 @@ grades 0–255 and at least one positive grade for an answerable query.
 An empty list denotes a question with no answer. If using `scope`,
 provide a nonempty scope on every document and query. The default text
 field is `title + "\n" + body`; the lexical query is a disjunction
-of analyzed terms. For a custom application replay supply `batch` and
+of 1–256 analyzed terms. An optional `term_limit` from 1 to 256 keeps
+only that many leading terms; absent or zero rejects longer queries.
+`exclude_self: true` removes the query ID before either branch ranks.
+Omit both options for a custom application replay. Supply `batch` and
 `queries[].lexical` together. The batch must contain the same IDs in
 order and two text fields per document (title followed by body).
 The first row supplies the field declarations. Omit `scope` for this
@@ -127,8 +143,8 @@ model ID. Every retained prefix must have a nonzero norm. Storage
 precision affects documents. Query vectors remain unquantized and
 cosine normalizes both sides.
 
-Limits: 96 MiB of JSON, 1–10,000 documents, 1–512 queries, 1–4,096
-input dimensions, 128 bytes per ID and 4,096 bytes per query.
+Limits: 96 MiB of JSON, 1–10,000 documents, 1–2,048 queries, 1–4,096
+input dimensions, 128 bytes per ID and 8,192 bytes per query.
 The complete projected frame must fit 32,768 bytes; for example, 4,096
 binary64 coordinates already consume that budget before the header.
 Normal indexing, query and LSA training limits still apply. Exit code
@@ -136,14 +152,22 @@ Normal indexing, query and LSA training limits still apply. Exit code
 
 ## Interpret the report
 
-- The native report retains IDs, scores, both fusion orders, the
+- The native report retains IDs, branch scores, fusion orders, the
   protected-first order, wall times and the SHA-256 of the entire input.
   `index_bytes` counts segment files and `CURRENT`. `graph_bytes` here
   counts the entire optional `.ann` sidecar. In the separate
   [compact scale benchmark](ann-benchmark.md), the corresponding field
   is `ann.sidecar_bytes`.
+- `hybrid` uses equal weights and RRF constant 60. `weighted` and
+  `rrf6` use constant 1 and lexical:vector weights 1:2 and 1:6.
+  `relative` normalizes each branch separately at 1:4. `evidence` adds
+  [automatic preferences](hybrid.md#prefer-a-code-or-decision) to `rrf6`.
+  A blank application question or an inspected field above 65,536 bytes
+  keeps the `rrf6` order and records `evidence_skipped`. The verifier
+  counts these cases and excludes them from evidence timing.
 - Native means cover all positive topics. The verifier rechecks those
-  means and reports `quality` for the test split when present. `hit1`
+  means and reports `quality` for the test split when present. A
+  development-only run reports `split: "dev"`. `hit1`
   and `hit5` count topics with at least one positive by that rank.
   `mrr5` gives misses zero. `ndcg10` uses linear gains; `recall100`
   averages the fraction of relevant documents found for each topic.
@@ -157,13 +181,15 @@ Normal indexing, query and LSA training limits still apply. Exit code
   latter two use the maximum development score on wrong hits. A `null`
   rule means no such error was available to calibrate it.
 - The verifier checks IDs, scopes, filters, duplicate suppression,
-  timestamp and ID tie ordering, both RRF calculations and the
+  timestamp and ID tie ordering, RRF and relative contributions and the
   protected-first and identifier policies. When given matching exact
   and ANN reports it also computes neighbor overlap. `fixture_sha256`
   hashes canonical JSON with sorted keys, compact separators and UTF-8.
   `vectors_sha256` includes the model, dimensions and vectors, excluding
   run-specific encoder timings. `input_sha256` includes those timings
-  and the exact input whitespace.
+  and the exact input whitespace. `ranking_sha256` covers ordered query
+  rows with timing fields omitted. Each report can use the current
+  method set or the complete original 0.9 set.
 - `--check-cosine` independently reconstructs stored values from the
   supplied binary32 inputs. It uses `math.hypot` and `math.sumprod` to
   compute every eligible cosine for exact search and each returned

@@ -1,6 +1,16 @@
 # Compatibility and upgrades
 
 **Upgrade all readers and writers before the first write or compaction.**
+
+Tallyho 0.10 keeps the 0.9 segment, manifest, embedding and graph formats.
+New [conversation indexes](conversations.md#read-the-evidence) use passage
+catalog version 2 to mark messages that continue across boundaries.
+Older passage readers reject that catalog. Updating an existing version 1
+index preserves its catalog and original encoding. Recompile Blood callers
+for the new query, hit and message part definitions. Fusion defaults to
+reciprocal ranks and preferences are opt-in. Use a 0.10 client and engine
+for `fusion`, `evidence` and `promoted`.
+
 Tallyho 0.9 keeps the 0.8 segment, manifest, embedding and graph formats.
 Opening an existing index leaves it unchanged. Recompile Blood callers
 for the new reader and page definitions. Large quantized graphs can

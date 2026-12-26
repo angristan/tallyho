@@ -11,19 +11,21 @@ indexes. See the [answer quality study](benchmarks/passages.md) and
 
 Build `bench-th` as in [Prepare the workspace](benchmark.md#prepare-the-workspace).
 Run the examples from the root of that disposable checkout, with a
-private temporary directory. The two fixtures are fictional:
+private temporary directory. All three fixtures are fictional:
 
 | Input | Conversations | Exchanges | Questions |
 | --- | ---: | ---: | ---: |
 | [Development](../tests/recall/passages.json) | 12 | 104 | 24 |
-| [Held out](../tests/recall/passages-heldout.json) | 8 | 64 | 16 |
+| [Earlier evaluation](../tests/recall/passages-heldout.json) | 8 | 64 | 16 |
+| [0.10 evaluation](../tests/recall/conversations-blind.json) | 20 | 122 | 60 |
 
 Each question identifies one source and one complete assistant reply.
-The four equally sized groups cover identifiers, paraphrases,
-French–English retrieval and decisions. The long version interleaves
+The first two fixtures cover identifiers, paraphrases, French–English
+retrieval and decisions. The [0.10 plan](benchmarks/retrieval-010-plan.md)
+reserves the third fixture for a separate evaluation. The long version interleaves
 64 extra exchanges per source. It preserves the original questions,
 replies and relative order. The extra exchanges come from the same
-[81 fictional notes](../tests/recall/memory.json) for both fixtures.
+[81 fictional notes](../tests/recall/memory.json) for all three fixtures.
 They are distinct within each conversation and recur across sources.
 This isolates the effect of extra material. Count each question once
 when reporting the number of independent judgments.
@@ -37,7 +39,7 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
-for set in passages passages-heldout; do
+for set in passages passages-heldout conversations-blind; do
   input="tests/recall/$set.json"
   ./bench-th --passages export < "$input" > "$work/$set.json"
   ./bench-th --passages export-long tests/recall/memory.json \
@@ -57,14 +59,16 @@ with your own trusted runtime, model and dispatch directory. Set
 itself has no model or inference runtime dependency.
 
 ```bash
-for name in passages passages-long passages-heldout passages-heldout-long; do
+for name in {passages,passages-heldout,conversations-blind}{,-long}; do
   encoded="$work/$name-encoded.json"
   "$python" -BsP tests/recall/encode.py "$model" "$dispatch" \
     < "$work/$name.json" > "$encoded"
-  for form in lexical lsa 768-F64 768-F32 768-I8 512-I8 256-I8 512-I8-100 512-I8-500; do
+  for form in lexical lsa 768-F64 768-F32 768-I8 512-I8 256-I8 512-I8-100 512-I8-500 768-F32-200; do
     IFS=- read -ra args <<< "$form"
     ./bench-th --passages "${args[@]}" < "$encoded" > "$work/$name-$form.json"
   done
+  python3 -ISB tests/recall/passages.py "$encoded" \
+    "$work/$name-"{lexical,lsa,768-F32,768-F32-200}.json > "$work/$name-summary.json"
 done
 ```
 
@@ -116,7 +120,16 @@ model and exact text. Re-encode after edits and record input digests.
   window of 12. `lexical` uses the analyzed question terms as optional
   `body` clauses. `vector` uses cosine. `hybrid` uses equal weights and
   rank constant 60. `weighted` uses lexical weight 1, vector weight 2
-  and rank constant 1. No group labels or answer IDs enter ranking.
+  and rank constant 1. `relative`, `rrf6` and `evidence` use the
+  [same settings as document retrieval](recall-benchmark.md#interpret-the-report).
+  `lexical_evidence` applies automatic preferences with no vectors.
+  Group labels and answer IDs enter evaluation only.
+- [The optional verifier](../tests/recall/passages.py) aligns the
+  exported bodies with the original messages, reconstructs the citations
+  and checks grouping, order, promotions and all four measures. Supply
+  the exact same input bytes to each run. Current reports include
+  `input_sha256`; legacy 0.9 reports lack that check. `ranking_sha256`
+  covers the layout, method, query ID and hits in report order.
 - `parent` counts the correct conversation in first place and in the
   first five. In `passage`, `answer` also requires the labeled reply
   in that conversation's primary passage. `with_second` adds the next

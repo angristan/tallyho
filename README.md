@@ -32,6 +32,8 @@ Eligible multi-field segments with at least 1,024 rows can use a
 The latter require 0.8, even to append to the index. Version 0.9 keeps
 the 0.8 formats. Its [adaptive vector search](docs/ann.md#large-quantized-graphs)
 can return different approximate neighbors on the same saved graph.
+New 0.10 conversation indexes use [passage catalog version 2](docs/conversations.md#read-the-evidence).
+Existing conversation indexes keep version 1 on update.
 Upgrade all readers and writers before writing to a shared index.
 For [grouped tags and numeric exclusions](docs/query.md#global-filters),
 use a 0.7 or newer query client even on older files. The 0.6 CLI ignores
@@ -171,7 +173,8 @@ for a persistent example, failure handling and limits.
 - **Semantic search:** [train a local text encoder](docs/lsa.md) on your
   corpus or supply your own [dense embeddings](docs/hybrid.md). Search
   by exact cosine similarity, use a [full or quantized HNSW graph](docs/ann.md)
-  for approximate neighbors, or combine vector and lexical ranks.
+  for approximate neighbors, or [combine ranks or normalized scores](docs/hybrid.md#ranking-and-filters).
+  Optionally [prefer an exact code or decision](docs/hybrid.md#prefer-a-code-or-decision).
   Choose [F64, F32 or scaled I8 storage](docs/hybrid.md#coordinate-precision)
   independently of the graph. Compare [pretrained embeddings, lexical
   and hybrid search](docs/benchmarks/recall.md) and
