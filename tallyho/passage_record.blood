@@ -106,6 +106,9 @@ priv fn read_passage(seg: Segment, row: u64, mut cache: RecordCache) -> PassageC
     let seen = Set.new<str>()
     for part in parts {
         check_passage_key(part.message_id) catch { _ => fail .Corrupt }
+        if part.continues is .Some(more) && (!more || parts.len() != 1 || part.end == PASSAGE_BYTES) {
+            fail .Corrupt
+        }
         if !seen.insert_str_view(part.message_id) || part.role.len() > 256 || part.start >= part.end ||
            part.end > PASSAGE_BYTES || (at != 0 && part.start != 0) { fail .Corrupt }
         if at != 0 {

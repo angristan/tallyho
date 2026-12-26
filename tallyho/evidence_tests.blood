@@ -1,0 +1,153 @@
+namespace tallyho
+
+test "evidence recognizes only a single complete case-sensitive code" {
+    for s in ["AB-42", "R2/25.C", "TK:34", "MC_999", "A002", "B4Z"] {
+        assert single_code("«$s» : $s.") == s
+        assert mentions_code("«$s»", s)
+        for text in ["${s}x", "${s}_1", "${s}/FR", "前$s", "AB-$s", "${s}é"] {
+            assert !mentions_code(text, s)
+        }
+    }
+    assert !mentions_code("cd-135", "CD-135")
+    for s in ["", "987 45", "the 3rd", "ID-300 or ID-301", "B3", "αX51", "É-12"] {
+        assert single_code(s).is_empty()
+    }
+    assert single_code("élément : AB/13?") == "AB/13"
+    assert single_code("R${std.text.repeat("1", 64)}").is_empty()
+}
+
+test "a literal can promote a lower ranked document without changing the branch evidence" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "train AX-231", 1.0, 0.0)?,
+        vector_doc("b", "train AX/23", 0.8, 0.6)?,
+        vector_doc("c", "train AX-23", 0.0, 1.0)?
+    ] })?, ann_example())?
+    defer close_ann(move reader)
+    let q = fusion_query()
+    q.lexical.clauses[0].text = "train"
+    let original = hybrid_search(ann_index(reader), q)?
+    q.evidence = .Some(EvidenceQuery { text: "Where is AX-23?" })
+    let preferred = hybrid_search(ann_index(reader), q)?
+    assert preferred.hits[0].id == "c" && preferred.hits[0].score == original.hits[2].score
+    assert preferred.hits[0].promoted is .Some(.Literal)
+    assert preferred.hits[0].vector is .Some(v) && v.rank == 3 && v.score == 0.0
+    assert preferred.hits[1].id == "a" && preferred.hits[2].id == "b"
+    assert std.json.encode(preferred) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
+    q.k = 1
+    assert hybrid_search(ann_index(reader), q)?.hits[0].id == "c"
+    q.lexical.allowed_ids = .Some(["a", "b"])
+    assert ann_hybrid(reader, q, AnnSearch {})?.hits[0].id == "a"
+    q.lexical.allowed_ids = .None
+    q.min_cosine = .Some(0.5)
+    q.lexical_weight = 0.0
+    assert hybrid_search(ann_index(reader), q)?.hits[0].id == "a"
+    q.evidence = .Some(EvidenceQuery { text: "AX-23", field: "dense" })
+    assert (try hybrid_search(ann_index(reader), q)) is .Err(.Invalid)
+}
+
+test "notes prefer an explicit decision or an earlier proposal only between comparable candidates" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Draft proposal: red.", 1.0, 0.0)?,
+        vector_doc("b", "Approved: blue.", 0.99, 0.1)?,
+        vector_doc("c", "Confirmed: green.", 0.0, 1.0)?
+    ] })?
+    defer close(move index)
+    let q = fusion_query()
+    q.lexical_weight = 0.0
+    q.evidence = .Some(EvidenceQuery { text: "What was decided?" })
+    let decision = hybrid_search(index, q)?
+    assert decision.hits[0].id == "b" && decision.hits[0].promoted is .Some(.Current)
+    q.lexical.allowed_ids = .Some(["a", "c"])
+    assert hybrid_search(index, q)?.hits[0].id == "a"
+    q.lexical.allowed_ids = .None
+    q.embedding.values = [0.99, 0.1]
+    q.evidence = .Some(EvidenceQuery { text: "Quelle était la proposition initiale ?" })
+    let earlier = hybrid_search(index, q)?
+    assert earlier.hits[0].id == "a" && earlier.hits[0].promoted is .Some(.Earlier)
+    q.evidence = .Some(EvidenceQuery { text: "original or final?" })
+    assert hybrid_search(index, q)?.hits[0].id == "b"
+    q.evidence = .Some(EvidenceQuery { text: "What was proposed?", intent: .Literal })
+    assert hybrid_search(index, q)?.hits[0].id == "b"
+    q.evidence = .Some(EvidenceQuery { text: std.text.repeat("a", 8193) })
+    assert (try hybrid_search(index, q)) is .Err(.Limit)
+    q.evidence = .Some(EvidenceQuery { text: "  " })
+    assert (try hybrid_search(index, q)) is .Err(.Invalid)
+}
+
+test "evidence never consults an indexed-only field" {
+    let schema = vector_schema(true, false)
+    schema.fields[0].stored = .Some(false)
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        vector_doc("a", "kitten X-9", 1.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let q = fusion_query()
+    q.evidence = .Some(EvidenceQuery { text: "X-9" })
+    assert (try hybrid_search(index, q)) is .Err(.Invalid)
+}
+
+test "local projection can prefer a literal even with no query vector" {
+    let model = topic_model()?
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "plate XY99", 0.0, 0.0)?,
+        vector_doc("b", "plate XY98", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let q = TextSearch { text: "XY98", lexical: .Some(Query { clauses: [Clause { text: "plate" }] }),
+                         evidence: .Some(.Literal), fusion: .Relative }
+    let page = search_text(index, model, q)?
+    assert page.hits[0].id == "b" && page.hits[0].vector.is_none()
+    assert page.hits[0].promoted is .Some(.Literal)
+}
+
+test "temporal proximity is symmetric and codes stay within the first eight of either branch" {
+    let a = HybridHit { id: "a", lexical: .Some(RankEvidence { rank: 9, score: 3.0, contribution: 0.1 }),
+                       vector: .Some(RankEvidence { rank: 9, score: 0.9, contribution: 0.1 }) }
+    let b = HybridHit { id: "b", lexical: .Some(RankEvidence { rank: 10, score: 2.0, contribution: 0.09 }) }
+    assert close_documents(a, b) && close_documents(b, a)
+    b.vector = .Some(RankEvidence { rank: 10, score: 0.2, contribution: 0.09 })
+    assert !close_documents(a, b) && !close_documents(b, a)
+    b.vector = .Some(RankEvidence { rank: 10, score: 0.85, contribution: 0.09 })
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "train", 1.0, 0.0)?, vector_doc("b", "train AX-23", 0.8, 0.6)?
+    ] })?
+    defer close(move index)
+    for intent in [EvidenceIntent.Literal, EvidenceIntent.Current] {
+        let hits: Vec<HybridHit> = [a.clone(), b.clone()]
+        let plan = EvidencePlan { field: "body", code: "AX-23", intent }
+        prefer_document(index, plan, mut hits)?
+        assert hits[0].id == "a"
+        hits[1].lexical = .Some(RankEvidence { rank: 8, score: 3.1, contribution: 0.11 })
+        prefer_document(index, plan, mut hits)?
+        assert hits[0].id == "b" && hits[0].promoted is .Some(.Literal)
+    }
+}
+
+test "evidence uses stored-only typed text even for a retained legacy source and across segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stored-evidence")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for explicit in [false, true] {
+            let root = std.r#test.TempDir.join(temp, "index-$explicit")?
+            let schema = vector_schema(true, true)
+            schema.fields[0].indexed = false
+            if !explicit {
+                for field in mut schema.fields { field.fast = .None; field.stored = .None }
+            }
+            let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+                vector_doc("a", "train", 1.0, 0.0)?
+            ] })?
+            let _ = commit_typed(root, TypedBatch { schema: move schema, documents: [
+                vector_doc("b", "train AX-23", 0.8, 0.6)?
+            ] })?
+            let index = open_index(root)?
+            defer close(move index)
+            let q = fusion_query()
+            q.lexical = Query {}
+            q.lexical_weight = 0.0
+            q.evidence = .Some(EvidenceQuery { text: "train AX-23" })
+            let page = hybrid_search(index, q)?
+            assert page.hits[0].id == "b" && page.hits[0].promoted is .Some(.Literal)
+        }
+    }
+}

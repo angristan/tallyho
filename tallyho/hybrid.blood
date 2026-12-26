@@ -1,11 +1,17 @@
 namespace tallyho
 
+/// Combine branch ranks or the relative positions of their raw scores.
+@derive(Copy, std.Json)
+pub enum FusionMethod { Rrf, Relative }
+
 @derive(std.Json)
 pub struct HybridQuery {
     pub lexical: Query
     pub embedding: Embedding
     pub k: u64 = 10
     pub window: u64 = 100
+    pub fusion: FusionMethod = .Rrf
+    @std.Json(omit_empty: true) pub evidence: Option<EvidenceQuery> = .None
     pub rank_constant: u64 = 60
     pub lexical_weight: f64 = 1.0
     pub vector_weight: f64 = 1.0
@@ -26,6 +32,8 @@ pub struct HybridHit {
     pub score: f64 = 0.0
     pub lexical: Option<RankEvidence> = .None
     pub vector: Option<RankEvidence> = .None
+    /// Why this result moved to the front. Its fusion score is unchanged.
+    @std.Json(omit_empty: true) pub promoted: Option<EvidenceIntent> = .None
 }
 
 @derive(std.Json)
@@ -36,14 +44,41 @@ pub struct HybridPage {
     pub hits: Vec<HybridHit>
 }
 
+// A flat window gives every match the same full vote, including a singleton.
+// Opposite signs can overflow the range even when both endpoints are finite.
+priv fn branch_vote(method: FusionMethod, constant: u64, weight: f64, rank: u64,
+                    score: f64, high: f64, low: f64) -> f64 fails { Error } {
+    if method is .Rrf {
+        let value = weight / (constant + rank).to_f64()
+        if value == 0.0 { fail .Invalid }
+        return value
+    }
+    if high == low { return weight }
+    let span = high - low
+    let delta = score - low
+    if !span.is_finite() {
+        span = high * 0.5 - low * 0.5
+        delta = score * 0.5 - low * 0.5
+    }
+    let relative = delta / span
+    // A subnormal ratio can round to zero even when its weighted vote
+    // is representable. Scale first, keeping the intermediate finite.
+    if relative < std.f64.MIN_POSITIVE && delta > 0.0 && weight > 1.0 {
+        if span >= 1.0 { return (weight / span) * delta }
+        return (weight * delta) / span
+    }
+    weight * relative
+}
+
 priv fn fuse_hits(mut hits: Vec<HybridHit>, mut slots: Map<str, u64>, source: Vec<Hit>,
-                  lexical: bool, weight: f64, constant: u64) fails { Error } {
+                  lexical: bool, fusion: Fusion) fails { Error } {
+    let weight = if lexical { fusion.lexical_weight } else { fusion.vector_weight }
     for i in 0..source.len() {
         let hit = source[i]
         let slot = slots.ensure_str(hit.id, 0)
         if slot == hits.len() { hits.push(HybridHit { id: hit.id.clone() }) }
-        let contribution = weight / (constant + i + 1).to_f64()
-        if contribution == 0.0 { fail .Invalid }
+        let contribution = branch_vote(fusion.method, fusion.rank_constant, weight, i + 1,
+                                       hit.score, source[0].score, source[source.len() - 1].score)?
         let evidence = RankEvidence { rank: i + 1, score: hit.score, contribution }
         if lexical { hits[slot].lexical = .Some(evidence) }
         else { hits[slot].vector = .Some(evidence) }
@@ -56,6 +91,7 @@ priv fn fuse_hits(mut hits: Vec<HybridHit>, mut slots: Map<str, u64>, source: Ve
 priv struct Fusion {
     k: u64
     window: u64
+    method: FusionMethod
     rank_constant: u64
     lexical_weight: f64
     vector_weight: f64
@@ -70,24 +106,25 @@ priv fn fusion_knn(lexical: Query, move embedding: Embedding, request: Fusion) -
     }
 }
 
-/// Weighted reciprocal rank fusion. Tags, grouped tag filters, ranges and
+/// Weighted fusion. Tags, grouped tag filters, ranges and
 /// allowed IDs restrict both branches. Clauses and nodes affect lexical hits only.
 pub fn hybrid_search(index: Index, request: HybridQuery) -> HybridPage fails { Error } {
-    fuse_search(index, request.lexical, request.embedding.field, .Some(request.embedding.clone()), Fusion {
-        k: request.k, window: request.window, rank_constant: request.rank_constant,
+    fuse_search(index, request.lexical, request.embedding.field, .Some(request.embedding.clone()), request.evidence, Fusion {
+        k: request.k, window: request.window, method: request.fusion, rank_constant: request.rank_constant,
         lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     })?
 }
 
 priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Option<Embedding>,
-                    request: Fusion) -> HybridPage fails { Error } {
+                    evidence: Option<EvidenceQuery>, request: Fusion) -> HybridPage fails { Error } {
     check_fusion(lexical, request)?
+    let plan = evidence_plan(index, evidence)?
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 && embedding.is_some() {
         let .Some(value) = move embedding else { fail .Invalid }
         let page = knn(index, fusion_knn(lexical, move value, request))?
-        fuse_hits(mut hits, mut slots, page.hits, false, request.vector_weight, request.rank_constant)?
+        fuse_hits(mut hits, mut slots, page.hits, false, request)?
     } else {
         if embedding is .Some(value) { let _ = embedding_scale(value)? }
         let .Some(schema) = index.schema else { fail .Invalid }
@@ -96,9 +133,9 @@ priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Op
     if request.lexical_weight > 0.0 {
         let budget = HitBudget {}
         let ranked = fusion_lexical(index, lexical, request.window, std.u64.MAX, mut budget)?
-        fuse_hits(mut hits, mut slots, ranked, true, request.lexical_weight, request.rank_constant)?
+        fuse_hits(mut hits, mut slots, ranked, true, request)?
     } else { let _ = plan_index(index, lexical, 0)? }
-    finish_fusion(index, request, move hits)
+    finish_fusion(index, request, plan, move hits)?
 }
 
 // A graph sync already visited all live IDs. When that bound proves the
@@ -129,11 +166,13 @@ priv fn check_fusion(lexical: Query, request: Fusion) fails { Error } {
     if lexical.offset != 0 || !lexical.sort.is_empty() || !lexical.tie_break.is_empty() { fail .Invalid }
 }
 
-priv fn finish_fusion(index: Index, request: Fusion, move hits: Vec<HybridHit>) -> HybridPage {
+priv fn finish_fusion(index: Index, request: Fusion, plan: EvidencePlan,
+                      move hits: Vec<HybridHit>) -> HybridPage fails { Error } {
     hits.sort_by { a, b =>
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) }
     }
     let candidates = hits.len()
+    if use_evidence(plan) { prefer_document(index, plan, mut hits)? }
     if candidates > request.k { hits.truncate(request.k) }
     HybridPage { generation: index.generation, candidates, hits: move hits }
 }

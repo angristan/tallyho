@@ -1,0 +1,73 @@
+namespace tallyho
+
+// Inspect at most the first eight eligible IDs of each branch for a code.
+// For time preferences compare only the two leading fused results, and
+// require comparable scores in a shared branch before changing their order.
+priv fn close_documents(first: HybridHit, other: HybridHit) -> bool {
+    if first.vector is .Some(a) && other.vector is .Some(b) {
+        return comparable_evidence(a.score, b.score, false)
+    }
+    if first.lexical is .Some(a) && other.lexical is .Some(b) {
+        return comparable_evidence(a.score, b.score, true)
+    }
+    false
+}
+
+priv fn code_candidate(hit: HybridHit) -> bool {
+    if hit.lexical is .Some(l) && l.rank <= 8 { return true }
+    if hit.vector is .Some(v) && v.rank <= 8 { return true }
+    false
+}
+
+priv fn document_signals(index: Index, plan: EvidencePlan, hit: HybridHit, status: bool)
+    -> EvidenceSignals fails { Error } {
+    // Resolve each segment independently and include stored-only fields
+    // from legacy retained-source schemas as well as current projections.
+    let doc = get_typed(index, hit.id) catch { Error.Missing => fail Error.Corrupt, _ => ? }
+    let signals = EvidenceSignals {}
+    let codes = !plan.code.is_empty() && code_candidate(hit)
+    let remaining: u64 = 65536
+    for field in doc.fields {
+        if field.name != plan.field { continue }
+        let .Text(value) = field.value else { fail .Corrupt }
+        if value.len() > remaining { fail .Limit }
+        remaining -= value.len()
+        if codes && mentions_code(value, plan.code) { signals.literal = true }
+        if status { read_status(mut signals, value) }
+    }
+    signals
+}
+
+priv fn prefer_document(index: Index, plan: EvidencePlan, mut hits: Vec<HybridHit>) fails { Error } {
+    if hits.len() < 2 { return }
+    let pair = !(plan.intent is .Literal) && close_documents(hits[0], hits[1])
+    let prefer_second = false
+    if pair {
+        let first = document_signals(index, plan, hits[0], true)?
+        let other = document_signals(index, plan, hits[1], true)?
+        prefer_second = signal_quality(other, plan.intent) > signal_quality(first, plan.intent)
+        if first.literal && (!other.literal || !prefer_second) { return }
+        if other.literal {
+            hits[1].promoted = .Some(if first.literal { plan.intent } else { .Literal })
+            hits.swap(0, 1)
+            return
+        }
+    }
+    if !plan.code.is_empty() {
+        let start = if pair { 2u64 } else { 0u64 }
+        for i in start..hits.len() {
+            if !code_candidate(hits[i]) { continue }
+            if document_signals(index, plan, hits[i], false)?.literal {
+                if i > 0 {
+                    hits[i].promoted = .Some(.Literal)
+                    promote_evidence(mut hits, i)
+                }
+                return
+            }
+        }
+    }
+    if prefer_second {
+        hits[1].promoted = .Some(plan.intent)
+        hits.swap(0, 1)
+    }
+}

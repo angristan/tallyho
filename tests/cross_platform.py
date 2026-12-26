@@ -288,8 +288,8 @@ SCHEMA = dict(fields=[dict(name="body", kind="Text"),
                       dict(name="dense", kind="Bytes", indexed=False, stored=True, fast=True)])
 
 
-def document(word):
-    return dict(id=word, fields=[dict(name="body", value=dict(Text=dict(value=word)))])
+def document(word, text=None):
+    return dict(id=word, fields=[dict(name="body", value=dict(Text=dict(value=text or word)))])
 
 
 def learned(writer, reader, index):
@@ -324,8 +324,9 @@ def vectors(writer, reader, index):
     def vector(*values):
         return dict(field="dense", model="example/v1", values=values)
 
-    docs = [dict(document(word), embeddings=[v]) for word, v in
-            [("kitten", vector(.8, .6)), ("cat", vector(1, 0)), ("stone", vector(-1, 0))]]
+    docs = [dict(document("kitten"), embeddings=[vector(.8, .6)]),
+            dict(document("cat"), embeddings=[vector(1, 0)]),
+            dict(document("stone", "stone AX-23"), embeddings=[vector(-1, 0)])]
     writer("commit-vectors", index, schema=SCHEMA, documents=docs)
     reader("knn", index, embedding=vector(1, 0, 0), reject=True)
     reader("knn", index, embedding=vector(0, 0), reject=True)
@@ -342,6 +343,22 @@ def vectors(writer, reader, index):
     query = dict(embedding=vector(1, 0), k=3)
     ann = page(writer, reader, "ann-knn", index, graph, query=query)
     compare(ann["hits"], nearest["hits"])
+
+    def hybrid(**request):
+        result = page(writer, reader, "hybrid", index, **request)
+        compare(result, page(writer, reader, "ann-hybrid", index, graph, query=request))
+        return result
+
+    lexical = dict(clauses=[dict(field="body", text="kitten")])
+    relative = dict(query, lexical=lexical, fusion="Relative", vector_weight=1.5)
+    ranked = hybrid(**relative)
+    assert ids(ranked) == ["kitten", "cat", "stone"]
+    compare([h["score"] for h in ranked["hits"]], [2.35, 1.5, 0.])
+    preferred = dict(relative, k=1, evidence=dict(text="Find AX-23"))
+    compare(hybrid(**preferred)["hits"], [dict(ranked["hits"][2], promoted="Literal")])
+    filtered = hybrid(**dict(preferred, lexical=dict(lexical, allowed_ids=["cat", "kitten"])))
+    assert filtered["candidates"] == 2 and ids(filtered) == ["cat"]
+    compare(filtered["hits"], [ranked["hits"][1]])
     reader("commit-vectors", index, schema=SCHEMA, deletes=["cat"],
            documents=[dict(document("stone"), embeddings=[vector(1, 0)])])
     assert reader("sync-ann", index, graph)["changes"] == dict(upserts=1, deletes=1, unchanged=1)
@@ -406,13 +423,28 @@ def passages(writer, reader, index):
         compare(result, page(writer, reader, "ann-passages", index, graph, query=query, search=dict(ef=1)))
 
     check(1, 5)
-    edit = batch("orange!" + text)
+    edit = batch("AX-23!!" + text)
     change, = page(writer, reader, "plan-passages", index, **edit)["inputs"]
-    assert change == dict(source="a", ordinal=0, text="orange!")
+    assert change == dict(source="a", ordinal=0, text="AX-23!!")
     receipt = reader("commit-passages", index, batch=edit, vectors=[dict(change, values=[-1, 0])])
     assert (receipt["encoded"], receipt["reused"]) == (1, 2)
     reader("compact", index)
     check(2, 12)
+
+    # The vector winner is café; only the preceding chunk contains the exact code.
+    request = dict(query, embedding=dict(query["embedding"], values=[-.6, .8]))
+    original, = page(writer, reader, "search-passages", index, **request)["hits"]
+    assert original["passage"]["ordinal"] == 1 and "promoted" not in original
+    request["evidence"] = dict(text="AX-23", intent="Literal")
+    result = page(writer, reader, "search-passages", index, **request)
+    compare(result, page(writer, reader, "ann-passages", index, graph, query=request))
+    hit, = result["hits"]
+    assert hit["id"] == original["second_match"]["id"] and hit["passage"]["text"] == "AX-23!!"
+    assert hit["promoted"] == "Literal" and hit["passage"] == original["second_match"]["passage"]
+    assert hit["second_match"]["id"] == original["id"] and hit["after"] == [original["passage"]]
+    compare(hit["vector"], original["vector"])
+    compare(hit["score"], original["score"])
+    assert not page(writer, reader, "search-passages", index, **dict(request, scope="other"))["hits"]
 
 
 def main():

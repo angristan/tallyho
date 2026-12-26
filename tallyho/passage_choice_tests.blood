@@ -1,0 +1,150 @@
+namespace tallyho
+
+priv fn evidence_conversation(root: str) needs { std.sys.Fs } fails { Error } {
+    let batch = example_passages()
+    batch.sources[0].messages = [
+        PassageMessage { id: "q", role: "user", text: "What was decided for XA/31?" },
+        PassageMessage { id: "a", role: "assistant", text: "Maybe the west gate." },
+        PassageMessage { id: "q2", role: "user", text: "Any other proposal?" },
+        PassageMessage { id: "a2", role: "assistant", text: "Approved: the east gate." },
+        PassageMessage { id: "q3", role: "user", text: "How do I get in?" },
+        PassageMessage { id: "a3", role: "assistant", text: "Use XA-31 for the side gate." }
+    ]
+    batch.sources[1].messages[0].text = "Instructions for XA-312."
+    let update = example_update(root, batch)?
+    let _ = example_publish(move update, [[1.0, 0.0], [0.96, 0.28], [0.0, 1.0], [0.8, 0.6]])?
+}
+
+test "a decision preference swaps citations, not source evidence, with or without context and second match" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-decisions")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        evidence_conversation(root)?
+        let graph = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move graph)
+        let q = example_question()
+        q.k = 1
+        q.evidence = .Some(EvidenceQuery { text: "What did we decide?" })
+        let exact = search_passages(ann_index(graph), q)?
+        assert exact.hits[0].passage.ordinal == 1 && exact.hits[0].id == passage_id("shop", "a", 1)
+        assert exact.hits[0].promoted is .Some(.Current) && exact.hits[0].second_match.is_none()
+        assert exact.hits[0].score == 1.0 && exact.hits[0].vector is .Some(v) && v.ordinal == 0
+        assert exact.hits[0].before[0].ordinal == 0 && exact.hits[0].after[0].ordinal == 2
+        q.context = 0
+        q.second_match = true
+        let page = ann_passages(graph, q, AnnSearch {})?
+        assert page.hits[0].id == exact.hits[0].id && page.hits[0].before.is_empty()
+        assert page.hits[0].second_match is .Some(s) && s.passage.ordinal == 0 && s.score == 1.0
+        q.min_cosine = .Some(0.99)
+        let filtered = search_passages(ann_index(graph), q)?
+        assert filtered.hits[0].passage.ordinal == 0 && filtered.hits[0].second_match.is_none()
+        q.min_cosine = .None
+        q.lexical.allowed_ids = .Some([passage_id("shop", "a", 0), passage_id("shop", "a", 2)])
+        let masked = ann_passages(graph, q, AnnSearch {})?
+        assert masked.hits[0].passage.ordinal == 0 && masked.hits[0].promoted.is_none()
+        q.lexical.allowed_ids = .None
+        q.embedding = .Some(Embedding { field: "dense", model: "test/v1", values: [0.96, 0.28] })
+        q.evidence = .Some(EvidenceQuery { text: "Quelle était la proposition initiale ?" })
+        let earlier = search_passages(ann_index(graph), q)?
+        assert earlier.hits[0].passage.ordinal == 0 && earlier.hits[0].promoted is .Some(.Earlier)
+    }
+}
+
+test "an eligible exact code in the other branch beats a near miss, including beyond the output page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-codes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        evidence_conversation(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        q.lexical.clauses = [Clause { field: "body", text: "side" }]
+        q.vector_weight = 6.0
+        q.second_match = true
+        q.k = 1
+        // A time cue favors ordinal 1, but the code in ordinal 2 wins.
+        // Ordinal 0 must still be the best remaining vector passage.
+        q.evidence = .Some(EvidenceQuery { text: "What was decided for XA-31?" })
+        let page = search_passages(index, q)?
+        assert page.hits[0].passage.ordinal == 2 && page.hits[0].promoted is .Some(.Literal)
+        assert page.hits[0].second_match is .Some(s) && s.passage.ordinal == 0
+        q.lexical.ranges = [Range { name: "ordinal", low: 0, high: 1 }]
+        let restricted = search_passages(index, q)?
+        assert restricted.hits[0].passage.ordinal == 1 && restricted.hits[0].promoted is .Some(.Current)
+        q.evidence = .Some(EvidenceQuery { text: "XA-31", intent: .Literal })
+        assert search_passages(index, q)?.hits[0].promoted.is_none()
+        q.lexical = Query {}
+        q.evidence = .Some(EvidenceQuery { text: "XA-312" })
+        let other = search_passages(index, q)?
+        assert other.hits[0].source == "b" && other.hits[0].promoted is .Some(.Literal)
+        q.evidence = .Some(EvidenceQuery { text: "XA-312", field: "source" })
+        assert (try search_passages(index, q)) is .Err(.Invalid)
+    }
+}
+
+test "chronology only breaks close contests under an explicit time preference" {
+    let pair = PassageCandidate { source: "s", selected: PassageScore { ordinal: 3, score: 0.9 },
+                                  second: .Some(PassageScore { ordinal: 6, score: 0.85 }) }
+    let blank = EvidenceSignals { reply: true }
+    assert !prefer_runner_up(pair, blank, EvidenceSignals {}, .Current)
+    assert prefer_runner_up(pair, blank, blank, .Current)
+    assert !prefer_runner_up(pair, blank, blank, .Earlier)
+    assert !prefer_runner_up(pair, blank, blank, .Literal)
+    pair.second = .Some(PassageScore { ordinal: 6, score: 0.7 })
+    assert !prefer_runner_up(pair, blank, EvidenceSignals { confirmed: true, reply: true }, .Current)
+    pair.from_lexical = true
+    assert !prefer_runner_up(pair, blank, blank, .Current)
+    assert prefer_runner_up(pair, blank, EvidenceSignals { confirmed: true, reply: true }, .Current)
+}
+
+test "split edges and non-dialogue roles never supply a literal or word fragment" {
+    let policy = EvidencePlan { intent: .Current, code: "AB-23" }
+    for text in ["AB-231", "AB-23.X", "xxabcAB-23", "abc-.AB-23", "猫éAB-23"] {
+        let chunks = split_passages([PassageMessage { id: "m", text: text.clone() }], PassageOptions { max_bytes: 5 })?
+        assert chunks.len() == 2 && chunks[0].parts[0].continues == .Some(true)
+        for chunk in chunks { assert !passage_signals(chunk, policy, true, true, false).literal }
+    }
+    let chunks = split_passages([PassageMessage { id: "m", text: "finalist" }], PassageOptions { max_bytes: 5 })?
+    assert !passage_signals(chunks[0], policy, true, true, false).confirmed
+    let whole = split_passages([PassageMessage { id: "m", text: "é: AB-23" }], PassageOptions {})?
+    assert passage_signals(whole[0], policy, true, false, false).literal
+    assert !passage_signals(whole[0], policy, true, false, true).literal
+    assert !passage_signals(whole[0], policy, false, true, false).literal
+    for role in ["analysis", "system", "tool", "user"] {
+        let messages: Vec<PassageMessage> = [PassageMessage { id: "m", role: role.clone(), text: "Confirmed AB-23" }]
+        let chunk = split_passages(messages, PassageOptions {})?
+        let hit = passage_signals(chunk[0], policy, true, true, false)
+        assert !hit.reply && !hit.confirmed && hit.literal == (role == "user")
+    }
+}
+
+test "split identifiers stay ambiguous when the next piece is denied, including on v1 updates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-split-codes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for version in [1u64, 2] {
+            let root = std.r#test.TempDir.join(temp, "v$version")?
+            let batch = example_passages()
+            batch.options.max_bytes = 5
+            batch.sources = [passage_source("a", ["first"]), passage_source("b", ["AB-231"])]
+            if version == 1 {
+                let old = TypedBatch { schema: passage_schema(), deletes: [passage_id("shop", "gone", 0)] }
+                let _ = commit_typed_with_payload(root, old, std.json.encode(PassageCatalog { version }))?
+            }
+            let _ = example_publish(example_update(root, batch)?, [[1.0, 0.0], [0.8, 0.6], [0.0, 1.0]])?
+            let index = open_index(root)?
+            defer close(move index)
+            assert passage_catalog(index.payload)?.version == version
+            let q = example_question()
+            q.lexical.ranges = [Range { name: "ordinal", low: 0, high: 0 }]
+            q.evidence = .Some(EvidenceQuery { text: "AB-23" })
+            let page = search_passages(index, q)?
+            assert page.hits[0].source == "a" && page.hits[1].after.is_empty()
+            assert page.hits[1].passage.parts[0].continues.is_some() == (version == 2)
+            let unchanged = example_publish(example_update(root, batch)?, [])?
+            assert unchanged.unchanged == 3 && unchanged.upserts == 0
+        }
+    }
+}

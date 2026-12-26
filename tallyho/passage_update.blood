@@ -10,7 +10,7 @@ priv struct PassageCatalog { version: u64, spaces: Vec<PassageSpace> = [] }
 
 priv fn passage_catalog(payload: str) -> PassageCatalog fails { Error } {
     let catalog = std.json.decode<PassageCatalog>(payload) catch { _ => fail .Corrupt }
-    if catalog.version != 1 { fail .Unsupported }
+    if catalog.version != 1 && catalog.version != 2 { fail .Unsupported }
     if catalog.spaces.len() > 1024 { fail .Corrupt }
     let seen = Set.new<str>()
     for space in catalog.spaces {
@@ -29,8 +29,8 @@ priv fn passage_model(catalog: PassageCatalog, model: str, dimensions: u64) -> b
     false
 }
 
-priv fn passage_checkpoint(writer: Writer, batch: PassageBatch) -> str fails { Error } {
-    let catalog = if last_id(writer.base) == 0 { PassageCatalog { version: 1 } }
+priv fn passage_checkpoint(writer: Writer, batch: PassageBatch) -> (str, bool) fails { Error } {
+    let catalog = if last_id(writer.base) == 0 { PassageCatalog { version: 2 } }
         else { passage_catalog(writer.base.payload)? }
     if batch.dimensions != 0 && !batch.sources.is_empty() && !passage_model(catalog, batch.model, batch.dimensions)? {
         if catalog.spaces.len() >= 1024 { fail .Limit }
@@ -38,7 +38,7 @@ priv fn passage_checkpoint(writer: Writer, batch: PassageBatch) -> str fails { E
     }
     let payload = std.json.encode(catalog)
     if payload.len() > MAX_LIST / 2 { fail .Limit }
-    move payload
+    (move payload, catalog.version == 1)
 }
 
 /// A plan owns just the pending changes and their writer base. It holds
@@ -50,6 +50,7 @@ pub struct PassageUpdate {
     priv dimensions: u64
     priv storage: EmbeddingStorage
     priv checkpoint: str
+    priv legacy: bool
     priv plan: PassagePlan
     priv parts: Vec<str> = []
     priv pending_bytes: u64 = 0
@@ -123,6 +124,11 @@ priv fn prior_vector(seg: Segment, row: u64, batch: PassageBatch) -> bool fails 
 priv fn prepare_source(mut update: PassageUpdate, base: Index, batch: PassageBatch, source: PassageSource,
                        old: Vec<Address>, sample: Option<TypedField>, mut remaining: u64) fails { Error } {
     let chunks = split_passages(source.messages, batch.options)?
+    // Keep an existing v1 index readable by its original reader. V1 had
+    // no way to distinguish a complete last word from a split prefix.
+    if update.legacy {
+        for chunk in mut chunks { chunk.parts[0].continues = .None }
+    }
     if chunks.len() > remaining { fail .Limit }
     remaining -= chunks.len()
     let unchanged = Vec.filled<bool>(chunks.len(), false)
@@ -221,10 +227,10 @@ pub fn plan_passages_with_reader(mut reader: AutoReader, batch: PassageBatch)
 
 priv fn stage_passages(move writer: Writer, base: Index, batch: PassageBatch,
                        targets: Map<str, u64>, sample: Option<TypedField>) -> PassageUpdate fails { Error } {
-    let checkpoint = passage_checkpoint(writer, batch)?
+    let (checkpoint, legacy) = passage_checkpoint(writer, batch)?
     let update = PassageUpdate {
         writer: move writer, scope: batch.scope.clone(), model: batch.model.clone(),
-        dimensions: batch.dimensions, storage: batch.storage, checkpoint: move checkpoint,
+        dimensions: batch.dimensions, storage: batch.storage, checkpoint: move checkpoint, legacy,
         plan: PassagePlan { generation: base.generation }
     }
     let rows = previous_passages(base, batch.scope, targets)?

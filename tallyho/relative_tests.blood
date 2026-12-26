@@ -1,0 +1,73 @@
+namespace tallyho
+
+test "relative fusion scales raw branch scores after filtering and keeps zero votes" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "train", 1.0, 0.0)?,
+        vector_doc("b", "kitten", 0.0, 1.0)?,
+        vector_doc("c", "kitten", -1.0, 0.0)?,
+        vector_doc("denied", "kitten kitten kitten", 1.0, 0.0)?
+    ] })?, ann_example())?
+    defer close_ann(move reader)
+    let request = fusion_query()
+    request.lexical.allowed_ids = .Some(["a", "b", "c"])
+    request.fusion = .Relative
+    request.vector_weight = 1.5
+    let page = hybrid_search(ann_index(reader), request)?
+    assert std.json.encode(ann_hybrid(reader, request, AnnSearch {})?) == std.json.encode(page)
+    assert page.candidates == 3 && page.hits.len() == 3
+    assert page.hits[0].id == "b" && page.hits[0].score == 1.75
+    assert page.hits[0].vector is .Some(v) && v.rank == 2 && v.score == 0.0 && v.contribution == 0.75
+    assert page.hits[1].id == "a" && page.hits[1].lexical.is_none() && page.hits[1].score == 1.5
+    assert page.hits[2].id == "c" && page.hits[2].score == 1.0
+    assert page.hits[2].vector is .Some(v) && v.score == -1.0 && v.contribution == 0.0
+    request.min_cosine = .Some(0.0)
+    let clipped = hybrid_search(ann_index(reader), request)?
+    assert clipped.hits[0].id == "a" && clipped.hits[1].id == "b" && clipped.hits[1].score == 1.0
+    assert clipped.hits[2].vector.is_none()
+    request.window = 1
+    request.k = 1
+    let single = hybrid_search(ann_index(reader), request)?
+    assert single.candidates == 2 && single.hits[0].score == 1.5
+    request.lexical.allowed_ids = .Some([])
+    assert hybrid_search(ann_index(reader), request)?.hits.is_empty()
+}
+
+test "relative votes handle extreme ranges, ties and overflow of the combined score" {
+    let max = std.f64.from_bits(0x7fef_ffff_ffff_ffff)
+    assert branch_vote(.Relative, 1, 1.0, 2, 0.0, max, -max)? == 0.5
+    let tiny = std.f64.from_bits(1)
+    assert branch_vote(.Relative, 1, 1e300, 2, 1e-100, 1e300, 0.0)? == 1e-100
+    assert branch_vote(.Relative, 1, max, 2, tiny, 0.5, 0.0)? == (max * tiny) * 2.0
+    assert branch_vote(.Relative, 1, 1.0, 2, tiny, 2.0 * tiny, 0.0)? == 0.5
+    assert branch_vote(.Relative, 1, 1.0, 2, -0.5, -0.5, -0.5)? == 1.0
+    assert (try branch_vote(.Rrf, 60, tiny, 1, 1.0, 1.0, 1.0)) is .Err(.Invalid)
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false),
+        documents: [vector_doc("a", "kitten", 1.0, 0.0)?] })?
+    defer close(move index)
+    let q = fusion_query()
+    q.fusion = .Relative
+    q.lexical_weight = max
+    q.vector_weight = max
+    assert (try hybrid_search(index, q)) is .Err(.Invalid)
+}
+
+test "relative passage votes normalize source winners and preserve single-branch raw scores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-relative")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = example_index(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        q.fusion = .Relative
+        let raw = search_passages(index, q)?
+        assert raw.hits[1].score != 0.0
+        q.lexical.clauses = [Clause { field: "body", text: "other" }]
+        q.lexical_weight = 2.0
+        let page = search_passages(index, q)?
+        assert page.hits[0].source == "b" && page.hits[0].score == 2.0
+        assert page.hits[0].vector is .Some(v) && v.score == raw.hits[1].score && v.contribution == 0.0
+        assert page.hits[1].source == "a" && page.hits[1].score == 1.0
+    }
+}

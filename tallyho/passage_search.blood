@@ -11,8 +11,10 @@ pub struct PassageQuery {
     pub k: u64 = 10
     pub window: u64 = 100
     pub context: u64 = 1
-    /// Also return the next best eligible passage in the winning branch.
+    /// Also return the best remaining eligible passage in the winning branch.
     pub second_match: bool = false
+    pub fusion: FusionMethod = .Rrf
+    @std.Json(omit_empty: true) pub evidence: Option<EvidenceQuery> = .None
     pub rank_constant: u64 = 60
     pub lexical_weight: f64 = 1.0
     pub vector_weight: f64 = 1.0
@@ -29,7 +31,7 @@ pub struct PassageEvidence {
 @derive(std.Json)
 pub struct PassageAlternative {
     pub id: str
-    /// Raw branch score. This match contributes nothing to the source rank.
+    /// Raw branch score. The source always ranks by its original maxima.
     pub score: f64
     pub passage: PassageChunk
 }
@@ -43,6 +45,8 @@ pub struct PassageHit {
     pub vector: Option<PassageEvidence>
     pub passage: PassageChunk
     @std.Json(omit_empty: true) pub second_match: Option<PassageAlternative> = .None
+    /// Why the selected passage or its conversation moved ahead.
+    @std.Json(omit_empty: true) pub promoted: Option<EvidenceIntent> = .None
     pub before: Vec<PassageChunk> = []
     pub after: Vec<PassageChunk> = []
 }
@@ -57,7 +61,7 @@ pub struct PassagePage {
     pub hits: Vec<PassageHit> = []
 }
 
-priv fn passage_fusion(index: Index, request: PassageQuery) -> Fusion fails { Error } {
+priv fn passage_fusion(index: Index, request: PassageQuery) -> (Fusion, bool) fails { Error } {
     check_passage_key(request.scope)?
     if request.context > 8 { fail .Limit }
     if request.lexical.allowed_ids is .Some(ids) && ids.len() > 100_000 { fail .Limit }
@@ -67,7 +71,7 @@ priv fn passage_fusion(index: Index, request: PassageQuery) -> Fusion fails { Er
     let catalog = passage_catalog(index.payload)?
     let lexical = request.lexical
     let fusion = Fusion {
-        k: request.k, window: request.window, rank_constant: request.rank_constant,
+        k: request.k, window: request.window, method: request.fusion, rank_constant: request.rank_constant,
         lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     }
     check_fusion(lexical, fusion)?
@@ -82,7 +86,7 @@ priv fn passage_fusion(index: Index, request: PassageQuery) -> Fusion fails { Er
     }
     if lexical.nodes.is_empty() && lexical.clauses.is_empty() { fusion.lexical_weight = 0.0 }
     if fusion.lexical_weight == 0.0 && fusion.vector_weight == 0.0 { fail .Invalid }
-    fusion
+    (fusion, catalog.version == 1)
 }
 
 priv fn passage_at(index: Index, request: PassageQuery, source: str, ordinal: u64,
@@ -105,25 +109,29 @@ priv fn append_passage_hit(mut page: PassagePage, move hit: PassageHit, mut budg
     page.hits.push(move hit)
 }
 
-priv fn passage_hits(index: Index, request: PassageQuery, filter: Query, plan: SearchPlan, move candidates: Vec<PassageCandidate>,
-                     fallback: bool) -> PassagePage fails { Error } {
+priv fn passage_hits(index: Index, request: PassageQuery, filter: Query, plan: SearchPlan,
+                     move candidates: Vec<PassageCandidate>, fallback: bool,
+                     preference: EvidencePlan, legacy: bool) -> PassagePage fails { Error } {
     candidates.sort_by { a, b =>
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.source.cmp(b.source) }
+    }
+    if use_evidence(preference) {
+        prefer_passages(index, request, filter, plan, preference, legacy, mut candidates)?
     }
     let page = PassagePage { generation: index.generation, scope: request.scope.clone(),
                              candidates: candidates.len(), exact_fallback: fallback }
     let budget = PASSAGE_BYTES - builder_json_size(page)
     for candidate in move candidates {
         if page.hits.len() == request.k { break }
-        let ordinal = candidate.ordinal
+        let ordinal = candidate.selected.ordinal
         let .Some(passage) = passage_at(index, request, candidate.source, ordinal, filter, plan)?
             else { fail .Corrupt }
         let id = passage_id(request.scope, candidate.source, ordinal)
         let hit = PassageHit {
             id: move id, source: move candidate.source, score: candidate.score,
-            lexical: candidate.lexical, vector: candidate.vector, passage: move passage
+            lexical: candidate.lexical, vector: candidate.vector, passage: move passage, promoted: candidate.promoted
         }
-        if candidate.second is .Some(second) {
+        if request.second_match && candidate.second is .Some(second) {
             let .Some(other) = passage_at(index, request, hit.source, second.ordinal, filter, plan)?
                 else { fail .Corrupt }
             hit.second_match = .Some(PassageAlternative {
@@ -151,7 +159,9 @@ priv fn passage_hits(index: Index, request: PassageQuery, filter: Query, plan: S
 
 priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: PassageQuery,
                         search: AnnSearch) -> PassagePage fails { Error } {
-    let fusion = passage_fusion(index, request)?
+    let (fusion, legacy) = passage_fusion(index, request)?
+    let preference = evidence_plan(index, request.evidence)?
+    let second = request.second_match || use_evidence(preference)
     // One scoped query and one ID membership set for both branches, any
     // secondary scoring pass, the fallback scan and context lookups.
     let lexical = request.lexical.clone()
@@ -162,16 +172,20 @@ priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: Passage
     let slots = Map.new<str, u64>()
     let fallback = false
     if fusion.vector_weight > 0.0 {
-        let needed = if fusion.lexical_weight > 0.0 { request.window } else { request.k }
-        let (winners, exact) = vector_passages(index, reader, search, request, lexical, plan, needed)?
+        // Code preferences can promote a source from outside the output
+        // page. Refine its passages too before inspecting any citations.
+        let needed = if fusion.lexical_weight > 0.0 { request.window }
+            else if !preference.code.is_empty() { std.num.max(request.k, std.num.min<u64>(8, request.window)) }
+            else { request.k }
+        let (winners, exact) = vector_passages(index, reader, search, request, lexical, plan, needed, second)?
         fallback = exact
         merge_passages(mut hits, mut slots, winners, false, fusion)?
     }
     if fusion.lexical_weight > 0.0 {
-        let winners = lexical_passages(index, lexical, plan, request.window, request.second_match)?
+        let winners = lexical_passages(index, lexical, plan, request.window, second)?
         merge_passages(mut hits, mut slots, winners, true, fusion)?
     }
-    passage_hits(index, request, lexical, plan, move hits, fallback)?
+    passage_hits(index, request, lexical, plan, move hits, fallback, preference, legacy)?
 }
 
 /// Exact ranking, followed by context lookup on the same immutable snapshot.

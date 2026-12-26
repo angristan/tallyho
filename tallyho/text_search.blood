@@ -10,6 +10,8 @@ pub struct TextSearch {
     pub lexical: Option<Query> = .None
     pub k: u64 = 10
     pub window: u64 = 100
+    pub fusion: FusionMethod = .Rrf
+    @std.Json(omit_empty: true) pub evidence: Option<EvidenceIntent> = .None
     pub rank_constant: u64 = 60
     pub lexical_weight: f64 = 1.0
     pub vector_weight: f64 = 1.0
@@ -71,8 +73,12 @@ pub fn search_text(index: Index, model: TextModel, request: TextSearch) -> Hybri
     let lexical = if request.lexical is .Some(q) { q.clone() }
         else if request.lexical_weight == 0.0 { Query {} }
         else { parse_index(index, request.text, ParseOptions { default_fields: [request.source.clone()] })? }
-    fuse_search(index, lexical, request.field, move embedding, Fusion {
-        k: request.k, window: request.window, rank_constant: request.rank_constant,
+    let evidence: Option<EvidenceQuery> = .None
+    if request.evidence is .Some(intent) {
+        evidence = .Some(EvidenceQuery { text: request.text.clone(), field: request.source.clone(), intent })
+    }
+    fuse_search(index, lexical, request.field, move embedding, evidence, Fusion {
+        k: request.k, window: request.window, method: request.fusion, rank_constant: request.rank_constant,
         lexical_weight: request.lexical_weight, vector_weight: request.vector_weight, min_cosine: request.min_cosine
     })?
 }

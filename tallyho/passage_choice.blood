@@ -1,0 +1,122 @@
+namespace tallyho
+
+// A slice can start or end inside a word or code. Drop the ambiguous
+// runs without reading an adjacent (possibly denied) passage. A v1 record
+// with several parts is complete at the end by construction.
+priv fn complete_words(text: str, partial_start: bool, partial_end: bool) -> view str from { text } {
+    let start: u64 = 0
+    let end = text.len()
+    while partial_start && start < end {
+        let c = std.text.decode_char(text, start)
+        if !std.text.is_alphanumeric(c.c) && !code_separator(text.byte(start)) { break }
+        start += c.len
+    }
+    while partial_end && end > start {
+        let prev = text.floor_char_boundary(end - 1)
+        if !std.text.is_alphanumeric(std.text.decode_char(text, prev).c) && !code_separator(text.byte(prev)) { break }
+        end = prev
+    }
+    text[start..end]
+}
+
+// Only visible dialogue participates. A question can identify the exchange
+// by code, but only a reply (or an unlabelled note) supplies status cues.
+priv fn passage_signals(chunk: PassageChunk, policy: EvidencePlan, codes: bool, status: bool, legacy: bool)
+    -> EvidenceSignals {
+    let signals = EvidenceSignals {}
+    let at: u64 = 0
+    for part in chunk.parts {
+        let end = at + (part.end - part.start)
+        let reply = part.role == "assistant" || part.role.is_empty()
+        if reply || part.role == "user" {
+            let cut = part.continues.is_some() || (legacy && chunk.parts.len() == 1)
+            let text = complete_words(chunk.text[at..end], part.start > 0, cut)
+            if codes && mentions_code(text, policy.code) { signals.literal = true }
+            if reply && status && !text.trim().is_empty() {
+                signals.reply = true
+                read_status(mut signals, text)
+            }
+        }
+        at = end + 1
+    }
+    signals
+}
+
+priv fn prefer_runner_up(candidate: PassageCandidate, first: EvidenceSignals, next: EvidenceSignals,
+                        intent: EvidenceIntent) -> bool {
+    let .Some(second) = candidate.second else { return false }
+    let best = candidate.selected
+    if intent is .Literal || !next.reply || first.literal != next.literal ||
+       !comparable_evidence(best.score, second.score, candidate.from_lexical) { return false }
+    let a = signal_quality(first, intent)
+    let b = signal_quality(next, intent)
+    if a != b { return b > a }
+    // With no distinguishing cue require a closer pair to use chronology.
+    if candidate.from_lexical {
+        if second.score < best.score * 0.8 { return false }
+    } else if second.score < best.score - 0.08 { return false }
+    if intent is .Earlier { second.ordinal < best.ordinal } else { second.ordinal > best.ordinal }
+}
+
+priv fn code_source(candidate: PassageCandidate) -> bool {
+    if candidate.lexical is .Some(l) && l.rank <= 8 { return true }
+    if candidate.vector is .Some(v) && v.rank <= 8 { return true }
+    false
+}
+
+priv fn select_passage(mut candidate: PassageCandidate, match_score: PassageScore, reason: EvidenceIntent) {
+    candidate.second = .Some(candidate.selected)
+    candidate.selected = match_score
+    candidate.promoted = .Some(reason)
+}
+
+// Grouped scores and branch maxima remain auditable. A preference can
+// change the citation without misrepresenting the underlying branch vote.
+priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan: SearchPlan,
+                        policy: EvidencePlan, legacy: bool, mut hits: Vec<PassageCandidate>) fails { Error } {
+    let literal: Option<u64> = .None
+    for i in 0..hits.len() {
+        let codes = !policy.code.is_empty() && code_source(hits[i])
+        let pair = i < 8 && (codes || i < request.k) && !(policy.intent is .Literal) && hits[i].second.is_some()
+        if !codes && !pair { continue }
+        let source = hits[i].source.clone()
+        let .Some(primary) = passage_at(index, request, source, hits[i].selected.ordinal, filter, plan)?
+            else { fail .Corrupt }
+        let first = passage_signals(primary, policy, codes, pair, legacy)
+        let found = first.literal
+        let choice: Option<PassageScore> = .None
+        let reason = policy.intent
+        if hits[i].second is .Some(second) {
+            let .Some(chunk) = passage_at(index, request, source, second.ordinal, filter, plan)?
+                else { fail .Corrupt }
+            let other = passage_signals(chunk, policy, codes, pair, legacy)
+            if codes && !found && other.literal {
+                choice = .Some(second)
+                reason = .Literal
+                found = true
+            } else if pair && prefer_runner_up(hits[i], first, other, policy.intent) {
+                choice = .Some(second)
+            }
+        }
+        // The other branch can point to an exact code outside the winning
+        // branch's pair. Only inspect that eligible match, never a neighbor.
+        if codes && !found {
+            let alternate = if hits[i].from_lexical { hits[i].vector } else { hits[i].lexical }
+            if alternate is .Some(e) && e.ordinal != hits[i].selected.ordinal {
+                let .Some(other) = passage_at(index, request, source, e.ordinal, filter, plan)?
+                    else { fail .Corrupt }
+                if passage_signals(other, policy, true, false, legacy).literal {
+                    choice = .Some(PassageScore { ordinal: e.ordinal, score: e.score })
+                    reason = .Literal
+                    found = true
+                }
+            }
+        }
+        if choice is .Some(selected) { select_passage(mut hits[i], selected, reason) }
+        if found && literal.is_none() { literal = .Some(i) }
+    }
+    if literal is .Some(i) && i > 0 {
+        hits[i].promoted = .Some(.Literal)
+        promote_evidence(mut hits, i)
+    }
+}

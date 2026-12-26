@@ -71,7 +71,7 @@ priv fn offer_passage(mut window: SourceWindow, row: Row, score: f64) fails { Er
 }
 
 // A source that reentered after pruning may have lost its runner-up.
-// Only an explicit second-match request can need one more scoring pass.
+// Only a requested runner-up or evidence check can need one more pass.
 priv fn complete_window(mut window: SourceWindow) -> bool {
     if window.replay { return true }
     trim_passages(mut window)
@@ -122,7 +122,7 @@ priv fn refine_sources(index: Index, scope: str, embedding: Embedding, scoring: 
 }
 
 priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearch,
-                        request: PassageQuery, filter: Query, plan: SearchPlan, needed: u64)
+                        request: PassageQuery, filter: Query, plan: SearchPlan, needed: u64, second_match: bool)
     -> (Vec<PassageWinner>, bool) fails { Error } {
     let .Some(embedding) = request.embedding else { fail .Invalid }
     let scoring = match reader {
@@ -133,7 +133,6 @@ priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearc
         .None => exact_scoring(index, embedding, request.min_cosine)?
     }
     let limit = request.window
-    let second_match = request.second_match
     let window = SourceWindow { limit, second_match }
     if reader is .Some(graph) {
         let scan = scan_ann(graph, embedding, scoring, search, filter, plan) { row, score =>
@@ -164,7 +163,9 @@ priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearc
 priv struct PassageCandidate {
     source: str
     score: f64 = 0.0
-    ordinal: u64 = 0
+    selected: PassageScore = PassageScore { ordinal: 0, score: 0.0 }
+    from_lexical: bool = false
+    promoted: Option<EvidenceIntent> = .None
     second: Option<PassageScore> = .None
     lexical: Option<PassageEvidence> = .None
     vector: Option<PassageEvidence> = .None
@@ -179,8 +180,10 @@ priv fn merge_passages(mut hits: Vec<PassageCandidate>, mut slots: Map<str, u64>
         let best = winner.best
         let slot = slots.ensure_str(winner.source, 0)
         if slot == hits.len() { hits.push(PassageCandidate { source: winner.source.clone() }) }
-        let contribution = if both { weight / (fusion.rank_constant + i + 1).to_f64() } else { best.score }
-        if both && contribution == 0.0 { fail .Invalid }
+        let contribution = if both {
+            branch_vote(fusion.method, fusion.rank_constant, weight, i + 1, best.score,
+                        branch[0].best.score, branch[branch.len() - 1].best.score)?
+        } else { best.score }
         let evidence = PassageEvidence { ordinal: best.ordinal, rank: i + 1, score: best.score, contribution }
         // Keep both matches from the stronger branch. A vector wins ties.
         let other = if lexical { hits[slot].vector } else { hits[slot].lexical }
@@ -189,7 +192,8 @@ priv fn merge_passages(mut hits: Vec<PassageCandidate>, mut slots: Map<str, u64>
             .None => true,
         }
         if select {
-            hits[slot].ordinal = best.ordinal
+            hits[slot].selected = best
+            hits[slot].from_lexical = lexical
             hits[slot].second = winner.second
         }
         if lexical { hits[slot].lexical = .Some(evidence) }

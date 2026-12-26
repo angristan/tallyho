@@ -14,6 +14,8 @@ pub struct PassagePart {
     /// Half-open UTF-8 byte range in the original message.
     pub start: u64
     pub end: u64
+    /// True only when the message continues in another chunk.
+    @std.Json(omit_empty: true) pub continues: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -146,6 +148,7 @@ pub fn split_passages(messages: Vec<PassageMessage>, options: PassageOptions)
             chunks[last].text.push(message.text[start..end])
             chunks[last].parts.push(PassagePart {
                 message_id: message.id.clone(), role: message.role.clone(), start, end,
+                continues: if end < message.text.len() { .Some(true) } else { .None },
             })
             start = end
         }

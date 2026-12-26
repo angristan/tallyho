@@ -1,0 +1,156 @@
+namespace tallyho
+
+/// Optional preference for short notes and conversations. Literal only
+/// checks codes. Auto also recognizes English and French time/decision cues.
+@derive(Copy, std.Json)
+pub enum EvidenceIntent { Auto, Literal, Current, Earlier }
+
+@derive(std.Json)
+pub struct EvidenceQuery {
+    pub text: str
+    pub intent: EvidenceIntent = .Auto
+    pub field: str = "body"
+}
+
+priv struct EvidencePlan {
+    field: str = ""
+    code: str = ""
+    intent: EvidenceIntent = .Literal
+}
+
+priv fn use_evidence(plan: EvidencePlan) -> bool {
+    !plan.code.is_empty() || !(plan.intent is .Literal)
+}
+
+priv fn code_separator(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.' || b == ':' || b == '/'
+}
+
+// Consume whole alphanumeric runs, including punctuation that connects two
+// runs. A partial code (even next to a non-ASCII letter) is not an exact hit.
+priv fn next_code(text: str, mut at: u64) -> view str from { text } {
+    while at < text.len() {
+        let start = at
+        let first = std.text.decode_char(text, at)
+        at += first.len
+        if !std.text.is_alphanumeric(first.c) { continue }
+        let ascii = first.len == 1
+        let starts_letter = ascii && text.byte(start) > '9'
+        let digit = false
+        while at < text.len() {
+            let item = std.text.decode_char(text, at)
+            let b = text.byte(at)
+            if !std.text.is_alphanumeric(item.c) {
+                if !code_separator(b) || at + 1 == text.len() ||
+                   !std.text.is_alphanumeric(std.text.decode_char(text, at + 1).c) { break }
+            }
+            if item.len != 1 { ascii = false }
+            if b >= '0' && b <= '9' { digit = true }
+            at += item.len
+        }
+        if starts_letter && ascii && digit && at - start >= 3 && at - start <= 64 { return text[start..at] }
+    }
+    text[0..0]
+}
+
+priv fn single_code(text: str) -> str {
+    let at: u64 = 0
+    let code = next_code(text, mut at)
+    while at < text.len() {
+        let other = next_code(text, mut at)
+        if !other.is_empty() && code != other { return "" }
+    }
+    code.to_owned()
+}
+
+priv fn mentions_code(text: str, code: str) -> bool {
+    if code.is_empty() || !text.contains(code) { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        if next_code(text, mut at) == code { return true }
+    }
+    false
+}
+
+priv fn question_intent(text: str) -> EvidenceIntent {
+    let earlier = false
+    let current = false
+    for word in tokens(text) {
+        match word {
+            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" |
+            "rejected" | "abandoned" | "discarded" | "proposal" | "proposed" | "suggested" | "draft" |
+            "ancienne" | "ancien" | "origine" | "initiale" | "initialement" | "auparavant" | "départ" |
+            "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" => earlier = true,
+            "final" | "finally" | "ultimately" | "approved" | "confirmed" | "confirm" | "agreed" |
+            "decide" | "decided" | "decision" | "pick" | "picked" | "choose" | "chosen" | "settle" |
+            "settled" | "current" | "currently" | "now" | "latest" | "revised" | "updated" | "actual" |
+            "correct" | "corrected" | "correction" | "instead" | "replaced" | "replacement" |
+            "finale" | "finalement" | "retenu" | "retenue" | "décidé" | "décision" | "choisi" | "choisie" |
+            "validé" | "validée" | "confirmé" | "confirmée" | "définitif" | "définitive" | "désormais" |
+            "actuel" | "actuelle" | "maintenant" | "corrigé" | "corrigée" | "rectifié" | "rectifiée" |
+            "remplace" | "remplacé" | "remplacée" => current = true,
+            _ => {}
+        }
+    }
+    if earlier && !current { .Earlier } else if current && !earlier { .Current } else { .Literal }
+}
+
+priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>) -> EvidencePlan fails { Error } {
+    let .Some(q) = input else { return EvidencePlan {} }
+    if q.text.len() > 8192 || q.field.len() > 1024 { fail .Limit }
+    if q.text.trim().is_empty() { fail .Invalid }
+    let .Some(schema) = index.schema else { fail .Invalid }
+    for field in schema.fields {
+        if field.name != q.field { continue }
+        if !(field.kind is .Text) || !stored_enabled(schema, field) { fail .Invalid }
+        let intent = if q.intent is .Auto { question_intent(q.text) } else { q.intent }
+        return EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent }
+    }
+    fail .Invalid
+}
+
+// A cue is a preference between close matches, never a truth label. Keep
+// conflicting signals neutral. Use only visible content, never source IDs.
+@derive(Copy)
+priv struct EvidenceSignals {
+    literal: bool = false
+    tentative: bool = false
+    confirmed: bool = false
+    reply: bool = false
+}
+
+priv fn read_status(mut signals: EvidenceSignals, text: str) {
+    for word in tokens(text) {
+        match word {
+            "proposal" | "proposed" | "suggest" | "suggested" | "idea" | "tentative" | "draft" |
+            "initial" | "original" | "pending" | "pencilled" | "penciled" | "maybe" | "perhaps" |
+            "could" | "might" | "superseded" | "obsolete" | "rejected" |
+            "proposerais" | "propose" | "proposé" | "proposition" | "idée" | "projet" | "brouillon" |
+            "pourrait" | "pourrions" | "envisage" | "envisageait" | "provisoire" | "initiale" |
+            "ancienne" | "ancien" | "écarté" | "écartée" | "abandonné" | "abandonnée" => signals.tentative = true,
+            "final" | "agreed" | "approved" | "confirmed" | "decided" | "chosen" | "signed" | "fixed" |
+            "correction" | "corrected" | "actually" | "instead" | "update" | "updated" | "now" | "revised" |
+            "finale" | "validé" | "validée" | "confirmé" | "confirmée" | "décidé" | "retenu" | "retenue" |
+            "tranché" | "définitif" | "définitive" | "corrigé" | "corrigée" | "rectificatif" |
+            "désormais" | "finalement" | "remplace" => signals.confirmed = true,
+            _ => {}
+        }
+    }
+}
+
+priv fn signal_quality(signals: EvidenceSignals, intent: EvidenceIntent) -> u64 {
+    if intent is .Literal || signals.tentative == signals.confirmed { return 1 }
+    if signals.tentative == (intent is .Earlier) { 2 } else { 0 }
+}
+
+// A fused winner can have the lower raw score in either branch.
+priv fn comparable_evidence(a: f64, b: f64, lexical: bool) -> bool {
+    let high = std.num.max(a, b)
+    let low = std.num.min(a, b)
+    if lexical { low >= high * 0.5 } else { low >= high - 0.15 }
+}
+
+priv fn promote_evidence<T>(mut hits: Vec<T>, offset: u64) {
+    let i = offset
+    while i > 0 { hits.swap(i, i - 1); i -= 1 }
+}
