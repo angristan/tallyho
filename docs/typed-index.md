@@ -50,8 +50,10 @@ segments. Each segment mirrors the field layout. Append checks distinguish
 omitted flags from explicit defaults. Reindex from complete inputs to
 change capabilities.
 
-The framed manifest must fit in 1 MiB, including the schema, analyzer,
-segment IDs and checkpoint. The framed segment limit is 256 MiB.
+The manifest header plus 16 bytes must fit in 1 MiB, including the
+schema, analyzer, segment IDs and checkpoint. [Inline frames and pack
+descriptors](format-v3.md#inline-frames-and-packs) have separate bounds.
+The framed segment limit is 256 MiB.
 `payload(index)` reads the checkpoint pinned with that generation.
 
 ## Projection
@@ -67,6 +69,16 @@ of a repeating field. Indexed fast text counts once per occurrence.
 [Registered JSON](typed-json-design.md#limits) also consumes space and
 occurrences for path and scalar projections. Indexed and fast access
 share one projection. Fast-only JSON strings skip analysis.
+
+On disk reads, a single-valued, non-indexed `Bytes` field with fast
+access can keep values once per segment dictionary. For at least 64
+distinct keys of the same width, each at least 128 bytes, the reader
+stores decoded bytes and row ordinals in memory. The disk format and
+public lowercase hex values stay the same. Vectors can use the bytes
+directly. On Linux the reader also asks the kernel to release resident
+pages after parsing or hashing a projected segment of at least 1 MiB
+when the directory occupies at least seven eighths of the file and
+there is no term transducer. Later record reads can fault pages back in.
 
 ## Retrieval
 

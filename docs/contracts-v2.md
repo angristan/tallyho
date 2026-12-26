@@ -7,8 +7,9 @@ independently of the Blood toolchain or library release.
 
 ## Which version will I get?
 
-`CURRENT` describes the snapshot. Each `seg-<id>.th` describes its own
-encoding. Readers check both against the declarations. For new writes,
+`CURRENT` describes the snapshot. Each segment frame describes its own
+encoding, whether it lives in `CURRENT`, a pack or a standalone file.
+Readers check both against the declarations. For new writes,
 the highest applicable feature determines the manifest. Segment selection
 uses the metadata needed to represent that feature.
 
@@ -55,12 +56,16 @@ keep registered JSON paths in the row projection. Both support
 
 ## What opening checks
 
-`THCM` identifies a manifest and `THSG` a segment. A little-endian u32
-version and u32 header length precede the header, data and trailing
-little-endian CRC32. Format 1 covers all preceding bytes. From format 2,
-the footer covers the prefix and header; data ranges have separate checks.
-The manifest always has a JSON header and no data section. Segment offsets
-are relative to the data area.
+`THCM` identifies a manifest and `THSG` a segment. Both start with the
+magic bytes, a little-endian u32 version and a u32 header length. A
+segment ends in a little-endian CRC32. Format 1 covers all preceding
+bytes. From format 2, the footer covers the prefix and header; data
+ranges have separate checks. Segment offsets are relative to the data area.
+
+A plain manifest has a JSON header followed by its CRC32. With `0x40000`
+the JSON is followed by [inline frames or pack references](format-v3.md#inline-frames-and-packs)
+and a BLAKE3 digest. Referenced `THPK` files carry their own digest.
+Opening checks both the pack contents and the digest in `CURRENT`.
 
 The reader checks framing, sizes, declarations and directory structure.
 Opening maps immutable files under a shared lease. Reads can discover

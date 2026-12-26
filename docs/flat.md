@@ -22,6 +22,16 @@ map first, then the still-visible base rows. A full rewrite with up to
 stream. Larger edits use the ordinary segment traversal. A suffix merge
 still preserves deletes needed to hide older documents.
 
+During an ordered rewrite, the [compactor](../tallyho/compaction.blood)
+can use stored word codes directly when each spelling is already one
+normalized token. It checks the stored record just as a point read does,
+reconstructs postings and positions from the codes, then translates
+ordinals into the output dictionary. It does not trust or copy the old
+postings. Escapes, nonidentity spellings and plain or gzip records go
+through the ordinary decoder. A chunk that no longer qualifies for flat
+storage uses the general builder. The output follows the same format
+and size limits as a fresh build.
+
 The directory uses little-endian integers. Its first 32 bytes contain the
 generation (u64), the end of the postings, the FST length and CRC32, the row
 and word counts (five u32s), the ID layout and the number of common codes
@@ -100,9 +110,12 @@ lists, is covered by the frame CRC32. Keep all required bits in `CURRENT`.
 ### Linux read-ahead
 
 When pinning a snapshot with the paged format flag, the reader asks
-Linux to prefetch the first 96 KiB and last 4 KiB of each file. For
-files up to 100 KiB it requests the whole file in one call. If more
-than 256 files need pinning, the reader starts with the newest.
+Linux to prefetch the first 96 KiB and last 4 KiB of each standalone
+segment file. For files up to 100 KiB it requests the whole file in
+one call. If more than 256 files need pinning, the reader starts with
+the newest. Snapshots with [inline frames or packs](format-v3.md#inline-frames-and-packs)
+use manifest order throughout. The reader copies those small frames
+into memory and spends the read-ahead budget only on standalone files.
 
 The reader has a budget of 512 units across all layouts in that snapshot.
 Files up to 50 KiB cost one unit each; larger files cost two even if
@@ -130,10 +143,10 @@ file format. See the [cold-query measurements](benchmarks/cold-09.md).
 
 ### Stored text
 
-A record beginning with byte `3` holds the original text byte count, a
-space-delimited sequence of codes, then the ordinary length-prefixed
-stored string. Each code reconstructs one word; insert one ASCII space
-between codes. Codes 0–126 select common words. A high bit introduces a
+A record beginning with byte `3` holds the original text byte count,
+contiguous word codes, then the ordinary length-prefixed stored string.
+Decode until the text reaches its original byte count, inserting one ASCII
+space between decoded words. Codes 0–126 select common words. A high bit introduces a
 two-byte big-endian ordinal with that bit removed. Code 127 escapes one
 length-prefixed literal, including an empty literal for repeated or trailing
 spaces. Only exact surface strings use the dictionary. This preserves

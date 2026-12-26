@@ -82,6 +82,14 @@ winning generation. Each case checks the recovered contents,
 checkpoint and [collection report](garbage-collection.md), then commits
 another batch and verifies the reopened index again.
 
+Three more stops exercise [small commits](transactions.md#small-commits).
+An inline publication after generation 9 must reopen at generation 10.
+For rollover, an empty generation 10 separates two small writes. Killing
+the writer after it installs `seg-9.th` but before the manifest rename
+must preserve generation 10 and its checkpoint. GC removes the orphan
+pack and a retry publishes generation 11. Killing the writer after the
+rename must expose generation 11 and keep the referenced pack.
+
 A separate fixture retains an unpublished segment while one bit at a time
 is flipped in the manifest checksum, segment directory, postings, stored
 records and term transducer. Both `verify` and `gc` must report corruption

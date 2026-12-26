@@ -58,14 +58,18 @@ ownership. In this case, defer cleanup on the cursor instead:
 with `cursor_index(cursor)` between calls to `search_after(mut cursor)?`.
 
 `stats(index)` reports the generation, segment count, live document count
-and sum of segment data lengths. `bytes` excludes the frame header and
-manifest. It includes metadata pages stored in a segment's data region.
+and sum of segment data lengths. `bytes` includes the data regions of
+all visible segments, even inline frames inside `CURRENT`, and any metadata
+pages in those regions. It excludes headers, framing and manifest metadata.
 
-`mapped_segment_bytes(index)` sums the full lengths of pinned segment
-files, including headers and checksums. It excludes `CURRENT` and
-unreferenced files, and returns zero for an in-memory index.
-To measure the whole directory, include the manifest and any other
-files separately.
+`segment_file_count(index)` counts referenced external files and
+`mapped_segment_bytes(index)` sums their full lengths, including headers
+and checksums. Both count each [pack](format-v3.md#inline-frames-and-packs)
+once, including any hidden suffix. Both exclude `CURRENT`, its inline
+frames and unreferenced files, and return zero for an in-memory index.
+The logical count in `stats(index).segments` can exceed the file count.
+Include the matching `CURRENT` once for total snapshot bytes. A later
+publication can change the manifest length while an old reader stays open.
 
 `header(index, id)?`, `headers(index)` and `visit_headers(index, visit)`
 skip stored records.
@@ -185,8 +189,9 @@ preserve repeated keyword and facet values. See the
 | --- | --- |
 | CLI request on stdin | 256 MiB |
 | Projected document before compression | 16 MiB |
-| Framed segment / framed manifest | 256 MiB / 1 MiB |
-| Checkpoint | 512 KiB before JSON escaping; the whole manifest must still fit |
+| Framed segment / JSON manifest header plus 16 bytes | 256 MiB / 1 MiB |
+| `CURRENT` with [inline frames or packs](format-v3.md#inline-frames-and-packs) | 2,240 KiB total, including at most 192 KiB of length-prefixed frames |
+| Checkpoint | 512 KiB before JSON escaping; the manifest header must still fit |
 | Buffered writer | 100,000 distinct IDs and 64 MiB of accounted changes |
 | `parse` input | 65,536 bytes; up to 256 clauses and top-level ranges combined |
 | Direct `Query` | 256 clauses; 1,024 nodes; 1,024 `tags`, `tag_filters` and `ranges` combined; 1,024 entries per `TagFilter` across both lists |

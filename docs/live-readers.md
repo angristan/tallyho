@@ -68,7 +68,7 @@ can start with `open_projected(root, tags)?` instead. Reload keeps the
 [selected tags](packed.md#search-with-selected-tags) even after a full
 reopen. Open a separate reader to change the selection.
 
-In 0.6, a manual reload, a due `AutoReader` check and
+A manual reload, a due `AutoReader` check and
 [ANN refresh](ann.md#refresh-and-recovery) share the same disk checks.
 Use the original directory throughout. The result of a manual reload
 describes what happened to the reader:
@@ -76,7 +76,7 @@ describes what happened to the reader:
 | Disk state | `reload_if_changed` |
 | --- | --- |
 | Same manifest and matching pinned files | Returns `false` and keeps the view. |
-| New generation with the old segment list as a verified, reusable prefix | Returns `true` after mapping and decoding only the appended segments. |
+| New generation with the old segment list as a verified, reusable prefix | Returns `true` after adding only the appended segments to the reader. |
 | Compatible snapshot that cannot reuse the old mappings | Returns `true` after a full reopen, even at the same generation. |
 | Check or open fails | Returns the error and keeps the previous view, including its generation and checkpoint. |
 
@@ -85,7 +85,9 @@ deletes across them, hides superseded rows and updates ID lookups and
 ranking statistics before the next search. Read `stats(index).generation`
 and `payload(index)` from that same view. Other readers stay pinned.
 
-Even an unchanged check inspects the retained files. An append can also
+Even an unchanged check inspects the retained files. The reader verifies
+the contents of [packs](format-v3.md#inline-frames-and-packs) again and
+compares any retained inline frames byte for byte. An append can also
 require updating old ID addresses or recomputing field totals when a
 whole segment loses its last live row. Budget for a full reopen after a
 merge that rewrites pinned segments, or when file identity or the format
@@ -125,4 +127,7 @@ it gives no deadline for a particular document to appear.
 On failure `request_index` returns the error. To serve the last good
 view without checking disk, borrow `current_index(reader)`. The next
 request retries immediately. Opening and refreshing can leave corruption
-in unread data streams undetected. Use `verify(index)?` for a full scan.
+in unread data streams undetected. Use [`verify(index)?`](format-v3.md#verification)
+to scan the pinned snapshot. Run `th verify INDEX` to open the current
+files and check them, including changes since the reader copied any
+inline or packed frames.

@@ -25,7 +25,7 @@ The [native Rust JSON phrase test](json-compatibility.md#positive-phrase-slop)
 checks slop that the reference Python parser drops.
 For search after replacements, deletions and compaction, the
 [native ranking check](../tests/native-tantivy/README.md#check-every-matching-score)
-compares every matching ID and score. See [the results](benchmarks/performance-09.md#counts-pages-and-scores)
+compares every matching ID and score. See [the 0.11 results](benchmarks/performance-011.md#ranking-and-score-checks)
 for the difference between tied cutoffs and changes in rank.
 
 The following guides give the fixtures, commands and known differences

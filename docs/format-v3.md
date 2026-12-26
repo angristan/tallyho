@@ -1,7 +1,9 @@
 # Manifest and segment formats
 
-`CURRENT` describes the snapshot. Each `seg-<id>.th` contains a directory,
-posting lists, stored records and a term transducer. Search and
+`CURRENT` describes the snapshot. A segment contains a directory,
+posting lists, stored records and a term transducer. A `seg-<id>.th`
+file can contain one segment or a [pack](#inline-frames-and-packs).
+Some recent segments can live entirely in `CURRENT`. Search and
 [fast JSON reads](json-fast.md) can use directory data without fetching
 stored records.
 
@@ -37,6 +39,7 @@ with the applicable extension bits:
 | `GREEDY_FORMAT` (`0x4000`) | 8–11 | 8–11 | [Greedy compound splitting](filter-tokens.md#choosing-a-compound-rule); requires `0x100` |
 | `IP_MAPPED_FORMAT` (`0x10000`) | 9–11 | 9–11 | A field uses [mapped IP keys](ip-compatibility.md) |
 | `JSON_OPTIONS_FORMAT` (`0x20000`) | 10–11 | 10–11 | Explicit [dot or date options](json-compatibility.md), including false |
+| `TAIL_FORMAT` (`0x40000`) | 3–11 | None | [Inline frames and packs](#inline-frames-and-packs), whole-manifest BLAKE3 |
 | `FLAT_FORMAT` (`0x01000000`) | 3 | 3 | Downgrade guard in `CURRENT`; [ordered single-field directory](flat.md) in a segment |
 | `PAGED_FORMAT` (`0x02000000`) | 3 | 3 | [Mapped lengths and paged metadata](flat.md#paged-directory); requires `FLAT_FORMAT` |
 | `PACKED_FORMAT` (`0x04000000`) | 3 | 3 | [Packed multi-field directory](packed.md) |
@@ -73,17 +76,57 @@ selected live rows in the current format for the schema and analyzer.
 
 ## Framing
 
-Each file starts with four magic bytes (`THSG` for segments, `THCM` for
+Each segment or manifest starts with four magic bytes (`THSG` for segments, `THCM` for
 manifests), a little-endian u32 version and a little-endian u32 header
-length. The header and data precede a four-byte CRC-32 footer. From
+length. Except for manifests with `TAIL_FORMAT`, the header and data
+precede a four-byte CRC-32 footer. From
 version 2 onward the CRC covers the first 12 bytes and the header.
 Version 1 also covers the data. A segment may occupy up to 256 MiB.
 Keep the directory trusted: checksums detect accidental damage.
 
-`CURRENT` has a JSON header and no data section. Its 1 MiB limit includes
-framing. Current manifests list strictly increasing positive segment IDs
+The JSON header of `CURRENT` plus 16 bytes of framing must fit in
+1 MiB. Without `TAIL_FORMAT` there is no data section. Current manifests
+list strictly increasing positive segment IDs
 oldest first, the application payload and analyzer, plus the schema for
 typed indexes. The last ID is the generation, or zero for an empty list.
+
+### Inline frames and packs
+
+The [0.11 writer](../tallyho/inline.blood) sets `TAIL_FORMAT` exactly
+when the manifest embeds frames or references a pack. The JSON is
+unchanged. After it come the following fields, with all integers
+little-endian:
+
+1. Three u32s: pack count, first inline position and inline frame count.
+   Positions are zero-based offsets into the JSON list of segment IDs.
+   If there are no inline frames, the last two fields must both be zero.
+2. One 40-byte descriptor per pack: first position (u32), visible count
+   (u32), then the 32-byte digest stored at the end of that pack.
+3. The inline frames. Each is a u32 byte length followed by a complete
+   `THSG` frame in segment format 3 or later, at most 32 KiB including
+   its original CRC. Together with the length prefixes, these frames
+   occupy at most 192 KiB.
+4. A 32-byte BLAKE3 digest of everything from `THCM` through the last
+   preceding byte, replacing the four-byte CRC.
+
+Each range covers 1–24 consecutive IDs. Ranges are ordered and disjoint.
+Packs precede the inline range. Standalone files can precede, separate or
+follow ranges, so the inline run need not end at the current generation.
+The [reader](../tallyho/inline_reader.blood) resolves any uncovered ID
+to its own `seg-<id>.th`. The limit of 26,213 descriptors leaves room
+for the three initial counts and the longer digest in a separate 1 MiB
+allowance. `CURRENT` can occupy at most 2,240 KiB in total.
+
+A pack is an immutable `seg-<first ID>.th` file: `THPK`, physical frame
+count (u32), first segment ID (u64), the same length-prefixed frames
+as above and a 32-byte BLAKE3 digest covering all preceding bytes.
+The maximum length is 192 KiB plus 48 bytes. Each pack holds 1–24
+physical frames. The visible count cannot exceed the physical count.
+A suffix merge can shorten the visible prefix while retaining the whole
+file and its original digest. The reader checks the digest against both
+the file and `CURRENT`. It validates each frame boundary and embedded
+generation. Only the visible frames become segments. Checksums do not
+authenticate an untrusted index.
 
 ## Metadata
 
@@ -245,11 +288,20 @@ validate metadata pages on demand. Mapped rectangular readers check term
 checkpoints at open and decode groups of up to 16 terms on access.
 A projected reader can skip inflation of omitted tag blocks in a rectangular segment.
 Typed snapshots also check indexed fields against the schema. Posting
-lists and records have separate checksums, checked on access. Damage to
-one stored record can leave searches and other records usable.
+lists and records have separate checksums, checked on access. In a
+standalone segment, damage to one stored record can leave searches and
+other records usable. In an inline frame or pack, the enclosing digest
+also covers the stored bytes. Damage anywhere in that range, including
+a hidden pack suffix, can prevent the entire index from opening.
 
-`verify(index)` (CLI: `th verify INDEX`) validates the FST against the term
-directory, decodes all posting lists and reads every stored record. It
+`verify(index)` scans the pinned snapshot. Use a fresh open or
+`th verify INDEX` to check the current files: a reader's copies of
+inline frames and packed frames cannot reflect later damage on disk.
+Open checks the framing and digest of a hidden pack suffix, but the
+suffix is outside the snapshot and receives no record-level checks.
+
+For each segment in the snapshot, `verify` validates the FST against the
+term directory, decodes all posting lists and reads every stored record. It
 checks deferred metadata pages, term groups and tag blocks and reconstructs any
 [impact lists](impact.md) from their primary postings. It
 checks retained typed source against the indexed fields. From format 4

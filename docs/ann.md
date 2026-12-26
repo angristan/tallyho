@@ -123,16 +123,23 @@ quantized graph with at least 32,768 physical slots and 128 dimensions.
 The table must fit both a 64 MiB allowance and the remaining graph
 budget. Tallyho reserves space in blocks of 4,096 slots, charging each
 row for a power-of-two number of 64-bit words. The table is built in
-memory from graph codes and discarded on graph compaction. Appends
-extend it. Both paths below use a quantized query to select candidates,
+memory from graph codes. Appends extend it and a recycled slot gets
+fresh signs. Pruning invalidates it and the reader rebuilds it if
+eligible. Both paths below use a quantized query to select candidates,
 then rerank them with the original query and the stored coordinates.
 Fixed and raw searches keep their ordinary routing.
 
 - **Selective filters.** With one to four conditions in total across
   `tags` and `ranges`, and no `tag_filters` or `allowed_ids`, Tallyho can
-  intersect column masks first. It tries this when the index has at
-  most twice as many physical rows as live vectors. If the matching
-  row count is at most one eighth of the live vector count, Tallyho
+  intersect column masks first. The usual limit is two physical rows
+  per live vector. When every live document has a vector in this graph,
+  Tallyho allows up to 16 rows per live vector, capped at two million
+  rows. Count all rows in segments with at least one live document.
+  This keeps masks available after large deletions, before the next
+  index compaction. The limit covers one bit per physical row.
+  Allow extra memory for segment headers, the final partial word of
+  each mask and a temporary mask when intersecting sparse tags.
+  If at most one eighth as many rows match as there are live vectors, Tallyho
   scores every eligible live graph code, retains up to `ef` and
   reranks those candidates using stored coordinates.
   `filtered_slots` counts the codes scored. `breadth` counts the retained
@@ -204,7 +211,7 @@ much of the graph can be reused:
 - On a verified append, Tallyho checks deletions and decodes embeddings
   only for the final live rows in the new segments. A delete followed by
   a reinsertion across missed commits uses the reinserted document.
-  Graph maintenance can still include compaction.
+  Graph maintenance can still include pruning.
 - A full reopen, for example after index compaction, resynchronizes
   against the entire snapshot. Reuse counts as zero even if every
   vector checks out unchanged.
@@ -214,15 +221,18 @@ without decoding. Replacing a document with identical coordinates can
 increase `unchanged` without increasing `ann_reused`. A build or full
 sync reports zero reused vectors.
 
-**Leave room for updates.** The [graph](hnsw.md#mutations-and-storage)
-holds up to 1,000,000 physical slots. Changing a vector's coordinates
-retires its old slot and uses a new one. Before inserting a batch,
-Tallyho synchronously rebuilds the graph if at least a quarter of its
-slots are retired or the batch would exceed the slot cap. At capacity,
-even one replacement can trigger a rebuild. If more than 1,000,000 live
-vectors match the field and model, synchronization fails with `Limit`.
-The typed index can already contain the write.
-See the [capacity measurements](benchmarks/ann-09.md#growth-edits-and-capacity).
+**At capacity, replace or delete before growing.** Sync first retires
+all changed and removed vectors in the batch. It then reuses available
+[graph slots](hnsw.md#mutations-and-storage). A replacement at 1,000,000
+live vectors fits. If the final count for this field and model exceeds
+1,000,000, synchronization fails with `Limit`. The typed index can
+already contain the write. Reduce the count and sync again from the
+last saved graph. Graph accounting and serialized size limits still apply.
+
+Tallyho prunes before inserting if the final live count is at most 75%
+of the old physical count, or if fewer than half the slots are live
+before pending insertions. This synchronous pass relabels survivors
+and repairs links. Rebuild with `build_ann` to discard graph history.
 
 ## Open a saved cache
 
@@ -245,11 +255,14 @@ The reader owns IDs, lookup tables, digests, offsets and inverse norms.
 It reads coordinates and links directly from the read-only mapping.
 
 **Never edit or truncate a mapped file in place.** Atomic replacement or
-removal leaves existing readers pinned to the original file. Sync and
-refresh retain the mapping while vectors stay unchanged, even across a
-metadata edit. The first vector upsert or deletion copies coordinates and
-links into memory and releases the mapping. `ann_mapped` then stays false
-for that reader. `close_ann` releases the snapshot and any mapping.
+removal leaves existing readers pinned to the original file. `ann_mapped`
+means the complete verified graph can still be saved directly from its
+mapping. A metadata-only edit can preserve it. After a graph edit it
+stays false even if the reader still uses the mapping. The reader owns
+new coordinates and copies a node's links when editing them. Pruning
+rewrites links but retains the original coordinates. The old file can
+occupy disk space until the last mapped slot is replaced or pruned, or
+you close the reader. `close_ann` releases the snapshot and any mapping.
 
 `detach_ann(move reader)` closes the snapshot and returns an owned
 `AnnCache`, copying mapped data before unmapping. `load_ann(cache_path)`
@@ -262,22 +275,23 @@ a digest match it also checks the graph's scaled coordinates or byte
 codes and the inverse norm. Unrelated indexes can have the same generation.
 Only new or changed vectors need graph upserts.
 Deletes, missing embeddings and model changes remove old entries.
-Retired slots retain IDs and coordinates for traversal until graph
-compaction. Compaction of the typed index alone preserves the live vectors.
+Retired slots retain IDs and coordinates for traversal until reuse or
+pruning. Compaction of the typed index alone preserves the live vectors.
 Full sync reuses the saved ID and digest tables. It needs one byte per
 old slot to track matches, plus a list of row addresses for new and
 changed vectors. Canonical projected F64 frames and projected I8 frames
 with a quantized graph share scratch buffers across rows. The digest
 always covers decoded binary64 values, including for I8 data. Other
 layouts and very small I8 scales use the ordinary decoder.
-Rebuild with `build_ann` to change options or discard graph history
-after heavy churn.
+Changing graph options requires a new build.
 
 `save_ann` atomically replaces a separate file chosen by the caller. Keep
 it outside the index and protect it like the source data. The 1 GiB limit
 covers the versioned ID and digest table, graph frame and BLAKE3 trailer.
-`load_ann` and owned saves buffer the file in memory. A mapped save
-publishes the verified bytes directly. Checksums detect accidental
+`load_ann` buffers the file in memory. An unchanged mapped save publishes
+the verified bytes directly. Other saves stream IDs and graph nodes
+through a reusable buffer, flushing at record boundaries with a 256 KiB
+target and updating both checksums as they go. Checksums detect accidental
 damage; use only trusted caches. Saving runs independently of index
 commits. A failed save can leave the old cache or, on `Uncertain`, a
 published replacement. Either needs sync on load.
@@ -302,12 +316,13 @@ pair.** The checksum provides no authentication. Never accept a receipt
 from an untrusted client or pick one up automatically beside a cache.
 The CLI always runs ordinary synchronization.
 
-`save_ann_checkpoint` requires a disk snapshot with mapped segments
+`save_ann_checkpoint` requires a disk snapshot with segment frames
 and writes the same THA v1 bytes as `save_ann`. `open_ann` and
 `sync_mapped_ann` still validate the graph. They compare the receipt
 against the verified trailer, generation, guards, schema, analyzer,
 payload, longest ID bound and ordered BLAKE3 digests of the **complete**
-segment files. Matching still reads those bytes. It avoids per-vector
+segment frames, including frames inside `CURRENT` and packs. Matching
+still reads those bytes. It avoids per-vector
 decoding and comparison and reports all live vectors as reused.
 A missing or mismatched receipt takes the full sync path. If decoding
 the receipt fails, omit it. A damaged graph still fails validation.

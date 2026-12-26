@@ -20,12 +20,20 @@ let restored = tallyho.decode_hnsw(bytes.view_of())?
 
 - `neighbors` (M) defaults to 12, range 2–64. Insertion selects up to M
   neighbors on each shared layer, preferring different directions. Reverse
-  links replace retired or distant neighbors when full. Layer zero stores up
+  links replace retired or distant neighbors when full. If no selected
+  neighbor accepts a reverse link to a recycled slot, the closest selected
+  neighbor makes room for one. When another copy of a direction would
+  evict a different direction, the list can reject the copy or swap
+  it for a duplicate. Layer zero stores up
   to 2M links per node and upper layers store up to M. Two implicit links to
   adjacent slots keep layer zero connected after pruning.
 - `ef_construction` defaults to 80, range M–65,536. It controls the number
   of candidates retained during insertion. The diversity pass considers up
   to the nearest 4M of these. Increasing it trades build time for recall.
+  Construction admits at most `ef_construction` retired nodes per
+  layer. With more vacancies than this, a retired base-layer entry
+  gets a second seed at the first live slot. Queries keep their usual
+  traversal through retired nodes.
   Promotion is deterministic by slot, with probability about 1/M per level
   and a maximum of 24 levels. Insertion order affects the graph.
 - `hnsw_search` uses fixed breadth `1 <= k <= ef <= 65536`.
@@ -56,14 +64,27 @@ let restored = tallyho.decode_hnsw(bytes.view_of())?
 
 ## Mutations and storage
 
-`hnsw_upsert` validates before replacing an ID. `hnsw_delete` returns false
-for a missing or previously deleted ID. Retired nodes remain traversable
-and retain their IDs and coordinates in snapshots. A mutation that retires
-at least a quarter of the slots rebuilds synchronously from live rows.
-`compact_hnsw(mut graph)` also does this on demand, for example before
-exporting a snapshot after deletions. Rebuilding can change approximate
-results and temporarily needs space for both graphs. A graph holds up to
-1,000,000 slots; insertion compacts at the cap when possible.
+`hnsw_upsert` validates before replacing an ID. A graph holds up to
+1,000,000 slots. You can replace an existing ID even at capacity.
+Insertion reuses the last retired occurrence of the incoming ID if
+available, then the lowest vacant slot, then appends. Reusing a slot
+reselects its neighbors. Incoming links now point to the new occupant;
+their old scores cannot be used for eviction.
+
+`hnsw_delete` returns false for a missing or previously deleted ID.
+Retired slots retain IDs, coordinates and routing links until reuse or
+pruning. When at least a quarter of the slots are retired, deletion
+synchronously [prunes the graph](../tallyho/hnsw_prune.blood).
+Survivors fill holes, preferring the same promotion height. The pass
+remaps links, tries one live neighbor of each removed base-layer node
+as a bridge, adds a deterministic base-layer link across the graph
+and repairs empty upper lists. Work scales with the physical slots
+and their links. No insertion search is needed for each survivor.
+
+Pruning and reuse can change approximate results. For a fresh graph
+after extensive edits, `compact_hnsw(mut graph)` reinserts all live
+vectors in physical slot order and temporarily needs room for both
+graphs. Check recall on your own queries before choosing a rebuild policy.
 
 `hnsw_count` returns the live count in constant time. `hnsw_options` borrows
 the configuration. `hnsw_stats` walks the nodes and reports live and retired
@@ -73,7 +94,7 @@ including retired slots. For 100,000 128D vectors the coordinate payload is
 additional memory for IDs, the lookup table, links, cached scores and
 allocation overhead.
 
-The `THG` version 1 frame stores options, slot count and nodes in insertion
+The `THG` version 1 frame stores options, slot count and nodes in physical slot
 order, followed by little-endian CRC32 over the preceding bytes. Each node
 contains a length-prefixed UTF-8 ID, live flag, fixed-width coordinates and
 per-layer lists of slot numbers. Counts, lengths and references use unsigned
@@ -99,7 +120,8 @@ The [large-window test](../tallyho/hnsw_tests.blood) builds 12,000
 deterministic 128D rows, reloads the graph and requests 10,000 hits
 with `ef = 10000`. The [ANN benchmark](ann-benchmark.md) measures recall
 against exact cosine on 48D data through 100,000 documents, including
-updates, deletions and filtered searches. A [384D study](benchmarks/ann-09.md)
-compares adaptive and fixed search up to a million slots. Tune on
-representative data: recall at a given search breadth varies with the
-distribution.
+updates, deletions and filtered searches. The [0.11 study](benchmarks/ann-011.md)
+compares adaptive and fixed search on 384D data at a million slots,
+after edits and after deleting up to 90% of the vectors. See also the
+[0.9 baseline](benchmarks/ann-09.md). Tune on representative data: recall
+at a given search breadth varies with the distribution.

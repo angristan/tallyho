@@ -4,7 +4,7 @@ A commit publishes all its documents, deletes and optional checkpoint together.
 IDs must be unique across the whole batch, including deletes. The returned
 generation is the last segment ID. For example, a three-segment commit after
 generation 7 returns 10. Readers see generation 7 or 10. Generations 8 and 9
-identify files within the new snapshot.
+identify segments within the new snapshot.
 
 `commit_with_payload`, `commit_rebuild`, `commit_typed_with_payload` and
 `commit_json_with_payload` replace the checkpoint.
@@ -12,7 +12,7 @@ An empty string clears it. Plain commits and merges retain it. Read
 `payload(index)` on the same snapshot as the documents it describes.
 The checkpoint can contain up to 512 KiB of UTF-8. JSON escaping, the
 schema, analyzer, segment IDs and framing all count toward the separate
-1 MiB manifest limit. For example, 512 KiB of double quotes exceeds it.
+1 MiB manifest header limit. For example, 512 KiB of double quotes exceeds it.
 
 ## Rebuild from a source scan
 
@@ -81,15 +81,42 @@ hidden. It skips IDs with a live replacement. A full rewrite drops tombstones
 and emits an empty segment if no rows survive. Appends still receive the
 whole caller-owned batch and validate its IDs together.
 
+## Small commits
+
+Once an index has at least eight segments, a nonempty direct append
+that produces one frame of at most 32 KiB can store it in `CURRENT`.
+A synchronous [buffered writer](writer.md) can do the same when the
+pending input fits both 32 KiB and its chunk target, no reset is pending
+and the encoded frame fits. Empty commits, explicit `prepare`, split
+writes and merges keep external files. Inline appends and spills advance
+the generation and preserve each segment's rows, tombstones and scoring
+statistics. A merge can discard obsolete rows and change physical statistics.
+
+In the common case the writer syncs one temporary manifest, renames
+it to `CURRENT` and syncs the directory. This saves the separate segment
+publication but rewrites the inline frames on each commit. A run holds
+up to 24 frames or 192 KiB including length prefixes. If the next small
+frame would exceed either limit or follow a gap, the writer first saves
+the previous run as a durable [pack](format-v3.md#inline-frames-and-packs).
+The new manifest references the pack and starts a fresh run. The writer
+uses ordinary files once it reaches the pack descriptor limit.
+
+Both paths use the same exclusive lease and `.Stable` publication.
+On Linux, expect two `fsync` calls for an inline commit and four when
+it seals a pack. Storage stalls can still delay either path. For a
+workload dominated by small writes, measure bytes written, reload cost
+and spill latency as well as median commit time.
+
 ## Publication and recovery
 
 A direct append builds one segment before taking the exclusive lease.
 It assigns the next ID under the lease. A split append first checks whether
 the manifest can fit even one more ID and the requested checkpoint.
-Split appends, buffered writes and merges stage files under `.txn-*` in
-the index directory. Each builder claims a new directory atomically and
-cleans up only its own files. Existing staging directories can belong to
-active writers. Leave them in place while writers are running.
+Split appends, buffered writes outside the inline path and merges stage
+files under `.txn-*` in the index directory. Each builder claims a new
+directory atomically and cleans up only its own files. Existing staging
+directories can belong to active writers. Leave them in place while
+writers are running.
 
 At installation the writer reads the current manifest under the exclusive
 lease. For staged files it checks the base generation before comparing
@@ -105,10 +132,13 @@ analyzer. A later failure can leave that readable manifest in place.
 Compaction can rewrite this empty snapshot. If `CURRENT` disappears
 before installation, compaction returns `Missing` and leaves it absent.
 
-The writer persists the segment files, syncs the directory and atomically
-replaces `CURRENT` for the whole batch. Only after durable publication can
-it unlink superseded segments. Readers that already mapped those files
-can continue using them.
+The writer persists any new external files and syncs the directory
+before atomically replacing `CURRENT` for the whole batch. A failed
+pack install returns `Io`. A complete pack left before the manifest
+rename is unreferenced; readers still see the previous inline frames.
+A failure after the manifest rename can return `Uncertain`. Only after
+durable publication can the writer unlink superseded files. Open readers
+keep their pinned mappings and owned frames.
 
 For [segment frames](format-v3.md#framing) larger than 64 KiB, the
 [writer](../tallyho/storage.blood) sends the prefix, directory, data and
@@ -131,14 +161,17 @@ The optional [native stress fixture](../tests/hard_cap_tests.blood) builds
 real segments one byte below, exactly at and one byte above 256 MiB. It
 checks the manifest, checkpoint, pinned and reopened data, staged files,
 the 16 MiB chunk target, writer rejection and rollback. It uses long
-synthetic delete IDs to control the encoded size. Run it in a disposable
-copy of the workspace with the matching Blood packages available:
+synthetic delete IDs to control the encoded size. A separate case checks
+the [selective vector filter](ann.md#large-quantized-graphs) with two
+sparse tags and 200 segments. It exercises the mask cutoff at 2,000,000
+and 2,000,001 physical rows while keeping 200,180 live vectors.
+Run it in a disposable copy with the matching Blood packages available:
 
 ```sh
 cp tests/hard_cap_tests.blood tallyho/
 blood test tallyho/hard_cap_tests.blood --engine native --release --timeout 150
 ```
 
-The fixture passed with 4 GiB of RAM and 2 GiB of temporary storage. It
-exercises normal publication and rejection. See [recovery tests](../tests/recovery.py)
-for interrupted operations.
+The original byte-limit cases passed with 4 GiB of RAM and 2 GiB of
+temporary storage. See [recovery tests](../tests/recovery.py) for
+interrupted operations.

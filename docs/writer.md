@@ -183,10 +183,12 @@ Both reload operations use the same analyzer and schema checks as opening.
 They adopt the manifest's declarations and checkpoint, keep the typed
 projection and return the base generation. Reload requires the existing
 directory and lock. Once the writer has a committed generation, it also
-requires `CURRENT`. A lower generation or a changed segment list, storage
-guard or checkpoint at the same generation returns `Corrupt`. Any failure leaves
-the writer unchanged. These checks cannot identify an unrelated index
-with matching metadata, so keep the index directory in place.
+requires `CURRENT`. A lower generation returns `Corrupt`. At the same
+generation the writer also returns `Corrupt` if the segment list, storage
+guards, checkpoint, inline bytes or pack descriptors changed. A reader
+can [reopen a changed layout](#readers-and-merges) at the same generation.
+Any failure leaves the writer unchanged. These checks cannot identify an
+unrelated index with matching metadata, so keep the index directory in place.
 
 ## Publication and retries
 
@@ -203,12 +205,14 @@ the application checkpoint, call `commit_checkpoint` on a clean writer.
 
 `commit_writer` preserves the current payload. `commit_checkpoint` replaces
 it, including when given an empty string. Checkpoints are limited to 512 KiB;
-the entire framed manifest must also fit in 1 MiB. Preparation checks
-the escaped checkpoint and declarations with one new ID before staging
+the JSON manifest header plus 16 framing bytes must fit in 1 MiB. Preparation
+checks the escaped checkpoint and declarations with one new ID before staging
 [chunks](transactions.md), then checks again if the batch splits. At
 publication the writer checks the generation and encodes the final manifest
 under the exclusive lease before installing any segment. Even an empty
-commit writes a segment. Success clears the buffer and advances the writer.
+commit writes a segment. Eligible [small commits](transactions.md#small-commits)
+can store their segment in `CURRENT`. Success clears the buffer and
+advances the writer.
 
 For separate staging and publication, `prepare(writer, .Some(checkpoint))`
 or `prepare(writer, .None)` makes an independent, linear `Prepared` copy.
@@ -225,9 +229,10 @@ still holds the published batch, check for later edits before using
   If a competing first commit advanced the generation, the stale writer
   gets `None` even with different declarations. If a recovered manifest has
   generation zero, incompatible analysis or schema returns `Invalid`.
-- At the same generation the segment IDs, storage guards and checkpoint
-  must still match the prepared base. A change returns `Corrupt` before
-  any staged segment is installed. This also applies to a staged merge.
+- At the same generation the segment IDs, storage guards, checkpoint,
+  inline bytes and pack descriptors must still match the prepared base.
+  A change returns `Corrupt` before any staged segment is installed.
+  This also applies to a staged merge.
 - On staging or installation failure the buffer remains available. Fix the
   cause and retry if the generation is still current. A failed publication
   consumes the prepared handle, so stage again. Cleanup is best effort;
@@ -264,6 +269,13 @@ file number, type, length, mode, modification time and change time with
 the metadata captured when mapping it. Missing file identity, a zero
 change timestamp or a mismatch forces a full reopen. A missing segment
 listed in `CURRENT` returns `Corrupt`.
+
+The reader owns copies of inline and packed frames. Reload compares
+retained inline bytes and rereads and validates retained packs even
+when the file metadata matches. If a newer manifest moves inline
+frames into a pack, the old reader can reuse them after checking their
+bytes against the pack. A change to this layout at the same generation
+requires a full reopen so file counts and byte totals stay current.
 
 For a newer generation, reuse requires the old segment IDs in the same
 order at the start of the manifest, matching files and no loss of storage

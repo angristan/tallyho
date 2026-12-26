@@ -9,26 +9,36 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 
-Two 0.10 studies cover search quality and speed:
+Two 0.11 studies compare Tallyho with 0.10 on synthetic data:
 
-- [Choosing a source and an exchange](docs/benchmarks/retrieval-010.md)
-  compares BM25, local LSA, pretrained cosine and hybrid ranking on
-  public collections and fictional bilingual histories. On 60 conversation
-  questions, cosine found 53 answers in the top-ranked exchange and
-  all 60 when readers could also see the second match.
-- [Search after updates](docs/benchmarks/performance-010.md) compares
-  Tallyho and native Tantivy through ten million documents. On 100,000
-  tickets, a filtered search after one edit took 190 µs, down from
-  244 µs in 0.9. The study also covers slower cases, durable writes,
-  compaction and score checks.
+- [Updating and searching a million vectors](docs/benchmarks/ann-011.md).
+  After adding one ID and deleting another at capacity, syncing the
+  graph in a fresh CLI process took 9.25 seconds, down from 469 seconds.
+  Searching the same saved graph with a mapped reader used 1,410 MiB
+  at peak, down from 3,004 MiB.
+- [Compaction, durable writes and ranking](docs/benchmarks/performance-011.md).
+  Compacting ten million ordered documents took 36 seconds, down from
+  70 seconds. Native Tantivy took 32 seconds. Small commits usually
+  finished sooner, but wrote more bytes. Some searches and reloads
+  took longer.
 
-Earlier studies cover [0.9 updates](docs/benchmarks/performance-09.md),
+For retrieval quality, [the 0.10 study](docs/benchmarks/retrieval-010.md)
+compares BM25, local LSA, pretrained cosine and hybrid ranking on public
+collections and fictional bilingual histories. On 60 conversation
+questions, cosine found 53 answers in the top-ranked exchange and all
+60 when readers could also see the second match.
+
+Earlier studies cover [0.10 filtered search](docs/benchmarks/performance-010.md),
+[0.9 updates](docs/benchmarks/performance-09.md),
 [cold reads](docs/benchmarks/cold-09.md), [million-vector search](docs/benchmarks/ann-09.md),
 [static lexical workloads](docs/benchmarks/performance-08.md) and
 [full and quantized graphs](docs/benchmarks/ann-08.md).
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
+In 0.11 a [small commit](docs/transactions.md#small-commits) can put
+segments inside `CURRENT` or an immutable pack. Upgrade all readers
+and writers first. Older builds refuse these indexes.
 An ordinary commit or compaction can select an [ordered](docs/flat.md)
 or [packed multi-field](docs/packed.md) layout that older builds reject.
 Eligible multi-field segments with at least 1,024 rows can use a
@@ -39,7 +49,6 @@ the 0.8 formats. Its [adaptive vector search](docs/ann.md#large-quantized-graphs
 can return different approximate neighbors on the same saved graph.
 New 0.10 conversation indexes use [passage catalog version 2](docs/conversations.md#read-the-evidence).
 Existing conversation indexes keep version 1 on update.
-Upgrade all readers and writers before writing to a shared index.
 For [grouped tags and numeric exclusions](docs/query.md#global-filters),
 use a 0.7 or newer query client even on older files. The 0.6 CLI ignores
 `tag_filters` and treats an excluded numeric range as an inclusion.
@@ -225,7 +234,9 @@ orphaned segments. Keep backups outside the index directory. See the
 [concurrency and crash tests](docs/stress.md) for the failure cases covered.
 
 A projected document must fit in 16 MiB before compression. Framed segments
-are limited to 256 MiB each and `CURRENT` to 1 MiB. Disk commits and
+are limited to 256 MiB each. The manifest header and its framing must
+fit in 1 MiB; [inline frames and pack references](docs/format-v3.md#inline-frames-and-packs)
+can bring `CURRENT` to 2,240 KiB. Disk commits and
 compaction can split their output across segments. Readers map files and
 keep metadata in memory. Large queries and merges need additional memory,
 and old maps can hold disk space until readers close.

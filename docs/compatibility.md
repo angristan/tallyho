@@ -2,6 +2,21 @@
 
 **Upgrade all readers and writers before the first write or compaction.**
 
+Tallyho 0.11 reads 0.10 indexes without rewriting them. Once an index
+has eight segments, a [small commit](transactions.md#small-commits)
+can set `0x40000` on `CURRENT`. The manifest then stores inline segments,
+references immutable packs, or both. Older binaries refuse this layout,
+including on append. Full compaction removes this extension; other
+guards and application data can still preclude a downgrade. Never infer
+file names or sizes from the number of segments. Use
+[`segment_file_count` and `mapped_segment_bytes`](contracts.md).
+
+Embedding, THA v1 and THG v1 encodings stay compatible. Replacements
+reuse graph slots, bulk deletions can prune links, and approximate results
+can change. An edited [ANN reader](ann.md#open-a-saved-cache) can still
+pin its previous sidecar when `ann_mapped` is false. Recompile Blood
+callers against the new reader, writer and graph definitions.
+
 Tallyho 0.10 keeps the 0.9 segment, manifest, embedding and graph formats.
 New [conversation indexes](conversations.md#read-the-evidence) use passage
 catalog version 2 to mark messages that continue across boundaries.
@@ -76,9 +91,11 @@ documents when moving from another engine such as Tantivy.
   schema. The original `Ip` and `Json` declarations keep their meanings.
 - [Mutable memory indexes and automatic disk refresh](live-readers.md) are
   explicit APIs. A manual reader changes only on reload. Automatic refresh
-  runs at request boundaries. Both now reject a generation rollback or
-  conflicting metadata at the same generation. [Staged publication](writer.md)
-  also checks the pinned segment list, storage guards and checkpoint.
+  runs at request boundaries. Both reject generation rollback or changes
+  to the segment IDs, guards or checkpoint at the same generation. If
+  those match but valid inline bytes or pack descriptors have changed,
+  readers reopen the snapshot. A [writer](writer.md) still pinned to the
+  prior manifest rejects that same-generation replacement as `Corrupt`.
 - [Hybrid retrieval](hybrid.md) stores caller-supplied vectors in ordinary
   `Bytes` fields. Earlier readers may see those bytes without understanding
   their meaning. Do not let a writer unaware of the embedding replace a
@@ -135,6 +152,7 @@ projection options, including explicit `false`. By 0.6, the writer also used
 `0x08000000` for impacts and `0x10000000` for rectangular directories.
 Version 0.7 adds `0x20000000` for their mapped variant. Version 0.8
 adds `0x40000000` for position dictionaries in packed segments.
+Version 0.11 adds the [manifest-only `0x40000` bit](format-v3.md#inline-frames-and-packs).
 Appends and partial merges preserve guards for retained segments.
 A full rewrite can remove a storage guard when no output segment uses
 that layout. It cannot change field declarations or guarantee a downgrade.
@@ -173,7 +191,7 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.10 platform checks](benchmarks/performance-010.md#compatibility-and-recovery)
+See the [0.11 platform checks](benchmarks/performance-011.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).
@@ -245,6 +263,9 @@ Add `--previous /path/to/0.6/bin/th` to create a mixed gzip and mapped
 index and verify that the older binary refuses to read or append to it.
 Add `--previous-09 /path/to/0.9/bin/th` to edit, compact and reopen
 a version 1 passage catalog and check refusal of version 2 by 0.9.
+Add `--previous-010 /path/to/0.10/bin/th` to check sidecar
+interoperability, refusal of guarded manifests without file changes
+and access after a compatible full rewrite.
 The static binaries need no target sysroot for these tests.
 
 ## Operational limits
@@ -288,10 +309,11 @@ previous=$(build_old previous 7124eac16ca268ffd680fa86da44e7d3b03d2310)
 ordered=$(build_old ordered 419480d716037253065133b2c2348d3d4c06f6f2)
 v07=$(build_old v07 5941c50e62c11a654d7ed8784cc47e24a078e61c)
 v09=$(build_old v09 b7e2892890eaa3eea6bd3f674647a31c454d1408)
+v010=$(build_old v010 24b1dac0b150db1a98844a642a8bd817570979b2)
 current=$(nix-build --no-out-link)
 python3 -ISB tests/migration.py "$v1/bin/th" "$v2/bin/th" "$current/bin/th" \
   --previous "$previous/bin/th" --ordered "$ordered/bin/th"
 python3 -ISB tests/cross_platform.py "$current/bin/th" "$current/bin/th" \
-  --previous-07 "$v07/bin/th" --previous-09 "$v09/bin/th"
+  --previous-07 "$v07/bin/th" --previous-09 "$v09/bin/th" --previous-010 "$v010/bin/th"
 )
 ```

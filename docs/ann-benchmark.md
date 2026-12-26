@@ -1,6 +1,8 @@
 # Measure ANN recall, latency and storage
 
-See [0.9 results](benchmarks/ann-09.md) for million-vector search,
+See [0.11 results](benchmarks/ann-011.md) for updates at capacity,
+large deletions, memory use and recall. See
+[0.9 results](benchmarks/ann-09.md) for million-vector search,
 selective filters and verified reopen, and
 [0.8 results](benchmarks/ann-08.md) for the earlier adaptive default, fixed
 controls, mapped reader startup and grouped passage retrieval.
@@ -105,9 +107,16 @@ done
 - `grow` takes the new total, adding at most 10,000 rows before any
   churn. `churn` replaces ten even IDs and deletes the next ten odd
   IDs per commit, up to 100 rounds in total. Each of the two groups
-  may affect at most 10% of the original rows. Initial rows plus
-  replacements cannot exceed a million. `steps` separates commit
+  may affect at most 10% of the original rows. Replacements reuse
+  graph slots, so `churn` can start at one million. `steps` separates commit
   from refresh time and reports how many vectors the reader reused.
+- `prune DIR PERCENT` deletes 25, 50, 75 or 90 percent of an unedited
+  fixture in one commit, refreshes the reader and saves its graph.
+  The original count must be divisible by 10,000. Within each 10,000-ID
+  block the test deletes exactly that many percent of **every** bucket,
+  selecting IDs where `(37 * floor(id / 100) + id % 100) % 100 < PERCENT`.
+  Use a separate copy for each percentage. A pruned fixture supports
+  search, sync and recovery; it rejects more growth, churn or pruning.
 - `exact` takes 1–1,000 queries per setting: all buckets, ten consecutive
   buckets and one bucket. The bucket is the original ID number modulo
   100; the lower bound rotates with the query number. Each scan verifies
@@ -128,11 +137,66 @@ done
   Even one missed commit can change the order of the ID and digest
   table without changing the graph. Use `sidecar_blake3` to check
   byte identity and `pages_blake3` to compare returned results.
-  `index_bytes` counts `CURRENT` plus the pinned segment files.
+  `index_bytes` counts `CURRENT` plus the referenced external files,
+  counting each pack once. `segments` counts logical segments.
+  `rss_anon_kib` and `rss_file_kib` sample Linux resident memory while
+  the reader is open, after the operation. They need not sum to the
+  process high-water mark. Missing readings are null.
   `orphan_segments` counts extra regular files with canonical segment
   names. The driver never removes them. Search phases take a shared
   directory lease; all other phases require an exclusive lease. A
   conflict fails immediately. Keep other writers out of the fixture.
+
+### Check churn at capacity and bulk deletions
+
+To exercise the additional [0.11 cases](benchmarks/ann-011.md), keep
+`total=1000000` and add this block after `run grow` in the subshell
+above. Each case starts with a separate copy. Process one at a time
+to limit disk use.
+
+```sh
+for state in peak prune25 prune50 prune75 prune90; do
+  dir=$scratch/$state
+  cp -a --reflink=auto "$scratch/full" "$dir"
+  case $state in
+    peak) run churn "$dir" 100 ;;
+    *) run prune "$dir" "${state#prune}" ;;
+  esac > "$state-update.json"
+  run exact "$dir" 100 > "$state-exact.json"
+  run search "$dir" > "$state-mapped.json"
+  run owned "$dir" > "$state-owned.json"
+  run checkpoint "$dir" > "$state-checkpoint.json"
+  jq -c '.checkpoint' "$state-checkpoint.json" |
+    run reopen "$dir" > "$state-reopen.json"
+  rm -r -- "$dir"
+done
+```
+
+An optional [independent Blood program](../tests/ann_exact.blood)
+computes the exact answers without reading Tallyho data. It expects
+the default sizes and 100 queries. From the repository root, set
+`results` to the directory containing the eight `*-exact.json`
+reports. The check compares all three page digests for every state.
+Run in Bash with GNU `diff` and `jq`:
+
+```bash
+(
+set -eu
+ref=$(nix-build --no-out-link bench.nix --argstr driver ann_exact)
+answers=$("$ref/bin/ann_exact-static")
+for state in full edited peak uniform prune25 prune50 prune75 prune90; do
+  expected=$(printf '%s\n' "$answers" | awk -v state="$state" '$1 == state { print $3 }')
+  actual=$(jq -er '.runs[].pages_blake3' "${results:?}/$state-exact.json")
+  test "$(printf '%s\n' "$expected" | wc -l)" -eq 3
+  diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
+done
+)
+```
+
+To check overflow, replacement and recovery through `th`, use the
+[capacity procedure](benchmarks/ann-09.md#reproduce-the-capacity-check)
+with the current CLI and compare its successful `sync-ann` times at
+both starting sizes.
 
 ## Measure a fresh reader
 

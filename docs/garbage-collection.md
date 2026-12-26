@@ -27,6 +27,12 @@ was current. Both gaps and IDs beyond the current generation can be
 unreferenced. A later publication may reuse an ID. Never replay a report
 as a deletion list.
 
+A [pack](format-v3.md#inline-frames-and-packs) counts as one file under
+its first generation. A crash can leave `seg-9.th` on disk while the
+visible `CURRENT` still contains generation 9 inline. In that case GC
+can verify and remove the entire unpublished pack without changing
+the visible rows. A pack with even one referenced frame stays intact.
+
 - `removed` lists successful unlinks. Older readers retain their maps and
   may keep the space allocated until they close.
 - `skipped` lists unreferenced canonical names that failed type, length

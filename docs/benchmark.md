@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [0.10 filtered search, updates and score checks](benchmarks/performance-010.md),
+See [0.11 compaction, durable writes and ranking checks](benchmarks/performance-011.md),
+[0.10 filtered search, updates and score checks](benchmarks/performance-010.md),
 [0.9 mixed updates and compaction through ten million documents](benchmarks/performance-09.md),
 [cold first queries](benchmarks/cold-09.md),
 [0.8 search, cold opening and native Tantivy comparisons](benchmarks/performance-08.md),
@@ -37,6 +38,8 @@ pass `--argstr driver updates`, `changes` or `ranked` to `bench.nix`.
 Each produces a host executable and a `-static` variant in `bin/`.
 With `--arg src`, the driver comes from this checkout and the engine
 comes from the selected source tree.
+The [independent ANN reference](ann-benchmark.md#check-churn-at-capacity-and-bulk-deletions)
+uses `--argstr driver ann_exact`.
 
 The Nix package installs `th` and builds `bench-th` as a check. To keep
 both binaries, start in a clean disposable copy of the source tree. These
