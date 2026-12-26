@@ -29,7 +29,98 @@ priv struct Step {
     segments: u64
     write_ns: u64
     reload_ns: u64
+    @std.Json(omit_empty: true) io: Option<WriteIo> = .None
     samples: Vec<Sample> = []
+}
+
+// Charge all lock calls inside the operation, including shared leases
+// taken by compaction. The following reader reload is timed separately.
+@derive(Copy, std.Json)
+priv struct WriteIo {
+    lock_ns: u64 = 0
+    file_ns: u64 = 0
+    directory_ns: u64 = 0
+    file_syncs: u64 = 0
+    directory_syncs: u64 = 0
+    bytes: u64 = 0
+}
+
+priv layer TimedFs(move state: Shared<std.sync.Mutex<WriteIo>>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        std.sys.Fs.lock(fd, how)?
+        let elapsed = std.perf.now_ns() - start
+        state.with_mutex { mut io => io.lock_ns += elapsed }
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        state.with_mutex { mut io => io.bytes += bytes.len }
+    }
+
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        std.sys.Fs.sync(fd, how)?
+        let elapsed = std.perf.now_ns() - start
+        state.with_mutex { mut io =>
+            io.file_ns += elapsed
+            io.file_syncs += 1
+        }
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        std.sys.Fs.sync_dir_os(dir)?
+        let elapsed = std.perf.now_ns() - start
+        state.with_mutex { mut io =>
+            io.directory_ns += elapsed
+            io.directory_syncs += 1
+        }
+    }
+    ..
+}
+
+priv fn buffer_batch(mut writer: tallyho.Writer, batch: tallyho.Batch) fails { tallyho.Error } {
+    for doc in batch.documents { tallyho.upsert(mut writer, doc)? }
+    for id in batch.deletes { tallyho.delete_id(mut writer, id)? }
+}
+
+// A batch can fit an in-memory index but exceed a writer's ID or byte
+// budget. Check the entire schedule before publishing the first batch.
+priv fn check_batches(mut writer: tallyho.Writer, batches: Vec<tallyho.Batch>) fails { tallyho.Error } {
+    for batch in batches {
+        defer tallyho.rollback(mut writer)
+        buffer_batch(mut writer, batch)?
+    }
+}
+
+// A buffered replay opens one writer outside the timers. Charge pending
+// mutations to the commit that publishes them, as in the Rust driver.
+priv fn timed_write(root: str, batches: Vec<tallyho.Batch>, i: u64, mut writer: Option<tallyho.Writer>)
+    -> (u64, u64) needs { std.sys.Fs } fails { tallyho.Error } {
+    let start = std.perf.now_ns()
+    let generation = if i == batches.len() { tallyho.compact(root)? }
+    else if move writer.take() is .Some(w) {
+        buffer_batch(mut w, batches[i])?
+        let .Some(id) = tallyho.commit_writer(mut w)? else { fail .Corrupt }
+        writer = .Some(move w)
+        id
+    } else { tallyho.commit(root, batches[i])? }
+    (generation, std.perf.now_ns() - start)
+}
+
+priv fn write_step(root: str, batches: Vec<tallyho.Batch>, i: u64, observe: bool, mut writer: Option<tallyho.Writer>)
+    -> (u64, u64, Option<WriteIo>) needs { std.sys.Fs } fails { tallyho.Error } {
+    if !observe {
+        let (generation, elapsed) = timed_write(root, batches, i, mut writer)?
+        return (generation, elapsed, .None)
+    }
+    let state = Shared.new_mutex(WriteIo {})
+    defer Shared.release_mutex(move state)
+    let counters = state.share()
+    let (generation, elapsed) = provide { TimedFs(move counters) } { timed_write(root, batches, i, mut writer)? }
+    let io = state.with_mutex { mut stats => stats }
+    (generation, elapsed, .Some(io))
 }
 
 priv fn probe(index: tallyho.Index, request: Request, phase: str, write_ns: u64, reload_ns: u64)
@@ -47,7 +138,7 @@ priv fn probe(index: tallyho.Index, request: Request, phase: str, write_ns: u64,
         if top.len() != std.num.min(page.total, q.limit) || top.len() != page.hits.len() { fail .Corrupt }
         for i in 0..top.len() {
             if top[i].id.len() > MAX_ID_BYTES { fail .Limit }
-            if top[i].id != page.hits[i].id || top[i].score != page.hits[i].score { fail .Corrupt }
+            if top[i].id != page.hits[i].id || top[i].score.to_bits() != page.hits[i].score.to_bits() { fail .Corrupt }
         }
         step.samples.push(Sample { counted_ns, top_ns, total: page.total, hits: move top })
     }
@@ -97,29 +188,179 @@ priv fn validate(index: tallyho.Index, request: Request) fails { tallyho.Error }
     }
 }
 
-priv fn run(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+// Ordinary segments have no content digest in CURRENT. Compare every
+// new file as well as the final manifest. Use separate, quiescent
+// directories for the clean fixture and the durable append replay.
+priv fn publication(root: str, prior: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { tallyho.Error } {
+    let files = Map.new<str, Vec<u8>>()
+    let remaining = 64 * 1024 * 1024u64
+    let entries = std.sys.Fs.list(root) catch { _ => fail .Io }
+    for entry in entries {
+        let name = entry.name
+        if name != "CURRENT" {
+            if !name.starts_with("seg-") || !name.ends_with(".th") { continue }
+            if !prior.is_empty() {
+                let old = std.sys.Fs.exists("$prior/$name") catch { _ => fail .Io }
+                if old { continue }
+            }
+        }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/$name", remaining) catch { _ => fail .Io }
+        remaining -= raw.len()
+        files.insert_str_view(name, std.bytes.Bytes.into_vec(move raw))
+    }
+    if !files.contains("CURRENT") { fail .Invalid }
+    move files
+}
+
+// Both paths start with the lock file and the old manifest. These append
+// fixtures never need to open a retained segment during a timed operation.
+priv fn memory_pass(base: [u8], expected: Map<str, Vec<u8>>, batches: Vec<tallyho.Batch>, buffered: bool)
+    -> Vec<u64> fails { tallyho.Error } {
+    if batches.is_empty() { fail .Invalid }
+    let samples = Vec.with_capacity<u64>(batches.len())
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/index") catch { _ => fail .Io }
+        std.sys.Fs.write("/index/LOCK", []) catch { _ => fail .Io }
+        std.sys.Fs.write("/index/CURRENT", std.slice.to_vec(base)) catch { _ => fail .Io }
+        let writer: Option<tallyho.Writer> = .None
+        if buffered {
+            let w = tallyho.open_writer("/index", batches[0].analyzer)?
+            check_batches(mut w, batches)?
+            writer = .Some(move w)
+        }
+        for i in 0..batches.len() {
+            let (_, elapsed) = timed_write("/index", batches, i, mut writer)?
+            samples.push(elapsed)
+        }
+        let actual = publication("/index", "")?
+        if actual.len() != expected.len() { fail .Corrupt }
+        for i in 0..actual.len() {
+            let .Some(bytes) = expected.get_view(actual.keys_view()[i]) else { fail .Corrupt }
+            if !std.bytes.eq(bytes.view_of(), actual.values_view()[i].view_of()) { fail .Corrupt }
+        }
+    }
+    move samples
+}
+
+priv fn memory_replay(start: str, end: str, request: Request, buffered: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+    if request.compact || request.batches.is_empty() { fail .Invalid }
+    {
+        let index = tallyho.open_index(start)?
+        defer tallyho.close(move index)
+        validate(index, request)?
+    }
+    let base = std.sys.Fs.read_regular_bounded_nofollow("$start/CURRENT", 3 * 1024 * 1024) catch { _ => fail .Io }
+    let expected = publication(end, start)?
+    let passes: Vec<Vec<u64>> = []
+    for _ in 0..15 {
+        passes.push(memory_pass(base.view_of(), expected, request.batches, buffered)?)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(passes)}\n") catch { _ => fail .Io }
+}
+
+priv fn run(root: str, observe: bool, buffered: bool, expected: Option<str>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
     let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch { _ => fail .Io }
     let request = std.json.decode_bytes<Request>(bytes.view_of()) catch { _ => fail .Invalid }
+    if expected is .Some(end) { return memory_replay(root, end, request, buffered)? }
     let begin = std.perf.now_ns()
     let index = tallyho.open_index(root)?
     defer tallyho.close(move index)
     let open_ns = std.perf.now_ns() - begin
     validate(index, request)?
     let results: Vec<Step> = [probe(index, request, "open", 0, open_ns)?]
+    let writer: Option<tallyho.Writer> = .None
+    if buffered {
+        let w = tallyho.open_writer(root, tallyho.index_analyzer(index))?
+        check_batches(mut w, request.batches)?
+        writer = .Some(move w)
+    }
     for i in 0..=request.batches.len() {
         let compact = i == request.batches.len()
         if compact && !request.compact { break }
-        let start = std.perf.now_ns()
-        let generation = if compact { tallyho.compact(root)? } else { tallyho.commit(root, request.batches[i])? }
-        let write_ns = std.perf.now_ns() - start
+        let (generation, write_ns, io) = write_step(root, request.batches, i, observe, mut writer)?
         let committed = std.perf.now_ns()
         if !tallyho.reload_if_changed(root, mut index)? { fail .Corrupt }
         let reload_ns = std.perf.now_ns() - committed
         if tallyho.stats(index).generation != generation { fail .Corrupt }
         let phase = if compact { "compact" } else { "commit" }
-        results.push(probe(index, request, phase, write_ns, reload_ns)?)
+        let step = probe(index, request, phase, write_ns, reload_ns)?
+        step.io = io
+        results.push(move step)
     }
     std.sys.Stdio.write_out("${std.json.encode(results)}\n") catch { _ => fail .Io }
+}
+
+test "optional write counters separate an inline commit from a spill" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-update-io")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batches: Vec<tallyho.Batch> = [tallyho.Batch { deletes: ["old"] }]
+        let writer: Option<tallyho.Writer> = .None
+        for i in 1..=33u64 {
+            if i == 10 { writer = .Some(tallyho.open_writer(root, tallyho.Analyzer {})?) }
+            let (generation, _, measured) = write_step(root, batches, 0, i > 8, mut writer)?
+            assert generation == i
+            if i <= 8 {
+                assert measured.is_none()
+                continue
+            }
+            let .Some(io) = measured else { assert false; return }
+            let files = if i == 33 { 2u64 } else { 1u64 }
+            assert io.file_syncs == files && io.directory_syncs == files
+            let size = std.sys.Fs.read("$root/CURRENT")?.len()
+            if i == 33 { size += std.sys.Fs.read("$root/seg-9.th")?.len() }
+            assert io.bytes == size
+            if i >= 10 {
+                let .Some(w) = writer else { assert false; return }
+                assert tallyho.writer_stats(w).base_generation == i && !tallyho.writer_stats(w).dirty
+            }
+        }
+    }
+}
+
+test "in-memory replay checks the complete final publication in both writer modes" {
+    provide { std.sys.MemFs } {
+        let analyzer = tallyho.Analyzer { tokenizer: .Some(tallyho.Tokenizer { kind: "raw_nonempty" }) }
+        for n in [1u64, 8] {
+            let prior = "/prior$n"
+            let after = "/after$n"
+            for i in 1..=n {
+                let batch = tallyho.Batch { analyzer: analyzer.clone(), deletes: ["old$i"] }
+                assert tallyho.commit(prior, batch)? == i
+                assert tallyho.commit(after, batch)? == i
+            }
+            let start = std.sys.Fs.read("$prior/CURRENT")?
+            let batches: Vec<tallyho.Batch> = [
+                tallyho.Batch { analyzer: analyzer.clone(), deletes: ["a"] },
+                tallyho.Batch { analyzer: analyzer.clone(), deletes: ["b"] }
+            ]
+            for batch in batches { let _ = tallyho.commit(after, batch)? }
+            let expected = publication(after, prior)?
+            assert expected.len() == (if n == 1 { 3 } else { 1 })
+            for buffered in [true, false] {
+                assert memory_pass(start.view_of(), expected, batches, buffered)?.len() == 2
+                // At n=1 this changes only seg-2.th, leaving CURRENT identical.
+                batches[0].deletes[0] = "z"
+                assert (try memory_pass(start.view_of(), expected, batches, buffered)) is .Err(.Corrupt)
+                batches[0].deletes[0] = "a"
+            }
+        }
+    }
+}
+
+test "a buffered replay checks even the last writer budget before publishing" {
+    provide { std.sys.MemFs } {
+        let batches: Vec<tallyho.Batch> = [tallyho.Batch { deletes: ["a"] }, tallyho.Batch { deletes: ["b", "c"] }]
+        let writer = tallyho.open_writer_with_limits("/idx", tallyho.Analyzer {}, tallyho.WriterLimits { max_ids: 1 })?
+        assert (try check_batches(mut writer, batches)) is .Err(.Limit)
+        assert !tallyho.writer_stats(writer).dirty && !std.sys.Fs.exists("/idx/CURRENT")?
+        batches[1].deletes = ["b"]
+        check_batches(mut writer, batches)?
+        assert !tallyho.writer_stats(writer).dirty && !std.sys.Fs.exists("/idx/CURRENT")?
+    }
 }
 
 test "a malformed later replacement fails before replay" {
@@ -132,6 +373,9 @@ test "a malformed later replacement fails before replay" {
     defer tallyho.close(move index)
     let request = Request { queries: [tallyho.Query { limit: 20 }], batches: [batch.clone(), batch.clone()] }
     validate(index, request)?
+    request.batches[1].deletes = ["a"]
+    assert (try validate(index, request)) is .Err(.Invalid)
+    request.batches[1].deletes = []
     request.batches[1].documents[0].text[0].name = "titel"
     assert (try validate(index, request)) is .Err(.Invalid)
     assert !fixture_row(doc, false)
@@ -146,8 +390,19 @@ test "a malformed later replacement fails before replay" {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 1 { return 2 }
-        run(args[0]) catch {
+        if args.is_empty() || args.len() > 4 { return 2 }
+        let observe = false
+        let buffered = false
+        let memory = args[0] == "--memory"
+        if memory && args.len() < 3 { return 2 }
+        let first = if memory { 3u64 } else { 1u64 }
+        for i in first..args.len() {
+            if args[i] == "--io" && !observe && !memory { observe = true }
+            else if args[i] == "--writer" && !buffered { buffered = true }
+            else { return 2 }
+        }
+        let expected: Option<str> = if memory { .Some(args[2].clone()) } else { .None }
+        run(args[if memory { 1 } else { 0 }], observe, buffered, expected) catch {
             e => {
                 let reason = match e {
                     .Invalid => "invalid fixture",

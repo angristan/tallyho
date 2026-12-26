@@ -9,6 +9,21 @@ test "repeated rankings preserve every ID, tie order and score" {
     assert !same_ranking(expected, [a.clone(), a.clone()])
     assert !same_ranking(expected, [a.clone()])
     assert !same_ranking(expected, [a, tallyho.Hit { id: "b", score: 1.01 }])
+    assert !same_ranking([tallyho.Hit { id: "a", score: -0.0 }], [tallyho.Hit { id: "a", score: 0.0 }])
+}
+
+test "top-only can run first on a new reader without changing report order" {
+    let index = tallyho.in_memory(corpus(100))?
+    defer tallyho.close(move index)
+    let request = Request { queries: [tallyho.parse("migration")?, tallyho.parse("release")?],
+                            repeats: 1, top_first: true }
+    let report = measure_index(index, request, 123)?
+    assert report.top_k[0].first_cold && !report.top_k[1].first_cold
+    assert !report.exact[0].first_cold && !report.exact[1].first_cold
+    assert report.exact[0].total == .Some(10) && report.exact[1].total == .Some(90)
+    request.get_id = .Some("doc0")
+    let warm = measure_index(index, request, 123)?
+    assert !warm.top_k[0].first_cold && !warm.exact[0].first_cold
 }
 
 test "first calls are separate from the single warm sample for both collectors" {

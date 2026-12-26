@@ -58,8 +58,9 @@ priv fn check_page(index: tallyho.Index, q: tallyho.Query, count: u64, values: V
     let last: u64 = 0
     for i in 0..top.len() {
         let row = ordinal(top[i].id)?
-        if row >= values.len() || values[row] < 0.0 || values[row] != top[i].score ||
-           page.hits[i].id != top[i].id || page.hits[i].score != top[i].score || !shown.insert(row) { fail .Corrupt }
+        if row >= values.len() || values[row] < 0.0 || values[row].to_bits() != top[i].score.to_bits() ||
+           page.hits[i].id != top[i].id || page.hits[i].score.to_bits() != top[i].score.to_bits() ||
+           !shown.insert(row) { fail .Corrupt }
         if i > 0 && (values[last] < values[row] || (values[last] == values[row] && last > row)) { fail .Corrupt }
         last = row
     }

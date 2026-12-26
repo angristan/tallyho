@@ -346,3 +346,32 @@ ID lookups. Tied pages can differ. `tantivy_stats` switches Tallyho from
 live to physical scoring statistics; Tantivy uses its own statistics
 throughout. Obsolete versions can affect physical scores until a merge.
 The `cmp` checks that compaction preserved every Tallyho live score.
+
+### Measure a Tallyho writer
+
+The optional [Blood driver](../updates.blood) also accepts:
+
+```text
+updates-static ROOT [--writer] [--io] < mixed
+updates-static --memory START_DIR END_DIR [--writer] < cheap
+```
+
+For each durable replay, use a fresh writable copy of the clean index
+as `ROOT`. By default the driver calls `commit` for each batch.
+`--writer` opens one buffered writer, validates all batches against its
+limits before the first commit and includes the upserts and deletes in
+each timed write. `--io` adds an `io` object to each write step with
+elapsed nanoseconds in locks, file syncs and directory syncs, both sync
+counts and bytes passed to `write_all`. The timers include observation
+overhead. Bytes describe application writes before filesystem compression
+or write amplification. Reloads and searches have separate timers.
+
+`--memory` needs two quiescent directories: the clean index and the
+result of a successful durable replay of the same batches. It checks
+the request against the clean index, then runs 15 independent append
+replays in `std.sys.MemFs`. Each starts with `LOCK` and `CURRENT`.
+The generated batches do not need to read existing segments. Every
+pass compares the final manifest and all new segment files byte for
+byte with the durable replay (64 MiB total limit). Output is one array
+of commit times in nanoseconds per pass. This mode skips searches,
+reloads and device waits and rejects compaction and `--io`.

@@ -17,7 +17,7 @@ priv fn corpus(size: u64) -> tallyho.Batch {
 priv fn same_ranking(a: Vec<tallyho.Hit>, b: Vec<tallyho.Hit>) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
-        if a[i].id != b[i].id || a[i].score != b[i].score { return false }
+        if a[i].id != b[i].id || a[i].score.to_bits() != b[i].score.to_bits() { return false }
     }
     true
 }
@@ -51,6 +51,7 @@ priv struct Request {
     queries: Vec<tallyho.Query>
     repeats: u64
     get_id: Option<str> = .None
+    top_first: bool = false
 }
 
 @derive(std.Json)
@@ -125,8 +126,15 @@ priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64) -> R
     }
     for q in request.queries {
         let cold = report.exact.is_empty() && report.get_ns.is_none()
-        report.exact.push(measure_query(index, q, request.repeats, true, cold)?)
-        report.top_k.push(measure_query(index, q, request.repeats, false, false)?)
+        if request.top_first {
+            report.top_k.push(measure_query(index, q, request.repeats, false, cold)?)
+        }
+        let i = report.exact.len()
+        report.exact.push(measure_query(index, q, request.repeats, true, cold && !request.top_first)?)
+        if !request.top_first {
+            report.top_k.push(measure_query(index, q, request.repeats, false)?)
+        }
+        if !same_ranking(report.exact[i].hits, report.top_k[i].hits) { fail .Corrupt }
     }
     move report
 }
