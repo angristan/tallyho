@@ -1,10 +1,33 @@
 namespace tallyho
 
+// Only called with validated frames. Projected Bytes can make the owned
+// directory almost the entire file. ReadMap advises the whole mapping, so
+// exclude segments with a posting dictionary or a large record region.
+priv fn cold_directory(bytes: [u8]) -> bool {
+    if bytes.len < 12 + DIRECTORY_BYTES { return false }
+    let .Ok(version) = (try segment_format(std.bytes.load_u32_le(bytes, 4))) else { return false }
+    if version < CAPABILITY_FORMAT { return false }
+    let directory = std.bytes.load_u32_le(bytes, 8).to_u64()
+    // See encode_directory: generation, postings length, FST length.
+    let fst_length = std.bytes.load_u32_le(bytes, 12 + 12)
+    directory >= bytes.len - bytes.len / 8 && fst_length == 0
+}
+
+// Drop the extra resident copy after parsing or hashing. The mapping
+// stays pinned: stored records can fault back in from the same inode.
+priv fn release_directory(backing: std.ReadMap) {
+    if std.os.linux() && backing.len() >= 1024 * 1024 && cold_directory(backing.view_of()) {
+        let _ = (try backing.advise(.DontNeed)).ok()
+    }
+}
+
 // After checking the directory and FST, a paged lookup usually needs
 // only one short posting list. Linux mmap faults can read several MiB
 // around each list, once per segment. Leave small maps alone.
 priv fn sparse_read_ahead(backing: std.ReadMap, paged: bool) -> Option<Shared<std.sync.Atomic<u32>>> {
-    if std.os.linux() && paged && backing.len() >= 1024 * 1024 {
+    if !paged {
+        release_directory(backing)
+    } else if std.os.linux() && backing.len() >= 1024 * 1024 {
         if (try backing.advise(.Random)).is_ok() { return .Some(Shared.new_atomic(1u32)) }
     }
     .None
