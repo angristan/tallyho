@@ -19,7 +19,7 @@ priv fn table_score(s: TableScorer, length: u64, count: u64) -> f64 fails { Erro
 }
 
 @derive(Copy)
-priv enum TableMode { Direct, Masked, Union }
+priv enum TableMode { Direct, Masked, Union, Validate }
 
 // Check visibility after validating the posting. Physical-statistics
 // unions can resolve to one list whose DF still includes hidden rows.
@@ -52,6 +52,8 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
     let data = ordered_bytes(seg, term)?
     let table = open_blocks(data, row_count(seg))?
     if table.df != term.info.df || lengths.len != table.rows { fail .Corrupt }
+    // Rejected rows still require the weight check normally made by bm25_length.
+    if mode is .Validate && scorer.weight.average <= 0.0 { fail .Corrupt }
     let block = DenseBlock {}
     for b in 0..table.blocks {
         if stop.is_set() { return }
@@ -63,6 +65,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
                 if row >= lengths.len { fail .Corrupt }
                 let length = lengths[row].to_u64()
                 if last >= length { fail .Corrupt }
+                if mode is .Validate { return }
                 let score = if length < 128 { scorer.values[(count - 1) * 128 + length] }
                             else { bm25_length(scorer.weight, length, count)? * scorer.boost }
                 table_offer(seg, mode, row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
@@ -71,6 +74,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
         }
         if f.patterns && f.bound.max_tf == 1 && scorer.cached {
             let done = table_positions(data, f, lengths) { row, length =>
+                if mode is .Validate { return }
                 let score = if length < 128 { scorer.values[length] }
                             else { bm25_length(scorer.weight, length, 1)? * scorer.boost }
                 table_offer(seg, mode, row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
@@ -82,6 +86,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
             let item = block.items[i]
             let length = lengths[item.row].to_u64()
             if item.last >= length { fail .Corrupt }
+            if mode is .Validate { continue }
             let score = table_score(scorer, length, item.count)?
             table_offer(seg, mode, item.row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
         }
@@ -155,6 +160,28 @@ priv fn table_scorers(plan: SearchPlan, weights: [Weight; 8], df: [u64; 8]) -> V
     move scorers
 }
 
+// Page bounds can rule out a segment before allocating or touching the
+// union buffer. Probe only the first positive range. Mixed pages and
+// exclusions still use the ordinary row masks.
+priv fn table_disjoint(seg: Segment, query: Query, stop: std.sync.WaitFlag) -> bool {
+    for r in query.ranges {
+        if stop.is_set() { return false }
+        if r.exclude ?? false { continue }
+        let .Some(col) = seg.columns.numbers.get_view(r.name) else { return true }
+        for i in 0..col.blocks.len() {
+            if i % 32 == 0 && stop.is_set() { return false }
+            let block = col.blocks[i]
+            if block.base > r.high || below_range(block, r.low) { continue }
+            // A byte delta permits a much wider interval than the actual
+            // values. Resolve those overlaps with at most 64 single values.
+            if block.base >= r.low || block.width != 1 || block.multiple ||
+               range_bits(col, block, r, std.u64.MAX) != 0 { return false }
+        }
+        return true
+    }
+    false
+}
+
 priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: Vec<TableScorer>,
                       plan: SearchPlan, query: Query, filtered: bool, exact: bool,
                       mut scores: Vec<f64>, mut heap: std.BinaryHeap<OrderedHit>,
@@ -163,10 +190,11 @@ priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: V
     for term in terms { if term.candidates != 0 { lists += 1 } }
     if lists == 0 { return }
     let direct = !filtered && lists == 1
+    let validate = filtered && table_disjoint(seg, query, stop)
     let before = run.scored_rows
     // Reuse the largest score buffer across segments (at most TABLE_ROWS).
     // Reset every used row, including those filtered out of the last segment.
-    let n = if direct { 0u64 } else { row_count(seg) }
+    let n = if direct || validate { 0u64 } else { row_count(seg) }
     let words = Vec.filled<u64>((n + 63) / 64, 0)
     if scores.len() < n {
         scores = Vec.filled(n, 0.0)
@@ -178,7 +206,10 @@ priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: V
     let floor = ordered_floor(heap, plan.k)
     for j in 0..plan.clauses.len() {
         if terms[j].candidates == 0 { continue }
-        if direct && seg.all_live {
+        if validate {
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Validate,
+                          mut heap, mut floor, mut mask, mut values, mut run, stop)?
+        } else if direct && seg.all_live {
             table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Direct,
                           mut heap, mut floor, mut mask, mut values, mut run, stop)?
         } else if direct {
@@ -194,7 +225,7 @@ priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: V
             if exact { run.page.total += run.scored_rows - before }
         }
     }
-    if direct { return }
+    if direct || validate { return }
     if filtered { table_filters(seg, query, mut words, stop) }
     for page in 0..words.len() {
         if page % 32 == 0 && stop.is_set() { return }

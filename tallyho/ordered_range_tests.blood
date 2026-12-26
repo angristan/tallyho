@@ -1,0 +1,73 @@
+namespace tallyho
+
+test "ordered range rejection validates postings and preserves adjacent and excluded pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-table-range")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let edit = Batch {}
+        for part in 0..3u64 {
+            let batch = mapped_fixture(1025)
+            for i in 0..batch.documents.len() {
+                batch.documents[i].id = "p$part:${10000 + i}"
+                batch.documents[i].numbers[0].value = (part * 4096 + i).to_i64() - 4096
+                batch.documents[i].text[0].value = if i % 2 == 0 { "ready" } else { "hold" }
+            }
+            if part == 2 {
+                edit.documents.push(batch.documents[64].clone())
+                edit.documents[0].numbers[0].value = 0
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 4000, clauses: [Clause { field: "title", text: "ready" },
+                                              Clause { field: "content", text: "tea" }],
+                        ranges: [Range { name: "price", low: 0, high: 1024 }] }
+        let stop = std.sync.WaitFlag.new()
+        assert index.direct_ids && index.segments[0].meta.mapped_table
+        assert table_disjoint(index.segments[0], q, stop)
+        assert !table_disjoint(index.segments[1], q, stop)
+        assert table_disjoint(index.segments[2], q, stop)
+        compare_ordered(index, q)?
+        // The last full page starts at 960 and can encode up to 1215.
+        // Its final actual value is 1023; the tail has just 1024.
+        let adjacent = Query { clauses: q.clauses.clone(), limit: 10,
+                               ranges: [Range { name: "price", low: 1025, high: 1200 }] }
+        assert table_disjoint(index.segments[1], adjacent, stop)
+        compare_ordered(index, adjacent)?
+        adjacent.ranges[0].low = 1023
+        assert !table_disjoint(index.segments[1], adjacent, stop)
+        compare_ordered(index, adjacent)?
+        // A replacement can enter the range even when its old segment cannot.
+        let _ = commit(root, edit)?
+        let edited = open_index(root)?
+        defer close(move edited)
+        assert !edited.direct_ids && edited.base_order.len() == 3
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            compare_ordered(edited, q)?
+            assert search(edited, q)?.total == 1026
+        }
+        q.ranges[0].exclude = .Some(true)
+        compare_ordered(index, q)?
+        q.ranges.push(Range { name: "price", low: -3072, high: 4096 })
+        compare_ordered(index, q)?
+        q.ranges = [Range { name: "missing", low: 0, high: 0 }]
+        compare_ordered(index, q)?
+        // Check a packed block and the partial tail of a rejected segment.
+        let .Some(col) = index.segments[0].table.norms.index_of_str_opt("content") else { fail Error.Invalid }
+        for row in [127u64, 1024] {
+            {
+                let fields = index.segments[0].table.norms.values_view_mut()
+                fields[col].values[row] = 1
+            }
+            assert (try search(index, q)) is .Err(.Corrupt)
+            assert (try top_k(index, q)) is .Err(.Corrupt)
+            {
+                let fields = index.segments[0].table.norms.values_view_mut()
+                fields[col].values[row] = 3
+            }
+        }
+    }
+}
