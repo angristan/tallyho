@@ -41,11 +41,30 @@ any caller with the index can recover omitted tags.
 | `header(index, id)?` | One live ID with its visible tags and numbers. |
 | `headers(index)` | All live headers in snapshot order. |
 | `visit_headers(index, visit)` | Calls `visit(id, tags, numbers)` in snapshot order. Returning `false` stops the scan and counts that visit. |
+| `visit_required_tags(index, names, visit)?` | Visits live IDs and the original values of the requested tags, including those omitted by projection. Untyped indexes only. |
 | `original_header(index, id)?` | Restores omitted tags for one live ID. On a regular reader, follows `header`, including typed visibility rules. |
 | `hit_headers(index, hits)?` | Complete headers in hit order, including duplicates. Groups projected reads by segment and row to inflate each needed tag block at most once per call. |
 
 [Header reads](../tallyho/index.blood) skip stored text. A missing ID
 returns `.Missing`, including when any ID in `hit_headers` is missing.
+
+For a source refresh, `visit_required_tags(index, ["path", "marker"])`
+calls `visit(id, values)` in snapshot order with the path in `values[0]`
+and the marker in `values[1]`. Copy any value you keep beyond the callback.
+Supply a nonempty list using the same name rules as `open_projected`.
+Each requested field must appear exactly once on every visited row:
+absence returns `.Missing` and repetition returns `.Invalid`. An empty
+value is valid. Returning `false` stops the scan and counts that visit.
+The [scanner](../tallyho/tag_scan.blood) buffers one deferred block per
+requested stripe. A later block can fail after earlier callbacks ran.
+Wait for the complete scan before inferring deletions.
+
+To divide a large scan among workers, call
+`visit_required_tags_range(index, names, first, end)` with the same
+callback. It visits segments `first..end` (end excluded). Both bounds
+must be in `0..=stats(index).segments` and `first <= end`. Use the same
+open reader for every range: compaction can change segment ordinals.
+Merging results in range order reproduces the serial scan.
 
 ### Read or compare documents
 
@@ -139,6 +158,12 @@ the writer retries with a gzip core. Omit `path` on one row, repeat
 packed row directory. A missing second text field rules out both
 packed layouts.
 
+For packed chunks of at least 1,024 documents, the [builder](../tallyho/builder.blood)
+also tries [position dictionaries](blocks.md#position-dictionaries) on full
+blocks of long positional lists. This choice is independent of the directory
+layout and record compression. Short lists and unprofitable blocks keep
+their ordinary encoding.
+
 The [writer](../tallyho/transaction.blood) targets 16 MiB of input per
 chunk. The expanded directory has a separate 16 MiB ceiling, including
 tag stripes, block headers and the stripe count and footer. Both the
@@ -159,6 +184,7 @@ these required bits. No other extensions are valid on a packed segment.
 | `PACKED_FORMAT` (`0x04000000`) | Packed directory, including the rectangular variant. |
 | `SPLIT_FORMAT` (`0x10000000`) | Rectangular core and separate tag stripes. Requires `PACKED_FORMAT`. |
 | `MAPPED_TABLE_FORMAT` (`0x20000000`) | Directly readable rectangular core. Requires `SPLIT_FORMAT` and `PACKED_FORMAT`. |
+| `PATTERN_FORMAT` (`0x40000000`) | Allows position dictionaries. Requires `PACKED_FORMAT`. |
 | `RECORD_FORMAT` (`0x200`) | At least one stored-record block, independent of tag compression. |
 
 `CURRENT` must cover each packed segment's guards and can also carry
@@ -168,10 +194,15 @@ also protect against older writers that read only `CURRENT` before
 appending. Appends and partial merges retain old guards. A full rewrite
 recomputes them from its output and can select packed storage again.
 
+The writer sets `PATTERN_FORMAT` when it emits a dictionary block.
+A flagged list without this segment guard returns `.Corrupt` when read.
+Use `verify(index)?` to check even the lists no query has opened.
+
 Before downgrading, rebuild from source with a compatible writer or fully
 rewrite with a writer that reads the existing guards and emits only
-supported layouts. Disabling `WRITE_RECORD_BLOCKS` alone leaves packed
-blocks enabled. Verify with the target reader before resuming writes.
+supported layouts. Disabling `WRITE_RECORD_BLOCKS` leaves packed record
+blocks and position dictionaries enabled. Verify with the target reader
+before resuming writes.
 
 ### Directory and tag stripes
 

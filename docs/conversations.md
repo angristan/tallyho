@@ -208,17 +208,23 @@ The page's `candidates` counts the union of the bounded source windows.
 `lexical.limit` is ignored. Leave offset, sort and tie-break unset.
 
 For ANN, [build or sync](ann.md) a matching graph and use `rerank: true`.
-`ef` budgets individual passages and must be at least `k`. Tallyho
-groups the graph candidates, then scores the eligible vectors of the
+`ef` budgets eligible passages. Set `1 <= k <= ef <= 10000`. By default,
+the graph can explore a wider neighborhood to find eligible rows.
+Adaptive reranking skips traversal and sets `exact_fallback: true`
+when an explicit allow-list has at most `ef` distinct IDs and the graph
+has more than `ef` live vectors. Set `adaptive: false` for fixed traversal
+breadth without this shortcut.
+
+Tallyho groups the candidates, then scores the eligible vectors of the
 shortlisted conversations against the stored coordinates. It checks up
 to `k` sources for vector-only results and `window` for hybrid results.
 This can recover a distant second match. A conversation missed by the
-graph can still be absent. If the graph examined only part of the index
+graph can still be absent. If the scan examined only part of the index
 and failed to fill that shortlist, Tallyho scans all eligible vectors and
 sets `exact_fallback: true`. Selective filters can make this expensive.
-When the initial graph search returns every vector, no fallback is
-necessary. A false flag alone says nothing about how many vectors the
-graph returned.
+When the scan examines every live vector, no fallback is necessary.
+The graph can return every vector and still leave a partial scan if the
+reranking budget runs out. A false flag alone does not establish exactness.
 
 Store the scope, source, original message IDs, byte ranges and the
 application's source revision with a citation. A passage ID identifies

@@ -34,17 +34,23 @@ the projected strings. The block lists below apply to ordinary text fields.
 
 For version 2 and later, `phrase_counts_at` opens one [block list](blocks.md)
 per distinct term of a multiword phrase. Each mapped list gets a full CRC
-check. Cursors advance to the largest current row until they
-agree. Each cursor validates blocks, position bounds and position streams,
+check. The general matcher advances cursors to the largest current row
+until they agree. Each cursor validates blocks, position bounds and streams,
 including rows outside the intersection and tails after another list ends.
 A missing word stops lookup; the matcher finishes validating earlier lists.
-This still requires a sequential pass over all opened lists.
+This still requires a sequential pass over all opened lists unless cancelled.
+
+On [rectangular segments](packed.md#mapped-rectangular-core) the cursor
+looks up the field's length column once per frame. It checks every final
+position against that column, including on rows excluded by a filter.
+Formats with gaps between values still check the separate position extent.
 
 Each block stores the last position of each row with its frequency. If
 every term occurs once in a shared row, the exact matcher compares those
 positions directly. For a match, word `i` must occur at `start + offset[i]`.
 
-The remaining positions use one delta each. When the block has exactly
+The cursor expands [position dictionaries](blocks.md#position-dictionaries)
+into a reusable delta buffer in row order. When the block has exactly
 as many position bytes as deltas, each delta must fit in one byte. The
 matcher reads those bytes directly and rejects continuation bits, repeated
 positions and positions at or beyond the stored last position. Other blocks
@@ -65,6 +71,26 @@ earliest end forward.
 The result contains matching rows in order and their counts. The unused
 `last` field is zero. Version 1 uses `phrase_starts`; the `phrase_postings`
 wrapper also serves as a reference for differential tests.
+
+### Dense exact pairs
+
+For two distinct words at zero slop, the [matcher](../tallyho/phrase.blood)
+tries a 64-bit position mask per row when both lists cover at least half
+the segment, the field has cached lengths, the distance is below 64 and
+the segment has at most 262,144 rows (2 MiB of masks). It stores the first
+word's masks by row and counts matching starts with
+`popcount(first & (second >> distance))`.
+
+Both lists must use ordinary blocks with gap widths up to eight bits,
+single-byte frequencies and deltas, and last positions below 64. If any
+block falls outside these limits, the matcher discards partial counts and
+restarts the cursor merge. Both paths validate gaps, counts, positions
+and field bounds even for rows that cannot match.
+
+With `search_cancellable`, both the mask scan and the ordered cursor
+merge check for cancellation at block boundaries. Cancellation stops
+the mask scan without restarting the merge. Single-phrase ranking also
+checks every 128 matches. A cancelled search returns `.None`.
 
 ## Prefixes and regexes
 

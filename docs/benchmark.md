@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [0.7 reader, filter and fuzzy search measurements](benchmarks/performance-07.md),
+See [0.8 search, cold opening and native Tantivy comparisons](benchmarks/performance-08.md),
+[0.7 reader, filter and fuzzy search measurements](benchmarks/performance-07.md),
 [static builds, reader refresh and recent pages](benchmarks/portable.md),
 [native results through two million documents](benchmarks/scale.md),
 the [earlier ordered index](benchmarks/ordered.md) and the
@@ -38,13 +39,18 @@ src=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood.source')
 python=$(nix-build --no-out-link -E '(import ./pkgs.nix).python3')
 export PATH="$compiler/bin:$python/bin:$PATH"
 export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local BLOOD_DAEMON=0
-export BLOOD_CACHE_DIR="$(mktemp -d)" BLOOD_CPU=generic
+export BLOOD_CPU=generic BLOOD_LTO=off
+(
+set -eu
+BLOOD_CACHE_DIR=$(mktemp -d)
+export BLOOD_CACHE_DIR TMPDIR="$BLOOD_CACHE_DIR"
 trap 'rm -rf -- "$BLOOD_CACHE_DIR"' EXIT
 blood --version
 mkdir pkg
 cp -R "$src/pkg/regex" "$src/pkg/verify" pkg/
 blood build --release --opt 3 th.main -o ./th
 blood build --release --opt 3 measure.main -o ./bench-th
+)
 ```
 
 The reference binding is a separate input. The project's nixpkgs
@@ -188,7 +194,7 @@ limited to 1 MiB and 1–100,000 repetitions.
 
 ### Replay the two-million-document workload
 
-The [0.7 comparison](benchmarks/performance-07.md#two-million-documents) uses
+The [0.8 comparison](benchmarks/performance-08.md#two-million-documents) uses
 the corpus and query definitions in [tests/tantivy.py](../tests/tantivy.py).
 These steps run just Tallyho. Use a private working directory on a
 filesystem with space for the 329 MB input and two 246 MB indexes.

@@ -28,7 +28,8 @@ They are distinct within each conversation and recur across sources.
 This isolates the effect of extra material. Count each question once
 when reporting the number of independent judgments.
 
-Start with lexical and local LSA runs in Bash:
+Start a fresh Bash shell for these runs. Exit it after your last replay
+to remove the working files. Start with lexical and local LSA runs:
 
 ```bash
 set -euo pipefail
@@ -68,8 +69,9 @@ done
 ```
 
 The arguments select a coordinate prefix (1–4,096), the storage
-precision and optionally HNSW search breadth `ef` (100–10,000). A
-missing `ef` selects exhaustive cosine. For every run, both index
+precision and optionally fixed HNSW breadth `ef` (100–10,000) with
+exact reranking (`adaptive: false`). Omit `ef` for exhaustive cosine.
+For every run, both index
 layouts receive the same question vectors. The optional encoder sees
 an empty title, a newline and the document body after its document
 prefix. Prefix truncation happens after inference. Query coordinates
@@ -133,8 +135,9 @@ model and exact text. Re-encode after edits and record input digests.
 - On graph runs, `graph_candidates` records the size of the deterministic
   candidate pool per query, checked in an untimed replay. Compare it
   with `graph_vectors` to spot exhaustive walks on small indexes. A
-  partial pool that cannot fill the requested source count triggers
-  `exact_fallback` on that query. Hybrid needs 12 sources, so this always
+  partial pool triggers [refinement](ann.md#grouped-conversation-search)
+  within shortlisted sources if enough sources qualify. Otherwise
+  `exact_fallback` is true. Hybrid needs 12 sources, so this always
   happens for a partial pool on the eight-source fixture. Use the larger
   workload below to measure approximation.
 
@@ -182,14 +185,17 @@ The writer stores scaled I8 vectors in batches of 250 conversations.
 Each query asks for ten distinct sources and a neighbor on each side.
 `exact` and `ann[].probes` include ordered `source:ordinal` pairs and
 latency in nanoseconds. Compare each quantized, reranked HNSW run
-(`ef` 100, 500, 1,000) with the exact top ten. `parents` counts shared
+with the exact top ten. Select by **both** `ef` and `adaptive`: fixed
+runs use 100, 500 and 1,000; the adaptive run uses 100. Earlier fixed
+results do not measure adaptive search. `fallbacks` counts full scans;
+refinement alone leaves `fallback` false. `parents` counts shared
 sources at any rank. `passages` additionally requires the same winning
 ordinal. The driver verifies citation IDs and neighbor boundaries. An
-extra ordinal-zero query at `ef=10` must fall back and reproduce the
+extra ordinal-zero query at fixed `ef=10` must fall back and reproduce the
 filtered exhaustive page, with no neighboring text.
 
 The first 16 probes also measure the common term `ready`, one unique
-project number and paired evidence at `ef=500`. `paired_opportunities`
+project number and paired evidence at fixed `ef=500`. `paired_opportunities`
 counts all ten slots per probe. `paired_ann_total` counts shared primary
 passages. `paired_ann_correct` counts those with a matching runner-up.
 Divide by the first denominator for joint recall and the second for
@@ -204,9 +210,11 @@ measures `refresh_ann` on the reader and graph that just served the queries.
 It includes the reader reload. `ann_reused`
 counts the vectors carried forward without rereading them. `ann_noop_ns`
 repeats the call without intervening writes. Next, `graph_load_ns`,
-`reopen_ns`, `graph_sync_ns` and `graph_resave_ns` measure loading the
-saved graph, opening the index, synchronizing and saving separately. The
-driver checks that both paths reached the same generation and validates
+`reopen_ns`, `graph_sync_ns` and `graph_resave_ns` measure mapping and
+verifying the sidecar, opening the index, syncing and saving separately.
+Sync materializes the graph because the edit changes a vector. Earlier
+runs used `load_ann` before sync. The driver checks that both paths
+reached the same generation and validates
 the change counts and reuse. Caches may be warm on both paths.
 
 Finally the benchmark opens a retained reader, checks the unchanged

@@ -12,8 +12,9 @@ vector per conversation with one per exchange.
 ## Run a fixture
 
 Use the [benchmark workspace](benchmark.md#prepare-the-workspace) with
-Blood 0.0.23 and the matching standard library. Run the following in
-Bash, in the disposable checkout containing `bench-th`. The verifier
+Blood 0.0.23 and the matching standard library. Start a fresh Bash
+shell in the disposable checkout containing `bench-th`. Exit it after
+the last replay to remove the working files. The verifier
 uses only Python's standard library (3.12+ for `--check-cosine`). Keep
 inputs, embeddings and full rankings in a private directory. They can
 contain source text and IDs.
@@ -91,7 +92,8 @@ python3 -ISB tests/recall/report.py --check-cosine "$work/encoded.json" "${repor
 ```
 
 For example, `--recall 512 I8` searches exactly. `--recall 512 I8 200`
-builds a quantized HNSW graph and reranks with `ef=200`. Graphs use
+builds a quantized HNSW graph and reranks with fixed `ef=200`
+(`adaptive: false`). Graphs use
 12 neighbors and construction breadth 80. The last argument must be
 100–10,000 because each branch requests 100 hits. `--recall lsa`
 uses the default local model and fits at most 2,048 evenly spaced

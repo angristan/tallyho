@@ -1,8 +1,12 @@
 # Single-list and dense OR scans
 
-[Competitive execution](execution.md) tries these scans per v2 or v3
-segment for both `search` and `top_k`. A segment can contain deleted or
-superseded rows. The [collector](../tallyho/dense.blood) chooses by the
+[Competitive execution](execution.md) tries these scans for unfiltered
+`search` and `top_k` requests on v2 or v3 segments after the ordered
+paths decline the query. Tags, tag filters and ranges can use the ordered
+table path when eligible. Filtered queries never reach these scans.
+
+A segment can contain deleted or superseded rows. The
+[collector](../tallyho/dense.blood) chooses by the
 number of cursors opened in that segment. Missing terms add no cursor;
 repeated clauses can open the same list more than once.
 

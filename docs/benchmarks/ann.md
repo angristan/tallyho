@@ -1,5 +1,8 @@
 # Exact cosine and HNSW on 10k and 100k vectors
 
+These measurements use fixed breadth. For adaptive search and mapped
+sidecars, see the [0.8 comparison](ann-08.md).
+
 On 100,000 clustered 48-dimensional vectors, a quantized HNSW reader
 with exact reranking returned **994 of 1,000** exact top-ten neighbors
 at **0.991 ms** median latency. Exact cosine took **46.291 ms**. On the

@@ -28,7 +28,7 @@ JSON
 
 The nearest hit is `b`; fusion ranks `a` first. The last command reports
 two unchanged vectors. `build-ann` and `sync-ann` replace the cache.
-Both query commands load and synchronize in memory without saving.
+Query commands map, verify and sync the cache without saving.
 Each invocation pays those costs. Use the library for repeated queries.
 
 ## Reuse a reader in Blood
@@ -54,35 +54,50 @@ unchanged vectors.
 
 ## Candidate limits and filters
 
-For [grouped conversation search](conversations.md#read-the-evidence),
-`ann_passages` rescores selected conversations and can fall back to an
-exact scan. The limits below describe `ann_knn` and `ann_hybrid`.
+`AnnSearch` defaults to `ef: 100`, `rerank: true`, `adaptive: true`.
+Choose `1 <= k <= ef <= 10000` for `ann_knn` or
+`1 <= k <= window <= ef <= 10000` for `ann_hybrid` with vectors enabled.
+The defaults are `k: 10` and `window: 100`. The query embedding must match
+the graph's field, model and dimensions.
 
-`AnnSearch.ef` defaults to 100. It sets both the graph search breadth and
-the number of candidates requested. Choose `k <= ef <= 10000` for `ann_knn`
-or `k <= window <= ef <= 10000` for hybrid with an enabled vector branch.
-`rerank` defaults to true: Tallyho recomputes exact cosine from the
-[stored coordinates](hybrid.md#coordinate-precision) for eligible candidates,
-then selects the best scores with ascending ID as the tie-break.
-Set it to false to use graph scores, which
-may reflect quantization. Both modes check the live document and model.
+- **Adaptive reranking:** For `n` live vectors, request the larger of `ef`
+  and `floor(sqrt(8 * n))`, capped at `n`. With filters and `n > ef`, sample
+  up to 64 evenly spaced graph slots and increase breadth by the fraction
+  rejected, up to twice the base, `n` or 10,000, whichever is smallest.
+  Rerank up to `ef` eligible candidates by exact cosine from the
+  [stored coordinates](hybrid.md#coordinate-precision).
+- **Fixed reranking:** Set `adaptive: false` to request `min(ef, n)`
+  graph candidates and rerank the eligible ones.
+- **Graph scores:** Set `rerank: false` for the same fixed breadth even
+  with `adaptive: true`. Quantization can affect the reported scores.
 
-Set `query.min_cosine` to require an inclusive minimum on the score
-used for ranking. With reranking this is the recomputed cosine; with
-`rerank: false` it is the graph score. The threshold does not affect
-traversal. It can remove vector evidence from a hybrid hit while
-leaving its lexical contribution intact.
+Traversal can cross filter boundaries. The adapter checks live IDs,
+`tags`, `tag_filters`, `ranges`, `allowed_ids` and the embedding model
+against the pinned snapshot before spending the scoring budget. The
+inclusive `min_cosine` applies **after** scoring. Ties favor ascending ID.
+A hybrid hit can lose vector evidence and keep its lexical contribution.
 
-The graph can visit documents outside the filters. Before ranking, the
-adapter resolves each returned ID in the pinned snapshot and applies
-`tags`, `tag_filters`, `ranges` and `allowed_ids` just as [exact kNN](hybrid.md#ranking-and-filters)
-does. `AnnPage.candidates` counts eligible
-candidates meeting the minimum before trimming to `k`. Selective filters
-can leave fewer than `k` hits even when more matches exist. Increase
-`ef` for recall or use
-`knn` for exhaustive results and a total. Reranking cannot recover omitted
-neighbors. Use separate graphs for security boundaries that require
-independent traversal, timing or recall.
+Adaptive reranking has two exact paths:
+
+1. If `n > ef` and explicit `allowed_ids` contains at most `ef` distinct
+   IDs, score those IDs directly with all other filters, skipping the graph.
+2. If the scan stops before examining all live vectors and yields
+   fewer than `k` qualifying hits (`window` for hybrid), discard it and
+   scan the snapshot with the same filters and score floor. This can cost
+   a full exact search. The same retry applies if the graph order would
+   exceed the 16 MiB retained-ID budget before shorter winners arrive.
+   Exhaustive scoring starts with a fresh heap and the same byte limit.
+
+Fixed and raw kNN can underfill even when enough matches exist. A full
+page in any mode can still miss better neighbors. Use `knn` for exhaustive
+results and a total. Use separate graphs for security boundaries that
+require independent traversal, timing or recall.
+
+`AnnPage.breadth` reports the number requested from the graph, including
+before a fallback, and is zero for direct IDs or an empty graph.
+`exact_fallback` flags either exact path. `candidates` counts qualifying
+hits from the final path before trimming to `k`; it can exceed `ef` after
+fallback. Breadth does not measure nodes visited.
 
 `ann_hybrid` uses the same [weighted reciprocal rank fusion](hybrid.md)
 and evidence as `hybrid_search`. Put shared filters in `lexical`. Lexical
@@ -93,9 +108,29 @@ Sync measures the longest live ID, including documents without vectors.
 An append can raise this bound but never lowers it, even if the longest
 ID disappears. If the bound times `window` fits the budget, the lexical
 branch can use `top_k`. Otherwise it scans ranked matches and checks the budget as
-each hit enters the heap. The vector adapter resolves at most `ef`
-IDs per request, plus query planning and graph traversal. Stored-only
-fields can require a record read for each eligible candidate.
+each hit enters the heap. Stored-only fields can require a record read
+for each eligible candidate.
+
+## Grouped conversation search
+
+For [conversation retrieval](conversations.md#read-the-evidence), an active
+`ann_passages` vector branch requires `rerank: true` and
+`1 <= k <= ef <= 10000`. Only adaptive reranking can skip traversal
+for short explicit allow-lists.
+The initial budget counts passages. The target counts distinct sources:
+`k` for vector-only search or `window` for hybrid. Scope and shared filters
+also apply to refinement, fallback and context.
+
+In **both** adaptive and fixed modes, a partial scan with too few sources
+triggers an exact vector scan. If the partial scan meets the target,
+Tallyho rescores all eligible vectors in the top `k` or `window` sources
+to find each source's best passage and optional `second_match`.
+Refinement can recover a missed exchange within a source, but cannot
+add a missed source.
+Even a complete scan may revisit sources to recover a runner-up after
+pruning. `PassagePage.exact_fallback` flags a full fallback or direct ID
+scoring. Refinement alone leaves it false. `candidates` counts distinct
+sources in the union of the branch windows.
 
 ## Refresh and recovery
 
@@ -124,7 +159,7 @@ much of the graph can be reused:
   only for the final live rows in the new segments. A delete followed by
   a reinsertion across missed commits uses the reinserted document.
   Graph maintenance can still include compaction.
-- A full reopen, for example after index compaction, runs `sync_ann`
+- A full reopen, for example after index compaction, resynchronizes
   against the entire snapshot. Reuse counts as zero even if every
   vector checks out unchanged.
 
@@ -133,18 +168,40 @@ without decoding. Replacing a document with identical coordinates can
 increase `unchanged` without increasing `ann_reused`. A build or full
 sync reports zero reused vectors.
 
-To release the snapshot and keep the graph, call `detach_ann(move reader)`.
-Pass the returned cache to `sync_ann` with a newly opened index. To resume
-from a saved cache:
+## Open a saved cache
 
 ```blood
-let cache = tallyho.load_ann(cache_path)?
-let reader = tallyho.sync_ann(tallyho.open_index(root)?, move cache)?
+let reader = tallyho.open_ann(root, cache_path)?
 defer tallyho.close_ann(move reader)
+let mapped = tallyho.ann_mapped(reader)
 ```
 
-A detached cache cannot answer queries. A full sync scans physical rows,
-decodes live frames and compares stable IDs and BLAKE3 digests of the
+`open_ann` calls `map_ann`, opens the typed index and calls
+`sync_mapped_ann`. To supply your own index, pass `move index, move file`
+to `sync_mapped_ann`. It consumes both inputs even on error. If you skip
+sync, call `close_ann_map(move file)` to release the `AnnMap`.
+
+`map_ann` requires a regular file and rejects a symlink at the cache path.
+It checks the BLAKE3 trailer, the [graph frame](hnsw.md#mutations-and-storage)
+including every coordinate and link, and agreement between live graph IDs
+and the digest table. Only sync establishes agreement with the snapshot.
+The reader owns IDs, lookup tables, digests, offsets and inverse norms.
+It reads coordinates and links directly from the read-only mapping.
+
+**Never edit or truncate a mapped file in place.** Atomic replacement or
+removal leaves existing readers pinned to the original file. Sync and
+refresh retain the mapping while vectors stay unchanged, even across a
+metadata edit. The first vector upsert or deletion copies coordinates and
+links into memory and releases the mapping. `ann_mapped` then stays false
+for that reader. `close_ann` releases the snapshot and any mapping.
+
+`detach_ann(move reader)` closes the snapshot and returns an owned
+`AnnCache`, copying mapped data before unmapping. `load_ann(cache_path)`
+also returns an owned cache. Neither can answer queries until passed to
+`sync_ann(move index, move cache)`, which consumes both inputs.
+
+A full sync scans physical rows, decodes live frames and compares
+stable IDs and BLAKE3 digests of the
 selected model's binary64 coordinates. On a digest match it also checks
 the graph's scaled coordinates or byte codes. Even unrelated indexes can
 have the same generation. Only new or changed vectors need graph upserts.
@@ -158,7 +215,8 @@ after heavy churn.
 `save_ann` atomically replaces a separate file chosen by the caller. Keep
 it outside the index and protect it like the source data. The 1 GiB limit
 covers the versioned ID and digest table, graph frame and BLAKE3 trailer.
-Loading and saving buffer the file in memory. Checksums detect accidental
+`load_ann` and owned saves buffer the file in memory. A mapped save
+publishes the verified bytes directly. Checksums detect accidental
 damage; use only trusted caches. Saving runs independently of index
 commits. A failed save can leave the old cache or, on `Uncertain`, a
 published replacement. Either needs sync on load.

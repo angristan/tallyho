@@ -28,13 +28,15 @@ let restored = tallyho.decode_hnsw(bytes.view_of())?
   to the nearest 4M of these. Increasing it trades build time for recall.
   Promotion is deterministic by slot, with probability about 1/M per level
   and a maximum of 24 levels. Insertion order affects the graph.
-- Query with `1 <= k <= ef <= 65536`. Greedy upper-layer descent seeds a
-  best-first search on layer zero. Higher `ef` generally improves recall.
+- `hnsw_search` uses fixed breadth `1 <= k <= ef <= 65536`.
+  Greedy upper-layer descent seeds a best-first search on layer zero.
+  Higher `ef` generally improves recall.
   Results contain up to `k` live IDs, ordered by descending cosine then
   ascending ID among discovered candidates. When `ef` covers the live
   population, the retained set can include every live row. Empty graphs
-  return no hits after query validation. A query allocates a visited set
-  proportional to slots reached, a frontier and up to `ef` retained scores.
+  return no hits after query validation. A query allocates a frontier,
+  up to `ef` retained scores and a visited bit per physical slot, including
+  retired slots (rounded up to 64-bit words, at most 125,000 bytes).
   A difficult query can still visit the entire graph.
 - Inputs must be finite, nonzero vectors with matching metadata. Dimensions
   range from 1 to 16,384. Field names follow the embedding naming rules;
@@ -76,9 +78,13 @@ per-layer lists of slot numbers. Counts, lengths and references use unsigned
 varints. Full precision uses little-endian f64 bits. Layer counts derive from
 the slot and M. Loading checks version, checksum, bounds, live ID uniqueness,
 coordinate range and normalization, link targets, duplicate and self links,
-and exact frame consumption. It reconstructs the lookup table and cached
-scores without reinserting nodes. CRC32 detects accidental damage; authenticate
-snapshots separately if they cross a trust boundary.
+and exact frame consumption. `decode_hnsw` owns the decoded data and
+rebuilds the lookup table and inverse norms without reinserting nodes.
+Insertion computes missing link scores on demand when choosing a neighbor
+to evict. The [mapped ANN reader](ann.md#open-a-saved-cache) validates the
+same frame but reads coordinates and links from its pinned sidecar.
+CRC32 detects accidental damage; authenticate snapshots separately
+if they cross a trust boundary.
 
 The frame limit is 512 MiB. A separate 1 GiB accounting limit charges nodes,
 IDs, coordinates, layers and links on both write and read. These limits can

@@ -2,12 +2,14 @@
 
 The optional Rust project runs the `tests/tantivy.py` workload directly
 against Tantivy and tests phrase slop on JSON paths. From the repository
-root, with trusted dependencies available locally:
+root on Linux, with Nix and trusted Cargo dependencies available locally:
 
 ```sh
-cargo build --frozen --release --manifest-path tests/native-tantivy/Cargo.toml
-export PATH="$PWD/tests/native-tantivy/target/release:$PATH"
-json-slop | python3 -ISB tests/native_json_slop.py ./th
+cli=$(nix-build --no-out-link default.nix)
+target=${CARGO_TARGET_DIR:-"$PWD/tests/native-tantivy/target"}
+cargo build --frozen --release --manifest-path tests/native-tantivy/Cargo.toml --target-dir "$target"
+export PATH="$target/release:$PATH"
+json-slop | python3 -ISB tests/native_json_slop.py "$cli/bin/th"
 ```
 
 `json-slop` constructs queries with Tantivy's Rust API. The check compares
@@ -69,14 +71,16 @@ the Blood run on the same corpus and schedule. The two native passes must agree.
 
 ## Multi-field ticket replay
 
-From the repository root, use release builds of `th` and `bench-th` from
-the same revision. Run a small complete membership check first, then a
-fresh top-20 trial:
+From the repository root, keep `native-tantivy` on `PATH` as above.
+Use release builds of `th` and `bench-th` from the same revision. Run
+a small complete membership check first, then a fresh top-20 trial:
 
 ```sh
-python3 -ISB tests/multifield.py ./th ./bench-th --native native-tantivy \
+cli=$(nix-build --no-out-link default.nix)
+bench=$(nix-build --no-out-link bench.nix)
+python3 -ISB tests/multifield.py "$cli/bin/th" "$bench/bin/bench-th" --native native-tantivy \
   --size 511 --batch-size 64 --limit 511 --repeats 2 > tickets-check.json
-python3 -ISB tests/multifield.py ./th ./bench-th --native native-tantivy \
+python3 -ISB tests/multifield.py "$cli/bin/th" "$bench/bin/bench-th" --native native-tantivy \
   --size 100000 --batch-size 10000 --limit 20 --repeats 21 > tickets.json
 ```
 

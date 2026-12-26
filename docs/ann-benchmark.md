@@ -1,18 +1,22 @@
 # Measure ANN recall, latency and storage
 
+See [0.8 results](benchmarks/ann-08.md) for the adaptive default, fixed
+controls, mapped reader startup and grouped passage retrieval.
+
 For the [256-dimensional storage comparison](benchmarks/recall.md#storage-at-100000-vectors),
 use `./bench-th --compact 100000 100`. The optional arguments are the
 document count (100–100,000, default 10,000) and query count (1–256,
 default 32). This workload uses the clustered generator below, independent
 F64 and I8 indexes and batches of up to 10,000. Build time includes
 generation and encoding. It discards one warmup, then replays identical
-probes for each exact scan and four reranked searches of a quantized
-graph on the I8 index. `vs_f64` measures the combined loss; `vs_i8`
+probes for each exact scan and four fixed-breadth reranked searches
+of a quantized graph on the I8 index. `vs_f64` measures the combined loss; `vs_i8`
 isolates graph misses. `worst` is the minimum overlap count on a single
 top-ten page. `ann.sidecar_bytes` includes `ann.graph_bytes`.
 
-See [measured recall, latency and memory](benchmarks/ann.md) on 10,000
-and 100,000 vectors. To repeat the native Blood workload, start with the
+The [earlier measurements](benchmarks/ann.md) cover fixed breadth and
+owned graph loading. The current workload adds adaptive searches and
+uses mapped loading for fresh readers. Start with the
 [benchmark toolchain and local packages](benchmark.md#prepare-the-workspace).
 It generates synthetic data locally. Omit the output directory to use
 temporary files that the benchmark removes on exit.
@@ -52,8 +56,10 @@ establish ground truth. The exact-only mode skips graph creation.
 Pass a **new directory** as the last argument to retain the final index
 and selected sidecars. Use `--ann read MODE DISTRIBUTION OUTPUT` to
 open the index after both mutations and issue the first unrestricted
-query. Each invocation starts a new process. GNU time, if installed,
-prints peak RSS on stderr.
+query. Each invocation starts a new process. GNU time prints peak RSS
+on stderr. Set `time_bin` to its location if it is installed outside
+`/usr/bin`. Run the following in a fresh shell and exit it after the
+last reader to remove the index.
 
 ```sh
 set -eu
@@ -62,21 +68,28 @@ trap 'rm -rf "$scratch"' EXIT
 ./bench-th --ann all clustered 100000 100 "$scratch/study" > study.json
 for mode in exact full quantized; do
   for i in 1 2 3; do
-    /usr/bin/time -f 'peak_rss_kib=%M' ./bench-th --ann read "$mode" \
+    "${time_bin:-/usr/bin/time}" -f 'peak_rss_kib=%M' ./bench-th --ann read "$mode" \
       clustered "$scratch/study" > "reader-$mode-$i.json"
   done
 done
 ```
 
 `open_ns` covers opening the typed snapshot. Graph readers also report
-`load_ns` for decoding the cache and `sync_ns` for reconciling it with
-the snapshot. `first_ns` measures the first search (graph: `ef=200`
+`load_ns` for mapping and validating the sidecar and `sync_ns` for
+reconciling it with the snapshot. The driver requires the graph to stay
+mapped. `first_ns` measures the first search (graph: fixed `ef=200`
 with exact reranking). Check that `hits` stays identical across repeated
 reads of each mode. The reader checks the first replaced vector, first
 deleted ID, graph variant and absence of pending graph edits. It does
 not verify the entire synthetic corpus.
 
-Reader peak RSS includes loading and synchronization buffers. Timing
+Use `--ann read-adaptive full clustered "$scratch/study"` or substitute
+`quantized` to time the default search as the first query in a new
+process. `read-fixed` holds the same `ef=100` budget with adaptation off.
+Graph reports include `ef`, `adaptive`, `breadth` and `exact_fallback`.
+Compare the fixed `read` runs (`ef=200`) when checking rankings against 0.7.
+
+Reader peak RSS includes resident mapped pages and sync buffers. Timing
 the build process instead includes typed indexing, exact reference
 calculations, serialization and allocator retention. Use `graph_bytes`
 for encoded graph size. Record the revision, Blood flags, hardware
@@ -103,8 +116,9 @@ keyword group assigned by ordinal modulo seven.
 Each phase opens the committed snapshot and computes fresh exact cosine
 top-10 results with `knn`, first unrestricted and then with a rotating
 group filter matching about one seventh of documents. It reuses the same
-queries for both graph modes. Update and delete load the preceding
-[ANN sidecar](ann.md) and call `sync_ann`. The benchmark validates the
+queries for both graph modes. Update and delete call `load_ann` on the
+previous [sidecar](ann.md), then `sync_ann` on the owned cache.
+The benchmark validates the
 live count and expected upserts, deletes and unchanged vectors. It rejects
 duplicate hits, hits in a different group and hits on the deleted IDs.
 
@@ -120,15 +134,20 @@ duplicate hits, hits in a different group and hits on the deleted IDs.
   subtracts the THA v1 header, packed count, fixed-width packed IDs,
   per-ID digests and checksum, leaving the encoded graph including any
   retired routing nodes.
-- `timings[]` groups results by `filtered`, `ef` and `rerank`. Exact uses
-  `ef=0`. Each graph uses 10, 64, 200 and 1,000 candidates with and without
-  exact cosine reranking. Filters apply after traversal. A narrow search
-  can return fewer than ten eligible neighbors. `returned` sums hit
-  counts over the group.
+- `timings[]` groups results by `filtered`, `ef`, `rerank` and `adaptive`.
+  Exact uses `ef=0`. Each graph runs fixed breadth 10, 64, 100, 200 and 1,000
+  with and without reranking, plus the [adaptive default](ann.md#candidate-limits-and-filters)
+  (`ef=100`, reranked). The matched reranked pair runs fixed first for
+  unfiltered queries and adaptive first for filtered queries. Fixed runs
+  can underfill after filtering.
+- `mean_breadth` averages requested graph candidates. `fallbacks` counts
+  exact fallbacks, included in recall and latency. `returned` sums hit
+  counts. `worst` is the smallest single-query overlap count with exact
+  top ten.
 - `recall_at_k` is the sum of ID overlaps with the matching exact top ten
   divided by `10 * QUERIES`. Missing slots count against recall. Compare
-  reranking at the same `ef`; it can reorder candidates but cannot recover
-  missing IDs. At `ef=10` there is no extra candidate pool for reranking.
+  fixed runs at the same `ef`; reranking can reorder candidates but cannot
+  recover missing IDs. At `ef=10` there is no extra candidate pool for reranking.
 - `total_ns` sums timed search calls. `p50_ns`, `p95_ns` and `p99_ns` use
   nearest ranks on those same calls, including the first. Query creation,
   validation, overlap counting and JSON output are outside the timer.

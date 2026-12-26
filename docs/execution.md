@@ -4,8 +4,8 @@
 ranked hits and can skip work needed only for that total. Both try
 [posting intersection](exact-intersection.md) for two to eight required
 exact terms, then [competitive execution](../tallyho/competitive.blood)
-for eligible disjunctions. The fallback is `search_exhaustive`; `top_k`
-discards its total. Planning and decoding errors propagate.
+for eligible disjunctions. Otherwise both use the general page scan;
+`top_k` discards its total. Planning and decoding errors propagate.
 
 One heap spans all segments. Its capacity `k` is the smaller of the live
 document count and `offset + limit` (saturating addition). A zero limit
@@ -64,13 +64,23 @@ The snapshot's default analysis must be equivalent to `Analyzer {}` and
 every segment must be v2 or later. The input must contain one or more
 `term` clauses, all `should` with zero slop. Repeats, field restrictions,
 nonnegative finite boosts and pagination are supported. Nodes, explicit
-sort or tie-break fields, allowed IDs (even an empty set), tag or range
-filters and any nondefault decay setting select exhaustive execution.
+sort or tie-break fields, allowed IDs (even an empty set), field weights
+and any nondefault decay setting rule out competitive disjunctions.
+
+With ordered, disjoint IDs and all rows live, the collector first tries an
+[ordered lexical scan](../tallyho/ordered_search.blood) for up to eight named single-token
+clauses. The [rectangular path](../tallyho/ordered_table.blood) also
+supports different fields, exact tags, grouped tag filters and numeric
+ranges. It gathers document frequencies before masking rows so a filter
+does not change BM25 scores. Filtered disjunctions of optional terms
+outside that path use the general scan. Required terms can still use
+posting intersection with filters, sorting or decay.
 
 Each clause opens a cursor per matching field in dictionary order.
 Opening a cursor checks the entire mapped list CRC, even if all its
 blocks later lose. A live-frequency scan can check the same list earlier.
-Each segment first tries the [single-list or dense OR scan](dense.md).
+When the ordered paths decline an unfiltered query, each segment first
+tries the [single-list or dense OR scan](dense.md).
 Other segments use Block-Max MaxScore, including segments with separate
 position extents. Skipped payloads rely on the immutable index and checked
 metadata. Use `verify` for full integrity checks.
@@ -124,6 +134,18 @@ live candidates and nonempty candidate windows. Dense OR also increments
 counts scored rows without recording sparse or dense windows.
 
 ## Exhaustive execution
+
+The public `search_exhaustive` method starts with the general scan and
+disables four shortcuts that `search` and `top_k` can use: recent
+pages, the filter collector, sparse nested queries and the single-phrase
+scan. All three methods can use the direct and bitmap scans below.
+
+For a filter-only query with ordinary ranking, the
+[filter collector](../tallyho/filters.blood) can count matching bits
+and return IDs in ascending order. On disjoint ordered segments it
+skips complete bitmap words before the requested offset. On overlapping
+segments it compares IDs in a heap. An explicit allow-list of at most
+one eighth of the live rows can probe the ID directory directly.
 
 [Exhaustive search](../tallyho/search.blood) can avoid a match record per
 row for a single required or optional clause without nodes. It chooses

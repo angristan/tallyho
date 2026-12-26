@@ -72,8 +72,9 @@ test and byte budgets. Seeking and checking where the prefix ends are free.
 The [prefix rules](expansion.md) also apply to ordinary regex queries.
 
 Each segment has a separate allowance of 33,554,432 units of posting work.
-Each slot charges nine units per posting plus one per encoded byte,
-including repeated expansions.
+Each slot pays the [posting list cost](slop.md#limits) for each expansion,
+including repeats. This covers expanded positions in dictionary lists
+for both ordered and Tantivy matching.
 
 The matcher merges each slot's postings by row, sorts and deduplicates
 positions, then intersects them with the surviving starts in ordered mode.

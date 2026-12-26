@@ -77,10 +77,15 @@ more. Tantivy stores intermediate costs in one byte. When lookahead
 revisits a lower coordinate, the computed cost can exceed 255 even for
 an allowed query. The matcher retains the low byte in that case.
 
-For each ordinary text field and segment, a literal phrase decodes each distinct posting list once.
-[Regex phrases](regex-phrase.md#expansion-limits) charge each slot separately.
-The combined budget is 33,554,432 units, charged as encoded bytes plus nine
-units per posting. Each of the two reusable candidate buffers and the optional
+For each ordinary text field and segment, a literal phrase charges each
+distinct posting list once before decoding. [Regex phrases](regex-phrase.md#expansion-limits)
+charge each slot separately. The combined budget is 33,554,432 units.
+An ordinary list costs its encoded byte length plus nine units per posting.
+For a list flagged for [position dictionaries](blocks.md#position-dictionaries),
+charge the larger of that cost and `8 * df + total occurrences` across
+the entire list, including ordinary blocks.
+
+Each of the two reusable candidate buffers and the optional
 snippet path store holds at most 2,097,152 entries. Counting allows
 67,108,864 units per phrase, field and segment for position scans and
 repeated lookahead. A standalone single-value snippet shares 67,108,864

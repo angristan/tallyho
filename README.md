@@ -8,21 +8,24 @@ CLI exposes the engine through JSON and needs no running service.
 Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
-See the [native Tantivy comparison](docs/benchmarks/scale.md) for
-index sizes, latency, memory and ranking checks on up to two million documents.
-The [0.7 measurements](docs/benchmarks/performance-07.md) compare reader
-startup, index size, filtering and fuzzy search with 0.6. For the cost of
-refreshing an open reader and graph, see the [0.6 study](docs/benchmarks/portable.md).
+The [0.8 search measurements](docs/benchmarks/performance-08.md) compare
+Tallyho with native Tantivy on two million documents and 100,000 multi-field
+tickets. See [vector retrieval](docs/benchmarks/ann-08.md) for recall,
+latency and memory on full and quantized graphs. Earlier studies cover
+[filtering and fuzzy search](docs/benchmarks/performance-07.md) and
+[refreshing an open reader](docs/benchmarks/portable.md).
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
 An ordinary commit or compaction can select an [ordered](docs/flat.md)
 or [packed multi-field](docs/packed.md) layout that older builds reject.
-In 0.7, eligible segments of at least 1,024 rows can use a
-[memory-mapped directory](docs/packed.md#mapped-rectangular-core).
+Eligible multi-field segments with at least 1,024 rows can use a
+[memory-mapped directory](docs/packed.md#mapped-rectangular-core) and
+[position dictionaries](docs/blocks.md#position-dictionaries).
+The latter require 0.8, even to append to the index.
 Upgrade all readers and writers before writing to a shared index.
 For [grouped tags and numeric exclusions](docs/query.md#global-filters),
-use a 0.7 query client even on older files. The 0.6 CLI ignores
+use a 0.7 or newer query client even on older files. The 0.6 CLI ignores
 `tag_filters` and treats an excluded numeric range as an inclusion.
 
 ## Try it

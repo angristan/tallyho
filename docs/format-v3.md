@@ -43,13 +43,14 @@ with the applicable extension bits:
 | `IMPACT_FORMAT` (`0x08000000`) | 3 | 3 | [Secondary posting lists](impact.md); requires `FLAT_FORMAT` |
 | `SPLIT_FORMAT` (`0x10000000`) | 3 | 3 | [Rectangular directory and tag stripes](packed.md#directory-and-tag-stripes); requires `PACKED_FORMAT` |
 | `MAPPED_TABLE_FORMAT` (`0x20000000`) | 3 | 3 | [Directly readable rectangular core](packed.md#mapped-rectangular-core); requires `SPLIT_FORMAT` and `PACKED_FORMAT` |
+| `PATTERN_FORMAT` (`0x40000000`) | 3 | 3 | [Position dictionaries](blocks.md#position-dictionaries) in long posting lists; requires `PACKED_FORMAT` |
 
 For example, `0x308` combines `FILTER_FORMAT` and `RECORD_FORMAT` on base 8.
 Bases 5 and 6 are manifest-only. Unknown bits, unknown bases and
 disallowed combinations return `Unsupported`. On a supported version,
 inconsistent analyzer declarations or malformed metadata return `Corrupt`.
 
-The manifest guards for record blocks, JSON path dictionaries and alternate
+The manifest guards for record blocks, JSON paths, position dictionaries and alternate
 directories protect against older writers that read only `CURRENT` before
 appending. The guards live in the frame version. [Publication](../tallyho/transaction.blood)
 adds the bits for every new segment and retains the old bits if any old
@@ -90,7 +91,8 @@ Use the [ordered directory layout](flat.md#reading-and-writing) for a
 segment with `FLAT_FORMAT`. Its only valid extra bits are `PAGED_FORMAT`
 and `IMPACT_FORMAT`, independently. A segment with `PACKED_FORMAT` uses
 the [packed directory](packed.md#wire-format-and-compatibility) and
-can also set `SPLIT_FORMAT`, `MAPPED_TABLE_FORMAT` and `RECORD_FORMAT`.
+can also set `SPLIT_FORMAT`, `MAPPED_TABLE_FORMAT`, `PATTERN_FORMAT`
+and `RECORD_FORMAT`.
 Other segments use
 the general layout below. A single manifest can cover all three. See
 [compatibility and upgrades](compatibility.md) before changing versions.

@@ -1,7 +1,14 @@
 # Compatibility and upgrades
 
 **Upgrade all readers and writers before the first write or compaction.**
-Tallyho 0.7 reads 0.6 indexes. When writing at least 1,024 rows with
+Tallyho 0.8 reads 0.7 indexes. When a packed segment contains at least
+1,024 rows, a new writer can encode repeated positions in a
+[dictionary](blocks.md#position-dictionaries). A 0.7 reader or writer
+rejects the resulting `CURRENT`, including on append. Opening an existing
+index leaves it unchanged. To repack older rows, compact or rebuild from
+source after upgrading every client.
+
+Tallyho 0.7 also reads 0.6 indexes. When writing at least 1,024 rows with
 matching fields, it can select a [mapped rectangular directory](packed.md#mapped-rectangular-core)
 automatically. The new guard makes 0.6 reject that manifest, including
 on append. An already open reader can finish using its older snapshot.
@@ -28,7 +35,7 @@ indexing configuration and any embedding model so you can rebuild.
 | Visibility | Within one index, a later upsert replaces the entire document for that ID. A delete hides it. An open snapshot keeps its documents, generation and checkpoint across changes. Generations are local to the directory. |
 | Compaction | The live documents and checkpoint survive. The generation, physical row addresses, segment boundaries, dictionary entries and serialized bytes can change. Scores that depend on physical statistics or segment-local wildcard simplification can change too. |
 | Blood callers | The public functions from the candidate remain available. Recompile callers with the matching [pinned compiler and standard library](../pkgs.nix). Update exhaustive matches on `FieldKind` for `.IpMapped`; its values still use `TypedValue.Ip`. There is no stable binary ABI. |
-| JSON CLI | Existing requests retain their defaults when new options are omitted. See the `tantivy_metrics` exception below. Use named fields, tolerate additional response fields and check command status. Pin the version for exact output schemas, parsed query trees, error text or score comparisons. |
+| JSON CLI | See the ANN and `tantivy_metrics` exceptions below. Use named fields, tolerate additional response fields and check command status. Pin the version for exact output schemas, parsed query trees, error text or score comparisons. |
 | Models and vectors | Readers accept embedding frames `THV` v1–3 and learned models `THL` v1. The default writer still emits `THV` v1. Preserve the exact encoder and model ID. Loading an unknown learned model version returns `Unsupported`. The index does not contain the learned model file. |
 
 During development, future versions may require changes to callers or a
@@ -78,6 +85,12 @@ documents when moving from another engine such as Tantivy.
   (`THA` v1) are independent of segment versions. Rebuild the cache
   from the typed index if the cache cannot be loaded. A read-only
   query syncs in memory; `sync-ann` writes the refreshed file.
+  Version 0.8 maps immutable sidecars and enables adaptive reranking by
+  default. To reproduce a 0.7 graph search, set `adaptive: false` and
+  the same `ef` and `rerank`. An older CLI can silently ignore `adaptive`.
+  Never truncate or overwrite a mapped file in place. Use `save_ann`
+  for atomic replacement. Recompile Blood callers that construct
+  `AnnSearch` or consume `AnnPage` against the new definitions.
 - [Suggestions and autocomplete](suggestions.md) and [spelling repair](relevance.md#typo-tolerant-bm25-for-natural-language-queries)
   are separate requests. Existing query defaults stay the same.
 
@@ -102,7 +115,8 @@ single-field segments, `0x10000` for `IpMapped` and `0x20000` for JSON
 projection options, including explicit `false`. By 0.6, the writer also used
 `0x02000000` for paged directories, `0x04000000` for packed directories,
 `0x08000000` for impacts and `0x10000000` for rectangular directories.
-Version 0.7 adds `0x20000000` for their mapped variant.
+Version 0.7 adds `0x20000000` for their mapped variant. Version 0.8
+adds `0x40000000` for position dictionaries in packed segments.
 Appends and partial merges preserve guards for retained segments.
 A full rewrite can remove a storage guard when no output segment uses
 that layout. It cannot change field declarations or guarantee a downgrade.
@@ -141,7 +155,7 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [measured sizes and platform checks](benchmarks/performance-07.md#build-targets).
+See the [measured sizes and platform checks](benchmarks/performance-08.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
@@ -251,8 +265,11 @@ v1=$(build_old v1 archive/format-1)
 v2=$(build_old v2 archive/format-2)
 previous=$(build_old previous 7124eac16ca268ffd680fa86da44e7d3b03d2310)
 ordered=$(build_old ordered 419480d716037253065133b2c2348d3d4c06f6f2)
+v07=$(build_old v07 5941c50e62c11a654d7ed8784cc47e24a078e61c)
 current=$(nix-build --no-out-link)
 python3 -ISB tests/migration.py "$v1/bin/th" "$v2/bin/th" "$current/bin/th" \
   --previous "$previous/bin/th" --ordered "$ordered/bin/th"
+python3 -ISB tests/cross_platform.py "$current/bin/th" "$current/bin/th" \
+  --previous-07 "$v07/bin/th"
 )
 ```
