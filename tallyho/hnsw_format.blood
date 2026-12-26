@@ -92,13 +92,31 @@ priv fn graph_bytes(graph: Hnsw, bytes: [u8]) -> Vec<u8> fails { Error } {
 
 // Graph codes are biased by 127. Even a reserved 255 contributes only
 // 128², so the sum over at most 16384 dimensions fits exactly in i32.
-// Its square also exceeds either valid peak, even in a mixed row.
+// Even the largest individual square fits in i16. Its peak distinguishes
+// a reserved code from either valid extreme, even in a mixed row.
 @overflow(wrap)
 priv fn hnsw_code_norm(codes: [u8]) -> f64 fails { Error } {
-    let peak: i32 = 0
-    let norm: i32 = 0
-    for code in codes {
-        let x = code.to_i32() - 127
+    let sums = std.simd.i32x4.splat(0)
+    let peaks = std.simd.i16x8.splat(0)
+    let mask = std.simd.i16x8.splat(255)
+    let shift = std.simd.i16x8.splat(8)
+    let base = std.simd.i16x8.splat(127)
+    let at: u64 = 0
+    while at + 16 <= codes.len {
+        let pair = std.simd.i16x8.load(codes, at)
+        let a = (pair & mask) - base
+        let b = ((pair >> shift) & mask) - base
+        sums += std.simd.i16x8.madd(a, a)
+        sums += std.simd.i16x8.madd(b, b)
+        peaks = std.simd.i16x8.max(peaks, std.simd.i16x8.max(a * a, b * b))
+        at += 16
+    }
+    let limit = std.simd.i16x8.splat(127 * 127)
+    if std.simd.boolx8.any(peaks > limit) { fail .Corrupt }
+    let peak: i32 = if std.simd.boolx8.any(peaks == limit) { 127 * 127 } else { 0 }
+    let norm = std.simd.i32x4.reduce_add(sums)
+    for i in at..codes.len {
+        let x = codes[i].to_i32() - 127
         let square = x * x
         peak = std.num.max(peak, square)
         norm += square
@@ -184,7 +202,14 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
     for slot in 0..n {
         let id = json_row_text(data, mut r, HNSW_ID)?
         if id.is_empty() { fail .Corrupt }
-        if g.latest.get_cloned(id) is .Some(previous) && g.nodes[previous].live { fail .Corrupt }
+        // A new ID already points at this slot. Only repeated IDs need
+        // a replacement, and only after their previous node retired.
+        let entry = g.latest.ensure_str(id, slot)
+        let previous = g.latest.values_view()[entry]
+        if previous != slot {
+            if g.nodes[previous].live { fail .Corrupt }
+            g.latest.insert_str_view(id, slot)
+        }
         let live = posting_uint(data, mut r, 1)? == 1
         let height = hnsw_levels(slot, neighbors)
         json_row_charge(mut budget, hnsw_node_cost(o, id, height))?
@@ -199,7 +224,6 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
         }
         if height > tallest { g.entry = slot; tallest = height }
         if live { g.count += 1 } else { note_vacancy(mut g, slot) }
-        g.latest.insert_str_view(id, slot)
         // At most 128 + 23 * 64 links. Absolute offsets are bounded by ANN_BYTES.
         let end = if owned { 0u32 } else { (origin + r.at).to_u32() }
         let links = if owned { 0u16 } else { ((before - budget) / 16).to_u16() }

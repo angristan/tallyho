@@ -68,8 +68,13 @@ priv fn read_ann(bytes: [u8], mapped: bool) -> AnnCache fails { Error } {
     }
     let graph = read_hnsw(data[r.at..data.len], if mapped { r.at } else { 0u64 })?
     if hnsw_count(graph) != n { fail .Corrupt }
+    // Fresh graphs usually follow digest order. Recycled slots and
+    // retirements can change it, so verify each hint before using it.
+    let live: u64 = 0
     for node in graph.nodes {
-        if node.live && slots.lookup(node.id).is_none() { fail .Corrupt }
+        if !node.live { continue }
+        if slots.keys_view()[live] != node.id && !slots.contains(node.id) { fail .Corrupt }
+        live += 1
     }
     AnnCache { graph: move graph, slots: move slots, digests: move digests }
 }

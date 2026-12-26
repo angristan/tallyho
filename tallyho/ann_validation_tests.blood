@@ -1,0 +1,68 @@
+namespace tallyho
+
+test "graph norm preserves exact maximum width sums and checks the final lane" {
+    let codes = Vec.filled<u8>(16384, 254)
+    codes[0] = 0
+    assert hnsw_code_norm(codes.view_of())? == (16384u64 * 127 * 127).to_f64()
+    codes[16383] = 255
+    assert (try hnsw_code_norm(codes.view_of())) is .Err(.Corrupt)
+}
+
+test "graph norm checks every lane and tail against scalar squares" {
+    for width in [15u64, 16, 17, 31, 32, 33] {
+        let codes = Vec.filled<u8>(width, 127)
+        let sum: i32 = 0
+        for i in 0..width {
+            codes[i] = (1 + (i * 73) % 253).to_u8()
+            let x = codes[i].to_i32() - 127
+            sum += x * x
+        }
+        assert (try hnsw_code_norm(codes.view_of())) is .Err(.Corrupt)
+        for i in 0..width {
+            let saved = codes[i]
+            let x = saved.to_i32() - 127
+            for code in [0u8, 254] {
+                codes[i] = code
+                assert hnsw_code_norm(codes.view_of())? == (sum - x * x + 127 * 127).to_f64()
+            }
+            codes[i] = 255
+            let other = (i + 1) % width
+            let adjacent = codes[other]
+            codes[other] = 0
+            assert (try hnsw_code_norm(codes.view_of())) is .Err(.Corrupt)
+            codes[other] = adjacent
+            codes[i] = saved
+        }
+    }
+}
+
+test "ANN validation accepts reordered live IDs and rejects missing IDs with valid checksums" {
+    let cache = detach_ann(build_ann(in_memory_typed(mapped_ann_docs(8)?)?, ann_example())?)
+    let first = cache.graph.nodes[0].id.clone()
+    cache.graph.nodes[0].id = cache.graph.nodes[7].id.clone()
+    cache.graph.nodes[7].id = move first
+    let valid = encode_ann(cache)?
+    cache.graph.nodes[7].id = "missing"
+    let bad = encode_ann(cache)?
+    for mapped in [true, false] {
+        let decoded = read_ann(valid.view_of(), mapped)?
+        assert decoded.graph.latest.lookup(decoded.slots.keys_view()[0]) == .Some(7)
+        assert (try read_ann(bad.view_of(), mapped)) is .Err(.Corrupt)
+    }
+}
+
+test "graph validation follows the last retired occurrence before a live duplicate" {
+    let g = hnsw_fixture(true)?
+    let q = sample_embedding(1.0, 0.0)
+    for i in 0..10 { hnsw_upsert(mut g, "$i", q)? }
+    g.nodes[0].live = false
+    g.nodes[1].live = false
+    g.nodes[1].id = "0"
+    g.nodes[2].id = "0"
+    let bytes = encode_hnsw(g)?
+    let decoded = decode_hnsw(bytes.view_of())?
+    assert decoded.latest.lookup("0") == .Some(2)
+    assert decoded.latest.lookup("9") == .Some(9)
+    g.nodes[3].id = "0"
+    assert hnsw_corrupt(g)?
+}
