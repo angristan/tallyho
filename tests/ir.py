@@ -40,8 +40,14 @@ def cranfield(raw):
     return docs, topics, labels
 
 
-def beir(raw, dataset, split="test"):
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+def beir(raw, dataset, split="test", members=()):
+    with zipfile.ZipFile(io.BytesIO(raw) if isinstance(raw, bytes) else raw) as archive:
+        if members:
+            for name, digest in zip(("corpus.jsonl", "queries.jsonl", "qrels/test.tsv"), members, strict=True):
+                with archive.open(f"{dataset}/{name}") as stream:
+                    require(hashlib.file_digest(stream, "sha256").hexdigest() == digest,
+                            f"wrong SHA256 for {dataset}/{name}")
+
         def records(name):
             with archive.open(f"{dataset}/{name}.jsonl") as stream:
                 yield from map(json.loads, stream)
@@ -85,11 +91,33 @@ SOURCES = {
 }
 
 
+# The CQADupStack archive is over 5 GB. Pin each selected member so a
+# range-fetched copy containing the ZIP directory and one subforum works.
+CQA = {
+    "cqadupstack-android": (
+        "aa1bad1bd193e374da8bf30299487d24059c7555a2d437f33e15b7e071cbae95",
+        "bb3bf827bc5d295297ce311ff3e6a3c48b0df4384688c8a3d762993ff3926997",
+        "8965c2259e76144f857a36b197f2dedf073e838c5196e6720990ba10251e322b",
+        (22998, 699, 1696, 1696)),
+    "cqadupstack-webmasters": (
+        "b9c00bb5ce58c648442e80f2d05d619b63567bf2cafede2979dba3282446abb5",
+        "564199829cfa1c41525817c65ef888d136d626a2b53c6b35f27e008376740833",
+        "6b56b9ff5ee60346934d12453dab985648c01ad2b2c67abec1d225e08ecc28de",
+        (17405, 506, 1395, 1395)),
+}
+
+
 def collection(name, path):
-    parse, digest, counts = SOURCES[name]
-    raw = path.read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == digest, f"wrong SHA256 for {name}")
-    docs, topics, labels = parse(raw)
+    if name in CQA:
+        counts = CQA[name][3]
+        dataset = "cqadupstack/" + name.removeprefix("cqadupstack-")
+        docs, topics, labels = beir(path, dataset, members=CQA[name][:3])
+        require(not set(topics).intersection(d["id"] for d in docs), "query document in the corpus")
+    else:
+        parse, digest, counts = SOURCES[name]
+        raw = path.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == digest, f"wrong SHA256 for {name}")
+        docs, topics, labels = parse(raw)
     ids = {d["id"] for d in docs}
     require(len(ids) == len(docs), "duplicate document")
     require((len(ids), len(topics), len(labels), sum(g > 0 for _, _, g in labels)) == counts,
@@ -207,7 +235,7 @@ def verify(report, ids, truth):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=SOURCES)
+    parser.add_argument("dataset", choices=[*SOURCES, *CQA])
     parser.add_argument("archive", type=Path)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--bench", type=Path, help="run a native benchmark executable")
@@ -219,7 +247,7 @@ def main():
         parser.error("--save requires --bench")
     if args.dataset == "arguana" and not args.export:
         parser.error("ArguAna needs --export and --recall for self exclusion and long queries")
-    if args.dataset in ("fiqa", "scidocs") and not args.export:
+    if args.dataset in ("fiqa", "scidocs", *CQA) and not args.export:
         parser.error("use --export and --recall for collections above the --relevance limits")
     data, ids, truth = collection(args.dataset, args.archive)
     if args.export:
