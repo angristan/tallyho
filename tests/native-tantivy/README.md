@@ -137,7 +137,12 @@ both engines. Inspect score differences and reversals even on success.
 The optional [Blood checker](../ranked.blood) calls `visit_ranked` once
 per query. It checks every ID against the generator's membership files,
 then compares the counted page and `top_k` with those scores, including
-the ascending-ID tie-break. `native-tantivy audit ROOT SCORES` reads the
+the ascending-ID tie-break. The 0.15 driver also checks `search_parallel`,
+`search_cached_impacts` and `top_k_cached_impacts` on the same reader.
+It requires identical IDs and score bits, and matching totals and
+generations wherever the API returns them. Set `BLOOD_THREADS=6` to
+exercise parallel execution on eligible queries. The score stream
+format is unchanged. `native-tantivy audit ROOT SCORES` reads the
 same query request on stdin. It walks Tantivy's scorers, joins by stored
 ID, checks both collectors and compares the two complete rankings.
 Run it outside the timing loop. It reads every stored ID and sorts each

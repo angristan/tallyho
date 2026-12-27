@@ -4,7 +4,9 @@
 it, runs the queries and writes one JSON report. Search, fusion and
 metrics run in Blood. Start with lexical search and a locally trained
 encoder. Pretrained runs also need document and query vectors.
-See [0.14 answer coverage](benchmarks/retrieval-014.md),
+See [0.15 answer types](benchmarks/retrieval-015.md),
+[0.15 public ranking checks](benchmarks/validation-015.md#public-retrieval),
+[0.14 answer coverage](benchmarks/retrieval-014.md),
 [0.14 public retrieval results](benchmarks/public-014.md),
 [0.12 answer assessment, FiQA and SciDocs](benchmarks/retrieval-012.md),
 the [0.10 ranking comparisons](benchmarks/retrieval-010.md),
@@ -16,7 +18,7 @@ vector per conversation with one per exchange.
 ## Run a fixture
 
 Use the [benchmark workspace](benchmark.md#prepare-the-workspace) with
-Blood 0.0.24 and the matching standard library. Start a fresh Bash
+Blood 0.0.25 and the matching standard library. Start a fresh Bash
 shell in the disposable checkout containing `bench-th`. Exit it after
 the last replay to remove the working files. The verifier
 uses only Python's standard library (3.12+ for `--check-cosine`). Keep
@@ -71,10 +73,11 @@ independently authored [bilingual notes](../tests/recall/notes-blind.json).
 For [the 0.12 evaluation](benchmarks/retrieval-012-plan.md), use
 [`notes-012.json`](../tests/recall/notes-012.json) with 80 positive
 questions and 48 negatives across four scopes.
-The [first 0.14 study](benchmarks/retrieval-014-plan.md) and its
-[confirmation](benchmarks/retrieval-014-confirm.md) use the same
+The [first 0.14 study](benchmarks/retrieval-014-plan.md), its
+[confirmation](benchmarks/retrieval-014-confirm.md) and the
+[0.15 study](benchmarks/retrieval-015-plan.md) use the same
 counts on separate fixtures. Use [isolated scopes](#compare-question-plans-and-isolated-scopes)
-for both.
+for each.
 
 FiQA and SciDocs need `--recall` because both exceed the smaller
 `--relevance` limits. Keep all documents, including FiQA's 38 blank
@@ -146,6 +149,13 @@ With a missing projection the `questions` replay also runs lexical
 evidence and assessment. `report.py` checks lexical scores within each
 query plan and exact vector order across plans.
 
+Use `--recall auto lexical` and `--recall types lexical` to compare
+`Auto` and `AnswerType` on the same BM25 pages. Both prefixes keep the
+original clauses. Both also accept `lsa`, `sketch 2048` or `768 F32`
+and assess a lexical fallback if a projection is missing. These
+reports set `lexical_fallback`; `types` also sets `answer_type`.
+Use an unprefixed run to reproduce the original behavior.
+
 A `scope` filter limits eligible hits. For fully separate statistics
 and local models, partition the input first. For example, with the
 encoded notes, Python 3.12+ and both benchmark binaries:
@@ -158,11 +168,12 @@ while IFS= read -r part; do
   printf '%s' "$part" > "$input"
   reports=()
   for version in old new; do
-    bin=./bench-013
-    forms=(lexical lsa 768-F32)
+    bin=./bench-014
+    forms=(lexical lsa sketch-2048 768-F32
+           questions-lexical questions-lsa questions-sketch-2048 questions-768-F32)
     if [[ $version == new ]]; then
       bin=./bench-th
-      forms+=(questions-lexical questions-lsa questions-sketch-2048 questions-768-F32)
+      forms+=({auto,types}-{lexical,lsa,sketch-2048,768-F32})
     fi
     for form in "${forms[@]}"; do
       IFS=- read -ra args <<< "$form"
@@ -180,8 +191,8 @@ done < <(jq -c '. as $d | [.queries[].scope] | unique[] as $s |
 
 Keep per-question IDs for paired counts. Sum correct, returned and
 positive counts before computing precision and coverage across scopes.
-A missing assessment counts as abstention. For the original clause plan
-the lexical-only arm has no answer policy.
+A missing assessment counts as abstention. Plain `lexical` has no
+answer policy.
 
 ## JSON contract
 
@@ -235,19 +246,19 @@ Normal indexing, query and LSA training limits still apply. Exit code
   A blank application question or an inspected field above 65,536 bytes
   keeps the `rrf6` order and records `evidence_skipped`. The verifier
   counts these cases and excludes them from evidence timing.
-- `assess_answers: true` marks vector runs and, since 0.14,
-  `questions lexical`. The native report includes an
+- `assess_answers: true` marks vector runs and lexical runs with a
+  `questions`, `auto` or `types` prefix. The native report includes an
   [answer decision](hybrid.md#decide-whether-to-show-an-answer)
-  for projected queries and for lexical checks under `questions`,
+  for projected queries and for lexical checks under those prefixes,
   unless the evidence check was skipped.
   `runs[i].answers` in the verifier output compares five rules for
   showing the same `evidence` winner:
   always, first in both branches,
   each of the two [transferred cutoffs](#replay-the-transferred-cutoffs)
   separately, and the native decision. The native rule abstains when a
-  check was skipped or an original-clause query lacked a projection.
-  For a missing projection under `questions`, it assesses the lexical
-  fallback with `search_notes`. The `always` rule shows any available
+  check was skipped or an unprefixed query lacked a projection.
+  For a missing projection with any of the three prefixes, it assesses
+  the lexical fallback with `search_notes`. The `always` rule shows any available
   winner, including a fallback.
   Precision is `null` when the rule shows nothing. Runs follow command-line
   order. Plain `lexical` has no `answers` field; `questions lexical` does.

@@ -7,13 +7,15 @@ exact terms, then [competitive execution](../tallyho/competitive.blood)
 for eligible disjunctions. Otherwise both use the general page scan;
 `top_k` discards its total. Planning and decoding errors propagate.
 
-Use `top_k_cached_impacts(index, query)` only with immutable segment
-files. It returns hits like `top_k`, but a repeated single-term query on
-an edited snapshot can skip the primary postings and miss damage since
-validation. Keep `top_k` for the usual on-access checks.
+Use `search_parallel(index, query)` for broad OR queries when you have
+a task pool and need the total. It returns the same page as `search`
+and [falls back to serial execution](#parallel-counted-or) automatically.
+For repeated single-term queries on immutable files, consider
+[`search_cached_impacts` or `top_k_cached_impacts`](#impact-summaries-and-deep-pages).
+Both can miss damage to previously validated postings.
 
-One heap spans all segments. Its capacity `k` is the smaller of the live
-document count and `offset + limit` (saturating addition). A zero limit
+Serial ranking uses one heap across segments. Its capacity `k` is the
+smaller of the live document count and `offset + limit` (saturating addition). A zero limit
 or an offset at or beyond the live count sets `k` to zero and disables
 scoring. `search` still evaluates membership. For totals alone, see
 [count and ID visits](count.md). See measurements of [in-memory search](performance.md),
@@ -64,14 +66,19 @@ term ordinal count once per segment. Filters leave these statistics alone.
 segments with any live rows. `tantivy_norms` independently rounds the row
 length for scoring. Neither option changes visibility.
 
+For [FST expansion](../tallyho/fst.blood), exact terms and prefixes
+track a byte offset into the query, comparing ASCII directly and decoding
+other UTF-8 characters as needed. Fuzzy searches keep an array of Unicode
+scalars for edits and transpositions.
+
 ## Competitive eligibility
 
 The snapshot's default analysis must be equivalent to `Analyzer {}` and
 every segment must be v2 or later. The input must contain one or more
 `term` clauses, all `should` with zero slop. Repeats, field restrictions,
 nonnegative finite boosts and pagination are supported. Nodes, explicit
-sort or tie-break fields, allowed IDs (even an empty set), field weights
-and any nondefault decay setting rule out competitive disjunctions.
+sort or tie-break fields, allowed IDs (even an empty set), field weights,
+`tantivy_f32: true` and any nondefault decay setting rule out competitive disjunctions.
 
 The [ordered lexical scan](../tallyho/ordered_query.blood) adds these
 requirements:
@@ -80,7 +87,8 @@ requirements:
   ranges or an ordered base followed by edits.
 - A nonzero page budget and at most eight scoring clauses. Each names
   a field, analyzes to one token and has a positive boost for which
-  `boost * 1024` is finite.
+  `boost * 1024` is finite. A clause with `index_option: "basic"`
+  disables the ordered path, including parallel collection.
 - At least one live base segment with a [rectangular directory](../tallyho/ordered_table.blood)
   or, for an unfiltered query on one field, cached field lengths.
 
@@ -103,6 +111,41 @@ without allocating a score for every row in the table. Filtered searches
 on the base and edits still check positions in losing blocks. So do
 skewed disjunctions on a fully visible base table.
 
+## Parallel counted OR
+
+[`search_parallel`](../tallyho/parallel_query.blood) needs `std.tasks.Tasks`.
+It splits an unfiltered, single-field ordered OR across up to eight
+workers, limited by pool width and base range count. It stays serial
+unless all of these conditions hold:
+
+- At least two workers, four base ranges and 65,536 live documents,
+  with `1 ≤ k ≤ 256`.
+- The largest clause document frequency is at least one eighth of the
+  live count. The largest frequency is at most 16 times the smallest
+  nonzero clause frequency.
+- Every base range has live rows, cached lengths, no rectangular table
+  and a hidden-row bitmap if partially live. At least two clauses are
+  active per range, with summed dictionary frequencies above one
+  sixteenth of its row count.
+
+Workers share global BM25 weights. Each counts its own ranges and keeps
+up to `k` hits. The caller sums counts, merges by score and stable ID,
+then handles overlapping edits serially before paging. See
+[cancellation](custom.md#cancel-a-search).
+
+## Sparse counted OR
+
+The serial [ordered union](../tallyho/ordered_search.blood) can count
+each live row once and score only rows matching multiple clauses.
+It uses this shortcut on paged segments of at most 65,536 rows when
+summed dictionary frequencies are at least 256 and between `rows / 128`
+and `rows / 16` inclusive. Every posting must have frequency one and
+every single-clause score bound must lose to the full heap from earlier
+ranges. Otherwise it uses ordinary windows. It checks positions even
+on hidden rows. Repeated clauses contribute separately in query order.
+
+## Reusing live counts
+
 On a partially visible ordered segment, the first live-frequency pass
 checks every posting against its field length. Paged and rectangular
 readers can remember successful validation for the first 32,768 term
@@ -114,7 +157,8 @@ than postings.
 
 The reader also keeps up to 64 [live counts](../tallyho/ordered_visibility.blood)
 per eligible segment. Each eight-byte atomic slot holds a term ordinal,
-a 24-bit count (including zero) and an optional minimum length. A collision
+a live count (24 bits for paged lists, 17 for rectangular tables)
+and optional length bounds. A collision
 evicts the old entry. Larger counts go uncached. A change to a segment's
 visibility clears its counts and the [capacity and live count](impact.md#reusing-a-validated-summary)
 stored together for each impact list. Other segments keep their entries.
@@ -129,15 +173,34 @@ range and still add its exact live count. A tie loses because all earlier
 base ranges precede it in ID order. Overlapping edits still compete by ID.
 Scans that omit blocks cannot establish a minimum.
 
-Opening a posting cursor checks the entire mapped list CRC, even if all
-its blocks later lose. The live-frequency pass can supply that check
-within the same query. For `search` and `top_k`, an [impact search](impact.md)
-can skip the primary list only with direct ID lookup and all segments
-fully live with cached field lengths. Otherwise both check the primary
-CRC and can reuse previous position checks. For an unfiltered single term,
-`top_k_cached_impacts` can also reuse a validated live count when the
-summary covers the page. It still checks the summary CRC and cutoff.
-If the cutoff fails, the primary cursor checks the primary CRC.
+An unfiltered [rectangular table](../tallyho/ordered_table.blood) with
+one active list can record the shortest field length per frequency
+(1–4), capped at 63. Higher frequencies disable this bound. Hidden rows
+can loosen the bound but never enter the live count. If every bound
+loses under the current scoring settings, a later search can skip
+decoding the list after checking its CRC and still use the exact count.
+
+## Impact summaries and deep pages
+
+Opening a posting cursor checks the entire mapped list CRC. The
+live-frequency pass can supply that check within the same query.
+For a single unfiltered term, an [impact summary](../tallyho/impact.blood)
+keeps up to 32 rows per term frequency. The reader can use a complete
+summary at any depth. The current writer requires at least 4,096 matches
+and keeps at most 64 × 32 rows, so at least one group is truncated.
+For `k > 32`, the best possible omitted score from each truncated group
+must lose to a full heap from earlier ranges. A tie loses by ID.
+If the summary cannot prove the cutoff, the reader scans the primary list.
+
+By default, impact ranking can skip the primary CRC only for `k ≤ 32`
+with direct ID lookup and all segments fully live with cached lengths.
+`search_cached_impacts(index, query)` (exact total) and
+`top_k_cached_impacts(index, query)` (hits only) can also reuse a
+validated live count on edited snapshots and deep pages. Both still
+check the summary CRC and cutoff. Falling back to the primary list
+checks its CRC. Use these options only with immutable files.
+
+## Other competitive paths
 
 When the ordered paths decline an unfiltered query, each segment first
 tries the [single-list or dense OR scan](dense.md).

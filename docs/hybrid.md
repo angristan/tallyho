@@ -287,6 +287,11 @@ An application that sorts the page again by score loses this preference.
   comparing replies. It can also inspect more citations in a
   [passage search](conversations.md#read-the-evidence). Try it on
   examples with known answers before changing an application's policy.
+- `AnswerType` keeps `Auto` intent inference and document order.
+  It refines the [answer decision](#decide-whether-to-show-an-answer)
+  and can select a different [assistant reply](conversations.md#read-the-evidence)
+  within a source. The [0.15 study](benchmarks/retrieval-015.md)
+  measures these two effects separately.
 
 `text` must be nonblank and at most 8,192 UTF-8 bytes. `field` defaults
 to `body` and must name a stored `Text` field (name up to 1,024 bytes).
@@ -425,6 +430,17 @@ With `evidence.intent: "Expanded"`, a supplied value and a strong
 lexical lead can also qualify a close cosine winner. It must pass
 the `Terms` test above and have a competitor in each window. This
 exception cannot qualify a lower-ranked vector.
+
+With `evidence.intent: "AnswerType"`, an ordinary cosine winner
+at or above `min_cosine + min_gap` needs half the usual lead.
+With the defaults this means a lead of **0.015 at 0.75 or higher**,
+and 0.03 from 0.72 up to 0.75. The floor, direct evidence exceptions
+and requirement for a rival to measure a lead still apply. The
+[value checks](../tallyho/note_value.blood) distinguish dates from
+quantities and check units, prices and rates. A recognized code in
+a confirmation question or one with at least three topical stems
+also needs a matching topical stem. `Terms` uses the text checks
+without applying the cosine thresholds.
 
 The check recognizes a limited set of English and French requests for
 counts, measurements, dates, times, colors and names. It looks for a

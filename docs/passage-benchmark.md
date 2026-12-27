@@ -70,7 +70,7 @@ itself has no model or inference runtime dependency.
 
 ```bash
 for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long} \
-            {conversations-014,conversations-014-confirm}{,-long}; do
+            {conversations-014,conversations-014-confirm,conversations-015}{,-long}; do
   encoded="$work/$name-encoded.json"
   "$python" -BsP tests/recall/encode.py "$model" "$dispatch" \
     < "$work/$name.json" > "$encoded"

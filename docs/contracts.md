@@ -31,6 +31,11 @@ unless you transfer ownership. The reader owns its maps or buffers.
 Keep the same view across pages and previews, even if a writer commits
 or compacts meanwhile.
 
+For an untyped index, [`open_projected_parallel(root, tags)?`](packed.md#decode-projected-segments-in-parallel)
+can split directory decoding across tasks. `try_open_projected_parallel(root, tags)?`
+returns `.None` on lease contention. Both need `{ std.sys.Fs, std.tasks.Tasks }`
+and return the same kind of linear reader on success.
+
 Choose how to [follow disk commits](live-readers.md#refresh-a-disk-reader-between-requests):
 
 - **Manual:** `reload_if_changed(root, mut index)?` works with ordinary and
@@ -38,6 +43,11 @@ Choose how to [follow disk commits](live-readers.md#refresh-a-disk-reader-betwee
   preserves the tag selection. `false` means the manifest and pinned files
   still match. `true` means an append or full reopen succeeded. Errors
   leave the old reader usable.
+- **[Skip a busy lease](live-readers.md#skip-a-contended-reload):**
+  `try_reload_if_changed(root, mut index)?` needs only `std.sys.Fs`.
+  It returns `.Busy` with the old view on contention. Otherwise it performs
+  the manual checks and returns `.Unchanged` or `.Reloaded`. Both reader
+  try calls can still wait on storage.
 - **Automatic:** `open_auto_reader(root, interval_ns)?` owns an ordinary
   disk reader. `request_index(mut reader)?` borrows the current view after
   any due check. End the borrow before the next request. On error,
@@ -111,6 +121,12 @@ doesn't validate every data stream.
   [`with_auto_merges`](automatic-maintenance.md) schedules checks after
   successful writes and returns a separate maintenance report.
 
+To serve a pinned reader during publication, use
+[`with_commit` or `with_writer_commit`](writer.md#read-while-a-commit-runs)
+with `std.sys.Fs` and `std.tasks.Tasks`. The commit can run inline.
+Both calls join before returning. Check the returned commit result before
+acknowledging a write; `commit_finished` also signals failed attempts.
+
 ### Reuse a buffered writer
 
 `open_writer` and `open_typed_writer` capture a base generation and checkpoint.
@@ -169,8 +185,10 @@ always apply. An empty query selects all live rows.
 | Need | Call |
 | --- | --- |
 | Exact total and ranked page | `search(index, query)?` returns `Page { generation, total, hits }`. Each `Hit` has `id` and `score`. |
+| Count a broad OR on a task pool | [`search_parallel(index, query)?`](execution.md#parallel-counted-or) returns the same `Page` and needs `std.tasks.Tasks`. Use [`search_parallel_cancellable`](custom.md#cancel-a-search) to stop early. |
 | Rank across snapshots | [`search_combined` and `aggregate_tree_combined`](combined.md) compute shared BM25 statistics before selecting winners. |
 | Only the total or only hits | [`count`](count.md) ignores pagination. `top_k` returns the requested hits without a total. |
+| Repeat single-term searches on immutable files | [`search_cached_impacts` and `top_k_cached_impacts`](impact.md#reusing-a-validated-summary) can skip rechecking primary postings. This can delay corruption detection. |
 | Sort or collect results | [Multiple sort keys](sorted.md), [collectors](collectors.md), [combined collection](multi-collect.md) |
 | Understand a match | [Scoring](scoring.md), [explanations](relevance.md), [snippets](analysis.md), [passages](passages.md) |
 | Summarize all matches | [`aggregate`](analytics.md) chains levels. [`aggregate_tree`](aggregation-tree.md) runs named siblings per bucket. [`multi_collect`](multi-collect.md) combines both with a page. |

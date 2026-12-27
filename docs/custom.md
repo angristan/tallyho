@@ -65,6 +65,7 @@ another task or from the callback.
 | Call | Successful result |
 | --- | --- |
 | `search_cancellable(index, query, stop)?` | `.Some(page)` with the exact total |
+| `search_parallel_cancellable(index, query, stop)?` | `.Some(page)` with the exact total |
 | `visit_ranked_cancellable(index, query, stop, visit)?` | `.Some(count)`, including a visit that returned `false` |
 | `search_custom_cancellable(index, query, stop, score)?` | `.Some(page)` with the accepted total |
 
@@ -75,6 +76,12 @@ blocks or while collecting hits. A single phrase or JSON term can
 finish matching and ranking a whole segment before the next check.
 A checksum, expansion, sort or callback can also run to completion.
 Observing the flag discards the page or count. Errors still propagate.
+
+Use `search_parallel_cancellable` with `std.tasks.Tasks` for
+[broad counted OR queries](execution.md#parallel-counted-or).
+Workers share the flag and all join before the call returns. If workers
+fail, the first error in range order propagates even after cancellation.
+Use `search_cancellable` when you don't need a task pool.
 
 Both [custom collectors](../tallyho/custom.blood) may have called your
 callback before cancellation. Keep results local and publish them only

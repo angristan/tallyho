@@ -3,9 +3,31 @@
 **Coming from 0.11 or earlier? Upgrade all readers and writers before
 the first write or compaction.**
 
-Tallyho 0.12, 0.13 and 0.14 use the same index formats, including
-compressed inline runs. Recompile embedded callers with the matching
-compiler and standard library. When moving to 0.14:
+Tallyho 0.12 through 0.15 use the same index formats, including
+compressed inline runs. No rebuild is needed to move from 0.14.
+Recompile embedded callers with the matching compiler and standard
+library. When moving to 0.15:
+
+- Add `AnswerType` to exhaustive matches on `EvidenceIntent`. Upgrade
+  query executors and response decoders before sending the new intent.
+  A [passage hit](conversations.md#read-the-evidence) can now report
+  `promoted: "AnswerType"`. The option keeps `Auto` document order and
+  can change [answer decisions](hybrid.md#decide-whether-to-show-an-answer)
+  and citations.
+- `search` and `top_k` retain their existing signatures, ordering and
+  arithmetic. [Parallel counted search](execution.md#parallel-counted-or),
+  [parallel projected opens](packed.md#decode-projected-segments-in-parallel)
+  and [scoped commits](writer.md#read-while-a-commit-runs) require
+  `std.tasks.Tasks`. Existing callers can keep using serial APIs.
+- Use [cached impacts](impact.md#reusing-a-validated-summary) only
+  with immutable files. An opt-in hit can defer detection of damage
+  to the primary postings, including on deep pages. The ordinary
+  deep-page collectors still check those postings.
+- If you use [nonblocking reloads](live-readers.md#skip-a-contended-reload),
+  handle `.Busy` separately from `.Unchanged`: the old reader still
+  works, but the writer may have a pending update.
+
+When moving from 0.13 to 0.14:
 
 - The default BM25 arithmetic and fusion settings are unchanged.
   With `tantivy_f32`, [IDF rounding](scoring.md#tantivy-comparisons)
@@ -24,7 +46,7 @@ compiler and standard library. When moving to 0.14:
   needs a task pool. Both read THA v1 and THG v1. The CLI uses the
   parallel opener for large files when workers are available.
 
-All three versions read 0.11 indexes unchanged. A write that saves space
+All four versions read 0.11 indexes unchanged. A write that saves space
 by [compressing the inline frames](format-v3.md#inline-frames-and-packs)
 sets `0x80000` alongside `0x40000` on `CURRENT`. A 0.11 binary refuses
 that manifest. The guard can disappear on a spill or full compaction.
@@ -240,14 +262,15 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.14 platform checks](benchmarks/validation-014.md),
+See the [0.15 platform checks](benchmarks/validation-015.md#linux-and-macos),
+[0.14 checks](benchmarks/validation-014.md),
 [0.13 checks](benchmarks/performance-013.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
-The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/57c3a3ced87622d27cf8a864cbf43902edcd36b0#platforms).
+The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/1184c3845963ff726629aad6be5c1450281bcdb1#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
-uses [blood-nix v0.5.0](https://github.com/grisetio/blood-nix/releases/tag/v0.5.0)
-and [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24).
+uses [blood-nix at 1184c384](https://github.com/grisetio/blood-nix/commit/1184c3845963ff726629aad6be5c1450281bcdb1)
+and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 Keep the compiler, sealed standard library and `pkgs.blood.source`
 packages together. Nix may need network access to populate its store.
 The Linux standard library reseal and application builds run offline with

@@ -18,24 +18,33 @@ rows of that length. It could beat a **shorter** retained row by ID if
 their scores round to the same value. When a shorter row was retained,
 require a strict drop in the fully boosted score from one token below
 the cutoff to the cutoff. Also require a strict drop from the cutoff
-to one token above it, ruling out ties with longer omitted rows. If
-either test fails, use the normal posting list before offering any
-candidates. This covers norm collisions, subnormal boosts and other
-rounded ties. The test is conservative even when the adjacent length
+to one token above it, ruling out ties with longer omitted rows.
+These checks cover norm collisions, subnormal boosts and other
+rounded ties. They are conservative even when the adjacent length
 never occurs.
 
-For `k = offset + limit <= 32`, each truncated group must still have
-at least `k` visible rows in its summary. Otherwise the collector reads
-the primary postings. This ensures that every omitted row has at least
-`k` live rows ahead of it. Complete groups can simply skip hidden rows.
+For `k = offset + limit`, a truncated group with at least `k` visible
+retained rows and the required strict drops has enough candidates.
+On a direct-ID snapshot with all segments fully live and lengths
+cached, a failed check for `k ≤ 32` always falls back to primary
+postings, even if an earlier range has already filled the heap.
+
+On other snapshots, or for `k > 32`, the collector can also use a
+full heap from earlier ID ranges. If the boosted score at the cutoff
+cannot beat the heap's last score, every omitted row loses, including
+ties by ID. For example, on a 100-hit request the first range can fill
+the heap from primary postings and the next range can use its summary.
+If neither test proves the page complete, the collector reads the
+primary list before offering any candidates from that range. Complete
+groups can simply skip hidden rows.
 Candidates arrive out of ID order, so compare the complete
 `(score descending, range, row)` key against the heap root.
 
 Single-term queries can use summaries on ordered base segments after
 edits. The count uses the live document frequency even when BM25 uses
 physical statistics. Overlapping edits compete with the surviving base
-hits by score and document ID. Missing sections, larger pages and
-unsupported cases use the ordinary collectors.
+hits by score and document ID. Missing sections and unsupported cases
+use the ordinary collectors.
 
 ## Storage and integration
 
@@ -76,25 +85,29 @@ eight-byte slot per summary (at most 256 bytes per segment):
   successful primary validation. Zero means no reusable count. A search
   that relies solely on the summary can record capacity alone.
 
-Changing a segment's visibility mask clears both values. If `k` exceeds
-the recorded capacity, the reader falls back to primary postings.
-Each use of the summary checks its CRC and each qualifying request
-tests the cutoff with the current weights and boost.
+Changing a segment's visibility mask clears both values. Capacity
+alone never establishes a deep cutoff. Each use of the summary checks
+its CRC. Each request tests the cutoff with the current weights and
+boost and, where needed, the heap from earlier ranges.
 
 With direct ID lookup and all segments fully live with cached lengths,
-`search` and `top_k` can answer from the summary alone. Otherwise they
-check the primary CRC even on a summary hit. They can reuse prior
+`search` and `top_k` can answer from the summary alone for `k ≤ 32`.
+Otherwise they check the primary CRC even on a summary hit. They can reuse prior
 [position checks](execution.md#competitive-eligibility) and a validated
 live count even if another term displaced it from the live-count table.
 
-Use `top_k_cached_impacts` only if mapped files remain immutable. For an
-eligible unfiltered single term on an edited snapshot, a validated count
-and sufficient capacity let the reader skip the primary CRC when the
-summary answers the query. If the cutoff fails, opening the primary
-cursor checks its CRC. Damage to unused primary bytes can go undetected
-until primary access or `verify`.
+Use `search_cached_impacts` (with total) and `top_k_cached_impacts`
+(hits only) only if mapped files remain immutable. For an eligible
+unfiltered single term, a validated count lets the reader skip the
+primary CRC when the summary answers the query, including on edited
+snapshots and deeper pages. If the cutoff fails, opening the primary
+cursor checks its CRC. A query that reuses the summary's count still
+checks the summary CRC on that fallback, even before the heap fills.
+Damage to unused primary bytes can go undetected until primary access
+or `verify`.
 
-See [timings after edits](benchmarks/parity-014.md#final-comparison)
-and the [earlier two-million-document comparison](benchmarks/scale.md).
-The [regression tests](../tallyho/impact_tests.blood) cover cross-segment
-cutoffs, norm collisions, overflow and damaged lists.
+See [deep page timings](benchmarks/parity-015.md#deep-pages)
+and the [earlier timings after edits](benchmarks/parity-014.md#final-comparison).
+The [impact tests](../tallyho/impact_tests.blood) and
+[deep page tests](../tallyho/ordered_hints_tests.blood) cover cross-segment
+cutoffs, norm collisions, overflow, hidden rows and damaged lists.

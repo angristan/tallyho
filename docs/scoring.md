@@ -76,9 +76,11 @@ For an unfiltered union of optional terms in named fields, the
 every posting. It can reuse complete BM25 contributions for common
 lengths and frequencies. Multiple terms need a score and one membership
 bit per row in the current segment. A single term goes straight to the
-heap. See the [0.14 full-score audit](benchmarks/parity-014.md#complete-rankings)
-and [earlier cost and ranking differences](benchmarks/performance-012.md#where-tantivy-rankings-differ)
-before enabling this mode.
+heap. See the [0.15 full-score audit](benchmarks/parity-015.md#complete-rankings)
+for an example where two hits changed places in the last scoring window.
+The [0.14 comparison](benchmarks/parity-014.md#complete-rankings) covers
+IDF rounding and [the earlier study](benchmarks/performance-012.md#where-tantivy-rankings-differ)
+measures the cost of this mode.
 
 Tantivy stores a one-byte fieldnorm. Its 256 decoded lengths start at zero
 and advance by one through 40. The step then doubles every eight entries.

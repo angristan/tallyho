@@ -66,6 +66,41 @@ must be in `0..=stats(index).segments` and `first <= end`. Use the same
 open reader for every range: compaction can change segment ordinals.
 Merging results in range order reproduces the serial scan.
 
+### Decode projected segments in parallel
+
+`open_projected_parallel(root, tags)?` waits for a shared lease.
+`try_open_projected_parallel(root, tags)?` returns `.None` if taking that
+lease would block and `.Some(index)` on success. Both need
+`{ std.sys.Fs, std.tasks.Tasks }` and fail with `tallyho.Error`. For example,
+return `.None` to let the caller retry a contended open:
+
+```blood
+priv fn topics(root: str) -> Option<Vec<tallyho.Header>>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    let .Some(index) = tallyho.try_open_projected_parallel(root, ["topic"])? else {
+        return .None
+    }
+    defer tallyho.close(move index)
+    .Some(tallyho.headers(index))
+}
+```
+
+Both calls validate tag names before trying the lease. A missing `LOCK`
+returns `.Missing`; other lock errors such as denied access return `.Io`.
+Once acquired, the lease protects pinning one manifest and its segments.
+The caller releases the lease before decoding and owns the mappings while
+workers borrow segment bytes. Slow filesystem operations can still delay
+either call.
+
+With enough large segments and available task width, Tallyho decodes
+independent directories in bounded batches. Small inputs and single-worker
+execution use the serial path. Both paths preserve `open_projected` tag
+visibility and row order. If several segments fail to decode, the newest
+failing segment determines the error. A failed
+open releases the mappings and returns no partial reader. Close or transfer
+the returned linear `Index` as usual. Later commits leave it pinned until
+you [refresh it](#keep-a-reader-open).
+
 ### Read or compare documents
 
 Use `get(index, id)?` for one document or `visit_documents(index, ids, visit)?`

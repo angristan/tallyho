@@ -103,9 +103,11 @@ blood test tallyho/semantic_tests.blood --engine native --release
   with no usable projection. Cosine search visits
   every eligible live document; `k` and `window` bound the retained hits.
   Set `fusion: "Relative"` for within-window normalization. Optional
-  `evidence: "Auto"` (or `"Literal"`, `"Current"`, `"Earlier"`, `"Expanded"`) uses
-  `text` and the stored `source` field for the
+  `evidence: "Auto"` (or `"Literal"`, `"Current"`, `"Earlier"`, `"Expanded"`,
+  `"AnswerType"`) uses `text` and the stored `source` field for the
   [identifier and decision checks](hybrid.md#prefer-a-code-or-decision).
+  To [assess the leading document](hybrid.md#decide-whether-to-show-an-answer)
+  with `"AnswerType"`, also set `answer`, for example `answer: {}`.
 
 In Blood, call `train_text_model(documents, options)`, then
 `embed_batch(model, move batch, source, field)` to obtain a new typed batch

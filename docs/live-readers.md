@@ -93,6 +93,37 @@ whole segment loses its last live row. Budget for a full reopen after a
 merge that rewrites pinned segments, or when file identity or the format
 prevents reuse. See [lease and compatibility checks](writer.md#readers-and-merges).
 
+### Skip a contended reload
+
+If a request can use the previous view while a writer holds the exclusive
+lease, call `try_reload_if_changed(root, mut index)?` between requests.
+It needs `{ std.sys.Fs }`, fails with `tallyho.Error` and returns a
+`ReloadStatus`:
+
+- `.Busy`: the shared lease would block. The reader keeps its snapshot.
+  Retry later if you need to catch up.
+- `.Unchanged`: the manifest and retained files passed the usual checks.
+- `.Reloaded`: the reader installed an append or reopened the snapshot,
+  preserving any tag selection. A reopen can keep the same generation.
+
+For example, serve the pinned document on `.Busy` and let the caller see
+whether the freshness check ran:
+
+```blood
+priv fn read_latest_available(root: str, mut index: tallyho.Index, id: str)
+    -> (tallyho.ReloadStatus, tallyho.Document)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let status = tallyho.try_reload_if_changed(root, mut index)?
+    (status, tallyho.get(index, id)?)
+}
+```
+
+Only lease contention yields `.Busy`. A missing `LOCK` returns `.Missing`;
+other lock failures such as denied access return `.Io`. A failed reload
+keeps the previous reader usable. Opening `LOCK`, checking files and loading
+data can still wait on storage. If a request must avoid a disk refresh
+altogether, use the pinned reader directly.
+
 ## Refresh at the start of a request
 
 Open `open_auto_reader(root, 0)?` once to check `CURRENT` on every request.

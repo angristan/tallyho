@@ -276,6 +276,18 @@ can supply a requested value or status. A bare confirmation cannot
 displace a supplied value on wording alone. Both intents keep the
 leading citation when these signals tie.
 
+`AnswerType` keeps `Auto` source order. The question must contain
+no code and ask for exactly one recognized kind of answer: a quantity
+or an identifier. “How many items per code?” triggers both cues, so
+the preference stays off. When enabled, the winning branch's
+runner-up can break a tie in status and value support. It must
+contain a complete qualifying value in an **assistant** reply where
+the first match lacks one. It must also be within 0.08 cosine or
+score at least 80% of the leading lexical match. This check covers
+up to the first eight returned sources. A change sets
+`promoted: "AnswerType"`. See the [paired results](benchmarks/retrieval-015.md)
+for how often it helped.
+
 If `Expanded` infers a time preference without a single distinct code,
 it can also inspect eligible passages at ranks three and four of the
 winning branch. Each must be within 0.08 cosine or have at least half

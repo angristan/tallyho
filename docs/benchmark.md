@@ -1,6 +1,8 @@
 # Persistent search benchmark
 
-See [0.14 BM25 rankings, cached impacts and deeper pages](benchmarks/parity-014.md),
+See [0.15 search timings and ranking agreement](benchmarks/parity-015.md),
+[serving reads during durable writes](benchmarks/foreground-015.md),
+[0.14 BM25 rankings, cached impacts and deeper pages](benchmarks/parity-014.md),
 [0.13 single terms and write latency](benchmarks/performance-013.md),
 [0.12 search, reopening and single-precision BM25](benchmarks/performance-012.md),
 [0.11 compaction, durable writes and ranking checks](benchmarks/performance-011.md),
@@ -37,10 +39,12 @@ bench=$(nix-build --no-out-link bench.nix)
 ```
 
 For the optional [update replay and score checks](../tests/native-tantivy/README.md#check-every-matching-score),
-pass `--argstr driver updates`, `changes` or `ranked` to `bench.nix`.
+pass `--argstr driver updates`, `changes`, `foreground` or `ranked` to `bench.nix`.
 Each produces a host executable and a `-static` variant in `bin/`.
 With `--arg src`, the driver comes from this checkout and the engine
-comes from the selected source tree.
+comes from the selected source tree. Use an engine that supports the
+driver's APIs. For example, the current `ranked` and `foreground`
+drivers require Tallyho 0.15.
 The [independent ANN reference](ann-benchmark.md#check-churn-at-capacity-and-bulk-deletions)
 uses `--argstr driver ann_exact`.
 
@@ -215,12 +219,25 @@ one query. This gives each collector a fresh reader; cached file pages
 can still affect both. Both collectors must agree on every hit ID and
 score bit in rank order.
 
-Set `"cached_impacts":true` at the top level to benchmark
-[`top_k_cached_impacts`](impact.md#reusing-a-validated-summary) on
-immutable files. It changes only the `top_k` calls. Counted search can
-populate the cache, so use `"top_first":true` and a single query to
-measure the first top-only call. This option can defer detection of
-damage to previously checked postings.
+These optional top-level flags default to `false`:
+
+| Set to `true` | Collector | Use for |
+| --- | --- | --- |
+| `cached_exact` | `exact`: `search_cached_impacts` | Repeated single terms with a total |
+| `cached_impacts` | `top_k`: `top_k_cached_impacts` | Repeated single terms without a total |
+| `parallel_exact` | `exact`: `search_parallel` | [Broad OR queries](execution.md#parallel-counted-or); other plans stay serial |
+
+Setting both `cached_exact` and `parallel_exact` fails with `Invalid`.
+Either can accompany `cached_impacts`. Use [cached impacts](execution.md#impact-summaries-and-deep-pages)
+only on immutable files: reuse can hide damage to primary postings.
+Either collector can warm the cache for the other.
+
+Each repetition must reproduce the first ranking and, for counted
+queries, the total. After all measurements, the driver checks alternate
+counted results against ordinary `search` on the same reader, including
+totals, ordered IDs and score bits. A mismatch fails with `Corrupt`.
+`Invalid` and `Corrupt` are internal errors. For either, `--json`
+exits with status 1 without printing the error type.
 
 To time a stored document read before searching, include a top-level
 `"get_id":"d00000000"` with an existing ID. `get_ns` measures `get` on

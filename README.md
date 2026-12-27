@@ -12,7 +12,44 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [Try the CLI](#try-it) · [Embed in Blood](#embed-the-library) ·
 [Choose a feature](#choose-a-feature) · [Upgrade an index](docs/compatibility.md)
 
-Three local 0.14 studies cover:
+### Changes in 0.15
+
+- **[Serve reads during a durable commit](docs/benchmarks/foreground-015.md).**
+  Use `with_commit` or `with_writer_commit` on a task pool and keep
+  the current reader available. With a 4.535-second delay added to
+  one sync, the host completed 263–275 searches and stored lookups
+  while the commit was pending. The workload rotated through four
+  queries, including an OR over four common terms.
+  A synchronous write still took up to 4.883 seconds
+  in a separate replay. Check the joined result before acknowledging.
+- **[Search deeper pages and count broad queries](docs/benchmarks/parity-015.md).**
+  Single terms can reuse per-segment score bounds past the first 32
+  hits. `search_parallel` can count a broad OR on disjoint ID ranges.
+  On an updated 10M index a frequent term's top 33 fell from 23.07
+  to 3.41 ms, still behind Tantivy's 0.74 ms. [Opt-in reuse](docs/impact.md#reusing-a-validated-summary)
+  took 0.20 ms on the same warm files and can defer corruption checks.
+  The collectors reproduced the 0.14 scores across 552 query lists.
+  Against Tantivy, all 230 canonical top-20 lists agreed, with
+  [differences deeper in the ranking](docs/benchmarks/parity-015.md#complete-rankings).
+- **[Decide when to show an answer](docs/benchmarks/retrieval-015.md).**
+  On 128 fictional questions with pretrained vectors, `AnswerType`
+  kept all 58 correct returns and cut false returns from nine to four.
+  It left model-free note decisions unchanged. The option can also
+  [choose a different reply](docs/benchmarks/retrieval-015.md#conversations)
+  within the same conversation. `Auto` remains the default.
+- **[Open a large cache](docs/packed.md#decode-projected-segments-in-parallel).**
+  `open_projected_parallel` can decode independent segment directories
+  together. `try_open_projected_parallel` lets an interactive caller
+  retry when a writer holds the lock.
+
+See the [validation results](docs/benchmarks/validation-015.md) for
+public retrieval controls, compiler checks and platform limits.
+**No index rebuild is needed from 0.14.**
+
+<details>
+<summary>Earlier measurements</summary>
+
+The 0.14 studies cover:
 
 - [Retrieval](docs/benchmarks/retrieval-014.md). On 112 fictional
   questions, lexical search with question clauses and `Expanded`
@@ -37,18 +74,15 @@ Three local 0.14 studies cover:
   frequent term. For immutable snapshots, see the trade-off in
   [reusing impact summaries](docs/impact.md#reusing-a-validated-summary).
 
-See [0.14 validation](docs/benchmarks/validation-014.md) for cross-platform
-checks, compatibility with existing files and remaining limitations.
-
-<details>
-<summary>Earlier measurements and remaining write latency</summary>
+See [0.14 validation](docs/benchmarks/validation-014.md) for the earlier
+platform checks.
 
 The [0.13 study](docs/benchmarks/performance-013.md) compares search
 and writes with 0.12. After 100 small commits on ten million documents,
 repeated top-20 searches took 3.510 → 0.245 ms for a rare term and
 12.089 → 5.545 ms for a common one. First calls cost more. Reusing a
 buffered writer saved work, but durable commits still stalled in
-filesystem syncs. Versions 0.13 and 0.14 keep the 0.12 index formats.
+filesystem syncs. Versions 0.13 through 0.15 keep the 0.12 index formats.
 
 Two studies compare 0.12 with 0.11:
 
@@ -100,8 +134,8 @@ use a 0.7 or newer query client even on older files. The 0.6 CLI ignores
 ## Try it
 
 Run this script from the repository root with Nix. The [default build](default.nix)
-uses [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
-from [grisetio/blood-nix 0.5.0](nix/blood.nix) with [pinned nixpkgs](pkgs.nix).
+uses [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+from [grisetio/blood-nix at 1184c384](nix/blood.nix) with [pinned nixpkgs](pkgs.nix).
 It copies `regex` and `verify` from the compiler’s source, runs the native
 tests, checks and lint, then builds the CLI and benchmark in release mode.
 The output contains `bin/th` and the
@@ -198,9 +232,10 @@ Replacing an ID replaces the whole document. Close every reader, including
 in-memory readers, as above. Reuse it for `search` and `get`, then call
 `reload_if_changed(root, mut index)?` between requests. For automatic
 refresh or a mutable in-memory index, see [live readers](docs/live-readers.md).
-Each CLI command opens its own snapshot. For a long-running application,
-[keep a reader](docs/live-readers.md) across requests and
-[refresh its ANN graph](docs/ann.md) after writes. Applications that
+Each CLI command opens its own snapshot. To avoid waiting for a writer,
+[try a nonblocking reload](docs/live-readers.md#skip-a-contended-reload).
+Keep using the pinned view on `.Busy`. If the application also uses
+an ANN graph, [refresh it](docs/ann.md) after writes. Applications that
 can retain a trusted [checkpoint](docs/ann.md#reuse-a-verified-pair)
 can also speed up reopening a saved graph. Interactive callers can
 [cancel superseded searches](docs/custom.md#cancel-a-search).
@@ -229,7 +264,9 @@ for a persistent example, failure handling and limits.
   See [judged retrieval results](docs/relevance.md#measured-quality) on
   Cranfield and SciFact. Enable
   [Tantivy Boolean parsing and wildcard scores](docs/boolean-compatibility.md)
-  independently of scoring and phrase options.
+  independently of scoring and phrase options. See
+  [parallel counted OR](docs/execution.md#parallel-counted-or) and
+  [cached impacts on immutable maps](docs/impact.md#reusing-a-validated-summary).
 - **Short questions:** [build lexical clauses and check an answer](docs/hybrid.md#search-short-notes-without-a-vector)
   or [fit a lexical sketch](docs/lsa.md#try-a-lexical-sketch). Both work
   offline. Keep the list available when the engine abstains.
@@ -245,7 +282,8 @@ for a persistent example, failure handling and limits.
   [ANN recall, latency and reader memory](docs/ann-benchmark.md).
 - **Long conversations:** [index and search individual exchanges](docs/conversations.md).
   Return one hit per conversation with original message IDs, byte ranges
-  and nearby context. [Compare whole conversations with passages](docs/benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange)
+  and nearby context. Compare [whole conversations with passages](docs/benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange)
+  and see [which reply the first citation selects](docs/benchmarks/retrieval-015.md#conversations)
   on synthetic bilingual histories.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
@@ -263,8 +301,9 @@ for a persistent example, failure handling and limits.
   [Filter terms and include empty buckets or metrics](docs/aggregation-compatibility.md).
   [Collect hits and aggregations together](docs/multi-collect.md).
 - **Storage:** [buffered writes and retries](docs/writer.md),
+  [reading during a commit](docs/writer.md#read-while-a-commit-runs),
   [ordered postings and mapped lengths](docs/flat.md),
-  [packed fields and projected readers](docs/packed.md),
+  [packed fields](docs/packed.md), [parallel projected readers](docs/packed.md#decode-projected-segments-in-parallel),
   [appending documents with generated IDs](docs/writer.md#append-independent-documents),
   [writer limits](docs/writer.md#choosing-limits), [atomic transactions](docs/transactions.md),
   [deletes with pending writes](docs/ordered-delete.md), [maintenance](docs/maintenance.md),

@@ -26,6 +26,9 @@ checks slop that the reference Python parser drops.
 For search after replacements, deletions and compaction, the
 [native ranking check](../tests/native-tantivy/README.md#check-every-matching-score)
 compares every matching ID and score. The
+[0.15 audit](benchmarks/parity-015.md#complete-rankings) traces a pair
+of hits whose order changes with scorer traversal and isolates the
+effect of token totals on compacted tickets. The
 [0.14 audit](benchmarks/parity-014.md#complete-rankings) measures the
 effect of single-precision IDF rounding and the remaining differences
 in addition order and token counts. The [0.12 comparison](benchmarks/performance-012.md#where-tantivy-rankings-differ)

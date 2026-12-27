@@ -247,6 +247,55 @@ still holds the published batch, check for later edits before using
 - `Uncertain` means the manifest may already be visible. Reopen and reconcile
   generation, payload and application state before deciding whether to retry.
 
+## Read while a commit runs
+
+Use `with_commit` for one schemaless `Batch` or `with_writer_commit` for a
+buffered writer (plain or typed). Both need `{ std.sys.Fs, std.tasks.Tasks }`.
+They fork one commit, call your foreground callback once and join the commit
+before returning, even if the callback finishes early. With `std.tasks.PoolTasks`
+the two can overlap. A scheduler can also run the commit inline before the
+callback starts. Keep the work independent of which runs first.
+
+For example, borrow an already open reader and return the lookup and commit
+results separately:
+
+```blood
+priv fn publish_and_read(root: str, batch: tallyho.Batch, index: tallyho.Index)
+    -> (Result<tallyho.Document, tallyho.Error>, Result<u64, tallyho.Error>)
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    tallyho.with_commit(root, batch, .None) { _ => try tallyho.get(index, "a") }
+}
+```
+
+The lookup sees the pinned version, even if the commit has already replaced
+`"a"`. Use `try` inside the callback to return a fallible operation as a
+value. A lookup error does not cancel the commit. Check the commit result
+before acknowledging the write.
+
+- `with_commit(root, batch, checkpoint)` borrows the batch and returns
+  `(work_result, outcome)`. The outcome is `.Ok(generation)` or `.Err(error)`.
+- `with_writer_commit(move writer, checkpoint)` returns
+  `(writer, work_result, outcome)`. Use the returned writer after the join.
+  `.Ok(.Some(generation))` advances its base and clears pending changes.
+  `.Ok(.None)` means a stale base. Both a conflict and `.Err(error)` keep
+  the base and pending work. For `.Err(.Uncertain)` on either API, reconcile
+  the visible snapshot before retrying as described [above](#publication-and-retries).
+
+Both calls take an `Option<str>` checkpoint. `.None` preserves it,
+`.Some(value)` replaces it and `.Some("")` clears it. A clean writer
+still attempts publication.
+
+The callback borrows `CommitProgress` only for the call. Use
+`commit_finished(progress)` to poll or `commit_finished(progress, timeout_ns)`
+to wait up to the supplied number of nanoseconds. Zero polls. `true` means
+the attempt ended, including on conflict or error. A timeout returns `false`;
+the commit continues and the scope still joins it. Slow storage can delay
+the join. To keep serving the pinned view when publication holds the lease,
+use [try_reload_if_changed](live-readers.md#skip-a-contended-reload) between
+requests. See [measurements during long syncs](benchmarks/foreground-015.md)
+for the difference between foreground response time and time until
+the commit joins.
+
 ## Readers and merges
 
 Use `committed_generation(root)?` as a notification hint. It reads
