@@ -1,9 +1,10 @@
 # Using the Blood API
 
-Import the `tallyho` package as in the [CLI manifest](../cli/package.blood).
-The [workspace](../workspace.blood) also needs Blood's `regex` and `verify`
-packages for the repository build. See the [quick start](../README.md)
-for the Nix setup and a transient example. [Shared types](../tallyho/types.blood)
+Run the [quickstart](../README.md#try-it) to search, replace a document
+and refresh a reader. Its [workspace](../examples/quickstart/workspace.blood)
+and [app manifest](../examples/quickstart/app/package.blood) show how to
+depend on Tallyho. For an [in-memory index](../README.md#embed-the-library),
+use `in_memory` instead of opening a directory. [Shared types](../tallyho/types.blood)
 define the JSON shapes used by the [CLI](cli.md).
 Check [compatibility and upgrades](compatibility.md) when changing versions.
 

@@ -1,6 +1,6 @@
 # Tallyho documentation
 
-Start with the [CLI example](../README.md#try-it), [command guide](cli.md)
+Start with the [Blood example](../README.md#try-it), [CLI example](../README.md#use-the-cli)
 or [library API](contracts.md). Read [compatibility and upgrades](compatibility.md)
 before writing an existing index with a new version.
 
@@ -9,15 +9,17 @@ before writing an existing index with a new version.
 | Path | Purpose |
 | --- | --- |
 | [`tallyho/`](../tallyho/) | Blood library and its `*_tests.blood` files |
-| [`cli/`](../cli/) | `th`, including [command help](../cli/help.blood) |
+| [`cli/`](../cli/) | `th` [command guide](cli.md) and [built-in help](../cli/help.blood) |
+| [`examples/quickstart/`](../examples/quickstart/) | Standalone Blood application with its own workspace |
 | [`bench/`](../bench/) | Native benchmark drivers and tests |
 | [`tests/`](../tests/) | Optional CLI oracles, synthetic fixtures and independent comparators |
 | [`nix/`](../nix/) | Compiler pin, workspace staging and cross-compilation |
 | [`benchmarks/`](benchmarks/README.md) | Results, methodology and archived data |
 
-`nix-build --no-out-link` builds and tests the engine and CLI.
-`nix-build checks.nix --no-out-link` adds benchmark checks and CLI integration
-tests. On Linux, `nix-build bench.nix --no-out-link` produces native and static
+`nix-build --no-out-link` tests the engine and builds the CLI.
+`nix-build checks.nix --no-out-link` also checks the example’s output and
+cleanup, tests the benchmark and runs CLI integration tests.
+On Linux, `nix-build bench.nix --no-out-link` produces native and static
 benchmark executables. See [manual workspace setup](benchmark.md#prepare-the-workspace)
 and [test coverage against other engines](conformance.md). External comparison
 tools, models and public datasets are optional.

@@ -40,7 +40,7 @@ to publish a single segment. Do not compact or run other publishers.
 The driver checks for consecutive generations and can fail after
 publishing part of a run. Discard the copy even on success.
 
-This example uses `th` from the [CLI build](../README.md#try-it)
+This example uses `th` from the [CLI build](../README.md#use-the-cli)
 and `jq`. A two-batch run checks the wiring. Use a longer schedule
 to measure overlap.
 

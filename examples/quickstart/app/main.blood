@@ -1,0 +1,42 @@
+namespace quickstart
+
+priv fn note(move id: str, move title: str) -> tallyho.Document {
+    tallyho.Document { id, text: [tallyho.Field { name: "title", value: move title }] }
+}
+
+pub fn main()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, tallyho.Error } {
+    let temp = std.r#test.TempDir.with_prefix("tallyho")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.r#test.TempDir.join(temp, "notes")?
+
+    let _ = tallyho.commit(root, tallyho.Batch { documents: [
+        note("plan", "Database migration"),
+        note("backup", "Database backups")
+    ] })?
+    let reader = tallyho.open_index(root)?
+    defer tallyho.close(move reader)
+
+    // The ~ allows one edit, including the swapped letters in "migartion".
+    let query = tallyho.parse("title:migartion~")?
+    let page = tallyho.search(reader, query)?
+    let .Some(hit) = page.hits.get_view(0) else {
+        std.sys.Stdio.write_out("No matches\n")?
+        return
+    }
+    std.sys.Stdio.write_out("Matches: ${page.total} (first ID: ${hit.id})\n")?
+
+    // Replace the note before the user opens the search result.
+    let _ = tallyho.commit(root, tallyho.Batch { documents: [
+        note("plan", "Database cutover")
+    ] })?
+    let original = tallyho.get(reader, hit.id)?
+    std.sys.Stdio.write_out("Before reload: ${original.text[0].value}\n")?
+
+    let _ = tallyho.reload_if_changed(root, mut reader)?
+    let updated = tallyho.get(reader, hit.id)?
+    std.sys.Stdio.write_out("After reload: ${updated.text[0].value}\n")?
+    let again = tallyho.search(reader, query)?
+    std.sys.Stdio.write_out("Matches after reload: ${again.total}\n")?
+}

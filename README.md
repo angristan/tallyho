@@ -5,123 +5,157 @@
 <h1 align="center">Tallyho</h1>
 
 Tallyho is an embedded search engine written in [Blood](https://github.com/anomalyco/blood).
-Use the library in your application or send JSON to the `th` command.
-Both work locally, without a server or a model.
+Your application can search in memory or keep an index in a local directory.
+You can also query and update an on-disk index by piping JSON to the
+`th` command.
 
-- **Search text** with BM25, phrases, prefixes, fuzzy terms and field filters.
-- **Index structured data** with typed fields, JSON paths, facets and aggregations.
-- **Read while writing.** A reader sees one consistent snapshot, including
-  stored documents and highlights, until you reload it.
-- **Add vectors if you need them.** Use exact or approximate neighbors and
-  combine them with text results.
+Full-text search and structured filters work without a server or a model.
+If you have embeddings, you can combine keyword and vector results.
 
-Tallyho is experimental. Keep the source data so you can rebuild.
-It uses its [own index format](docs/format-v3.md) and cannot open Tantivy
-indexes. See [compatibility and upgrades](docs/compatibility.md) before
-sharing an index across versions.
-
-[Try the CLI](#try-it) · [Embed in Blood](#embed-the-library) ·
-[Documentation](docs/README.md) · [Benchmarks](docs/benchmarks/README.md)
+[Run the example](#try-it) · [Blood API](#embed-the-library) ·
+[CLI](#use-the-cli) · [Documentation](docs/README.md) · [Benchmarks](docs/benchmarks/README.md)
 
 ## Try it
 
-From a checkout with Nix installed, build the CLI and search two documents:
+The [example app](examples/quickstart/app/main.blood) indexes two notes and
+searches for `title:migartion~`. It finds **Database migration**: the `~`
+allows one edit, including swapping the `r` and `a`. Then the app renames
+the note to **Database cutover** before opening the search result.
+
+Run it with [Nix](https://nixos.org/download/) on
+[Linux x86-64-v3 or ARM64](docs/compatibility.md#build-targets):
 
 ```sh
-(
-  set -eu
-  out=$(nix-build --no-out-link)
-  th="$out/bin/th"
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  idx="$tmp/index"
-
-  "$th" commit "$idx" <<'JSON'
-{"documents":[
-  {"id":"a","text":[{"name":"title","value":"Database migration"}]},
-  {"id":"b","text":[{"name":"title","value":"Database backups"}]}
-]}
-JSON
-
-  "$th" query "$idx" '+title:database -backups'
-  "$th" get "$idx" a
-  "$th" verify "$idx"
-)
+git clone --depth 1 https://github.com/angristan/tallyho.git
+cd tallyho
+out=$(nix-build examples/quickstart --no-out-link) && "$out/bin/quickstart"
 ```
 
-The query returns only `a`: `+` requires a match in `title`, and `-` excludes
-documents containing `backups`. The result includes a generation, an exact
-`total` and a list of `hits`. Use `th search` for a JSON query or
-`th --help` to list the commands. The [CLI guide](docs/cli.md) covers
-updates, filters, sorting, pagination and highlights.
+```text
+Matches: 1 (first ID: plan)
+Before reload: Database migration
+After reload: Database cutover
+Matches after reload: 0
+```
 
-The [build](default.nix) pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-through [blood-nix v0.6.0](nix/blood.nix). On Linux it produces a static
-musl executable. The x86-64 compiler requires x86-64-v3; the resulting CLI
-targets a generic CPU. To cross-compile on Linux, pass
-`--argstr target aarch64-linux`. See [build targets](docs/compatibility.md#build-targets)
-for CPU requirements and experimental macOS support.
+**The reader keeps the version that matched.** Opening `plan` still shows
+the original title. Once the reader reloads, the same ID returns the new
+title and the old query has no matches. The app removes its temporary
+index on exit.
 
 ## Embed the library
 
-Add `tallyho` and Blood’s `pkg/regex` to your workspace. Include
-`pkg/verify` when running tests. Declare
-`Dep { name: "tallyho", caps: [.Fs, .Scheduler] }` in your package.
-See the [workspace](workspace.blood) and [CLI manifest](cli/package.blood).
+Copy [`tallyho/`](tallyho/) into your [workspace](examples/quickstart/workspace.blood).
+The [example build](examples/quickstart/default.nix) also copies `pkg/regex`
+and its test dependency `pkg/verify` from the Blood release that matches
+the compiler. In your app’s [package manifest](examples/quickstart/app/package.blood),
+add this to `deps`:
 
 ```blood
-priv fn example() -> tallyho.Page fails { tallyho.Error } {
+Dep { name: "tallyho", caps: [.Fs, .Scheduler] }
+```
+
+For a small collection, build the index in memory:
+
+```blood
+priv fn search_notes() -> tallyho.Page fails { tallyho.Error } {
     let index = tallyho.in_memory(tallyho.Batch { documents: [
-        tallyho.Document { id: "a", text: [
+        tallyho.Document { id: "plan", text: [
             tallyho.Field { name: "title", value: "Database migration" }
         ] }
     ] })?
     defer tallyho.close(move index)
-    tallyho.search(index, tallyho.parse("migart~*")?)?
+    tallyho.search(index, tallyho.parse("title:migartion~")?)?
 }
 ```
 
-The fuzzy prefix `migart~*` matches “migration” despite the transposed
-letters. To persist documents, use `commit(root, batch)?` and
-`open_index(root)?`. A write to an existing ID replaces the entire document.
-Reuse the reader for queries and call `reload_if_changed(root, mut index)?`
-between requests. See the [API guide](docs/contracts.md) for a persistent
-example and error handling.
+On disk, `commit(root, batch)?` publishes the whole batch atomically.
+Reusing an ID replaces the entire document. Open a reader with
+`open_index(root)?` and reuse it for search, highlights and retrieval.
+Call `reload_if_changed(root, mut reader)?` between requests to pick up edits.
+See the [API guide](docs/contracts.md) for writes, snapshots and errors.
 
-## Choose a feature
+## Use the CLI
 
-| Task | Start here |
+From the repository root, build `th` and run the same search:
+
+```sh
+(
+  set -eu
+  th="$(nix-build --no-out-link)/bin/th"
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+
+  "$th" commit "$tmp/notes" <<'JSON'
+{"documents":[
+  {"id":"plan","text":[{"name":"title","value":"Database migration"}]},
+  {"id":"backup","text":[{"name":"title","value":"Database backups"}]}
+]}
+JSON
+  "$th" query "$tmp/notes" 'title:migartion~'
+)
+```
+
+The first line confirms the commit. The second gives the snapshot
+generation, exact match count and ranked hits:
+
+```jsonl
+{"generation":1}
+{"generation":1,"total":1,"hits":[{"id":"plan","score":1.0}]}
+```
+
+Change the query to `'+title:database -backups'` to require `database` in
+the title and exclude `backups`. For JSON queries, use `th search` with
+a request on stdin.
+
+Each CLI read opens a fresh snapshot. A commit between `th query` and
+`th get` can change the document you retrieve. Use
+[`th search-highlighted`](docs/cli.md#highlight-matches) to get excerpts and
+hits from one snapshot. See the [CLI guide](docs/cli.md) for more examples.
+
+## Search features
+
+| Task | Guides |
 | --- | --- |
-| Define fields and analyze text | [Schema](docs/schema.md) · [Analysis](docs/analysis.md) · [JSON](docs/json-fields.md) |
-| Rank and display results | [Queries](docs/query.md) · [Scoring](docs/scoring.md) · [Highlights](docs/highlighted.md) |
-| Explore a result set | [Facets](docs/facet-collector.md) · [Aggregations](docs/aggregation-tree.md) |
-| Search conversations | [Passages](docs/passages.md) · [Citations](docs/conversations.md) |
-| Combine lexical and vector search | [Hybrid queries](docs/hybrid.md) · [HNSW](docs/ann.md) |
-| Update an index | [Writers](docs/writer.md) · [Live readers](docs/live-readers.md) · [Maintenance](docs/maintenance.md) |
+| Rank text and handle typos | [Query syntax](docs/query.md) · [BM25](docs/scoring.md) · [Suggestions](docs/suggestions.md) |
+| Filter records and count groups | [Typed fields](docs/schema.md) · [JSON paths](docs/json-fields.md) · [Facets](docs/facet-collector.md) · [Aggregations](docs/aggregation-tree.md) |
+| Find and cite a passage | [Passages](docs/passages.md) · [Conversation search](docs/conversations.md) |
+| Combine text and vectors | [Hybrid search](docs/hybrid.md) · [Local encoders](docs/lsa.md) · [HNSW](docs/ann.md) |
+| Keep an index up to date | [Writers](docs/writer.md) · [Reader refresh](docs/live-readers.md) · [Maintenance](docs/maintenance.md) |
 
-## Operate a local index
+## Index compatibility and recovery
 
-Use a trusted directory. Stored files may contain text even when a field is
-hidden from results. Tallyho provides neither encryption nor secure erasure.
-Keep backups outside the index directory. If a commit returns `Uncertain`,
-reopen the index and check its generation and application checkpoint before
-retrying. See [transaction guarantees](docs/transactions.md) and
-[recovery](docs/garbage-collection.md).
+Tallyho is experimental. Keep the source data so you can rebuild.
+It uses its [own index format](docs/format-v3.md) and cannot open Tantivy
+indexes. Read [compatibility and upgrades](docs/compatibility.md) before
+sharing an index across versions.
 
-## Run the integration checks
+Use a dedicated, trusted directory. Even fields hidden from results can
+remain on disk. Tallyho provides neither encryption nor secure erasure.
+Keep backups outside the index. If a commit returns `Uncertain`, reopen
+the index and check its generation and application checkpoint before
+retrying. See [transactions](docs/transactions.md) and [recovery](docs/garbage-collection.md).
 
-The default build runs the native engine tests, checks and lint. The
-optional checks also build and test the benchmark and run the Python
-standard-library CLI tests against `th`:
+## Build and test
+
+The [Nix build](default.nix) pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+through [blood-nix v0.6.0](nix/blood.nix). On Linux it produces a static
+`th` binary that runs without Nix or Blood. The x86-64 compiler requires
+x86-64-v3; the CLI targets a generic CPU. To cross-compile for ARM64 on
+Linux, pass `--argstr target aarch64-linux`. See [build targets](docs/compatibility.md#build-targets)
+for experimental macOS support.
+
+The default build runs the engine tests, checks and lint. To also run the
+example, CLI integration tests and benchmark checks:
 
 ```sh
 nix-build checks.nix --no-out-link
 ```
 
-For the source layout, independent comparisons and benchmark drivers, see
-[development and testing](docs/README.md#development-and-testing).
+See [development and testing](docs/README.md#development-and-testing)
+for the source layout and independent comparisons.
 
 ## License
 
-[MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for the
+[MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for
 included algorithms and data.
