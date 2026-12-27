@@ -1,0 +1,149 @@
+namespace measure
+
+// Require the single-query envelope so a multi-query benchmark input
+// cannot silently decode into a default match-all search.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Request {
+    query: tallyho.Query
+}
+
+// Native Blood counters are cumulative on this thread. Stay on the serial APIs.
+@derive(Copy, std.Json)
+priv struct Counts {
+    allocs: u64
+    bytes: u64
+}
+
+priv fn snapshot() -> Counts {
+    Counts { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() }
+}
+
+priv fn delta(start: Counts) -> Counts {
+    let end = snapshot()
+    Counts { allocs: end.allocs - start.allocs, bytes: end.bytes - start.bytes }
+}
+
+@derive(std.Json)
+priv struct Report {
+    opened: Counts
+    first: Counts
+    repeated: Vec<Counts>
+    hits: Vec<tallyho.Hit>
+    total: Option<u64>
+}
+
+priv fn same_ranking(a: Vec<tallyho.Hit>, b: Vec<tallyho.Hit>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].score.to_bits() != b[i].score.to_bits() { return false }
+    }
+    true
+}
+
+priv fn measure_query(root: str, q: tallyho.Query, exact: bool) -> Report needs { std.sys.Fs } fails { tallyho.Error } {
+    let repeated: Vec<Counts> = Vec.with_capacity(3)
+    let total: Option<u64> = .None
+    let first = Counts { allocs: 0, bytes: 0 }
+
+    let before = snapshot()
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    let opened = delta(before)
+    let hits: Vec<tallyho.Hit> = if exact {
+        let start = snapshot()
+        let page = tallyho.search(index, q)?
+        first = delta(start)
+        total = .Some(page.total)
+        std.mem.take(mut page.hits)
+    } else {
+        let start = snapshot()
+        let found = tallyho.top_k(index, q)?
+        first = delta(start)
+        move found
+    }
+    for _ in 0..3 {
+        if exact {
+            let start = snapshot()
+            let page = tallyho.search(index, q)?
+            let cost = delta(start)
+            repeated.push(cost)
+            if total != .Some(page.total) || !same_ranking(page.hits, hits) { fail .Corrupt }
+        } else {
+            let start = snapshot()
+            let found = tallyho.top_k(index, q)?
+            let cost = delta(start)
+            repeated.push(cost)
+            if !same_ranking(found, hits) { fail .Corrupt }
+        }
+    }
+    Report { opened: opened, first: first, repeated: move repeated, hits: move hits, total: move total }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 || (args[1] != "exact" && args[1] != "top_k") {
+            std.sys.Stdio.eprintln("usage: allocations INDEX (exact|top_k) < request.json")
+            return 2
+        }
+        let bytes = std.sys.Stdio.read_all_bytes(1024 * 1024) catch {
+            _ => {
+                std.sys.Stdio.eprintln("allocations: cannot read query (1 MiB limit)")
+                return 1
+            }
+        }
+        let request = std.json.decode_bytes<Request>(bytes.view_of()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("allocations: expected a JSON object with one query field")
+                return 2
+            }
+        }
+        let report = measure_query(args[0], request.query, args[1] == "exact") catch {
+            e => {
+                let reason = match e {
+                    .Corrupt => "corrupt index or inconsistent hits",
+                    .Invalid => "invalid query or index",
+                    .Limit => "limit exceeded",
+                    _ => "index read failed",
+                }
+                std.sys.Stdio.eprintln("allocations: $reason")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch {
+            _ => {
+                std.sys.Stdio.eprintln("allocations: cannot write report")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+test "reject the multi-query benchmark input and ambiguous requests" {
+    let request = std.json.decode<Request>("{\"query\":{\"limit\":33}}")?
+    assert request.query.limit == 33
+    assert (try std.json.decode<Request>("{\"queries\":[{}],\"repeats\":101}")).is_err()
+    assert (try std.json.decode<Request>("{\"query\":{},\"repeats\":1}")).is_err()
+    assert (try std.json.decode<Request>("{}")).is_err()
+}
+
+test "measure serial search and top hits on the same snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("allocations")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = tallyho.commit(root, tallyho.Batch { documents: [
+            tallyho.Document { id: "a" }, tallyho.Document { id: "b" }
+        ] })?
+        let q = tallyho.Query { limit: 1 }
+        let exact = measure_query(root, q, true)?
+        let top = measure_query(root, q, false)?
+        assert exact.opened.allocs > 0 && exact.opened.bytes > 0
+        assert top.opened.allocs > 0 && top.opened.bytes > 0
+        assert exact.total == .Some(2) && top.total.is_none()
+        assert exact.hits.len() == 1 && same_ranking(exact.hits, top.hits)
+        assert exact.repeated.len() == 3 && top.repeated.len() == 3
+    }
+}
