@@ -68,9 +68,10 @@ priv fn ordered_pairs(data: [u8], f: BlockFrame) fails { Error } {
     for g in 0..16u64 {
         let pairs = std.simd.i16x8.load(bytes, g * 16)
         let count = pairs & std.simd.i16x8.splat(255)
+        // Arithmetic shift makes a position continuation byte negative.
         let last = pairs >> std.simd.i16x8.splat(8)
         let extra = count - std.simd.i16x8.splat(1)
-        bad |= pairs | extra | (last - extra)
+        bad |= extra | (last - extra)
         peak = std.simd.i16x8.select(count > peak, count, peak)
         total += count
     }
@@ -86,14 +87,19 @@ priv fn ordered_full(data: [u8], f: BlockFrame, norms: [u8], width: u64, start: 
                      c: ScoreCursor, factors: OrderedFactors, mut scores: [f64; 4096]) fails { Error } {
     let idf = c.weight.idf
     let boost = c.boost
-    if !factors.dense.is_empty() {
+    if !factors.dense.is_empty() && (norms.len > 4096 || f.bound.max_tf > 16 || factors.dense.len() != 4096) {
+        fail .Corrupt
+    }
+    if !factors.dense.is_empty() && norms.len == 4096 && f.bound.first >= start && f.bound.last - start < 4096 {
         let factors256 = factors.dense.view_of()
-        if f.bound.max_tf > 16 || norms.len > 4096 || factors256.len != 4096 { fail .Corrupt }
-        ordered_walk(data, f, width, start) { _, slot, count, last =>
-            if slot >= norms.len { fail .Corrupt }
+        ordered_walk(data, f, width, start) { _, row, count, last =>
+            // A malformed gap can leave the window. Keep accesses in bounds
+            // until ordered_walk checks the final row; rows only increase.
+            let slot = row & 4095
             let length = norms[slot].to_u64()
             if last >= length { fail .Corrupt }
-            scores[slot] += idf * factors256[length * 16 + (count & 15)] * boost
+            let score = idf * factors256[length * 16 + (count & 15)]
+            scores[slot] += if boost == 1.0 { score } else { score * boost }
         }?
         return
     }

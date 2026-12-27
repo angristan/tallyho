@@ -54,7 +54,8 @@ def flat(writer, reader, index):
     def doc(key, text):
         return dict(id=key, text=[dict(name="body", value=text)])
 
-    segments = [("a", 4100), ("z", 8193)]
+    # More than 16,384 green rows select the dense factor table.
+    segments = [("a", 4100), ("z", 12675)]
     total = sum(count for _, count in segments)
     special = []
     green = []
@@ -68,6 +69,8 @@ def flat(writer, reader, index):
                 text = "blue café 海 🌏"
             elif i % 200 == 0:
                 text = "blue blue green"
+            elif i % 128 == 15:
+                text = "blue " + "green " * 16 + "pad " * 64
             if "green" in text:
                 green.append(key)
                 if i % 4:
@@ -109,13 +112,18 @@ def flat(writer, reader, index):
     assert counted["hits"] == reader("top", index, **union)
     # Repeated dense scorers, missing lanes and unequal ID spans. Even
     # when every contribution underflows, zero-score hits must survive.
-    for boost in (0.25, 5e-324):
+    assert len(green) >= 16384
+    for boost in (1.0, 0.25, 5e-324):
         union = [dict(field="body", text=t, boost=boost) for t in ("green", "teal", "green")]
         first = page(writer, reader, "search", index, clauses=union, limit=21, offset=3)
         assert first["total"] == len(green)
+        other = writer("top", index, clauses=union, limit=21, offset=3)
+        assert [h["id"] for h in other] == ids(first)
+        assert [struct.pack("<d", h["score"]) for h in other] == [
+            struct.pack("<d", h["score"]) for h in first["hits"]]
         if boost < 1e-300:
             assert ids(first) == green[3:24]
-            assert all(hit["score"] == 0 for hit in first["hits"])
+            assert all(struct.pack("<d", h["score"]) == bytes(8) for h in first["hits"])
         else:
             assert all(hit["score"] > 0 for hit in first["hits"])
     rare = dict(clauses=[dict(field="body", text="café")])
@@ -336,6 +344,19 @@ def learned(writer, reader, index):
     assert ids(page(writer, reader, "search-text", index, model, text="boat", k=1)) == ["sailing"]
     model.write_bytes(model.read_bytes()[:20])
     reader("model-info", model, reject=True)
+
+
+def notes(writer, reader, index):
+    question = "Combien de boîtes pour R8-4 ?"
+    clauses = page(writer, reader, "question-clauses", text=question)
+    assert any(c["text"] == "boîtes" for c in clauses)
+    writer("commit-typed", index, schema=SCHEMA, documents=[
+        document("weight", "R8-4 : 6 kg."), document("count", "R8-4 : six boîtes.")])
+    for key, decision in (("weight", "MissingValue"), ("count", "Show")):
+        result = page(writer, reader, "search-notes", index, k=1,
+                      lexical=dict(clauses=clauses, allowed_ids=[key]),
+                      evidence=dict(text=question, intent="Expanded"))
+        assert ids(result) == [key] and result["answer"] == decision
 
 
 def vectors(writer, reader, index):
@@ -629,7 +650,7 @@ def main():
     target = cli(args.emulator, args.target) if args.emulator else cli(args.target)
     for writer, reader in [(host, target), (target, host)]:
         with TemporaryDirectory(prefix="th-cross-") as root:
-            for check in (flat, columns, typed, extensions, learned, vectors, passages):
+            for check in (flat, columns, typed, extensions, learned, notes, vectors, passages):
                 check(writer, reader, Path(root) / check.__name__)
             for check in (wide_vectors, small_commits):
                 check(writer, reader, Path(root) / check.__name__, cli(args.previous_010) if args.previous_010 else None)

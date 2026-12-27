@@ -271,19 +271,24 @@ priv fn table_positions(data: [u8], f: BlockFrame, lengths: [u32],
     let mask = (1u64 << width) - 1
     let row = f.bound.first
     let used: u64 = 0
-    let next: u64 = 0
+    // A singleton has no code stream. Every posting uses entry zero.
+    let next = if n == 1 { 1u64 } else { 0u64 }
     for g in 0..16u64 {
         // Only four bytes follow the gaps for a singleton dictionary.
         let gaps = if width <= 4 { std.bytes.load_u32_le(data, f.start + 1 + g * width).to_u64() }
                    else { ordered_gaps(data, f, width, g) }
         let packed = if n == 1 { 0u64 } else { std.bytes.load_u32_le(data, codes + 4 * g).to_u64() }
         for _ in 0..8u64 {
-            let code = packed & 15
-            packed = packed >> 4
-            if row >= lengths.len || code > next { fail .Corrupt }
-            if code == next { next += 1 }
+            if row >= lengths.len { fail .Corrupt }
             let length = lengths[row].to_u64()
-            if positions[code] >= length { fail .Corrupt }
+            if n == 1 {
+                if positions[0] >= length { fail .Corrupt }
+            } else {
+                let code = packed & 15
+                packed = packed >> 4
+                if code > next || positions[code] >= length { fail .Corrupt }
+                if code == next { next += 1 }
+            }
             visit(row, length)?
             let gap = gaps & mask
             gaps = gaps >> width

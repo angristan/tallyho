@@ -283,15 +283,21 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
             while slot < end - start {
                 let v = std.simd.f64x4.load_slice(scores, slot)
                 let lanes = std.simd.f64x4.to_array(v)
-                let missing = (lanes[0].to_bits() >> 63) + (lanes[1].to_bits() >> 63) +
-                              (lanes[2].to_bits() >> 63) + (lanes[3].to_bits() >> 63)
-                count += 4 - missing
+                // Sum sign bits in parallel. Comparing scores with zero
+                // would lose matches whose contributions underflowed.
+                let high = std.simd.u32x4.from_array([
+                    (lanes[0].to_bits() >> 32).to_u32(), (lanes[1].to_bits() >> 32).to_u32(),
+                    (lanes[2].to_bits() >> 32).to_u32(), (lanes[3].to_bits() >> 32).to_u32()
+                ])
+                let missing = std.simd.u32x4.reduce_add(high >> std.simd.u32x4.splat(31))
+                count += 4 - missing.to_u64()
                 let wins = (v > std.simd.f64x4.splat(floor)).bitmask().to_u64()
                 while wins != 0 {
                     let i = wins.trailing_zeros()
                     wins &= wins - 1
-                    if lanes[i].to_bits() >> 63 == 0 {
-                        ordered_offer(mut heap, k, range, start + slot + i, lanes[i], mut floor)?
+                    let score = scores[slot + i]
+                    if score.to_bits() >> 63 == 0 {
+                        ordered_offer(mut heap, k, range, start + slot + i, score, mut floor)?
                     }
                 }
                 std.simd.f64x4.store_slice(std.simd.f64x4.splat(-0.0), mut scores, slot)

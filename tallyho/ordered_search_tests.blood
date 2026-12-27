@@ -178,6 +178,14 @@ test "ordered full blocks match exhaustive ranking across holes and window edges
         assert (try ordered_full(data, cursor.frame, lengths, width, 0, cursor, factors, mut scores)) is .Err(.Corrupt)
         assert (try ordered_unit(data, cursor.frame, lengths, width, cursor, factors,
                                  0, 20, mut heap, mut floor, [])) is .Err(.Corrupt)
+        ordered_dense_factors(weight, mut factors)?
+        let valid = [255u8; 4096]
+        let bad = cursor.frame
+        bad.bound.first += 4096 - bad.bound.last
+        bad.bound.last = 4095
+        assert (try ordered_full(data, bad, valid, width, 0, cursor, factors, mut scores)) is .Err(.Corrupt)
+        valid[cursor.frame.bound.last] = 0
+        assert (try ordered_full(data, cursor.frame, valid, width, 0, cursor, factors, mut scores)) is .Err(.Corrupt)
         for norms in [false, true] {
             let q = Query { limit: 20, offset: 5, tantivy_norms: norms,
                             clauses: [Clause { field: "body", text: "rare" }] }
@@ -254,8 +262,10 @@ test "dense byte norms keep TF 16 distinct and ignore absent lanes in the final 
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.join(temp, "idx")?
         let batch = Batch {}
-        for i in 0..16387u64 {
-            let text = if i < 16384 { "red " } else { "pad " }
+        // Four full windows, then a complete red block and three more rows.
+        // The last block exercises the short norm slice with a dense TF table.
+        for i in 0..16515u64 {
+            let text = if i < 16512 { "red " } else { "pad " }
             if i % 2 == 0 { text.push("blue ") }
             if i % 128 == 15 {
                 text.push(std.text.repeat("red ", 15))
@@ -274,7 +284,10 @@ test "dense byte norms keep TF 16 distinct and ignore absent lanes in the final 
         let data = term_bytes(seg, red)?
         let table = open_blocks(data, row_count(seg))?
         let frame = block_frame(data, table, 1)?
-        assert table.df == 16384 && frame.bound.max_tf == 16 && ordered_width(data, frame)? == 0
+        assert table.df == 16512 && frame.bound.max_tf == 16 && ordered_width(data, frame)? == 0
+        let last = block_frame(data, table, 128)?
+        assert last.bound.first == 16384 && last.bound.max_tf == 16 && ordered_width(data, last)? == 0
+        assert cached_length(seg, 16399) == 255
         // The 33rd result forces mixed-frequency scoring on primary blocks.
         for word in ["red", "blue"] {
             let single = Query { limit: 33, clauses: [Clause { field: "body", text: word.clone(), boost: 1.7 }] }
@@ -304,12 +317,21 @@ test "dense byte norms keep TF 16 distinct and ignore absent lanes in the final 
             let q = Query { tantivy_norms: norms, limit: 20, offset: 13,
                             clauses: [Clause { field: "body", text: "red", boost: 1.7 },
                                       Clause { field: "body", text: "blue", boost: 0.3 }] }
-            assert check_competitive(index, q, true)?.page.total == 16386
+            assert check_competitive(index, q, true)?.page.total == 16514
             let _ = check_competitive(index, q, false)?
             // Leave room in the heap for both the hole and the padding
             // lane. Neither may be offered, even at a negative floor.
-            q.offset = 16384
+            q.offset = 16512
             assert check_competitive(index, q, true)?.page.hits.len() == 2
+            // Compare every score bit against exhaustive search, including
+            // the TF-16 row and +0 matches next to the untouched -0 lanes.
+            q.offset = 0
+            q.limit = 16515
+            let boosts: [f64; 2] = [1.0, std.f64.from_bits(1)]
+            for boost in boosts {
+                for clause in mut q.clauses { clause.boost = boost }
+                assert check_competitive(index, q, true)?.page.hits.len() == 16514
+            }
             let stop = std.sync.WaitFlag.new()
             stop.notify_all()
             assert competitive_execution(index, q, false, stop)?.is_none()
@@ -379,6 +401,21 @@ test "dense OR ranks tied rows across every SIMD tail and rejects overflowing su
             for exact in [false, true] {
                 assert (try competitive_execution(index, q, exact)) is .Err(.Invalid)
             }
+            // The public plan routes risky boosts through the fallback.
+            // Exercise the collector directly: only the last row matches
+            // both terms, and each individual contribution is finite.
+            let seg = index.segments[0]
+            let weight = Weight { idf: 0.75, average: 2.0 }
+            let factors = OrderedFactors {}
+            ordered_factors(weight, n, mut factors)?
+            let cursors: Vec<ScoreCursor> = []
+            for c in q.clauses {
+                let term = lookup_terms(seg, "body", c.text, "term")?[0]
+                cursors.push(score_cursor(seg, term, weight, c.boost)?)
+            }
+            let direct: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+            assert (try ordered_union(seg, mut cursors, 0, 3, true, factors, mut direct, mut run,
+                                      std.sync.WaitFlag.new())) is .Err(.Invalid)
         }
     }
 }
