@@ -1,25 +1,55 @@
 namespace tallyho
 
+// Borrow only the publication metadata. Neither mappings nor the
+// reader's live state need to travel to the reload worker.
+priv struct ReaderBase {
+    stamps: view Vec<std.sys.Stat>
+    tail: view TailLayout
+    selected_tags: view Option<Vec<str>>
+    schema: view Option<Schema>
+    payload: view str
+    analyzer: view Analyzer
+    generation: u64
+    guards: u32
+    ids: Vec<u64>
+    reusable: bool
+}
+
+priv fn reader_base(index: Index) -> ReaderBase from { index } {
+    let ids = Vec.with_capacity<u64>(index.segments.len())
+    // Rebuild JSON postings under the snapshot-wide budget. Keep the
+    // full decoder for legacy directories and weakened manifest guards.
+    let reusable = !index.direct_ids || index.count != 0
+    for i in 0..index.segments.len() {
+        let seg = index.segments[index.segments.len() - 1 - i]
+        ids.push(seg.meta.generation)
+        if seg.version < FORMAT || seg.version >= JSON_FORMAT { reusable = false }
+    }
+    ReaderBase { stamps: index.stamps, tail: index.tail, selected_tags: index.selected_tags,
+                 schema: index.schema, payload: index.payload, analyzer: index.analyzer,
+                 generation: index.generation, guards: index.guards, ids: move ids, reusable }
+}
+
 // The mappings keep the inodes pinned. A generation is local to a root:
 // require matching device, file number, type, length, mode, modification
 // and change times on every retained file. Missing identity means reopen.
 priv fn matching_files(root: str, index: Index, list: Manifest) -> bool needs { std.sys.Fs } fails { Error } {
     let stamps = index.stamps.clone()
     let spill: Vec<u8> = []
-    retained_files(root, index, list, mut stamps, mut spill)?
+    retained_files(root, reader_base(index), list, mut stamps, mut spill)?
 }
 
 // A spill changes the backing but keeps each frame byte-for-byte.
 // Unlike an ordinary mmap, a copied pack does not pin the original inode.
-priv fn retained_files(root: str, index: Index, list: Manifest, mut stamps: Vec<std.sys.Stat>, mut spill: Vec<u8>)
+priv fn retained_files(root: str, index: ReaderBase, list: Manifest, mut stamps: Vec<std.sys.Stat>, mut spill: Vec<u8>)
     -> bool needs { std.sys.Fs } fails { Error } {
-    let n = index.segments.len()
+    let n = index.ids.len()
     if stamps.len() != n || list.segments.len() < n { return false }
     // At the same generation there is no suffix to install replacement
     // stamps. Reopen even a byte-identical run if its backing changed.
     if list.segments.len() == n && index.tail != list.tail { return false }
     for i in 0..n {
-        if index.segments[n - 1 - i].meta.generation != list.segments[i] { return false }
+        if index.ids[i] != list.segments[i] { return false }
     }
     let i: u64 = 0
     while i < n {
@@ -86,22 +116,36 @@ priv fn reload_segments(root: str, mut index: Index) -> Option<u64> needs { std.
 }
 
 priv fn reload_locked(root: str, mut index: Index, move lock: std.os.Fd) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let next = stage_reload(root, reader_base(index), move lock)?
+    install_reload(mut index, move next)?
+}
+
+priv linear struct PendingReload { fresh: Index, append: bool }
+
+priv fn stage_reload(root: str, index: ReaderBase, move lock: std.os.Fd) -> Option<PendingReload>
+    needs { std.sys.Fs } fails { Error } {
     let prefix: u64 = 0
     let pinned = {
         defer std.sys.Fs.close_quiet(move lock)
         let list = manifest(root)?
-        let current = snapshot_current(index, list)?
-        let stamps = index.stamps.clone()
+        let current = reader_current(index, list)?
+        let stamps = index.stamps.to_owned()
         let spill: Vec<u8> = []
         if retained_files(root, index, list, mut stamps, mut spill)? {
             if current { check_lease(root, lock)?; return .None }
-            if reusable_directory(index, list) { prefix = index.stamps.len() }
+            if index.reusable && (list.guards & index.guards) == index.guards { prefix = index.stamps.len() }
         }
         if prefix == 0 { stamps.clear(); spill = [] }
         pin_suffix(root, lock, move list, move stamps, move spill)?
     }
     let fresh = finish_index(snapshot_suffix(move pinned, index.selected_tags, prefix)?)?
-    if prefix == 0 {
+    .Some(PendingReload { fresh: move fresh, append: prefix > 0 })
+}
+
+priv fn install_reload(mut index: Index, move next: Option<PendingReload>) -> Option<u64> fails { Error } {
+    let .Some(staged) = move next else { return .None }
+    let PendingReload { fresh, append } = move staged
+    if !append {
         let old = std.mem.replace(mut index, move fresh)
         close(move old)
         return .Some(0)
@@ -109,17 +153,6 @@ priv fn reload_locked(root: str, mut index: Index, move lock: std.os.Fd) -> Opti
     let added = fresh.segments.len()
     extend_reader(mut index, move fresh)?
     .Some(added)
-}
-
-// JSON postings have a snapshot-wide budget. Rebuild them, and retain
-// the full decoder for legacy directories and weakened manifest guards.
-priv fn reusable_directory(index: Index, list: Manifest) -> bool {
-    if (list.guards & index.guards) != index.guards { return false }
-    if index.direct_ids && index.count == 0 { return false }
-    for seg in index.segments {
-        if seg.version < FORMAT || seg.version >= JSON_FORMAT { return false }
-    }
-    true
 }
 
 // Stage just the representation the old segment needs. A compact base

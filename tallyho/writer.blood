@@ -257,14 +257,18 @@ pub fn commit_checkpoint(mut writer: Writer, checkpoint: str) -> Option<u64> nee
 // The reader and manifest must belong to the same directory. Check all
 // publication metadata before reusing a snapshot at the same generation.
 priv fn snapshot_current(index: Index, list: Manifest) -> bool fails { Error } {
+    reader_current(reader_base(index), list)?
+}
+
+priv fn reader_current(index: ReaderBase, list: Manifest) -> bool fails { Error } {
     let generation = last_id(list)
     if generation < index.generation { fail .Corrupt }
     if !same_analysis(index.analyzer, list.analyzer) || !same_schema(index.schema, list.schema) { fail .Invalid }
     if generation > index.generation { return false }
     let n = list.segments.len()
-    if list.guards != index.guards || list.payload != index.payload || n != index.segments.len() { fail .Corrupt }
+    if list.guards != index.guards || list.payload != index.payload || n != index.ids.len() { fail .Corrupt }
     for i in 0..n {
-        if list.segments[i] != index.segments[n - 1 - i].meta.generation { fail .Corrupt }
+        if list.segments[i] != index.ids[i] { fail .Corrupt }
     }
     true
 }

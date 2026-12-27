@@ -1,0 +1,132 @@
+namespace tallyho
+
+test "a waiting shared reload installs the append only after the foreground returns" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-worker-reader")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let _ = commit_with_payload(root, tail_edit("new"), "checkpoint")?
+        let ((ready, generation_before, old), first) = with_reload(root, mut index) { pinned, progress =>
+            let done = reload_ready(progress, 5_000_000_000) && reload_ready(progress)
+            (done, stats(pinned).generation, try get(pinned, "base1"))
+        }
+        assert ready && generation_before == 8
+        assert first is .Ok(true) && old is .Ok(doc) && doc.id == "base1"
+        assert get(index, "hit")?.stored == "new" && payload(index) == "checkpoint"
+        let (generation, second) = with_reload(root, mut index) { pinned, _ => stats(pinned).generation }
+        assert generation == 9 && second is .Ok(false)
+        let _ = compact(root)?
+        let (_, merged) = with_reload(root, mut index) { _, _ => () }
+        assert merged is .Ok(true) && stats(index).generation == 10
+        verify(index)?
+        let (seen, missing) = with_reload("$root/missing", mut index) { pinned, _ => try get(pinned, "hit") }
+        assert missing is .Err(.Missing) && seen is .Ok(doc) && doc.stored == "new"
+        assert stats(index).generation == 10 && get(index, "hit")?.stored == "new"
+    }
+}
+
+priv layer ObserveLease(move probe: Shared<BarrierProbe>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Shared { probe.with { state => state.reached.notify_all() } }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "queued reload keeps serving the old generation while a writer syncs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 3 { return }
+        let temp = std.r#test.TempDir.with_prefix("tallyho-wait-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let probe = Shared.new(BarrierProbe { directory: false })
+        defer Shared.release(move probe)
+        let entered = Shared.new(BarrierProbe { directory: false })
+        defer Shared.release(move entered)
+        let gate = probe.share()
+        let attempt = entered.share()
+        let ((paused, (before, reload)), published) = provide { GatedFs(move gate), ObserveLease(move attempt) } {
+            with_commit(root, tail_edit("first"), .None) { _ =>
+                let paused = probe.with { state => state.reached.wait_timeout(5_000_000_000) }
+                let loaded = with_reload(root, mut index) { pinned, progress =>
+                    defer probe.with { state => state.resume.notify_all() }
+                    let waiting = entered.with { state => state.reached.wait_timeout(3_000_000_000) }
+                    let ready = !waiting || reload_ready(progress)
+                    (ready, try get(pinned, "base1"), try get(pinned, "hit"))
+                }
+                (paused, move loaded)
+            }
+        }
+        let (ready, old, absent) = move before
+        assert paused && !ready && old is .Ok(doc) && doc.id == "base1" && absent is .Err(.Missing)
+        assert published is .Ok(9) && reload is .Ok(true) && index.generation == 9
+        assert get(index, "hit")?.stored == "first"
+    }
+}
+
+test "a projected concurrent reload can fail retry and install a pinned suffix after its files retire" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = packed_fixture(513)
+        let _ = commit(root, batch)?
+        let index = open_projected(root, ["agent"])?
+        defer close(move index)
+        let prior = batch.documents[128].id
+        let _ = commit(root, Batch { deletes: [prior.clone()] })?
+        let edit = packed_fixture(1)
+        edit.documents[0].tags[5].value = "new caption"
+        let _ = commit_with_payload(root, edit, "next")?
+        std.sys.Fs.rename("$root/seg-2.th", "$root/saved")?
+        std.sys.Fs.write("$root/seg-2.th", std.sys.Fs.read("$root/seg-3.th")?)?
+        let (during, damaged) = with_reload(root, mut index) { pinned, _ => try header(pinned, prior) }
+        assert damaged is .Err(.Corrupt) && during is .Ok(h) && h.tags.len() == 1
+        assert index.generation == 1 && index.count == 513 && payload(index).is_empty()
+        std.sys.Fs.rename("$root/saved", "$root/seg-2.th")?
+        let ((done, old, compacted), changed) = with_reload(root, mut index) { pinned, progress =>
+            let done = reload_ready(progress, 5_000_000_000)
+            (done, try get(pinned, prior), try compact(root))
+        }
+        assert done && old is .Ok(doc) && doc.tags.len() == 1 && compacted is .Ok(4)
+        for i in 1..=3u64 { assert !std.sys.Fs.exists("$root/seg-$i.th")? }
+        assert changed is .Ok(true) && index.generation == 3 && index.count == 512 && payload(index) == "next"
+        assert (try header(index, prior)) is .Err(.Missing)
+        let id = edit.documents[0].id
+        assert header(index, id)?.tags.len() == 1 && original_header(index, id)?.tags[5].value == "new caption"
+        verify(index)?
+        let (generation, reopened) = with_reload(root, mut index) { pinned, _ => pinned.generation }
+        assert generation == 3 && reopened is .Ok(true) && index.generation == 4
+        assert header(index, id)?.tags.len() == 1 && original_header(index, id)?.tags[5].value == "new caption"
+        verify(index)?
+    }
+}
+
+test "nested reloads join independently and keep two old readers available with one worker" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-nested-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let a = open_index(root)?
+        defer close(move a)
+        let b = open_index(root)?
+        defer close(move b)
+        for i in 1..=28u64 { let _ = commit(root, tail_edit("value$i"))? }
+        let (((av, bv), inner), outer) = with_reload(root, mut a) { first, _ =>
+            with_reload(root, mut b) { second, _ => (stats(first).generation, stats(second).generation) }
+        }
+        assert av == 8 && bv == 8 && inner is .Ok(true) && outer is .Ok(true)
+        assert get(a, "hit")?.stored == "value28" && get(b, "hit")?.stored == "value28"
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        delta_compare(a, fresh)?
+        delta_compare(b, fresh)?
+    }
+}

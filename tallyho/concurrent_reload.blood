@@ -1,0 +1,47 @@
+namespace tallyho
+
+/// Borrowed only for the lifetime of the foreground callback.
+pub struct ReloadProgress {
+    priv done: std.sync.WaitFlag
+}
+
+/// True when the worker has finished preparing a reload, including on
+/// failure. Only the joined result says if the new reader was installed.
+pub fn reload_ready(progress: ReloadProgress, timeout_ns: u64 = 0) -> bool {
+    progress.done.wait_timeout(timeout_ns)
+}
+
+/// Pass the root used to open this reader. A worker waits for a shared
+/// lease and pins a snapshot. The callback can serve the old reader until
+/// it returns. The call then joins the worker and installs any change.
+/// An error preserves the old reader. A later commit can already exist.
+///
+/// This is a blocking scope. A single worker may prepare the reload first.
+/// Never hold the writer lease while waiting for this call to return.
+pub fn with_reload<T>(root: str, mut index: Index, work: (Index, ReloadProgress) -> T from { work })
+    -> (T, Result<bool, Error>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let base = reader_base(index)
+    let progress = ReloadProgress { done: std.sync.WaitFlag.new() }
+    let (result, attempt) = scope {
+        let task = fork {
+            let outcome = try prepare_reload(root, base)
+            progress.done.notify_all()
+            move outcome
+        }
+        let value = work(index, progress)
+        (move value, task.join_ok())
+    }
+    let changed = match move attempt {
+        .Err(e) => Result<bool, Error>.Err(e),
+        .Ok(next) => try finish_reload(mut index, move next),
+    }
+    (move result, changed)
+}
+
+priv fn prepare_reload(root: str, index: ReaderBase) -> Option<PendingReload> needs { std.sys.Fs } fails { Error } {
+    stage_reload(root, index, lease(root, .Shared)?)?
+}
+
+priv fn finish_reload(mut index: Index, move next: Option<PendingReload>) -> bool fails { Error } {
+    install_reload(mut index, move next)?.is_some()
+}
