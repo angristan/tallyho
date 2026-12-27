@@ -72,15 +72,7 @@ pub enum ReloadStatus { Busy, Unchanged, Reloaded }
 /// Return Busy if the shared lease would block. Once acquired, validation
 /// and loading perform the same I/O as reload_if_changed.
 pub fn try_reload_if_changed(root: str, mut index: Index) -> ReloadStatus needs { std.sys.Fs } fails { Error } {
-    let mode = std.os.FlockMode.SharedNonBlocking
-    let lock = open_lease(root, mode)?
-    std.sys.Fs.lock(lock, mode) catch {
-        e => {
-            std.sys.Fs.close_quiet(move lock)
-            if e.kind is .WouldBlock { return .Busy }
-            fail .Io
-        }
-    }
+    let .Some(lock) = try_shared_lease(root)? else { return .Busy }
     if reload_locked(root, mut index, move lock)? is .Some(_) { .Reloaded } else { .Unchanged }
 }
 

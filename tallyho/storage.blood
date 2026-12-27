@@ -104,6 +104,21 @@ priv fn lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs
     move fd
 }
 
+// Only contention at flock is retryable. An error opening or identifying
+// the descriptor must not turn a missing or damaged index into a busy one.
+priv fn try_shared_lease(root: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
+    let mode = std.os.FlockMode.SharedNonBlocking
+    let lock = open_lease(root, mode)?
+    std.sys.Fs.lock(lock, mode) catch {
+        e => {
+            std.sys.Fs.close_quiet(move lock)
+            if e.kind is .WouldBlock { return .None }
+            fail .Io
+        }
+    }
+    .Some(move lock)
+}
+
 priv fn open_lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
     if root.is_empty() { fail .Invalid }
     let how = if mode is .Shared | .SharedNonBlocking { std.sys.OpenHow.ReadNonBlockNoFollow }

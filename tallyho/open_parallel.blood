@@ -64,7 +64,23 @@ priv fn parallel_parts(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool,
 pub fn open_projected_parallel(root: str, tags: Vec<str>) -> Index
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     check_tag_names(tags)?
-    let pinned = pin(root)?
+    projected_parts(pin(root)?, tags)?
+}
+
+/// Return None if a writer holds the lease. Once the lease is acquired
+/// this does the same I/O and validation as open_projected_parallel.
+pub fn try_open_projected_parallel(root: str, tags: Vec<str>) -> Option<Index>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    check_tag_names(tags)?
+    let .Some(lock) = try_shared_lease(root)? else { return .None }
+    let pinned = {
+        defer std.sys.Fs.close_quiet(move lock)
+        pin_manifest(root, lock, manifest(root)?)?
+    }
+    .Some(projected_parts(move pinned, tags)?)
+}
+
+priv fn projected_parts(move pinned: Mapped, tags: Vec<str>) -> Index needs { std.tasks.Tasks } fails { Error } {
     let selected = Option.Some(tags.clone())
     let parts = {
         errdefer close_maps(move pinned)

@@ -4,6 +4,33 @@ priv fn try_projection(root: str, tags: Vec<str>) needs { std.sys.Fs, std.tasks.
     close(open_projected_parallel(root, tags)?)
 }
 
+priv fn projection_ready(root: str, tags: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Some(index) = try_open_projected_parallel(root, tags)? else { return false }
+    close(move index)
+    true
+}
+
+test "projected try-open distinguishes a writer from missing files and releases the lock on failure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projection-busy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert (try projection_ready(root, [])) is .Err(.Missing)
+        let _ = commit(root, Batch { documents: [Document { id: "x" }] })?
+        {
+            let writer = lease(root, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move writer)
+            assert (try projection_ready(root, ["bad tag"])) is .Err(.Invalid)
+            assert !projection_ready(root, [])?
+        }
+        assert projection_ready(root, [])?
+        std.sys.Fs.rename("$root/seg-1.th", "$root/old")?
+        assert (try projection_ready(root, [])) is .Err(.Corrupt)
+        let writer = lease(root, .ExclusiveNonBlocking)?
+        defer std.sys.Fs.close_quiet(move writer)
+    }
+}
+
 test "parallel projection preserves tags, original headers, mixed tails and reloads" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-projection-workers")?
@@ -44,7 +71,7 @@ test "parallel projection preserves tags, original headers, mixed tails and relo
         assert reload_if_changed(root, mut index)?
         assert (try header(index, "x8")) is .Err(.Missing)
         assert header(index, "x7")?.tags.len() == 1 && original_header(index, "x7")?.tags.len() == 2
-        let hidden = open_projected_parallel(root, [])?
+        let .Some(hidden) = try_open_projected_parallel(root, [])? else { fail Error.Invalid }
         defer close(move hidden)
         assert header(hidden, "record:0:10000")?.tags.is_empty()
         assert original_header(hidden, "record:0:10000")?.tags.len() == 3
@@ -64,6 +91,7 @@ test "projected opens reject a typed manifest before decoding its segments" {
         bytes[4] = 0xff
         publish(path, bytes.view_of(), false)?
         assert (try try_projection(root, [])) is .Err(.Invalid)
+        assert (try projection_ready(root, [])) is .Err(.Invalid)
         assert (try open_bad_projection(root, [])) is .Err(.Invalid)
     }
 }
