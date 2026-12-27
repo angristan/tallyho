@@ -192,7 +192,10 @@ priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f6
                       mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
     // At least one TF group must be truncated. Until the heap fills,
     // only the primary list can establish the first deep-page cutoff.
-    if k > IMPACT_K && heap.len() < k && term.info.df > IMPACT_TF * IMPACT_K { return false }
+    // A reused count still needs the summary CRC before falling back.
+    if k > IMPACT_K && heap.len() < k && term.info.df > IMPACT_TF * IMPACT_K && !term.cached_impact {
+        return false
+    }
     for slot in 0..seg.flat.impacts.len() {
         let list = seg.flat.impacts[slot]
         if list.term != term.ordinal { continue }
