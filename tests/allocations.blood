@@ -8,6 +8,12 @@ priv struct Request {
     query: tallyho.Query
 }
 
+priv fn decode_request(bytes: [u8]) -> Request fails { std.json.Bad, tallyho.Error } {
+    let request = std.json.decode_bytes<Request>(bytes)?
+    check_query_keys(std.json.Cursor.new(bytes).field("query")?)?
+    move request
+}
+
 // Native Blood counters are cumulative on this thread. Stay on the serial APIs.
 @derive(Copy, std.Json)
 priv struct Counts {
@@ -93,9 +99,9 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        let request = std.json.decode_bytes<Request>(bytes.view_of()) catch {
+        let request = decode_request(bytes.view_of()) catch {
             _ => {
-                std.sys.Stdio.eprintln("allocations: expected a JSON object with one query field")
+                std.sys.Stdio.eprintln("allocations: expected a JSON object with one query and valid query keys")
                 return 2
             }
         }
@@ -122,11 +128,31 @@ pub fn main() -> u8 {
 }
 
 test "reject the multi-query benchmark input and ambiguous requests" {
-    let request = std.json.decode<Request>("{\"query\":{\"limit\":33}}")?
+    let request = decode_request("{\"query\":{\"limit\":33}}")?
     assert request.query.limit == 33
-    assert (try std.json.decode<Request>("{\"queries\":[{}],\"repeats\":101}")).is_err()
-    assert (try std.json.decode<Request>("{\"query\":{},\"repeats\":1}")).is_err()
-    assert (try std.json.decode<Request>("{}")).is_err()
+    let _ = decode_request(std.json.encode(request))?
+    let _ = decode_request("{\"query\":{}}")?
+    for bad in [
+        "{\"queries\":[{}],\"repeats\":101}", "{\"query\":{},\"repeats\":1}",
+        "{\"query\":{\"field\":\"body\",\"text\":\"w0\"}}",
+        "{\"query\":{\"limit\":33,\"clause\":[]}}", "{}"
+    ] {
+        let parsed: Option<Request> = try decode_request(bad)
+        assert parsed.is_none()
+    }
+}
+
+test "accept a populated clause and every optional query key" {
+    let request = Request { query: tallyho.Query {
+        clauses: [tallyho.Clause { field: "body", text: "w0" }],
+        tantivy_boolean: .Some(true), tantivy_f32: .Some(true), tantivy_regex_phrase: .Some(true),
+        weight_by_field: .Some("stars"),
+        tag_filters: [tallyho.TagFilter { name: "lang", include: ["fr"] }]
+    } }
+    let encoded = std.json.encode(request)
+    let parsed = decode_request(encoded)?
+    assert std.json.encode(parsed) == encoded
+    assert parsed.query.clauses[0].text == "w0"
 }
 
 test "measure serial search and top hits on the same snapshot" {

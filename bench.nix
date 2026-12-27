@@ -22,6 +22,9 @@ pkgs.runCommand "tallyho-${name}" (pkgs.bloodBuild // { BLOOD_LTO = "off"; }) ''
     mkdir bench
     cp ${src + "/bench/package.blood"} bench/package.blood
     cp ${./tests + "/${driver}.blood"} bench/main.blood
+    ${pkgs.lib.optionalString (builtins.elem driver [ "contention" "allocations" ]) ''
+      cp ${./tests/query_input.blood} bench/query_input.blood
+    ''}
   ''}
   cp ${src + "/workspace.blood"} workspace.blood
   blood --version

@@ -1,6 +1,6 @@
 namespace measure
 
-// Stage as bench/main.blood. BLOOD_THREADS >= READERS + 2.
+// Stage as bench/main.blood beside query_input.blood. BLOOD_THREADS >= READERS + 2.
 // contention ROOT READERS [--parallel] < updates.json
 // Set queued in the request to use a shared-lease worker per reader.
 // This mode needs BLOOD_THREADS >= 2 * READERS + 2.
@@ -13,6 +13,16 @@ priv struct Request {
     batches: Vec<tallyho.Batch>
     compact: bool = false
     queued: bool = false
+}
+
+priv fn decode_request(bytes: [u8]) -> Request fails { std.json.Bad, tallyho.Error } {
+    let request = std.json.decode_bytes<Request>(bytes)?
+    let queries = std.json.Cursor.new(bytes).field("queries")?
+    loop {
+        let .Some(query) = queries.next_elem()? else { break }
+        check_query_keys(query)?
+    }
+    move request
 }
 
 @derive(Copy, std.Json)
@@ -513,9 +523,9 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        let request = std.json.decode_bytes<Request>(bytes.view_of()) catch {
+        let request = decode_request(bytes.view_of()) catch {
             _ => {
-                std.sys.Stdio.eprintln("contention: invalid JSON request")
+                std.sys.Stdio.eprintln("contention: invalid JSON request or unknown query key")
                 return 2
             }
         }
@@ -543,6 +553,19 @@ pub fn main() -> u8 {
             }
         }
         0
+    }
+}
+
+test "reject misplaced query wrappers before replaying updates" {
+    let request = decode_request("{\"queries\":[{}, {\"limit\":3}],\"batches\":[]}")?
+    assert request.queries.len() == 2 && request.queries[1].limit == 3
+    let _ = decode_request(std.json.encode(request))?
+    for bad in [
+        "{\"queries\":[{}, {\"query\":{\"limit\":3}}],\"batches\":[]}",
+        "{\"queries\":[{\"text\":\"w0\"}],\"batches\":[]}"
+    ] {
+        let parsed: Option<Request> = try decode_request(bad)
+        assert parsed.is_none()
     }
 }
 

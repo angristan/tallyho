@@ -1,0 +1,18 @@
+namespace measure
+
+// Query's general-purpose decoder ignores unknown keys and defaults all
+// fields. A misplaced clause or envelope would measure a match-all query.
+// Check the query object itself before opening a benchmark index. Keep this
+// list in sync with tallyho.Query for the supported comparison versions.
+priv fn check_query_keys(object: std.json.Cursor) fails { std.json.Bad, tallyho.Error } {
+    let names: Vec<str> = [
+        "tantivy_boolean", "tantivy_norms", "tantivy_stats", "tantivy_f32", "tantivy_regex_phrase",
+        "nodes", "weight_by_field", "decay", "tie_break", "allowed_ids", "clauses", "tags",
+        "tag_filters", "ranges", "sort", "ascending", "offset", "limit"
+    ]
+    let fields = object
+    loop {
+        let .Some(member) = fields.next_field()? else { break }
+        if !names.contains(member.key_str()?) { fail tallyho.Error.Invalid }
+    }
+}
