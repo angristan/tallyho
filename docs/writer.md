@@ -303,11 +303,18 @@ Use `committed_generation(root)?` as a notification hint. It reads
 doesn't guarantee that the segments can be opened. Generations are local
 to one directory, and another publication can race any check.
 
-For a reader from `open_index` or `open_projected`, call
+For any full or projected disk reader, including a parallel open, call
 `reload_if_changed(root, mut reader)?` with the original root. A rollback
 or a change to the segment list, storage guards or checkpoint at the same
 generation returns `Corrupt`. Incompatible analysis or schema returns
 `Invalid`. A failed reload leaves the old reader usable.
+
+Choose how to handle a writer holding the exclusive lease.
+`reload_if_changed` waits. `try_reload_if_changed` returns `.Busy` and
+leaves the reader pinned. [`with_reload`](live-readers.md#serve-the-old-view-while-preparing-a-reload)
+can overlap that wait with reads of the old snapshot. It joins before
+returning and can run inline. Release the exclusive lease before calling
+it. A commit after pinning needs another refresh.
 
 During [refresh](live-readers.md#refresh-a-disk-reader-between-requests),
 Tallyho holds one shared lease on `LOCK` while it reads the manifest,

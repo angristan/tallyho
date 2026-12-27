@@ -24,11 +24,12 @@ advisory locks, atomic rename, directory sync and Unix unlink semantics.
 The crash tests require permission to trace a child that requests tracing
 at launch. A blocked trace or missed crash point fails the run.
 
-A 500-round Linux x86-64 run completed 12,000 batches from three
-writers, 8,000 concurrent reads and 501 compactions. At generation
-12,502, `verify` and the independent replay agreed on all 1,060 live
-shipments. This is a correctness workload; its process launch times do
-not measure embedded query throughput.
+The 1,000-round run with seed 1601 on Linux x86-64 completed 24,000
+batches from three writers, 16,000 concurrent reads and 1,001
+compactions. At generation 25,002, `verify` and the independent replay
+agreed on all 523 live shipments. The same seed can produce a different
+live count if writers finish in a different order. For embedded query
+throughput and reader freshness use the [contention driver](contention.md).
 
 ## Concurrent publication
 

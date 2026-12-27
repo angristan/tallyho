@@ -3,7 +3,7 @@
 Use `MemoryIndex` for a small, mutable collection that lives in your process.
 Use `AutoReader` to follow commits to a disk directory between requests. Both
 give you an ordinary `Index` for [search, retrieval and inspection](contracts.md).
-Neither starts a worker.
+Neither runs a background refresh loop.
 
 ## Publish a batch in memory
 
@@ -124,6 +124,35 @@ keeps the previous reader usable. Opening `LOCK`, checking files and loading
 data can still wait on storage. If a request must avoid a disk refresh
 altogether, use the pinned reader directly.
 
+### Serve the old view while preparing a reload
+
+Use `with_reload` when you can wait for the shared lease at the end of
+the call. The callback runs once with the old view, even if preparation
+has already finished. Return independent results for the lookup and reload:
+
+```blood
+priv fn read_during_reload(root: str, mut index: tallyho.Index, id: str)
+    -> (Result<tallyho.Document, tallyho.Error>, Result<bool, tallyho.Error>)
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    tallyho.with_reload(root, mut index) { pinned, _ => try tallyho.get(pinned, id) }
+}
+```
+
+After the callback returns, Tallyho joins the task and installs any change.
+`.Ok(true)` means an append or reopen succeeded. `.Ok(false)` means the
+snapshot matched. `.Err(error)` leaves the old view usable. A later commit
+can already exist by the time the prepared snapshot is installed.
+
+The callback's second argument borrows a `ReloadProgress`. Poll with
+`reload_ready(progress)` or wait up to `timeout_ns` nanoseconds with
+`reload_ready(progress, timeout_ns)`. Readiness includes failed preparation.
+Installation can still fail. A timeout neither cancels the task nor bounds
+the join.
+
+Allow a spare worker for overlap. A scheduler can run preparation inline
+before the callback. Never hold the writer lease while waiting for
+`with_reload` or depend on the callback to release it.
+
 ## Refresh at the start of a request
 
 Open `open_auto_reader(root, 0)?` once to check `CURRENT` on every request.
@@ -143,19 +172,34 @@ priv fn first_match(mut reader: tallyho.AutoReader, query: tallyho.Query)
 }
 ```
 
-Call `request_index` once per request. Keep the borrowed view for all
-searches, previews and fetches in that request. It stays fixed even if a
+When a check is due, `request_index` waits for the shared lease. To skip
+a busy lease, call `try_check_reader(mut reader)?` once, then borrow
+`current_index(reader)` without checking again. The call needs
+`{ std.sys.Fs }`, fails with `tallyho.Error` and returns a `RefreshStatus`:
+
+| Status | What happened |
+| --- | --- |
+| `.Skipped` | The interval has not elapsed. No disk check ran. |
+| `.Busy` | The lease would block. The check remains due. |
+| `.Unchanged` | The manifest and pinned files matched. |
+| `.Reloaded` | An append or full reopen succeeded. |
+
+Both paths share one interval. Only `.Unchanged` and `.Reloaded` restart
+it on the try path. Storage I/O can still block. Use `current_index`
+directly if you need to avoid disk checks altogether.
+
+Use one view for all searches, previews and fetches in a request. It stays fixed even if a
 writer commits or compacts meanwhile. End the borrow before the next
 request or close. For overlapping requests, use separate readers or
 coordinate access. For a cursor spanning requests, use a separate
 `open_index(root)?` and pass ownership to `pages`.
 
-The first request at or after the interval checks the manifest under a
-shared lease. Idle readers do no work. A commit can race a check, and a
+A due check reads the manifest only after acquiring a shared lease.
+Idle readers do no work. A commit can race a check, and a
 long request keeps its original view. The interval controls check timing;
 it gives no deadline for a particular document to appear.
 
-On failure `request_index` returns the error. To serve the last good
+Both calls propagate errors. To serve the last good
 view without checking disk, borrow `current_index(reader)`. The next
 request retries immediately. Opening and refreshing can leave corruption
 in unread data streams undetected. Use [`verify(index)?`](format-v3.md#verification)

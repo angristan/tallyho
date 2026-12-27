@@ -4,7 +4,8 @@ The [passage search API](conversations.md) returns a conversation and
 the exchange that matched. The first benchmark asks how often each is
 correct. The second measures the cost and recall of grouped search as
 the index grows. Both use a native Blood executable and disposable
-indexes. See [0.15 answer types](benchmarks/retrieval-015.md),
+indexes. See [0.16 model-free citation results](benchmarks/retrieval-016.md#conversation-citations),
+[0.15 answer types](benchmarks/retrieval-015.md),
 [0.14 citation selection at two lengths](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange),
 [0.12 reply selection](benchmarks/retrieval-012.md#which-exchange-answers-the-question),
 [0.10 answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
@@ -15,7 +16,7 @@ the [earlier passage study](benchmarks/passages.md) and
 
 Build `bench-th` as in [Prepare the workspace](benchmark.md#prepare-the-workspace).
 Run the examples from the root of that disposable checkout, with a
-private temporary directory. All seven fixtures are fictional:
+private temporary directory. All eight fixtures are fictional:
 
 | Input | Conversations | Exchanges | Questions |
 | --- | ---: | ---: | ---: |
@@ -26,6 +27,7 @@ private temporary directory. All seven fixtures are fictional:
 | [0.14 evaluation](../tests/recall/conversations-014.json) | 28 | 171 | 112 |
 | [0.14 confirmation](../tests/recall/conversations-014-confirm.json) | 28 | 182 | 112 |
 | [0.15 evaluation](../tests/recall/conversations-015.json) | 28 | 175 | 112 |
+| [0.16 evaluation](../tests/recall/conversations-016.json) | 35 | 243 | 140 |
 
 Each question identifies one source and one complete assistant reply.
 The first two fixtures cover identifiers, paraphrases, French–English
@@ -34,7 +36,7 @@ and [0.12](benchmarks/retrieval-012-plan.md) studies each reserved a fresh
 fixture for evaluation. The long version interleaves
 64 extra exchanges per source. It preserves the original questions,
 replies and relative order. The extra exchanges come from the same
-[81 fictional notes](../tests/recall/memory.json) for all seven fixtures.
+[81 fictional notes](../tests/recall/memory.json) for all eight fixtures.
 They are distinct within each conversation and recur across sources.
 This isolates the effect of extra material. Count each question once
 when reporting the number of independent judgments.
@@ -49,7 +51,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
 for set in passages passages-heldout conversations-blind conversations-012 \
-           conversations-014 conversations-014-confirm conversations-015; do
+           conversations-014 conversations-014-confirm conversations-015 conversations-016; do
   input="tests/recall/$set.json"
   ./bench-th --passages export < "$input" > "$work/$set.json"
   ./bench-th --passages export-long tests/recall/memory.json \
@@ -93,6 +95,19 @@ prefix. Prefix truncation happens after inference. Query coordinates
 stay unquantized. The LSA baseline fits one model on up to 2,048
 evenly spaced passage texts from the current corpus, then uses it for
 both layouts. It never trains on the questions.
+
+For the [0.16 comparison](benchmarks/retrieval-016-candidate.md#runs),
+generate both exports with 0.15. Compare its `--passages lexical` with
+0.16's `--passages support lexical` on each export. Score the
+`lexical_evidence` method under `passage` at each length. Count a
+recovery via a second citation or adjacent context separately from a
+first-reply hit. The `support` prefix also accepts `lsa`, `sketch 2048`
+or, outside this comparison, `768 F32`. It selects
+[support clauses](hybrid.md#check-for-local-support) and
+[`Support` citation selection](conversations.md#read-the-evidence).
+Reports set `questions`, `expanded` and `support` to true. Check first
+source and first reply separately: the clauses can change source rank
+even when only the citation carries `promoted: "Support"`.
 
 For [0.15](benchmarks/retrieval-015-candidate.md), repeat each run with
 `types` before the mode. For example, `--passages types lexical` keeps
@@ -221,7 +236,7 @@ Set `reference` to the path of that trusted executable. Use Python
 from the checkout containing the checker. For [0.14](benchmarks/retrieval-014.md),
 use the 0.14 checker and set `reference` to each measured revision's
 own CLI. For 0.15 use the current checker with each build's CLI.
-For `questions`, `types` and `expanded`, use the corresponding report
+For `support`, `questions`, `types` and `expanded`, use the corresponding report
 filename in place of `768-F32.json` and a separate output file.
 The benchmark revisions `4cc5c0c` and `77fd193` predate `--reference-th`.
 
@@ -236,6 +251,7 @@ done
 
 The [optional checker](../tests/recall/passage_scores.py) builds two
 temporary lexical indexes with the reference CLI. It uses
+`support-clauses` for `support` runs (use a CLI with that command),
 `question-clauses` for `questions` runs and one `raw_term` clause per
 analyzed token otherwise. It fetches every matching lexical hit and
 groups the hits by source. Independently, it computes all cosines from

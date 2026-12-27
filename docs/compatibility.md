@@ -3,10 +3,30 @@
 **Coming from 0.11 or earlier? Upgrade all readers and writers before
 the first write or compaction.**
 
-Tallyho 0.12 through 0.15 use the same index formats, including
-compressed inline runs. No rebuild is needed to move from 0.14.
+Tallyho 0.12 through 0.16 use the same index formats, including
+compressed inline runs. No rebuild is needed to move from 0.15.
 Recompile embedded callers with the matching compiler and standard
-library. When moving to 0.15:
+library. When moving to 0.16:
+
+- Add `Support` to exhaustive matches on `EvidenceIntent`. Upgrade
+  executors and response decoders before requesting the new intent:
+  a [passage hit](conversations.md#read-the-evidence) can report
+  `promoted: "Support"`. [Support clauses](hybrid.md#check-for-local-support)
+  use positions and can change rankings. The evidence check works
+  independently of clause generation. `Auto` remains the default.
+- [Parallel opens](packed.md#decode-projected-segments-in-parallel),
+  [parallel posting checks](execution.md#parallel-counted-or) and
+  [scoped reloads](live-readers.md#serve-the-old-view-while-preparing-a-reload)
+  need `std.tasks.Tasks`. Existing `search_parallel` callers can see
+  additional worker activity. The serial APIs keep their signatures,
+  scoring and integrity checks.
+- [Automatic readers](live-readers.md#refresh-at-the-start-of-a-request)
+  now support `try_check_reader`. Handle `.Skipped` (interval still
+  running) and `.Busy` (check due, lease unavailable) separately.
+  `with_reload` joins before returning and can wait for a writer.
+  Never hold the writer lease while waiting for that call.
+
+When moving from 0.14 to 0.15:
 
 - Add `AnswerType` to exhaustive matches on `EvidenceIntent`. Upgrade
   query executors and response decoders before sending the new intent.
@@ -46,7 +66,7 @@ When moving from 0.13 to 0.14:
   needs a task pool. Both read THA v1 and THG v1. The CLI uses the
   parallel opener for large files when workers are available.
 
-All four versions read 0.11 indexes unchanged. A write that saves space
+All five versions read 0.11 indexes unchanged. A write that saves space
 by [compressing the inline frames](format-v3.md#inline-frames-and-packs)
 sets `0x80000` alongside `0x40000` on `CURRENT`. A 0.11 binary refuses
 that manifest. The guard can disappear on a spill or full compaction.
@@ -262,7 +282,8 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.15 platform checks](benchmarks/validation-015.md#linux-and-macos),
+See the [0.16 platform checks](benchmarks/validation-016.md#linux-and-macos),
+[0.15 checks](benchmarks/validation-015.md#linux-and-macos),
 [0.14 checks](benchmarks/validation-014.md),
 [0.13 checks](benchmarks/performance-013.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).

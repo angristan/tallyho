@@ -259,7 +259,8 @@ To prefer an exact identifier or a decision, add for example
 The [same intents and code rules](hybrid.md#prefer-a-code-or-decision)
 work with lexical, vector and combined search. Only user, assistant
 and unlabelled text can identify an exchange. Only assistant or
-unlabelled text supplies decision cues. Other roles still participate
+unlabelled text supplies decision cues. `Support` requires an assistant
+role for those cues. Other roles still participate
 in ordinary search.
 
 An exact code can promote one source to the front. The engine checks
@@ -287,6 +288,35 @@ score at least 80% of the leading lexical match. This check covers
 up to the first eight returned sources. A change sets
 `promoted: "AnswerType"`. See the [paired results](benchmarks/retrieval-015.md)
 for how often it helped.
+
+In the relay example, changing only `intent` to `"Support"` keeps the
+proposal first. Neither message in the second exchange mentions the
+relay. To see the preference in action, start over with this text for
+`q2`: “After the ranger checked the weather, did we get a relay update?”
+Use [`th support-clauses`](hybrid.md#check-for-local-support) in place of
+`th question-clauses` and set `intent` to `"Support"`. The first citation
+now includes `a2` and reports `promoted: "Support"`. In Blood, set
+`intent: .Support` in `EvidenceQuery`.
+
+For a question with subject words and no literal code, `Support`
+compares up to four eligible passages in the winning branch of each
+of the first eight returned sources. A challenger needs a shared
+subject stem in a `user` or `assistant` message and a nonempty
+`assistant` reply. Only assistant text supplies values and status.
+For example, “How many bags?” can supply the noun for “Six.” A bare
+number cannot supply a measurement. Unlabelled text can still match
+a literal code. Questions containing codes use the existing code
+and status rules with the assistant restriction on values and status.
+
+A challenger must score at least half the leading lexical score or
+fall within 0.08 cosine. A new value can win with equal or better
+status. Better status cannot displace a supplied value. On a tie,
+more shared subject words in the reply can win if total overlap
+doesn't fall and the lexical score reaches 80% (or cosine is within
+0.08). Otherwise the earlier choice stands. A switch sets
+`promoted: "Support"` and records `preference_rank` for ranks 3 and 4.
+Check the citation: a matching question can accompany an unrelated
+reply. This comparison leaves source scores and order intact.
 
 If `Expanded` infers a time preference without a single distinct code,
 it can also inspect eligible passages at ranks three and four of the

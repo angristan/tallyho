@@ -31,10 +31,12 @@ unless you transfer ownership. The reader owns its maps or buffers.
 Keep the same view across pages and previews, even if a writer commits
 or compacts meanwhile.
 
-For an untyped index, [`open_projected_parallel(root, tags)?`](packed.md#decode-projected-segments-in-parallel)
-can split directory decoding across tasks. `try_open_projected_parallel(root, tags)?`
-returns `.None` on lease contention. Both need `{ std.sys.Fs, std.tasks.Tasks }`
-and return the same kind of linear reader on success.
+[`open_index_parallel(root)?` and `open_projected_parallel(root, tags)?`](packed.md#decode-projected-segments-in-parallel)
+can divide directory decoding among workers. Projection requires an untyped
+index. `try_open_index_parallel(root)?` and `try_open_projected_parallel(root, tags)?`
+return `.None` on lease contention or `.Some(index)` on success. All four
+need `{ std.sys.Fs, std.tasks.Tasks }` and follow the same ownership rules.
+The try calls can still wait on storage.
 
 Choose how to [follow disk commits](live-readers.md#refresh-a-disk-reader-between-requests):
 
@@ -46,12 +48,19 @@ Choose how to [follow disk commits](live-readers.md#refresh-a-disk-reader-betwee
 - **[Skip a busy lease](live-readers.md#skip-a-contended-reload):**
   `try_reload_if_changed(root, mut index)?` needs only `std.sys.Fs`.
   It returns `.Busy` with the old view on contention. Otherwise it performs
-  the manual checks and returns `.Unchanged` or `.Reloaded`. Both reader
-  try calls can still wait on storage.
+  the manual checks and returns `.Unchanged` or `.Reloaded`.
+- **[Read during reload](live-readers.md#serve-the-old-view-while-preparing-a-reload):**
+  `with_reload(root, mut index) { pinned, progress => ... }` needs
+  `{ std.sys.Fs, std.tasks.Tasks }`. The callback sees the old view.
+  The call joins before installing changes and returns the callback value
+  and a `Result<bool, Error>`. Preparation can run inline.
 - **Automatic:** `open_auto_reader(root, interval_ns)?` owns an ordinary
   disk reader. `request_index(mut reader)?` borrows the current view after
-  any due check. End the borrow before the next request. On error,
-  `current_index(reader)` still borrows the last good view. Close the
+  any due check. To avoid waiting for the lease, use
+  [`try_check_reader(mut reader)?`](live-readers.md#refresh-at-the-start-of-a-request)
+  then `current_index(reader)`. `.Skipped` means the interval hasn't elapsed.
+  `.Busy` and errors keep the old view and leave the check due.
+  End the borrow before the next request. Close the
   owner with `close_auto_reader(move reader)`.
 - **[ANN](ann.md#refresh-and-recovery):** `refresh_ann(root, move reader)?`
   consumes the index and graph together, including on failure. Use
@@ -188,6 +197,7 @@ always apply. An empty query selects all live rows.
 | Count a broad OR on a task pool | [`search_parallel(index, query)?`](execution.md#parallel-counted-or) returns the same `Page` and needs `std.tasks.Tasks`. Use [`search_parallel_cancellable`](custom.md#cancel-a-search) to stop early. |
 | Rank across snapshots | [`search_combined` and `aggregate_tree_combined`](combined.md) compute shared BM25 statistics before selecting winners. |
 | Only the total or only hits | [`count`](count.md) ignores pagination. `top_k` returns the requested hits without a total. |
+| Only hits on a task pool | `top_k_parallel(index, query)?` returns the same `Vec<Hit>` as `top_k` and needs `std.tasks.Tasks`. Workers can check large primary posting lists. The caller maintains the score cutoff and prunes blocks. |
 | Repeat single-term searches on immutable files | [`search_cached_impacts` and `top_k_cached_impacts`](impact.md#reusing-a-validated-summary) can skip rechecking primary postings. This can delay corruption detection. |
 | Sort or collect results | [Multiple sort keys](sorted.md), [collectors](collectors.md), [combined collection](multi-collect.md) |
 | Understand a match | [Scoring](scoring.md), [explanations](relevance.md), [snippets](analysis.md), [passages](passages.md) |

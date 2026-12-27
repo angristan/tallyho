@@ -47,11 +47,17 @@ work. `commit_writer` checks the generation again, so a concurrent publication
 can still make the commit stale. Reconsider the entire sequence against the
 latest base before retrying.
 
-Every query builds temporary in-memory segments from pending upserts and
-searches them alongside the pinned committed segments in one pass. A reset
-skips mapping the committed segments. The query stages matching IDs separately,
-crediting replaced documents before charging new IDs. Each step must fit
-`WRITER_IDS` and `WRITER_BYTES`, even if a later step would free space.
+Each [query step](../tallyho/ordered_delete.blood) puts temporary
+in-memory upserts ahead of the pinned segments before resolving visibility.
+Replacements can hide compact base rows through the same
+[bitmap](execution.md#snapshot-and-scoring) used by readers. The visitor
+skips IDs already staged for deletion. A reset skips mapping committed
+segments but still checks the generation.
+
+Each staged change credits the previous charge for that ID before
+applying the [writer limits](../tallyho/writer.blood): `max_ids` and
+`max_bytes` default to 100,000 IDs and 64 MiB and can be lower.
+Exceeding either fails with `Limit`, even if a later step would free space.
 Temporary segments, maps and the private writer copy used by `apply_ordered`
 consume additional memory. Keep groups small when alternating writes with
 many queries.

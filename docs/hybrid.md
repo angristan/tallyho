@@ -292,6 +292,10 @@ An application that sorts the page again by score loses this preference.
   and can select a different [assistant reply](conversations.md#read-the-evidence)
   within a source. The [0.15 study](benchmarks/retrieval-015.md)
   measures these two effects separately.
+- `Support` uses `Expanded` intent cues and looks for the subject and
+  requested value together in [notes](#check-for-local-support). In
+  [conversations](conversations.md#read-the-evidence) it can use the
+  user's question to interpret a short assistant reply.
 
 `text` must be nonblank and at most 8,192 UTF-8 bytes. `field` defaults
 to `body` and must name a stored `Text` field (name up to 1,024 bytes).
@@ -349,6 +353,59 @@ jq -nc --argjson terms "$terms" --arg text "$question" \
 This returns `Show`. Replacing “six cases” with “6 kg” leaves the hit
 visible with `MissingValue`. Both CLI questions and evidence text are
 limited to 8,192 bytes. `search-notes` defaults to `k: 10, window: 100`.
+
+### Check for local support
+
+To try both options, replace the clause builder and evidence in the
+Blood example above:
+
+```blood
+let clauses = tallyho.support_clauses("body", words.view_of())?
+let query = tallyho.Query { clauses: move clauses, allowed_ids: .Some(allowed) }
+let evidence = tallyho.EvidenceQuery { text, intent: .Support }
+let page = tallyho.search_notes(index, query, evidence, 5, 100)?
+```
+
+[`support_clauses`](../tallyho/support_clauses.blood) starts with
+`question_clauses`, downweights more conversational words and adds up
+to eight optional ordered pairs (`raw_phrase`, slop 2, boost 0.25) and
+16 English or French variants (boost 0.35). Use 1–256 nonempty tokens.
+Each token and the field name must fit in 1,024 bytes. The
+builder emits at most 256 clauses **total**. Use a field with positions.
+For a field without positions, keep `question_clauses`. Either builder
+works with either intent. Extra forms can also match unrelated words.
+
+With [`Support`](../tallyho/support.blood), a requested code and value
+must occur in the same sentence of one stored text value. For example,
+“R8-4 is packed. R8-5 holds six cases.” cannot establish a count for
+R8-4. The check counts distinct subject stems in a sliding window of
+16 words. For numbers, dates, times and colors, the window must also
+contain a compatible value beyond the question's words. Names and
+identifiers are checked across the sentence. Units, numbers and words
+such as “color” alone cannot establish the subject. Sentence breaks
+include a period followed by Unicode whitespace, `!`, `?`, a newline
+and Unicode line and paragraph separators. A period inside `GX.21`
+keeps the identifier together.
+
+The checks use the same unit and date rules as `AnswerType`. They recognize
+additional requests such as brands, sizes and serial numbers. A question
+about a phone can ask for its location, a verification code or a phone
+number. Only the last of these requires 7–15 digits. Spaces, including
+nonbreaking spaces, and hyphens can separate digit groups. This checks
+the shape of the text; it cannot tell whether the number works. A note
+cannot use a bare number as the `AnswerType` shortcut for a count.
+Under `Terms`, a compatible value can suffice with one shared subject
+stem for a short question. The usual 1.4× lead over a rival still
+applies unless an exact code or matching status qualifies for an
+exception. Under `Cosine`, the `Expanded` exception applies; the
+`AnswerType` half-gap does not.
+
+These rules can reject facts split across sentences and accept a
+nearby value for the wrong subject. On the [0.16 fictional notes](benchmarks/retrieval-016.md#short-notes),
+the combination ranked more targets in the first five but showed fewer
+correct answers than `Auto`. Check precision and correct coverage on
+examples that include unanswerable questions. Keep the ranked hits
+available when the engine abstains.
 
 ## Decide whether to show an answer
 
@@ -426,7 +483,7 @@ matching status can waive the gap for a cosine winner, including a
 singleton. The same support can qualify a promoted hit within 0.08
 of the best competing cosine. The cosine floor still applies.
 
-With `evidence.intent: "Expanded"`, a supplied value and a strong
+With `evidence.intent: "Expanded"` or `"Support"`, a supplied value and a strong
 lexical lead can also qualify a close cosine winner. It must pass
 the `Terms` test above and have a competitor in each window. This
 exception cannot qualify a lower-ranked vector.

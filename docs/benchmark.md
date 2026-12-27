@@ -1,6 +1,8 @@
 # Persistent search benchmark
 
-See [0.15 search timings and ranking agreement](benchmarks/parity-015.md),
+See [0.16 reader startup, first queries and Tantivy comparisons](benchmarks/parity-016.md),
+[0.16 reader freshness under writes](benchmarks/foreground-016.md),
+[0.15 search timings and ranking agreement](benchmarks/parity-015.md),
 [serving reads during durable writes](benchmarks/foreground-015.md),
 [0.14 BM25 rankings, cached impacts and deeper pages](benchmarks/parity-014.md),
 [0.13 single terms and write latency](benchmarks/performance-013.md),
@@ -39,14 +41,44 @@ bench=$(nix-build --no-out-link bench.nix)
 ```
 
 For the optional [update replay and score checks](../tests/native-tantivy/README.md#check-every-matching-score),
-pass `--argstr driver updates`, `changes`, `foreground` or `ranked` to `bench.nix`.
+pass `--argstr driver updates`, `changes`, `foreground`, `contention` or `ranked`
+to `bench.nix`.
 Each produces a host executable and a `-static` variant in `bin/`.
 With `--arg src`, the driver comes from this checkout and the engine
 comes from the selected source tree. Use an engine that supports the
-driver's APIs. For example, the current `ranked` and `foreground`
-drivers require Tallyho 0.15.
+driver's APIs. The current `ranked` and `contention` drivers require
+Tallyho 0.16. `foreground` requires at least 0.15.
+Use [the contention driver](contention.md) to compare polling and
+queued refresh while two writers commit batches to the same index.
 The [independent ANN reference](ann-benchmark.md#check-churn-at-capacity-and-bulk-deletions)
 uses `--argstr driver ann_exact`.
+
+To measure allocations, pass `--argstr driver allocations` instead.
+Give the [allocation driver](../tests/allocations.blood) a JSON
+object with one `query` field on standard input (up to 1 MiB).
+It rejects the regular benchmark's `queries` and `repeats` fields
+and [unknown keys](../tests/query_input.blood) directly inside `query`.
+An empty `query` object requests all documents. Put `field`, `kind`
+and `text` inside a clause as shown below.
+Use the same relative index path for both revisions: directory names
+can affect allocation sizes. Start a fresh process for each collector.
+
+```sh
+out=$(nix-build --no-out-link bench.nix --argstr driver allocations)
+request='{"query":{"limit":33,"tantivy_norms":true,"clauses":[{"field":"body","kind":"term","text":"w0"}]}}'
+for mode in exact top_k; do
+  printf '%s\n' "$request" | BLOOD_THREADS=1 "$out/bin/allocations-static" index "$mode"
+done
+```
+
+`opened`, `first` and `repeated` give allocation counts and cumulative
+heap bytes charged by Blood on the calling thread during `open_index`,
+the first query and three more calls on the same reader. The byte counts
+include allocator rounding and reuse of blocks. Input parsing, JSON
+output and closing the index fall outside the counters. The driver
+checks the IDs and score bits on every repeat, plus the total in
+`exact` mode. It uses serial APIs because each worker has separate
+counters. Mapped files and peak resident memory need separate measurements.
 
 The Nix package installs `th` and builds `bench-th` as a check. To keep
 both binaries, start in a clean disposable copy of the source tree. These
@@ -221,14 +253,25 @@ score bit in rank order.
 
 These optional top-level flags default to `false`:
 
-| Set to `true` | Collector | Use for |
+| Set to `true` | Timed operation | Use for |
 | --- | --- | --- |
+| `parallel_open` | `open_ns`: `open_index_parallel` | Decode segment directories concurrently |
 | `cached_exact` | `exact`: `search_cached_impacts` | Repeated single terms with a total |
 | `cached_impacts` | `top_k`: `top_k_cached_impacts` | Repeated single terms without a total |
-| `parallel_exact` | `exact`: `search_parallel` | [Broad OR queries](execution.md#parallel-counted-or); other plans stay serial |
+| `parallel_exact` | `exact`: `search_parallel` | Posting checks and counted OR ranking |
+| `parallel_top` | `top_k`: `top_k_parallel` | Posting checks with serial ranking |
 
-Setting both `cached_exact` and `parallel_exact` fails with `Invalid`.
-Either can accompany `cached_impacts`. Use [cached impacts](execution.md#impact-summaries-and-deep-pages)
+The [driver](../bench/main.blood) rejects `cached_exact` with `parallel_exact`
+and `cached_impacts` with `parallel_top` (`Invalid`). Choose independently
+for each collector. Both parallel collectors can run in the same trial.
+See [flag tests](../bench/main_tests.blood) and [query eligibility](execution.md#parallel-counted-or).
+
+[`parallel_open`](../tallyho/open_parallel.blood) works with any valid
+combination. It needs 2–1,024 maps, at least two of 256 KiB or more,
+and a pool width of at least two to split decoding. Otherwise opening
+stays serial. Decoding uses up to 12 workers.
+
+Use [cached impacts](execution.md#impact-summaries-and-deep-pages)
 only on immutable files: reuse can hide damage to primary postings.
 Either collector can warm the cache for the other.
 

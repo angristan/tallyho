@@ -92,9 +92,16 @@ boost and, where needed, the heap from earlier ranges.
 
 With direct ID lookup and all segments fully live with cached lengths,
 `search` and `top_k` can answer from the summary alone for `k ≤ 32`.
-Otherwise they check the primary CRC even on a summary hit. They can reuse prior
-[position checks](execution.md#competitive-eligibility) and a validated
-live count even if another term displaced it from the live-count table.
+Otherwise they check the primary CRC even on a summary hit. The
+[frequency pass](../tallyho/ordered_visibility.blood) checks the CRC
+before consulting live counts or prior position checks. Ranking can
+reuse that check within the same query.
+
+[`search_parallel` and `top_k_parallel`](execution.md#parallel-counted-or)
+keep these rules. On all-live ranges, counted workers can validate
+positions on first use. Top-only workers can only repeat the CRC after
+position validation: a deep fallback can prune blocks without reading
+their positions. Partially live ranges still need live counts.
 
 Use `search_cached_impacts` (with total) and `top_k_cached_impacts`
 (hits only) only if mapped files remain immutable. For an eligible

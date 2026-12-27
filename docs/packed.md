@@ -68,11 +68,16 @@ Merging results in range order reproduces the serial scan.
 
 ### Decode projected segments in parallel
 
-`open_projected_parallel(root, tags)?` waits for a shared lease.
-`try_open_projected_parallel(root, tags)?` returns `.None` if taking that
-lease would block and `.Some(index)` on success. Both need
-`{ std.sys.Fs, std.tasks.Tasks }` and fail with `tallyho.Error`. For example,
-return `.None` to let the caller retry a contended open:
+Full and projected opens share the same parallel decoder:
+
+| Reader | Wait for a shared lease | Return `.None` on contention |
+| --- | --- | --- |
+| Full, including typed indexes | `open_index_parallel(root)?` | `try_open_index_parallel(root)?` |
+| Selected tags, untyped only | `open_projected_parallel(root, tags)?` | `try_open_projected_parallel(root, tags)?` |
+
+All four need `{ std.sys.Fs, std.tasks.Tasks }` and fail with `tallyho.Error`.
+The waiting calls return an `Index`. The try calls return `.Some(index)`
+on success. For example, let the caller retry a contended open:
 
 ```blood
 priv fn topics(root: str) -> Option<Vec<tallyho.Header>>
@@ -85,20 +90,31 @@ priv fn topics(root: str) -> Option<Vec<tallyho.Header>>
 }
 ```
 
-Both calls validate tag names before trying the lease. A missing `LOCK`
+Both projected calls validate tag names before trying the lease. A missing `LOCK`
 returns `.Missing`; other lock errors such as denied access return `.Io`.
 Once acquired, the lease protects pinning one manifest and its segments.
 The caller releases the lease before decoding and owns the mappings while
 workers borrow segment bytes. Slow filesystem operations can still delay
-either call.
+any open.
 
-With enough large segments and available task width, Tallyho decodes
-independent directories in bounded batches. Small inputs and single-worker
-execution use the serial path. Both paths preserve `open_projected` tag
-visibility and row order. If several segments fail to decode, the newest
-failing segment determines the error. A failed
-open releases the mappings and returns no partial reader. Close or transfer
-the returned linear `Index` as usual. Later commits leave it pinned until
+The [decoder](../tallyho/open_parallel.blood) considers parallel work for
+2–1,024 segments with at least two maps of 256 KiB or more. It uses up
+to 12 workers, limited by task width. Other inputs and single-worker
+execution stay serial. Asking for task width can start native workers.
+
+Each batch covers at most 12 maps per available worker, up to 144 maps
+in total. Tallyho balances contiguous ranges by map size,
+counting each map as at least 4 KiB and at most 16 MiB. This estimate
+allows for small edits and large stored records. Workers decode newest
+first. A large range can contain more than 12 small maps. Between maps,
+each worker checks for failures in newer ranges and stops if it sees one.
+Work already in progress can finish. If several directories fail to
+decode, the newest one determines the error. Opening can also fail
+earlier while pinning files in manifest order. A failed open releases
+the mappings and returns no partial reader.
+
+Results retain serial row order and field visibility. Close or transfer
+the linear `Index` as usual. Later commits leave it pinned until
 you [refresh it](#keep-a-reader-open).
 
 ### Read or compare documents

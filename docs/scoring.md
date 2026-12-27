@@ -70,14 +70,19 @@ runtime, and platform `logf` implementations vary. Even with identical
 IDFs, Tantivy's buffered union can reorder terms as scorers finish. Its
 top-only collector can also accumulate in a different order from its
 counted collector. Tallyho keeps stable-ID tie breaking in every mode.
+The [0.16 comparison at 10,000 hits](benchmarks/parity-016.md#scoring-options-at-10000-hits)
+varies statistics and precision separately. Matching both reduced
+strict reversals, but the collectors still chose different IDs at ties.
 
 For an unfiltered union of optional terms in named fields, the
 [single-precision collector](../tallyho/precision_union.blood) visits
 every posting. It can reuse complete BM25 contributions for common
 lengths and frequencies. Multiple terms need a score and one membership
 bit per row in the current segment. A single term goes straight to the
-heap. See the [0.15 full-score audit](benchmarks/parity-015.md#complete-rankings)
-for an example where two hits changed places in the last scoring window.
+heap. The [0.16 traversal replay](benchmarks/parity-016.md#why-addition-order-matters)
+reproduces all the score differences on two ordered corpora by changing
+the addition order. The [0.15 audit](benchmarks/parity-015.md#one-reversal-in-the-last-scoring-window)
+shows another pair of hits changing places in the last scoring window.
 The [0.14 comparison](benchmarks/parity-014.md#complete-rankings) covers
 IDF rounding and [the earlier study](benchmarks/performance-012.md#where-tantivy-rankings-differ)
 measures the cost of this mode.

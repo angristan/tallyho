@@ -77,11 +77,13 @@ finish matching and ranking a whole segment before the next check.
 A checksum, expansion, sort or callback can also run to completion.
 Observing the flag discards the page or count. Errors still propagate.
 
-Use `search_parallel_cancellable` with `std.tasks.Tasks` for
-[broad counted OR queries](execution.md#parallel-counted-or).
-Workers share the flag and all join before the call returns. If workers
-fail, the first error in range order propagates even after cancellation.
-Use `search_cancellable` when you don't need a task pool.
+With `std.tasks.Tasks`, `search_parallel_cancellable` can split
+[posting checks and counted ranking](execution.md#parallel-counted-or).
+Workers share the flag and all join before return. Completed errors
+survive cancellation in storage order for posting checks and base
+range order for ranking. Use `search_cancellable` without a task pool.
+[`top_k_parallel`](../tallyho/parallel_query.blood) takes no stop flag.
+For cancellable hits, use a counted call and take `page.hits` on success.
 
 Both [custom collectors](../tallyho/custom.blood) may have called your
 callback before cancellation. Keep results local and publish them only

@@ -17,6 +17,19 @@ clauses. Pass the clauses, any filters and the original question to
 `th search-notes INDEX`. Check `answer` before showing the first hit
 as an answer. The ranked list remains available after abstention.
 
+To try [local support](hybrid.md#check-for-local-support), use
+`th support-clauses` on a field with positions. Both builders take
+`text` (up to 8,192 UTF-8 bytes), optional `field` (default `body`) and
+optional `analyzer`. Match the index analyzer. For example:
+
+```sh
+echo '{"text":"How many canvas bags?"}' | th support-clauses
+```
+
+Use the returned array as `lexical.clauses`. To opt into the evidence
+check separately, pass `"evidence":{"text":"How many canvas bags?","intent":"Support"}`
+to `search-notes` or `search-passages`. Keep access filters in `lexical`.
+
 For semantic search, use [external vectors](hybrid.md) with
 `commit-vectors`, `knn` and `hybrid`, or [train a local encoder](lsa.md)
 with `train-model`, `model-info`, `encode-text`, `commit-text` and

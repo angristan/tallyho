@@ -7,9 +7,9 @@ exact terms, then [competitive execution](../tallyho/competitive.blood)
 for eligible disjunctions. Otherwise both use the general page scan;
 `top_k` discards its total. Planning and decoding errors propagate.
 
-Use `search_parallel(index, query)` for broad OR queries when you have
-a task pool and need the total. It returns the same page as `search`
-and [falls back to serial execution](#parallel-counted-or) automatically.
+With `std.tasks.Tasks`, use [`search_parallel` or `top_k_parallel`](#parallel-counted-or)
+to check large posting lists concurrently. Only the counted API can also
+split ranking across workers. Each phase falls back to serial execution.
 For repeated single-term queries on immutable files, consider
 [`search_cached_impacts` or `top_k_cached_impacts`](#impact-summaries-and-deep-pages).
 Both can miss damage to previously validated postings.
@@ -49,10 +49,22 @@ run of ordered compact segments and [mask the replaced rows](flat.md#reading-and
 It maps the remaining live IDs to their row addresses. Duplicate IDs
 within a segment still fail validation, even when a newer row hides them.
 
-The snapshot caches field totals and flags for segments with any or all
-rows live. A mapped v2 or v3 segment also gets a contiguous `u32` token
-count per physical row if it has at least one live row, at least 1,024
-physical rows and a nonempty dictionary whose terms all name one field.
+A partially visible compact base (flat or rectangular) keeps one
+[hidden-row bitmap](../tallyho/flat.blood), one bit per row rounded up to
+whole 64-bit words. Point lookups, postings and statistics share it.
+Repeated replacements and tombstones hide a base row only once. Ordinary
+directories can keep a per-row live array as well.
+
+For each compact base field, the reader subtracts hidden lengths from
+the physical total when at most half the rows are hidden. Otherwise it
+sums surviving lengths. An [append refresh](../tallyho/reader_delta.blood)
+subtracts newly hidden rows unless a segment loses its last live row.
+Then it recomputes totals, excluding retired segments even from physical
+statistics, and drops their bitmaps. See the [totals tests](../tallyho/base_lengths_tests.blood).
+
+Ordinary mapped v2 or v3 segments can cache a contiguous `u32` token
+count per physical row if they have live rows, at least 1,024 physical
+rows and a nonempty dictionary whose terms all name one field.
 Missing lengths stay zero. This array supports position checks, direct
 scoring, dense scans, live frequency counts and bitmap construction.
 Later formats store position extents separately; see [blocks](blocks.md).
@@ -113,25 +125,55 @@ skewed disjunctions on a fully visible base table.
 
 ## Parallel counted OR
 
-[`search_parallel`](../tallyho/parallel_query.blood) needs `std.tasks.Tasks`.
-It splits an unfiltered, single-field ordered OR across up to eight
-workers, limited by pool width and base range count. It stays serial
-unless all of these conditions hold:
+[`search_parallel(index, query)`](../tallyho/parallel_query.blood) returns
+a `Page` with the exact total. `top_k_parallel(index, query)` returns
+`Vec<Hit>` and keeps ranking, the running cutoff and block pruning on the
+caller. Both need `std.tasks.Tasks`. The [planner](../tallyho/ordered_query.blood)
+decides separately whether to split posting checks and counted ranking.
 
-- At least two workers, four base ranges and 65,536 live documents,
-  with `1 ≤ k ≤ 256`.
-- The largest clause document frequency is at least one eighth of the
-  live count. The largest frequency is at most 16 times the smallest
-  nonzero clause frequency.
-- Every base range has live rows, cached lengths, no rectangular table
-  and a hidden-row bitmap if partially live. At least two clauses are
-  active per range, with summed dictionary frequencies above one
-  sixteenth of its row count.
+Both phases require an unfiltered, single-field [ordered query](#competitive-eligibility),
+at least 65,536 live documents, four or more base ranges, a live base
+with cached lengths and no live rectangular base. Each uses at most
+eight workers, bounded by pool width and range count, and needs at least two.
 
-Workers share global BM25 weights. Each counts its own ranges and keeps
-up to `k` hits. The caller sums counts, merges by score and stable ID,
-then handles overlapping edits serially before paging. See
-[cancellation](custom.md#cancel-a-search).
+**Posting checks (both APIs).** The query must need live frequencies
+(one clause or `tantivy_stats: false`). Multi-clause queries also need
+an edited base without direct ID lookup. The planner samples up to
+eight evenly spaced base ranges in storage order. At least two sampled
+ranges must have mapped flat lengths and a qualifying list of at least
+16 KiB each:
+
+- On a partially live range, a matching list qualifies for live counting.
+- On an all-live range, the query must have one clause and require the
+  [primary check](impact.md#reusing-a-validated-summary). The list needs
+  an impact summary and dictionary frequency of at least 4,096.
+  Top-only checks also require prior position validation.
+
+Workers resolve contiguous slices including edits, once per distinct
+field and token per segment. The size threshold only selects workers.
+The first worker allocates the result for all segments and transfers it
+to the caller. Other workers need temporary term arrays for at most
+one batch of 256 base ranges, even if thousands of edits precede them.
+The caller merges the arrays in storage order and computes global BM25
+weights in the original order. This phase has no limit of 256 **hits**
+or frequency balance requirement.
+
+**Counted ranking only.** `search_parallel` can split the union even
+when posting checks stayed serial. It requires:
+
+- Two to eight clauses and `1 ≤ k ≤ 256`.
+- The largest global clause frequency (live or physical as requested)
+  is at least one eighth of the live document count and at most 16 times
+  the smallest nonzero frequency.
+- Every base range has live rows, cached lengths and a hidden-row bitmap
+  if partially live. At least two clauses have positive candidate counts
+  per range. Their summed dictionary frequencies exceed `rows / 16`.
+  Repeated clauses count separately.
+
+Workers count their ranges and keep up to `k` hits each. The caller sums
+counts, merges by score and stable ID, then handles overlapping edits
+serially before paging. See [cancellation](custom.md#cancel-a-search)
+and the [parallel query tests](../tallyho/parallel_query_tests.blood).
 
 ## Sparse counted OR
 

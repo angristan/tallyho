@@ -104,10 +104,14 @@ blood test tallyho/semantic_tests.blood --engine native --release
   every eligible live document; `k` and `window` bound the retained hits.
   Set `fusion: "Relative"` for within-window normalization. Optional
   `evidence: "Auto"` (or `"Literal"`, `"Current"`, `"Earlier"`, `"Expanded"`,
-  `"AnswerType"`) uses `text` and the stored `source` field for the
+  `"AnswerType"`, `"Support"`) uses `text` and the stored `source` field for the
   [identifier and decision checks](hybrid.md#prefer-a-code-or-decision).
-  To [assess the leading document](hybrid.md#decide-whether-to-show-an-answer)
-  with `"AnswerType"`, also set `answer`, for example `answer: {}`.
+  To [assess the leading document](hybrid.md#decide-whether-to-show-an-answer),
+  also set `answer`, for example `answer: {}`. With `evidence: "Support"`,
+  pass [support clauses](hybrid.md#check-for-local-support) separately
+  in `lexical.clauses` if you want the pair boosts. When the query has
+  no projection, set `answer: {basis: "Terms"}` to assess the lexical
+  fallback. With the default basis a lexical winner then gets `NoVector`.
 
 In Blood, call `train_text_model(documents, options)`, then
 `embed_batch(model, move batch, source, field)` to obtain a new typed batch

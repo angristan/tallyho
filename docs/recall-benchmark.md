@@ -1,10 +1,12 @@
-# Replay judged queries with pretrained embeddings
+# Replay judged queries with lexical or vector search
 
 `bench-th --recall` builds a disposable typed index, reopens and verifies
 it, runs the queries and writes one JSON report. Search, fusion and
 metrics run in Blood. Start with lexical search and a locally trained
 encoder. Pretrained runs also need document and query vectors.
-See [0.15 answer types](benchmarks/retrieval-015.md),
+See [0.16 model-free answer decisions](benchmarks/retrieval-016.md#short-notes),
+[0.16 public ranking checks](benchmarks/public-016.md),
+[0.15 answer types](benchmarks/retrieval-015.md),
 [0.15 public ranking checks](benchmarks/validation-015.md#public-retrieval),
 [0.14 answer coverage](benchmarks/retrieval-014.md),
 [0.14 public retrieval results](benchmarks/public-014.md),
@@ -47,7 +49,8 @@ and encoders for independent security domains.
 For [Cranfield and SciFact](relevance.md#check-two-public-collections),
 [BEIR NFCorpus](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip),
 [ArguAna](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/arguana.zip),
-[FiQA and SciDocs](benchmarks/retrieval-012-plan.md#freeze-and-inputs),
+[FiQA and SciDocs](benchmarks/retrieval-012-plan.md#freeze-and-inputs)
+and [CQADupStack](https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/cqadupstack.zip),
 set `data` to a directory containing the [pinned archives](../tests/ir.py). `--export`
 checks hashes, record counts and judgments, then creates a new file.
 If the Cranfield download is gzip-compressed, decompress it to the
@@ -61,6 +64,10 @@ python3 -ISB tests/ir.py nfcorpus "$data/nfcorpus.zip" --export "$work/nfcorpus.
 python3 -ISB tests/ir.py arguana "$data/arguana.zip" --export "$work/arguana.json"
 python3 -ISB tests/ir.py fiqa "$data/fiqa.zip" --export "$work/fiqa.json"
 python3 -ISB tests/ir.py scidocs "$data/scidocs.zip" --export "$work/scidocs.json"
+for forum in android webmasters; do
+  python3 -ISB tests/ir.py "cqadupstack-$forum" "$data/cqadupstack.zip" \
+    --export "$work/cqadupstack-$forum.json"
+done
 ```
 
 NFCorpus development drops the question duplicated in test. ArguAna
@@ -78,9 +85,15 @@ The [first 0.14 study](benchmarks/retrieval-014-plan.md), its
 [0.15 study](benchmarks/retrieval-015-plan.md) use the same
 counts on separate fixtures. Use [isolated scopes](#compare-question-plans-and-isolated-scopes)
 for each.
+The [0.16 notes](../tests/recall/notes-016.json) contain 96 positives,
+40 questions with a nearby but unsupported answer and 24 whose answers
+are outside the selected scope. Keep all four scopes separate.
 
-FiQA and SciDocs need `--recall` because both exceed the smaller
-`--relevance` limits. Keep all documents, including FiQA's 38 blank
+Use `--recall` for FiQA, SciDocs and both CQADupStack forums.
+For each forum `ir.py` checks the three ZIP members individually:
+the corpus, questions and test judgments. Use each forum as a separate
+index. The two forums cover only part of CQADupStack.
+Keep all documents, including FiQA's 38 blank
 texts. One has a positive judgment. FiQA reuses numbers in separate
 query and document ID spaces, so leave self exclusion off.
 
@@ -156,9 +169,23 @@ and assess a lexical fallback if a projection is missing. These
 reports set `lexical_fallback`; `types` also sets `answer_type`.
 Use an unprefixed run to reproduce the original behavior.
 
+For the [0.16 comparison](benchmarks/retrieval-016-candidate.md#runs),
+compare 0.15's `--recall auto lexical` with 0.16's
+`--recall support lexical`. Give each build the same compact UTF-8
+input per scope, with a final newline. Score the `evidence` ranking
+and check the first hit when the decision is `Show`. Record missing
+decisions and skipped checks separately. The new mode selects
+[support clauses and `Support` evidence](hybrid.md#check-for-local-support).
+It sets `questions`, `support`, `assess_answers` and `term_answers` to true.
+The `support` prefix also accepts `lsa`, `sketch 2048` or, outside the
+0.16 comparison, `768 F32`.
+Like `questions`, it assesses the lexical fallback when a projection
+is missing, even though `lexical_fallback` is false. Compare rank and
+answer decisions separately: this prefix changes both stages.
+
 A `scope` filter limits eligible hits. For fully separate statistics
-and local models, partition the input first. For example, with the
-encoded notes, Python 3.12+ and both benchmark binaries:
+and local models, partition the input first. This earlier 0.14/0.15
+example uses encoded notes, Python 3.12+ and both benchmark binaries:
 
 ```bash
 i=0
@@ -247,17 +274,17 @@ Normal indexing, query and LSA training limits still apply. Exit code
   keeps the `rrf6` order and records `evidence_skipped`. The verifier
   counts these cases and excludes them from evidence timing.
 - `assess_answers: true` marks vector runs and lexical runs with a
-  `questions`, `auto` or `types` prefix. The native report includes an
+  `questions`, `auto`, `types` or `support` prefix. The native report includes an
   [answer decision](hybrid.md#decide-whether-to-show-an-answer)
   for projected queries and for lexical checks under those prefixes,
   unless the evidence check was skipped.
-  `runs[i].answers` in the verifier output compares five rules for
-  showing the same `evidence` winner:
-  always, first in both branches,
-  each of the two [transferred cutoffs](#replay-the-transferred-cutoffs)
-  separately, and the native decision. The native rule abstains when a
+  `runs[i].answers` in the verifier output compares showing every
+  `evidence` winner with following the native decision. Vector runs
+  include three more rules: first in both branches and each of the
+  two [transferred cutoffs](#replay-the-transferred-cutoffs) separately.
+  The native rule abstains when a
   check was skipped or an unprefixed query lacked a projection.
-  For a missing projection with any of the three prefixes, it assesses
+  For a missing projection with any of the four prefixes, it assesses
   the lexical fallback with `search_notes`. The `always` rule shows any available
   winner, including a fallback.
   Precision is `null` when the rule shows nothing. Runs follow command-line

@@ -12,6 +12,45 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [Try the CLI](#try-it) · [Embed in Blood](#embed-the-library) ·
 [Choose a feature](#choose-a-feature) · [Upgrade an index](docs/compatibility.md)
 
+### Changes in 0.16
+
+- **[Open an edited index](docs/benchmarks/parity-016.md).** Compact
+  base segments share a bitmap of hidden rows across lookups, scoring
+  and field statistics. After 100 small updates to 10 million documents,
+  opening a serial reader allocated 5.9 MB on the heap, down from
+  15.9 MB. On the Linux host, opening and returning 33 hits with
+  an exact count took **29.98 ms**, down from **58.21 ms**.
+  `open_index_parallel` and `search_parallel` with eight workers
+  brought that to **20.06 ms**. The same change took **114.14 →
+  90.34 → 69.59 ms** in the offline VM with Blood 0.0.25.
+- **[Check postings in parallel](docs/execution.md#parallel-counted-or).**
+  On that common term, eight workers reduced the host's median
+  [warm p99](docs/benchmarks/parity-016.md#how-much-did-the-slowest-searches-vary)
+  from 3.99 to 2.31 ms with a count. Process CPU time roughly doubled.
+  `top_k_parallel` keeps ranking on the caller. Tantivy was still
+  faster at returning those 33 hits without a count.
+- **[Refresh while serving the old view](docs/benchmarks/foreground-016.md).**
+  Use `try_check_reader` to skip a busy lease, or `with_reload` to
+  queue a refresh on a worker. In 72 paired write bursts, queuing cut
+  the median p95 age of the served view from 271 to 13 ms. It also
+  reduced read throughput in 67 pairs. A queued refresh can wait for
+  a writer when the caller joins.
+- **[Find a supporting reply](docs/benchmarks/retrieval-016.md).**
+  With lexical search alone, `support_clauses` and `EvidenceIntent.Support`
+  put the answering exchange first on 59 of 140 fictional questions,
+  up from 55. Offering a second citation covered 84, up from 72.
+  On short notes, the same policy recommended fewer correct answers
+  and had lower precision. `Auto` remains the default.
+
+**No index rebuild is needed from 0.15.** Recompile embedded callers
+and check the [API changes](docs/compatibility.md). See the
+[validation results](docs/benchmarks/validation-016.md) for platform
+limits, [public rankings](docs/benchmarks/public-016.md) and
+[Tantivy comparisons](docs/benchmarks/parity-016.md#complete-rankings).
+
+<details>
+<summary>Earlier measurements</summary>
+
 ### Changes in 0.15
 
 - **[Serve reads during a durable commit](docs/benchmarks/foreground-015.md).**
@@ -42,12 +81,8 @@ Keep the original data so you can rebuild. Tallyho uses its own
   together. `try_open_projected_parallel` lets an interactive caller
   retry when a writer holds the lock.
 
-See the [validation results](docs/benchmarks/validation-015.md) for
-public retrieval controls, compiler checks and platform limits.
-**No index rebuild is needed from 0.14.**
-
-<details>
-<summary>Earlier measurements</summary>
+See [0.15 validation](docs/benchmarks/validation-015.md) for public
+retrieval controls, compiler checks and platform limits.
 
 The 0.14 studies cover:
 
@@ -82,7 +117,7 @@ and writes with 0.12. After 100 small commits on ten million documents,
 repeated top-20 searches took 3.510 → 0.245 ms for a rare term and
 12.089 → 5.545 ms for a common one. First calls cost more. Reusing a
 buffered writer saved work, but durable commits still stalled in
-filesystem syncs. Versions 0.13 through 0.15 keep the 0.12 index formats.
+filesystem syncs. Versions 0.13 through 0.16 keep the 0.12 index formats.
 
 Two studies compare 0.12 with 0.11:
 
@@ -234,7 +269,10 @@ in-memory readers, as above. Reuse it for `search` and `get`, then call
 refresh or a mutable in-memory index, see [live readers](docs/live-readers.md).
 Each CLI command opens its own snapshot. To avoid waiting for a writer,
 [try a nonblocking reload](docs/live-readers.md#skip-a-contended-reload).
-Keep using the pinned view on `.Busy`. If the application also uses
+Keep using the pinned view on `.Busy`. If writers keep winning the
+lock, [queue a reload](docs/live-readers.md#serve-the-old-view-while-preparing-a-reload)
+while serving the old view. The call waits for the reload before returning.
+If the application also uses
 an ANN graph, [refresh it](docs/ann.md) after writes. Applications that
 can retain a trusted [checkpoint](docs/ann.md#reuse-a-verified-pair)
 can also speed up reopening a saved graph. Interactive callers can
@@ -283,7 +321,7 @@ for a persistent example, failure handling and limits.
 - **Long conversations:** [index and search individual exchanges](docs/conversations.md).
   Return one hit per conversation with original message IDs, byte ranges
   and nearby context. Compare [whole conversations with passages](docs/benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange)
-  and see [which reply the first citation selects](docs/benchmarks/retrieval-015.md#conversations)
+  and see [which reply the first citation selects](docs/benchmarks/retrieval-016.md#conversation-citations)
   on synthetic bilingual histories.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
@@ -302,6 +340,7 @@ for a persistent example, failure handling and limits.
   [Collect hits and aggregations together](docs/multi-collect.md).
 - **Storage:** [buffered writes and retries](docs/writer.md),
   [reading during a commit](docs/writer.md#read-while-a-commit-runs),
+  [refreshing while writers compete](docs/contention.md),
   [ordered postings and mapped lengths](docs/flat.md),
   [packed fields](docs/packed.md), [parallel projected readers](docs/packed.md#decode-projected-segments-in-parallel),
   [appending documents with generated IDs](docs/writer.md#append-independent-documents),
