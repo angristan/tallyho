@@ -2,6 +2,8 @@ namespace measure
 
 // Stage as bench/main.blood. BLOOD_THREADS >= READERS + 2.
 // contention ROOT READERS [--parallel] < updates.json
+// Set queued in the request to use a shared-lease worker per reader.
+// This mode needs BLOOD_THREADS >= 2 * READERS + 2.
 // Disposable untyped root, disjoint IDs, no other publishers. A failure can
 // leave a partial replay. All start times and joined_ns share a pre-open origin.
 @derive(std.Json)
@@ -10,6 +12,20 @@ priv struct Request {
     queries: Vec<tallyho.Query>
     batches: Vec<tallyho.Batch>
     compact: bool = false
+    queued: bool = false
+}
+
+@derive(Copy, std.Json)
+priv struct Interval { start_ns: u64, end_ns: u64 }
+
+@derive(std.Json)
+priv struct Syncs {
+    files: u64 = 0
+    directories: u64 = 0
+    file_ns: u64 = 0
+    directory_ns: u64 = 0
+    file_intervals: Vec<Interval> = []
+    directory_intervals: Vec<Interval> = []
 }
 
 @derive(std.Json)
@@ -19,6 +35,9 @@ priv struct Write {
     start_ns: u64
     commit_ns: u64
     lock_ns: u64
+    locks: u64 = 0
+    lock_intervals: Vec<Interval> = []
+    syncs: Syncs = Syncs {}
 }
 
 @derive(std.Json)
@@ -37,13 +56,30 @@ priv struct Sample {
 }
 
 @derive(std.Json)
+priv struct Refresh {
+    start_ns: u64
+    served_ns: u64
+    end_ns: u64
+    first: u64
+    count: u64
+    generation: u64
+    ready: bool
+}
+
+@derive(std.Json)
 priv struct Worker {
     // Slots 0 and 1 write even and odd batches. Reader IDs start at 2.
     slot: u64
     writes: Vec<Write> = []
     samples: Vec<Sample> = []
+    refreshes: Vec<Refresh> = []
     overlapping: u64 = 0
     truncated: bool = false
+    // Reader lifetime after the barrier. Include dispatch and the last
+    // join in service time. Account separately for final convergence.
+    start_ns: u64 = 0
+    stopped_ns: u64 = 0
+    caught_up_ns: u64 = 0
     final_reload_ns: u64 = 0
     final_generation: u64 = 0
     final_documents: u64 = 0
@@ -53,6 +89,7 @@ priv struct Worker {
 priv struct Report {
     width: u64
     parallel: bool
+    queued: bool
     before: tallyho.Stats
     after: tallyho.Stats
     joined_ns: u64
@@ -96,12 +133,45 @@ priv fn validate(index: tallyho.Index, request: Request) -> Vec<i64> fails { tal
     move deltas
 }
 
-priv layer TimedLock(move state: Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+// Keep totals exact even when a count exceeds its interval vector's length.
+priv fn record(mut intervals: Vec<Interval>, origin: u64, start: u64, end: u64) {
+    if intervals.len() < 64 {
+        intervals.push(Interval { start_ns: start - origin, end_ns: end - origin })
+    }
+}
+
+priv layer TimedFs(move state: Shared<std.sync.Mutex<Write>>, origin: u64): std.sys.Fs needs { std.sys.Fs } {
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         let start = std.perf.now_ns()
         std.sys.Fs.lock(fd, how)?
-        let elapsed = std.perf.now_ns() - start
-        state.with_mutex { mut ns => ns += elapsed }
+        let end = std.perf.now_ns()
+        state.with_mutex { mut w =>
+            w.locks += 1
+            w.lock_ns += end - start
+            record(mut w.lock_intervals, origin, start, end)
+        }
+    }
+
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        std.sys.Fs.sync(fd, how)?
+        let end = std.perf.now_ns()
+        state.with_mutex { mut w =>
+            w.syncs.files += 1
+            w.syncs.file_ns += end - start
+            record(mut w.syncs.file_intervals, origin, start, end)
+        }
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        std.sys.Fs.sync_dir_os(dir)?
+        let end = std.perf.now_ns()
+        state.with_mutex { mut w =>
+            w.syncs.directories += 1
+            w.syncs.directory_ns += end - start
+            record(mut w.syncs.directory_intervals, origin, start, end)
+        }
     }
     ..
 }
@@ -110,52 +180,91 @@ priv fn publish(root: str, request: Request, origin: u64, mut worker: Worker)
     needs { std.sys.Fs } fails { tallyho.Error } {
     let batch = worker.slot
     while batch < request.batches.len() {
-        let state = Shared.new_mutex(0u64)
+        let state = Shared.new_mutex(Write { batch, generation: 0, start_ns: 0, commit_ns: 0, lock_ns: 0 })
         defer Shared.release_mutex(move state)
         let counter = state.share()
         let start = std.perf.now_ns()
         // Direct commits block on the lease. No writer error is retryable.
-        let generation = provide { TimedLock(move counter) } {
+        let generation = provide { TimedFs(move counter, origin) } {
             tallyho.commit(root, request.batches[batch])?
         }
         let commit_ns = std.perf.now_ns() - start
-        let lock_ns = state.with_mutex { mut ns => ns }
-        worker.writes.push(Write { batch, generation, start_ns: start - origin, commit_ns, lock_ns })
+        let write = state.with_mutex { mut w => w.clone() }
+        write.generation = generation
+        write.start_ns = start - origin
+        write.commit_ns = commit_ns
+        worker.writes.push(move write)
         batch += 2
     }
+}
+
+priv fn sample(index: tallyho.Index, request: Request, parallel: bool, origin: u64, done: std.sync.Latch,
+               start: u64, status: str, mut worker: Worker) -> bool
+    needs { std.tasks.Tasks } fails { tallyho.Error } {
+    let query = (worker.samples.len() + worker.slot - 2) % request.queries.len()
+    let q = request.queries[query]
+    let searched = if status == "pinned" { start } else { std.perf.now_ns() }
+    let page = if parallel { tallyho.search_parallel(index, q)? } else { tallyho.search(index, q)? }
+    let fetched = std.perf.now_ns()
+    let get_ns: Option<u64> = .None
+    if !page.hits.is_empty() {
+        let doc = tallyho.get(index, page.hits[0].id)?
+        get_ns = .Some(std.perf.now_ns() - fetched)
+        if doc.id != page.hits[0].id { fail .Corrupt }
+    }
+    let end_ns = std.perf.now_ns() - origin
+    let still_pending = !done.try_wait()
+    let stats = tallyho.stats(index)
+    if page.generation != stats.generation || page.total > stats.documents ||
+       page.hits.len() != std.num.min(q.limit, page.total) { fail .Corrupt }
+    worker.samples.push(Sample { query, start_ns: start - origin, end_ns, status: status.clone(), generation: stats.generation,
+        documents: stats.documents, total: page.total, reload_ns: searched - start,
+        search_ns: fetched - searched, get_ns, still_pending })
+    still_pending
+}
+
+// Serve at least one request per snapshot. Stop when staging completes,
+// both writers return, or this reader exhausts its sample budget.
+priv fn while_loading(index: tallyho.Index, progress: tallyho.ReloadProgress, request: Request, parallel: bool,
+                      origin: u64, done: std.sync.Latch, mut worker: Worker)
+    -> bool needs { std.tasks.Tasks } fails { tallyho.Error } {
+    while worker.samples.len() < 8192 {
+        let more = sample(index, request, parallel, origin, done, std.perf.now_ns(), "pinned", mut worker)?
+        if tallyho.reload_ready(progress) { return true }
+        if !more { break }
+    }
+    false
 }
 
 priv fn serve(root: str, request: Request, parallel: bool, origin: u64, done: std.sync.Latch,
               mut index: tallyho.Index, mut worker: Worker)
     needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
-    for round in 0..8192u64 {
-        let query = (round + worker.slot - 2) % request.queries.len()
-        let q = request.queries[query]
+    while worker.samples.len() < 8192 {
         let prior = tallyho.stats(index).generation
+        let first = worker.samples.len()
         let start = std.perf.now_ns()
-        let refresh = tallyho.try_reload_if_changed(root, mut index)?
-        let searched = std.perf.now_ns()
-        let page = if parallel { tallyho.search_parallel(index, q)? } else { tallyho.search(index, q)? }
-        let fetched = std.perf.now_ns()
-        let get_ns: Option<u64> = .None
-        if !page.hits.is_empty() {
-            let doc = tallyho.get(index, page.hits[0].id)?
-            get_ns = .Some(std.perf.now_ns() - fetched)
-            if doc.id != page.hits[0].id { fail .Corrupt }
+        if request.queued {
+            let (served, changed) = tallyho.with_reload(root, mut index) { pinned, progress =>
+                let ready = try while_loading(pinned, progress, request, parallel, origin, done, mut worker)
+                (move ready, std.perf.now_ns() - origin)
+            }
+            let end_ns = std.perf.now_ns() - origin
+            let (ready, served_ns) = move served
+            let generation = tallyho.stats(index).generation
+            if generation < prior || changed? != (generation > prior) { fail .Corrupt }
+            worker.refreshes.push(Refresh { start_ns: start - origin, served_ns, end_ns,
+                first, count: worker.samples.len() - first, generation, ready: ready? })
+        } else {
+            let refresh = tallyho.try_reload_if_changed(root, mut index)?
+            let generation = tallyho.stats(index).generation
+            if generation < prior || (generation > prior) != (refresh == .Reloaded) { fail .Corrupt }
+            let status = match refresh { .Busy => "busy", .Reloaded => "reloaded", .Unchanged => "unchanged" }
+            let _ = sample(index, request, parallel, origin, done, start, status, mut worker)?
         }
-        let end_ns = std.perf.now_ns() - origin
-        let still_pending = !done.try_wait()
-        let stats = tallyho.stats(index)
-        if stats.generation < prior || (stats.generation > prior && refresh != .Reloaded) ||
-           page.generation != stats.generation || page.total > stats.documents ||
-           page.hits.len() != std.num.min(q.limit, page.total) { fail .Corrupt }
-        let status = match refresh { .Busy => "busy", .Reloaded => "reloaded", .Unchanged => "unchanged" }
-        worker.samples.push(Sample { query, start_ns: start - origin, end_ns, status, generation: stats.generation,
-            documents: stats.documents, total: page.total, reload_ns: searched - start,
-            search_ns: fetched - searched, get_ns, still_pending })
-        if !still_pending { break }
-        if round == 8191 { worker.truncated = true }
+        if !worker.samples[worker.samples.len() - 1].still_pending { break }
+        if worker.samples.len() == 8192 { worker.truncated = true }
     }
+    worker.stopped_ns = std.perf.now_ns() - origin
     if !done.wait_timeout(std.time.seconds(60)) { fail .Limit }
     let start = std.perf.now_ns()
     if tallyho.try_reload_if_changed(root, mut index)? == .Busy { fail .Corrupt }
@@ -201,7 +310,9 @@ priv fn work(root: str, request: Request, parallel: bool, origin: u64, base: u64
         let index = start_reader(root, base, ready, failed)?
         defer tallyho.close(move index)
         if arrive(ready, failed, origin)? {
+            worker.start_ns = std.perf.now_ns() - origin
             serve(root, request, parallel, origin, done, mut index, mut worker)?
+            worker.caught_up_ns = std.perf.now_ns() - origin
         }
     }
     move worker
@@ -228,15 +339,55 @@ priv fn overlap_count(even: Vec<Write>, odd: Vec<Write>, samples: Vec<Sample>) -
     count
 }
 
+// A successful refresh must see every publication that had already
+// returned, and cannot see one whose writer has not even started.
+// Each writer publishes in order. Advance its cursor once per commit.
+priv fn completed(writes: Vec<Write>, start: u64, mut cursor: u64) -> u64 {
+    while cursor < writes.len() {
+        let w = writes[cursor]
+        if w.start_ns + w.commit_ns >= start { break }
+        cursor += 1
+    }
+    if cursor == 0 { 0 } else { writes[cursor - 1].generation }
+}
+
+priv fn check_refresh(report: Report, start: u64, end: u64, generation: u64, starts: Vec<u64>,
+                      mut even: u64, mut odd: u64) fails { tallyho.Error } {
+    let base = report.before.generation
+    if generation < base || generation - base >= starts.len() ||
+       starts[generation - base] > end || start > end ||
+       completed(report.workers[0].writes, start, mut even) > generation ||
+       completed(report.workers[1].writes, start, mut odd) > generation { fail .Corrupt }
+}
+
+priv fn valid_intervals(w: Write, intervals: Vec<Interval>, count: u64, total_ns: u64) -> bool {
+    if count == 0 || total_ns > w.commit_ns || intervals.len() != std.num.min(count, 64) { return false }
+    let elapsed = 0u64
+    let last = w.start_ns
+    for span in intervals {
+        if span.start_ns < last || span.start_ns > span.end_ns ||
+           span.end_ns > w.start_ns + w.commit_ns { return false }
+        last = span.end_ns
+        elapsed += span.end_ns - span.start_ns
+    }
+    elapsed <= total_ns && (count > 64 || elapsed == total_ns)
+}
+
 priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
     let base = report.before.generation
     let last = base + deltas.len()
+    let starts = Vec.filled<u64>(deltas.len() + 1, 0)
     let order = Vec.filled<u64>(deltas.len() + 1, deltas.len())
     for slot in 0..2u64 {
         let prior = base
         for w in report.workers[slot].writes {
             if w.generation <= prior || w.generation > last ||
                order[w.generation - base] != deltas.len() || w.lock_ns > w.commit_ns { fail .Corrupt }
+            if w.lock_ns + w.syncs.file_ns + w.syncs.directory_ns > w.commit_ns ||
+               !valid_intervals(w, w.lock_intervals, w.locks, w.lock_ns) ||
+               !valid_intervals(w, w.syncs.file_intervals, w.syncs.files, w.syncs.file_ns) ||
+               !valid_intervals(w, w.syncs.directory_intervals, w.syncs.directories, w.syncs.directory_ns) { fail .Corrupt }
+            starts[w.generation - base] = w.start_ns
             order[w.generation - base] = w.batch
             prior = w.generation
         }
@@ -244,6 +395,9 @@ priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
     let counts: Vec<i64> = [report.before.documents.to_i64()]
     for i in 1..order.len() {
         if order[i] == deltas.len() { fail .Corrupt }
+        // Publication also requires every preceding generation to have
+        // started, even if the two writers entered out of commit order.
+        starts[i] = std.num.max(starts[i - 1], starts[i])
         let next = counts[i - 1] + deltas[order[i]]
         counts.push(next)
     }
@@ -251,9 +405,49 @@ priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
     for slot in 2..report.workers.len() {
         let reader = report.workers[slot]
         if reader.final_generation != last || reader.final_documents != report.after.documents { fail .Corrupt }
+        if reader.samples.is_empty() || reader.samples.len() > 8192 ||
+           reader.truncated != (reader.samples.len() == 8192 && reader.samples[8191].still_pending) { fail .Corrupt }
+        if reader.start_ns > reader.samples[0].start_ns ||
+           reader.samples[reader.samples.len() - 1].end_ns > reader.stopped_ns ||
+           reader.stopped_ns > reader.caught_up_ns || reader.caught_up_ns > report.joined_ns ||
+           reader.final_reload_ns > reader.caught_up_ns - reader.stopped_ns { fail .Corrupt }
+        let even: u64 = 0
+        let odd: u64 = 0
+        let consumed: u64 = 0
+        let pinned = base
+        let prior_end = reader.start_ns
+        for refresh in reader.refreshes {
+            let end = refresh.first + refresh.count
+            if refresh.first != consumed || refresh.count == 0 || end > reader.samples.len() ||
+               refresh.start_ns < prior_end || refresh.start_ns > reader.samples[refresh.first].start_ns ||
+               reader.samples[end - 1].end_ns > refresh.served_ns || refresh.served_ns > refresh.end_ns ||
+               (!refresh.ready && end < reader.samples.len()) || refresh.end_ns > reader.stopped_ns ||
+               refresh.generation < pinned { fail .Corrupt }
+            let latest = if refresh.ready { refresh.served_ns } else { refresh.end_ns }
+            check_refresh(report, refresh.start_ns, latest, refresh.generation, starts, mut even, mut odd)?
+            for i in refresh.first..end {
+                let s = reader.samples[i]
+                if s.status != "pinned" || s.generation != pinned { fail .Corrupt }
+            }
+            prior_end = refresh.end_ns
+            pinned = refresh.generation
+            consumed = end
+        }
+        if report.queued && (consumed == 0 || consumed != reader.samples.len()) { fail .Corrupt }
+        let prior = base
+        let previous_end = 0u64
         for s in reader.samples {
-            if s.generation < base || s.generation > last ||
+            if s.start_ns < previous_end || s.end_ns < s.start_ns || s.end_ns > report.joined_ns ||
+               s.reload_ns > s.end_ns - s.start_ns || s.generation < prior || s.generation > last ||
                s.documents.to_i64() != counts[s.generation - base] { fail .Corrupt }
+            if !report.queued {
+                if (s.status == "reloaded") != (s.generation > prior) { fail .Corrupt }
+                if s.status != "busy" {
+                    check_refresh(report, s.start_ns, s.start_ns + s.reload_ns, s.generation, starts, mut even, mut odd)?
+                }
+            }
+            previous_end = s.end_ns
+            prior = s.generation
         }
     }
 }
@@ -261,7 +455,7 @@ priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
 priv fn replay(root: str, request: Request, readers: u64, parallel: bool)
     -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
     let width = std.tasks.Tasks.width()
-    if readers < 1 || readers > 8 || width < readers + 2 { fail .Invalid }
+    if readers < 1 || readers > 8 || width < readers + 2 || (request.queued && width < readers * 2 + 2) { fail .Invalid }
     let (before, deltas) = {
         let index = tallyho.open_index(root)?
         defer tallyho.close(move index)
@@ -285,7 +479,7 @@ priv fn replay(root: str, request: Request, readers: u64, parallel: bool)
     }
     let final_index = tallyho.open_index(root)?
     defer tallyho.close(move final_index)
-    let report = Report { width, parallel, before, after: tallyho.stats(final_index), joined_ns, workers: move workers }
+    let report = Report { width, parallel, queued: request.queued, before, after: tallyho.stats(final_index), joined_ns, workers: move workers }
     check(report, deltas)?
     for batch in request.batches {
         for doc in batch.documents {
@@ -307,6 +501,10 @@ pub fn main() -> u8 {
         }
         let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch { _ => return 1 }
         let request = std.json.decode_bytes<Request>(bytes.view_of()) catch { _ => return 2 }
+        if request.queued && std.tasks.Tasks.width() < readers * 2 + 2 {
+            std.sys.Stdio.eprintln("contention: queued refresh needs BLOOD_THREADS >= 2 * readers + 2")
+            return 2
+        }
         let report = replay(args[0], request, readers, args.len() == 3) catch {
             e => {
                 let reason = match e {
@@ -341,6 +539,13 @@ test "two publishers and independently refreshed readers converge" {
             let report = replay(root, request, 2, parallel)?
             assert report.after.generation == 4 && report.after.documents == 2
             assert report.workers[0].writes.len() == 2 && report.workers[1].writes.len() == 1
+            for slot in 0..2u64 {
+                for w in report.workers[slot].writes {
+                    assert valid_intervals(w, w.lock_intervals, w.locks, w.lock_ns)
+                    assert valid_intervals(w, w.syncs.file_intervals, w.syncs.files, w.syncs.file_ns)
+                    assert valid_intervals(w, w.syncs.directory_intervals, w.syncs.directories, w.syncs.directory_ns)
+                }
+            }
             for i in 2..4u64 { assert !report.workers[i].samples.is_empty() }
             let bad = request.clone()
             bad.batches.push(tallyho.Batch { deletes: ["x"] })
@@ -432,4 +637,42 @@ test "a broad counted union joins nested tasks while two writers advance" {
             for s in report.workers[slot].samples { assert s.total == 65536 }
         }
     }
+}
+
+test "queued refresh pins complete generations and checks timing against both writers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("queued")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = tallyho.commit(root, tallyho.Batch { documents: [tallyho.Document { id: "seed" }] })?
+        let request = Request { queries: [tallyho.Query { limit: 3 }], batches: [], queued: true }
+        for i in 0..10u64 {
+            request.batches.push(tallyho.Batch { documents: [tallyho.Document { id: "new-$i" }] })
+        }
+        let report = replay(root, request, 1, true)?
+        let reader = report.workers[2]
+        assert !reader.refreshes.is_empty() && reader.final_generation == 11 && reader.final_documents == 11
+        for sample in reader.samples { assert sample.total == sample.generation && sample.status == "pinned" }
+        let starts = Vec.filled<u64>(11, 0)
+        let later = report.joined_ns + 1
+        let i: u64 = 0
+        let j: u64 = 0
+        assert (try check_refresh(report, later, later, 10, starts, mut i, mut j)) is .Err(.Corrupt)
+        check_refresh(report, later, later, 11, starts, mut i, mut j)?
+        starts[10] = later
+        assert (try check_refresh(report, 0, 0, 11, starts, mut i, mut j)) is .Err(.Corrupt)
+    }
+}
+
+test "bounded interval samples preserve totals and reject bad timing" {
+    let w = Write { batch: 0, generation: 1, start_ns: 10, commit_ns: 200, lock_ns: 10 }
+    let intervals: Vec<Interval> = []
+    for i in 0..64u64 { intervals.push(Interval { start_ns: 10 + i, end_ns: 11 + i }) }
+    assert valid_intervals(w, intervals, 64, 64) && valid_intervals(w, intervals, 65, 65)
+    assert !valid_intervals(w, intervals, 63, 64) && !valid_intervals(w, intervals, 64, 65)
+    assert !valid_intervals(w, intervals, 65, 63) && !valid_intervals(w, intervals, 65, 201)
+    intervals[63].start_ns = 72
+    assert !valid_intervals(w, intervals, 64, 65)
+    intervals[63].end_ns = 211
+    assert !valid_intervals(w, intervals, 65, 200)
 }
