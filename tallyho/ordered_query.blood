@@ -151,7 +151,6 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
     }
     if !table && !flat { return false }
 
-    let terms = Vec.with_capacity<OrderedTerm>(index.segments.len() * width)
     let source: [u64; 8] = [0; 8]
     for j in 0..width {
         source[j] = j
@@ -182,10 +181,9 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
             1u64
         } }
     }
-    if run.frequency_workers > 1 {
-        resolve_parallel(index, plan, source, primary, exact, ranges, run.frequency_workers, stop, mut terms)?
-        if stop.is_set() { return false }
-    }
+    let terms = if run.frequency_workers > 1 {
+        resolve_parallel(index, plan, source, primary, exact, ranges, run.frequency_workers, stop)?
+    } else { Vec.with_capacity<OrderedTerm>(index.segments.len() * width) }
     for s in 0..index.segments.len() {
         let seg = index.segments[s]
         let first = s * width

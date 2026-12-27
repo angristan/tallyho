@@ -6,14 +6,21 @@ priv struct DecodedPart {
 }
 
 priv fn decode_range(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool, repeated: RepeatedFields,
-                     start: u64, stop: u64) -> Vec<DecodedPart> fails { Error } {
+                     start: u64, stop: u64, failed: std.sync.Atomic<u64>, bit: u64)
+    -> Vec<DecodedPart> fails { Error } {
     let group = Vec.with_capacity<DecodedPart>(start - stop)
     let slot = start
     while slot > stop {
+        // Lower bits belong to newer ranges. Their errors take precedence
+        // at join, so this group can discard its work without masking one.
+        if failed.load(.Relaxed) & (bit - 1) != 0 { return [] }
         slot -= 1
         let bytes = pinned.maps[slot].view_of()
         let decoded = decode_segment(bytes, pinned.list.segments[slot], pinned.list.analyzer,
-                                     repeated, selected, pinned.list.guards)?
+                                     repeated, selected, pinned.list.guards) catch { e => {
+            let _ = failed.fetch_or(bit, .Relaxed)
+            fail e
+        } }
         let digest = if hashes { std.hash.blake3(bytes) } else { [0u8; 32] }
         if selected.is_none() { release_directory(pinned.maps[slot]) }
         group.push(DecodedPart { decoded: move decoded, digest })
@@ -81,8 +88,9 @@ priv fn parallel_parts(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool,
         let take = std.num.min(width * 12, end)
         let workers = std.num.min(width, take)
         let cuts = decode_cuts(pinned, end, take, workers)
+        let failed = std.sync.Atomic.new(0u64)
         let batch = std.tasks.run_workers(workers) { i =>
-            try decode_range(pinned, selected, hashes, repeated, cuts[i], cuts[i + 1])
+            try decode_range(pinned, selected, hashes, repeated, cuts[i], cuts[i + 1], failed, 1u64 << i)
         }
         for item in move batch {
             let group = match move item { .Ok(value) => move value, .Err(e) => fail e }

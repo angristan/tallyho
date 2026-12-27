@@ -196,6 +196,25 @@ test "batched parallel decoding preserves the newest error across small tail map
             last[if newer { 4u64 } else { 0 }] = 0xff
             publish("$root/seg-1.th", first.view_of(), true)?
             publish("$root/seg-2.th", last.view_of(), true)?
+            // Force both schedules. A newer failure stops older groups
+            // before they touch their corrupt map. An older failure must
+            // never suppress the newer error.
+            let pinned = pin(root)?
+            {
+                defer close_maps(move pinned)
+                let repeated = repeated_fields(pinned.list.schema)
+                for oldest_first in [true, false] {
+                    let failed = std.sync.Atomic.new(0u64)
+                    if oldest_first {
+                        assert (try decode_range(pinned, .None, false, repeated, 1, 0, failed, 2)) is .Err(_)
+                        assert failed.load(.Relaxed) == 2
+                    }
+                    let r = try decode_range(pinned, .None, false, repeated, 2, 1, failed, 1)
+                    if newer { assert r is .Err(.Unsupported) } else { assert r is .Err(.Corrupt) }
+                    assert failed.load(.Relaxed) == (if oldest_first { 3u64 } else { 1u64 })
+                    assert decode_range(pinned, .None, false, repeated, 1, 0, failed, 2)?.is_empty()
+                }
+            }
             let result = try full_ready(root)
             if newer { assert result is .Err(.Unsupported) } else { assert result is .Err(.Corrupt) }
             let writer = lease(root, .ExclusiveNonBlocking)?

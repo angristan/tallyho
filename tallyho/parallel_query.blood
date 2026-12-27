@@ -76,7 +76,10 @@ priv fn resolve_range(index: Index, plan: SearchPlan, source: [u64; 8], primary:
                       exact: bool, start: u64, end: u64, stop: std.sync.WaitFlag)
     -> Vec<OrderedTerm> fails { Error } {
     let width = plan.clauses.len()
-    let terms = Vec.with_capacity<OrderedTerm>((end - start) * width)
+    // The first worker owns the final allocation, including any edit
+    // prefix. Move it to the caller instead of copying that prefix.
+    let capacity = if start == 0 { index.segments.len() } else { end - start }
+    let terms = Vec.with_capacity<OrderedTerm>(capacity * width)
     for s in start..end {
         let seg = index.segments[s]
         let first = terms.len()
@@ -94,15 +97,29 @@ priv fn resolve_range(index: Index, plan: SearchPlan, source: [u64; 8], primary:
     move terms
 }
 
+// Bound temporary storage to one batch even on an index with many
+// disjoint bases. Each range adds at most eight terms.
+priv const FREQUENCY_BATCH: u64 = 256
+
 priv fn resolve_parallel(index: Index, plan: SearchPlan, source: [u64; 8], primary: bool, exact: bool,
-                         ranges: u64, workers: u64, stop: std.sync.WaitFlag, mut terms: Vec<OrderedTerm>)
-    needs { std.tasks.Tasks } fails { Error } {
+                         ranges: u64, workers: u64, stop: std.sync.WaitFlag)
+    -> Vec<OrderedTerm> needs { std.tasks.Tasks } fails { Error } {
+    let terms: Vec<OrderedTerm> = []
     let extra = index.segments.len() - ranges
-    let groups = std.tasks.run_workers(workers) { i =>
-        let start = if i == 0 { 0u64 } else { extra + ranges * i / workers }
-        try resolve_range(index, plan, source, primary, exact, start, extra + ranges * (i + 1) / workers, stop)
+    let base: u64 = 0
+    while base < ranges {
+        if stop.is_set() { return [] }
+        let take = std.num.min(ranges - base, FREQUENCY_BATCH)
+        let n = std.num.min(workers, take)
+        let groups = std.tasks.run_workers(n) { i =>
+            let start = if base == 0 && i == 0 { 0u64 } else { extra + base + take * i / n }
+            let end = extra + base + take * (i + 1) / n
+            try resolve_range(index, plan, source, primary, exact, start, end, stop)
+        }
+        merge_frequencies(move groups, stop, mut terms)?
+        base += take
     }
-    merge_frequencies(move groups, stop, mut terms)?
+    move terms
 }
 
 // Even when cancelled, propagate failures from completed work in
@@ -111,7 +128,9 @@ priv fn merge_frequencies(move groups: Vec<Result<Vec<OrderedTerm>, Error>>, sto
                           mut terms: Vec<OrderedTerm>) fails { Error } {
     for group in move groups {
         let part = match move group { .Ok(value) => move value, .Err(e) => fail e }
-        if !stop.is_set() { for term in part { terms.push(term) } }
+        if stop.is_set() { continue }
+        if terms.is_empty() { terms = move part }
+        else { terms.append_copy(part) }
     }
 }
 

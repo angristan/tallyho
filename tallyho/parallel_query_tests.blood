@@ -212,6 +212,46 @@ test "parallel counting merges ties, late winners, masks and overlapping edits i
     }
 }
 
+test "frequency batches reuse the first vector through long edits and a short last batch" {
+    provide { std.tasks.PoolTasks } {
+        let index = empty()
+        defer close(move index)
+        let count = 2 * FREQUENCY_BATCH + 5
+        for i in 0..count {
+            let text = if i % 3 == 0 { "red" } else { "blue" }
+            let b = Batch { documents: [competitive_doc("id:$i", text)] }
+            index.segments.push_linear(build_segment(b, count - i)?)
+        }
+        let q = Query {}
+        for i in 0..8u64 {
+            q.clauses.push(Clause { field: "body", text: if i % 2 == 0 { "red" } else { "blue" } })
+        }
+        let plan = plan_index(index, q, count)?
+        let source: [u64; 8] = [0, 1, 0, 1, 0, 1, 0, 1]
+        let stop = std.sync.WaitFlag.new()
+        for ranges in [5u64, FREQUENCY_BATCH + 1, count] {
+            let terms = resolve_parallel(index, plan, source, false, true, ranges, std.num.min(ranges, 8), stop)?
+            assert terms.len() == count * 8
+            for i in 0..count {
+                for j in 0..8u64 {
+                    let hit = (i % 3 == 0) == (j % 2 == 0)
+                    assert terms[i * 8 + j].candidates == (if hit { 1u64 } else { 0u64 })
+                }
+            }
+        }
+        let prefix = resolve_range(index, plan, source, false, true, 0, count - 2, stop)?
+        let suffix = resolve_range(index, plan, source, false, true, count - 2, count, stop)?
+        let groups: Vec<Result<Vec<OrderedTerm>, Error>> = [.Ok(move prefix), .Ok(move suffix)]
+        let terms = Vec.new<OrderedTerm>()
+        let before = std.perf.heap_allocs()
+        merge_frequencies(move groups, stop, mut terms)?
+        assert std.perf.heap_allocs() == before && terms.len() == count * 8
+
+        index.segments[count - 1].meta.terms[0].df = 0
+        assert (try resolve_parallel(index, plan, source, false, true, count, 3, stop)) is .Err(.Corrupt)
+    }
+}
+
 test "frequency cancellation preserves worker and probe errors" {
     let stop = std.sync.WaitFlag.new()
     // Let the serial retry search for an earlier error until cancelled.
