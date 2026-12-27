@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import random
 import signal
 import struct
 import subprocess
@@ -112,7 +113,16 @@ def verify(root, generation, live, payload):
         check_rows(seen, rows, live)
 
 
-def changes(writer, seq):
+def changes(writer, seq, seed=None):
+    if seed is not None:
+        # Draw from the same ID pool in all writers. Keep each request
+        # independent of scheduling, and never write and delete one ID twice.
+        rng = random.Random(f"{seed}:{writer}:{seq}")
+        keys = rng.sample(range(1024), rng.randrange(1, 65))
+        split = rng.randrange(len(keys) + 1)
+        docs = [shipment(f"parcel-{k}", seq, rng.randrange(64)) for k in keys[:split]]
+        docs.append(shipment("hub", seq, writer))
+        return batch(docs, f"{writer}:{seq}", [f"parcel-{k}" for k in keys[split:]])
     # Four rotating groups per writer, a moving marker and one contended ID.
     prefix = f"route-{writer}"
     docs = [shipment(f"{prefix}-{seq % 4}-{i}", seq, i) for i in range(24)]
@@ -121,7 +131,7 @@ def changes(writer, seq):
     return batch(docs, f"{writer}:{seq}", [f"{prefix}-scan-{seq - 1}"])
 
 
-def wave(pool, root, start, base, live):
+def wave(pool, root, start, base, live, seed=None):
     # Hold the real lease until every worker has launched its first th process.
     roles = (*range(WRITERS), "compact", read_text, read_delayed)
     gate = Barrier(len(roles) + 1)
@@ -136,7 +146,7 @@ def wave(pool, root, start, base, live):
             elif role == "compact":
                 gen, value = run(root, "compact", gate=first)["generation"], None
             else:
-                value = changes(role, start + i)
+                value = changes(role, start + i, seed)
                 gen = run(root, COMMIT, value, gate=first)["generation"]
             events.append((before, monotonic_ns(), gen, role, value))
         return events
@@ -174,7 +184,7 @@ def wave(pool, root, start, base, live):
     return last, payload
 
 
-def compete(root, rounds):
+def compete(root, rounds, random_seed=None):
     seed = batch([shipment(f"parcel-{i}", 0, i) for i in range(768)], "seed")
     live = {}
     apply(live, seed)
@@ -182,7 +192,7 @@ def compete(root, rounds):
     assert gen == 1
     with ThreadPoolExecutor(max_workers=WRITERS + 3) as pool:
         for i in range(rounds):
-            gen, payload = wave(pool, root, i * BATCHES + 1, gen, live)
+            gen, payload = wave(pool, root, i * BATCHES + 1, gen, live, random_seed)
             if (i + 1) % 10 == 0:
                 print(f"Completed {i + 1} rounds through generation {gen}", flush=True)
     assert run(root, "compact") == dict(generation=gen + 1)
@@ -466,6 +476,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("th", type=Path)
     parser.add_argument("--rounds", default=10, type=int)
+    parser.add_argument("--seed", type=int, help="randomize shared replacements, deletions and resurrections")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -477,4 +488,4 @@ if __name__ == "__main__":
         interrupt_ordered(tmp / "ordered")
         interrupt_small_commits(tmp)
         corruption(tmp / "damage")
-        compete(tmp / "competition", args.rounds)
+        compete(tmp / "competition", args.rounds, args.seed)

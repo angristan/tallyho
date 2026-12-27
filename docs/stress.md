@@ -14,6 +14,7 @@ For a sustained run with an existing build:
 
 ```sh
 python3 -ISB tests/stress.py ./th --rounds 500
+python3 -ISB tests/stress.py ./th --rounds 1000 --seed 1601
 ```
 
 Use Python 3.14 with assertions enabled. The harness uses the standard
@@ -42,7 +43,14 @@ reader commands and 501 compactions including the final rewrite. It
 should end at generation 12,502: one seed, 25 publications per round
 and one final compaction.
 
-The seed contains 768 shipments. Writers replace rotating groups of 24,
+The seed contains 768 shipments. With `--seed`, all three writers draw
+from the same 1,024 parcel IDs. A batch replaces or deletes 1–64 distinct
+parcels and replaces the hub. An ID can be deleted while absent or
+reinserted after a deletion. With the same Python version the seed fixes
+each writer's requests. The operating system still chooses publication
+order, so the final document count can vary from run to run.
+
+Without `--seed`, writers replace rotating groups of 24,
 update the same hub, add a scan and delete the previous scan. This keeps
 the live set bounded at 1,060 documents. All batches and rewrites fit
 in one segment. The harness requires contiguous generations and replays
