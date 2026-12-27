@@ -306,13 +306,18 @@ priv fn read_reply(mut signals: EvidenceSignals, text: str, plan: EvidencePlan) 
     if !(plan.intent is .Literal) { read_status(mut signals, words, plan.expanded) }
     if plan.anchors.len() != 0 {
         let found = Set.new<str>()
+        // "Replacement" can name the measured object even though it also
+        // signals a correction. Only topical stems count toward confidence.
+        let subject = plan.subject.is_empty()
         for word in words {
-            if !answer_anchor(word) { continue }
+            let topical = answer_anchor(word)
+            if !topical && subject { continue }
             let stem = english_stem(word)
-            if plan.anchors.contains(stem) { let _ = found.insert(move stem) }
+            if !subject && stem == plan.subject { subject = true }
+            if topical && plan.anchors.contains(stem) { let _ = found.insert(move stem) }
         }
         signals.matched = std.num.max(signals.matched, found.len())
-        if !plan.subject.is_empty() && found.len() > 0 && !found.contains(plan.subject) { return }
+        if !subject && found.len() > 0 { return }
     }
     if plan.need is .Any || signals.supplied { return }
     signals.supplied = supplies_value(clean, words, plan)

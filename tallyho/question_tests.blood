@@ -132,19 +132,44 @@ test "status vocabulary cannot be the only topic supporting a term answer" {
         vector_doc("a", "Confirmed.", 0.0, 0.0)?,
         vector_doc("b", "The approved fare is 12 euros.", 0.0, 0.0)?,
         vector_doc("c", "Confirmed: the bridge will close on Friday.", 0.0, 0.0)?,
-        vector_doc("d", "Décision confirmée.", 0.0, 0.0)?
+        vector_doc("d", "Décision confirmée.", 0.0, 0.0)?,
+        vector_doc("e", "Currently confirmed.", 0.0, 0.0)?,
+        vector_doc("f", "Réellement confirmé.", 0.0, 0.0)?
     ] })?
     defer close(move index)
     for (id, question) in [("a", "What was confirmed about the bridge?"),
                            ("b", "What is the final price of the bicycle?"),
                            ("c", "What was confirmed about the bridge?"),
-                           ("d", "Quelle décision a été confirmée pour le pont ?")] {
+                           ("d", "Quelle décision a été confirmée pour le pont ?"),
+                           ("e", "What is currently confirmed about the bridge?"),
+                           ("f", "Qu'a-t-on réellement confirmé pour le pont ?")] {
         let q = note_question(question)?
         q.allowed_ids = .Some([id.clone()])
-        let page = search_notes(index, q, EvidenceQuery { text: question.clone() })?
-        assert page.hits[0].id == id
-        if id == "c" { assert page.answer is .Some(.Show) }
-        else { assert page.answer is .Some(.Weak) }
+        for intent in [EvidenceIntent.Auto, .Expanded] {
+            let page = search_notes(index, q, EvidenceQuery { text: question.clone(), intent })?
+            assert page.hits[0].id == id
+            if id == "c" { assert page.answer is .Some(.Show) }
+            else { assert page.answer is .Some(.Weak) }
+        }
+    }
+}
+
+test "a measurement subject can also be an intent cue" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Confirmed: the replacement for the bridge is 12 meters long.", 0.0, 0.0)?,
+        vector_doc("b", "Confirmed: the bridge is 12 meters long.", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let text = "How long is the replacement for the bridge?"
+    let q = note_question(text)?
+    for id in ["a", "b"] {
+        q.allowed_ids = .Some([id.clone()])
+        for intent in [EvidenceIntent.Auto, .Expanded] {
+            let page = search_notes(index, q, EvidenceQuery { text: text.clone(), intent })?
+            assert page.hits[0].id == id
+            if id == "a" { assert page.answer is .Some(.Show) }
+            else { assert page.answer is .Some(.MissingValue) }
+        }
     }
 }
 

@@ -32,6 +32,20 @@ test "counts and units require a compatible value beyond the question" {
     assert supplies_example(index, "How long is the pause in the concert?", "The concert has a ten minute pause.")?
 }
 
+test "compact hour units supply a duration but clock minutes do not" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?
+    defer close(move index)
+    for question in ["How many hours for R8-4?", "Combien d'heures pour R8-4 ?"] {
+        for text in ["5 hrs", "5hrs", "5hr", "5h", "5hours", "5heures", "5 heures"] {
+            assert supplies_example(index, question, "R8-4: $text.")?
+        }
+        for text in ["5h30", "5 h 30", "05:30", "5h99", "5 hectares"] {
+            assert !supplies_example(index, question, "R8-4: $text.")?
+        }
+    }
+    assert !supplies_example(index, "How many hours after 5hrs?", "5 hrs.")?
+}
+
 test "a date needs calendar support and a clock needs a time" {
     let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?
     defer close(move index)

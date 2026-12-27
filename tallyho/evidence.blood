@@ -87,31 +87,41 @@ priv fn mentions_code(text: str, code: str) -> bool {
     false
 }
 
+// Keep the intent vocabulary shared with the topical support check.
+// A cue can steer selection without identifying what the answer is about.
+priv fn question_cue(word: str, expanded: bool) -> EvidenceIntent {
+    match word {
+        "before" | "avant" if expanded => .Earlier,
+        "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" |
+        "rejected" | "abandoned" | "discarded" | "proposal" | "proposed" | "suggested" | "draft" |
+        "ancienne" | "ancien" | "origine" | "initiale" | "initialement" | "auparavant" | "départ" |
+        "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" |
+        "proposait" | "suggéré" | "suggérée" | "envisagé" | "envisagée" => .Earlier,
+        "final" | "finally" | "ultimately" | "approved" | "confirmed" | "confirm" | "agreed" |
+        "decide" | "decided" | "decision" | "pick" | "picked" | "choose" | "chosen" | "settle" |
+        "settled" | "current" | "currently" | "now" | "latest" | "revised" | "updated" | "actual" |
+        "correct" | "corrected" | "correction" | "instead" | "replaced" | "replacement" |
+        "actually" | "amended" | "agree" | "chose" | "adopted" |
+        "finale" | "finalement" | "retenu" | "retenue" | "décidé" | "décision" | "choisi" | "choisie" |
+        "validé" | "validée" | "confirmé" | "confirmée" | "définitif" | "définitive" | "désormais" |
+        "actuel" | "actuelle" | "maintenant" | "corrigé" | "corrigée" | "rectifié" | "rectifiée" |
+        "remplace" | "remplacé" | "remplacée" | "réellement" | "vrai" | "vraie" | "rectification" |
+        "approuvé" | "approuvée" | "adopté" | "adoptée" => .Current,
+        "choosing" | "vote" | "won" | "réservé" | "réservée" | "retenir" | "vérification"
+            if expanded => .Current,
+        _ => .Literal
+    }
+}
+
 priv fn question_intent(words: Vec<str>, expanded: bool) -> EvidenceIntent {
     let earlier = false
     let current = false
     for i in 0..words.len() {
         let word = words[i]
-        match word {
-            "before" if expanded => earlier = true,
-            "avant" if expanded && (i + 1 == words.len() || words[i + 1] != "de") => earlier = true,
-            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" |
-            "rejected" | "abandoned" | "discarded" | "proposal" | "proposed" | "suggested" | "draft" |
-            "ancienne" | "ancien" | "origine" | "initiale" | "initialement" | "auparavant" | "départ" |
-            "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" |
-            "proposait" | "suggéré" | "suggérée" | "envisagé" | "envisagée" => earlier = true,
-            "final" | "finally" | "ultimately" | "approved" | "confirmed" | "confirm" | "agreed" |
-            "decide" | "decided" | "decision" | "pick" | "picked" | "choose" | "chosen" | "settle" |
-            "settled" | "current" | "currently" | "now" | "latest" | "revised" | "updated" | "actual" |
-            "correct" | "corrected" | "correction" | "instead" | "replaced" | "replacement" |
-            "actually" | "amended" | "agree" | "chose" | "adopted" |
-            "finale" | "finalement" | "retenu" | "retenue" | "décidé" | "décision" | "choisi" | "choisie" |
-            "validé" | "validée" | "confirmé" | "confirmée" | "définitif" | "définitive" | "désormais" |
-            "actuel" | "actuelle" | "maintenant" | "corrigé" | "corrigée" | "rectifié" | "rectifiée" |
-            "remplace" | "remplacé" | "remplacée" | "réellement" | "vrai" | "vraie" | "rectification" |
-            "approuvé" | "approuvée" | "adopté" | "adoptée" => current = true,
-            "choosing" | "vote" | "won" | "réservé" | "réservée" | "retenir" | "vérification"
-                if expanded => current = true,
+        if word == "avant" && i + 1 < words.len() && words[i + 1] == "de" { continue }
+        match question_cue(word, expanded) {
+            .Earlier => earlier = true,
+            .Current => current = true,
             _ => {}
         }
     }
@@ -195,7 +205,7 @@ priv struct EvidenceSignals {
 // including context-dependent ones that may be neutral in this text.
 priv fn answer_anchor(word: str) -> bool {
     word.len() > 2 && word != "first" && word != "used" && question_weight(word) == 1.0 &&
-        status_word(word, true) is .Literal
+        status_word(word, true) is .Literal && question_cue(word, true) is .Literal
 }
 
 priv fn status_word(word: str, expanded: bool) -> EvidenceIntent {
