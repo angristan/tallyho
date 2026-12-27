@@ -222,18 +222,25 @@ priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.
         let f = block_frame(data, t, b)?
         // A sparse frame can span the whole segment. Never scan more
         // visibility words than there are postings to decode.
-        if checked && f.bound.last / 64 - f.bound.first / 64 < f.n {
+        // Even before validation, an empty bitmap span means there is
+        // no need to test visibility at each decoded row. Only a previous
+        // complete pass permits skipping the position checks themselves.
+        let untouched = seg.all_live
+        if !untouched && f.bound.last / 64 - f.bound.first / 64 < f.n {
             p = std.num.max(p, f.bound.first / 64)
-            while p <= f.bound.last / 64 && seg.hidden[p] == 0 {
-                p += 1
-            }
-            if p > f.bound.last / 64 { continue }
+            while p <= f.bound.last / 64 && seg.hidden[p] == 0 { p += 1 }
+            untouched = p > f.bound.last / 64
+            if checked && untouched { continue }
         }
         if seg.flat.norms != 0 {
             let width = ordered_width(data, f)?
             if width <= 8 {
                 let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
-                df -= ordered_hidden(data, f, width, norms, seg.hidden.view_of())?
+                if untouched {
+                    let _ = ordered_hidden(data, f, width, norms, [])?
+                } else {
+                    df -= ordered_hidden(data, f, width, norms, seg.hidden.view_of())?
+                }
                 continue
             }
         }

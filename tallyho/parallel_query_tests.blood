@@ -16,12 +16,52 @@ priv fn check_parallel_page(index: Index, q: Query, workers: u64) needs { std.ta
     }
 }
 
+priv fn check_parallel_frequency(index: Index, q: Query, readers: u64) needs { std.tasks.Tasks } fails { Error } {
+    let stop = std.sync.WaitFlag.new()
+    let .Some(counted) = competitive_run(index, q, true, stop)? else { fail .Invalid }
+    let .Some(top) = competitive_run(index, q, false, stop)? else { fail .Invalid }
+    assert counted.frequency_workers == readers && top.frequency_workers == readers
+    assert counted.workers == 1 && top.workers == 1
+    let serial = check_competitive(index, q, true)?
+    assert serial.frequency_workers == 1 && counted.page.total == serial.page.total
+    let hits = top_k_parallel(index, q)?
+    assert hits.len() == serial.page.hits.len() && counted.page.hits.len() == hits.len()
+    for i in 0..hits.len() {
+        let expected = serial.page.hits[i]
+        assert hits[i].id == expected.id && counted.page.hits[i].id == expected.id
+        assert hits[i].score.to_bits() == expected.score.to_bits()
+        assert counted.page.hits[i].score.to_bits() == expected.score.to_bits()
+    }
+}
+
+priv fn assert_frequency_workers(index: Index, q: Query, workers: u64) needs { std.tasks.Tasks } fails { Error } {
+    let plan = plan_index(index, q, index.count)?
+    assert !index.direct_ids && ordered_size(index) == 5 && index.count >= 65536 && plan.clauses.len() == 1
+    for exact in [true, false] {
+        assert frequency_workers(index, plan, [0; 8], 5, true, exact, std.sync.WaitFlag.new())? == workers
+    }
+}
+
+// Exercise a second dispatch inside run_workers, as when multiple
+// readers query a pinned snapshot while publishing edits on the pool.
+priv fn nested_count(index: Index, q: Query, workers: u64) needs { std.tasks.Tasks } fails { Error } {
+    let runs = std.tasks.run_workers(2) { _ =>
+        try competitive_run(index, q, true, std.sync.WaitFlag.new())
+    }
+    for result in move runs {
+        let .Some(run) = result? else { fail .Invalid }
+        assert run.frequency_workers == workers && run.workers == workers
+        assert run.page.total == 81912
+    }
+}
+
 test "parallel counting merges ties, late winners, masks and overlapping edits in ID order" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-union")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.join(temp, "idx")?
-        for prefix in ["p", "a", "m", "z", "g"] {
+        // Reopening the edited index must retain all five ordered ranges.
+        for prefix in ["a", "g", "m", "p", "z"] {
             let batch = Batch {}
             for i in 0..16384u64 {
                 let text = if i % 2 == 0 { "red blue" } else { "red pad" }
@@ -36,6 +76,19 @@ test "parallel counting merges ties, late winners, masks and overlapping edits i
         assert index.direct_ids && ordered_size(index) == 5
         let workers = std.num.min(std.tasks.Tasks.width(), 5)
         if std.sys.Env.var("TALLYHO_REQUIRE_PARALLEL") == .Some("1") { assert workers > 1 }
+        let single = Query { clauses: [Clause { field: "body", text: "red" }], limit: 32 }
+        check_parallel_frequency(index, single, 1)?
+        // A shallow clean query has a summary-only path. A first
+        // top-only deep page can prune blocks before checking positions.
+        single.offset = 1
+        let .Some(cold) = competitive_run(index, single, false, std.sync.WaitFlag.new())? else { fail Error.Invalid }
+        assert cold.frequency_workers == 1
+        check_parallel_frequency(index, single, workers)?
+        single.clauses[0].text = "rare"
+        check_parallel_frequency(index, single, 1)?
+        single.clauses[0].text = "absent"
+        check_parallel_frequency(index, single, 1)?
+        single.clauses[0].text = "red"
         let q = Query { offset: 2, limit: 33, clauses: [
             Clause { field: "body", text: "red" },
             Clause { field: "body", text: "blue", boost: 1.25 },
@@ -55,6 +108,15 @@ test "parallel counting merges ties, late winners, masks and overlapping edits i
         ] }
         let _ = commit(root, edit)?
         assert reload_if_changed(root, mut index)? && !index.direct_ids && ordered_size(index) == 5
+        single.offset = 0
+        check_parallel_frequency(index, single, workers)?
+        single.tantivy_stats = true
+        single.tantivy_norms = true
+        single.offset = 5
+        single.clauses[0].boost = 0.125
+        check_parallel_frequency(index, single, workers)?
+        assert std.json.encode(top_k_parallel(index, q)?) == std.json.encode(top_k(index, q)?)
+        nested_count(index, q, workers)?
         q.offset = 0
         for physical in [true, false] {
             q.tantivy_stats = physical
@@ -74,25 +136,79 @@ test "parallel counting merges ties, late winners, masks and overlapping edits i
         assert (try search_parallel(index, q)) is .Err(.Invalid)
         for clause in mut q.clauses { clause.boost = 1.0 }
         assert std.json.encode(search_parallel(index, q)?) == std.json.encode(search(index, q)?)
+        assert std.json.encode(top_k_parallel(index, q)?) == std.json.encode(top_k(index, q)?)
+
+        // Use the same reopened generation and multi-clause query as
+        // the corruption checks below. Physical statistics skip the
+        // frequency pass but still split the counted union.
+        q.tantivy_f32 = .None
+        q.clauses[1].text = "blue"
+        let control = open_index(root)?
+        defer close(move control)
+        for physical in [true, false] {
+            q.tantivy_stats = physical
+            let .Some(run) = competitive_run(control, q, true, std.sync.WaitFlag.new())? else { fail Error.Invalid }
+            assert run.workers == workers && run.page.total == 81912
+            assert run.frequency_workers == (if physical { 1u64 } else { workers })
+        }
 
         // Replace a file without altering the pinned reader. The faulty
         // position is hidden by a deletion in the last ID range.
         let seg = index.segments[ordered_slot(index, 4)]
-        let path = "$root/seg-4.th"
+        let path = "$root/seg-5.th"
         assert seg.flat.norms != 0 && !seg.all_live && row_id(seg, 16383) == "z26383"
+        // A good summary and a bad posting CRC must still fail after
+        // parallel frequency resolution. The pinned original stays valid.
         let bytes = std.sys.Fs.read(path)?
+        let red = lookup_terms(seg, "body", "red", "term")?[0]
+        let t = term_info(seg, red)?
+        bytes[seg.start + t.offset + t.length - 1] ^= 1
+        publish(path, bytes.view_of(), false)?
+        let broken = open_index(root)?
+        defer close(move broken)
+        assert_frequency_workers(broken, single, workers)?
+        assert (try top_k_parallel(broken, single)) is .Err(.Corrupt)
+        assert (try search_parallel(broken, single)) is .Err(.Corrupt)
+        assert (try search(broken, single)) is .Err(.Corrupt)
+        assert search_parallel_cancellable(broken, single, stop)?.is_none()
+        bytes[seg.start + t.offset + t.length - 1] ^= 1
         bytes[seg.flat.norms + 16383] = 1
         bytes.put_u32_le(bytes.len() - 4, std.hash.crc32(bytes.view_of()[0..seg.start]))
         publish(path, bytes.view_of(), false)?
         let damaged = open_index(root)?
         defer close(move damaged)
-        q.tantivy_f32 = .None
-        q.clauses[1].text = "blue"
+        assert_frequency_workers(damaged, single, workers)?
         q.tantivy_stats = true
         assert (try search_parallel(damaged, q)) is .Err(.Corrupt)
         assert (try search(damaged, q)) is .Err(.Corrupt)
+        q.tantivy_stats = false
+        assert (try top_k_parallel(damaged, q)) is .Err(.Corrupt)
+        assert (try search_parallel(damaged, q)) is .Err(.Corrupt)
         assert search_parallel_cancellable(damaged, q, stop)?.is_none()
         assert search_parallel(index, q)?.total == 81912
+
+        // The middle range is untouched. Model a successful earlier
+        // position check on its old bytes: a repeat must still check CRC.
+        bytes[seg.flat.norms + 16383] = seg.map.view_of()[seg.flat.norms + 16383]
+        bytes.put_u32_le(bytes.len() - 4, std.hash.crc32(bytes.view_of()[0..seg.start]))
+        publish(path, bytes.view_of(), false)?
+        let middle = index.segments[ordered_slot(index, 2)]
+        assert middle.all_live && row_id(middle, 0) == "m10000"
+        let m = lookup_terms(middle, "body", "red", "term")?[0]
+        let info = term_info(middle, m)?
+        let data = std.sys.Fs.read("$root/seg-3.th")?
+        data[middle.start + info.offset + info.length - 1] ^= 1
+        publish("$root/seg-3.th", data.view_of(), false)?
+        let repeat = open_index(root)?
+        defer close(move repeat)
+        let intact = repeat.segments[ordered_slot(repeat, 2)]
+        assert intact.all_live && !checked_postings(intact, m)
+        mark_postings_checked(intact, m)
+        assert checked_postings(intact, m)
+        assert_frequency_workers(repeat, single, workers)?
+        assert (try top_k_parallel(repeat, single)) is .Err(.Corrupt)
+        assert (try search_parallel(repeat, single)) is .Err(.Corrupt)
+        assert (try search(repeat, single)) is .Err(.Corrupt)
     }
 }
 

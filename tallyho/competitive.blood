@@ -10,6 +10,7 @@ priv struct Execution {
     dense_windows: u64 = 0
     merged_rows: u64 = 0
     workers: u64 = 1
+    frequency_workers: u64 = 1
 }
 
 priv struct ScoreCursor {
@@ -245,12 +246,13 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool,
                               stop: std.sync.WaitFlag = std.sync.WaitFlag.new(),
                               reuse_impacts: bool = false) -> Option<Execution> fails { Error } {
     provide { std.tasks.Tasks.Deterministic } {
-        competitive_run(index, query, exact, stop, reuse_impacts)?
+        competitive_run(index, query, exact, stop, reuse_impacts, false)?
     }
 }
 
 priv fn competitive_run(index: Index, query: Query, exact: bool, stop: std.sync.WaitFlag,
-                        reuse_impacts: bool = false) -> Option<Execution> needs { std.tasks.Tasks } fails { Error } {
+                        reuse_impacts: bool = false, parallel: bool = true)
+    -> Option<Execution> needs { std.tasks.Tasks } fails { Error } {
     // These competitive bounds and precomputed impact tables use f64.
     if stop.is_set() || query.tantivy_f32 is .Some(true) || !same_analysis(index.analyzer, Analyzer {}) ||
        query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
@@ -269,7 +271,7 @@ priv fn competitive_run(index: Index, query: Query, exact: bool, stop: std.sync.
     let plan = plan_index(index, query, index.count)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let execution = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
-    let ordered = ordered_query(index, plan, query, filtered, exact, mut execution, stop, reuse_impacts)?
+    let ordered = ordered_query(index, plan, query, filtered, exact, mut execution, stop, reuse_impacts, parallel)?
     if stop.is_set() { return .None }
     if ordered { return .Some(move execution) }
     if filtered { return .None }

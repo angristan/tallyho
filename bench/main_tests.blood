@@ -92,6 +92,12 @@ test "parallel counting checks totals and leaves the top-only collector independ
             assert report.exact[0].first_cold != first && report.top_k[0].first_cold == first
             assert same_ranking(report.exact[0].hits, report.top_k[0].hits)
         }
+        request.parallel_top = true
+        assert (try measure_index(index, request, 0)) is .Err(.Invalid)
+        request.cached_impacts = false
+        let together = measure_index(index, request, 0)?
+        assert together.exact[0].total == .Some(100) && together.top_k[0].total.is_none()
+        assert same_ranking(together.exact[0].hits, together.top_k[0].hits)
         request.cached_exact = true
         assert (try measure_index(index, request, 0)) is .Err(.Invalid)
     }

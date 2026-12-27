@@ -113,7 +113,7 @@ priv fn edit_candidates(seg: Segment, mut cursors: Vec<ScoreCursor>, mut run: Ex
 // lists. Both phases share one top-k budget.
 priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bool, exact: bool,
                       mut run: Execution, stop: std.sync.WaitFlag,
-                      reuse_impacts: bool = false) -> bool
+                      reuse_impacts: bool = false, parallel: bool = false) -> bool
     needs { std.tasks.Tasks } fails { Error } {
     let ranges = ordered_size(index)
     let width = plan.clauses.len()
@@ -162,19 +162,42 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
     let impact_k = if reuse_impacts && width == 1 && same_field {
         1u64
     } else { 0u64 }
-    for seg in index.segments {
-        let first = terms.len()
+    let primary = same_field && width == 1 && (!impact_only || plan.k > IMPACT_K)
+    let probe_error: Option<Error> = .None
+    if parallel && !reuse_impacts && need_live && flat && same_field && !table && ranges >= 4 &&
+       index.count >= 65536 && (primary || !index.direct_ids) {
+        run.frequency_workers = frequency_workers(index, plan, source, ranges, primary, exact, stop) catch { e => {
+            // Retry in storage order to give an earlier error precedence.
+            // Remember this failure if cancellation cuts that retry short.
+            probe_error = .Some(e)
+            1u64
+        } }
+    }
+    if run.frequency_workers > 1 {
+        resolve_parallel(index, plan, source, primary, exact, ranges, run.frequency_workers, stop, mut terms)?
+        if stop.is_set() { return false }
+    }
+    for s in 0..index.segments.len() {
+        let seg = index.segments[s]
+        let first = s * width
         for j in 0..width {
-            if stop.is_set() { return false }
-            let term = if source[j] == j { resolve_ordered(seg, plan.clauses[j], need_live, stop, impact_k)? }
-                       else { terms[first + source[j]] }
+            if stop.is_set() {
+                if probe_error is .Some(e) { fail e }
+                return false
+            }
+            if run.frequency_workers == 1 {
+                let term = if source[j] == j { resolve_ordered(seg, plan.clauses[j], need_live, stop, impact_k)? }
+                           else { terms[first + source[j]] }
+                terms.push(term)
+            }
             if seg.has_live {
+                let term = terms[first + j]
                 df[j] += if plan.tantivy_stats { term.info.df } else { term.candidates }
                 largest = std.num.max(largest, df[j])
             }
-            terms.push(term)
         }
     }
+    if probe_error is .Some(e) { fail e }
     if stop.is_set() { return false }
     let weights: [Weight; 8] = [Weight {}; 8]
     let skewed = false
@@ -204,7 +227,7 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
     let scores: Vec<f64> = []
     let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
     let remaining: Vec<u64> = []
-    let workers = if exact && same_field && flat && !table && !skewed &&
+    let workers = if parallel && exact && same_field && flat && !table && !skewed &&
                      width > 1 && ranges >= 4 && plan.k <= 256 &&
                      index.count >= 65536 && largest * 8 >= index.count {
         union_workers(index, terms, width, ranges, stop)

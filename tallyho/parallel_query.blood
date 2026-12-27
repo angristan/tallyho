@@ -1,7 +1,7 @@
 namespace tallyho
 
-/// Like search. For broad disjunctions the caller's task pool can score
-/// disjoint ID ranges concurrently. Small or ineligible requests stay serial.
+/// Like search. The caller's task pool can check posting lists and score
+/// broad disjunctions concurrently. Small or ineligible requests stay serial.
 pub fn search_parallel(index: Index, query: Query) -> Page needs { std.tasks.Tasks } fails { Error } {
     let .Some(page) = search_parallel_cancellable(index, query, std.sync.WaitFlag.new())? else { fail .Limit }
     move page
@@ -10,17 +10,106 @@ pub fn search_parallel(index: Index, query: Query) -> Page needs { std.tasks.Tas
 /// Signal stop to discard the result. All tasks join before this returns.
 pub fn search_parallel_cancellable(index: Index, query: Query, stop: std.sync.WaitFlag)
     -> Option<Page> needs { std.tasks.Tasks } fails { Error } {
+    parallel_page(index, query, true, stop)?
+}
+
+priv fn parallel_page(index: Index, query: Query, exact: bool, stop: std.sync.WaitFlag, parallel: bool = true)
+    -> Option<Page> needs { std.tasks.Tasks } fails { Error } {
     if stop.is_set() { return .None }
     if exact_intersection(index, query, stop)? is .Some(page) { return .Some(move page) }
     if stop.is_set() { return .None }
-    if competitive_run(index, query, true, stop)? is .Some(run) {
+    if competitive_run(index, query, exact, stop, false, parallel)? is .Some(run) {
         let Execution { page, .. } = move run
         return .Some(move page)
     }
     scan_page(index, query, true, stop)?
 }
 
-// Resolve terms and compute global weights in the ordinary order. Only
+/// Like top_k. Large primary lists can be checked in parallel. Keep the
+/// running score cutoff and all top-only block pruning on the caller.
+pub fn top_k_parallel(index: Index, query: Query) -> Vec<Hit> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(page) = parallel_page(index, query, false, std.sync.WaitFlag.new())? else { fail .Limit }
+    let Page { hits, .. } = move page
+    move hits
+}
+
+// A clean impact hit can avoid the primary entirely on a shallow page.
+// On a deep page a top-only fallback can skip position checks. Never
+// read those positions speculatively: only parallelize a repeat CRC.
+priv fn primary_work(seg: Segment, term: OrderedTerm, primary: bool, exact: bool) -> bool {
+    if !primary || !seg.all_live || term.info.df < 4096 || seg.flat.norms == 0 { return false }
+    if !exact && !checked_postings(seg, term.ordinal) { return false }
+    for list in seg.flat.impacts { if list.term == term.ordinal { return true } }
+    false
+}
+
+// Querying the pool width can start native workers. Sample at most
+// eight base ranges first. The caller handles a failed lookup in
+// storage order, preserving it even if the request is cancelled.
+priv fn frequency_workers(index: Index, plan: SearchPlan, source: [u64; 8], ranges: u64,
+                          primary: bool, exact: bool, stop: std.sync.WaitFlag)
+    -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let large: u64 = 0
+    let extra = index.segments.len() - ranges
+    let probes = std.num.min(ranges, 8)
+    for i in 0..probes {
+        let seg = index.segments[extra + ranges * i / probes]
+        if !seg.has_live || seg.flat.norms == 0 || (seg.all_live && !primary) { continue }
+        for j in 0..plan.clauses.len() {
+            if stop.is_set() { return 1 }
+            if source[j] != j { continue }
+            let term = resolve_ordered(seg, plan.clauses[j], false, stop)?
+            if term.info.length < 16384 { continue }
+            if seg.all_live && !primary_work(seg, term, primary, exact) { continue }
+            large += 1
+            if large == 2 { return std.num.min(probes, std.tasks.Tasks.width()) }
+            break
+        }
+    }
+    1
+}
+
+// Each worker owns a contiguous slice in storage order, including any
+// newer edits before the first base. Compute each list once even when
+// the query repeats a word with different boosts.
+priv fn resolve_range(index: Index, plan: SearchPlan, source: [u64; 8], primary: bool,
+                      exact: bool, start: u64, end: u64, stop: std.sync.WaitFlag)
+    -> Vec<OrderedTerm> fails { Error } {
+    let width = plan.clauses.len()
+    let terms = Vec.with_capacity<OrderedTerm>((end - start) * width)
+    for s in start..end {
+        let seg = index.segments[s]
+        let first = terms.len()
+        for j in 0..width {
+            if stop.is_set() { return [] }
+            if source[j] != j { terms.push(terms[first + source[j]]); continue }
+            let term = resolve_ordered(seg, plan.clauses[j], true, stop)?
+            if primary_work(seg, term, primary, exact) {
+                let _ = ordered_frequency(seg, term.ordinal, term.info, stop)?
+                term.checked = true
+            }
+            terms.push(term)
+        }
+    }
+    move terms
+}
+
+priv fn resolve_parallel(index: Index, plan: SearchPlan, source: [u64; 8], primary: bool, exact: bool,
+                         ranges: u64, workers: u64, stop: std.sync.WaitFlag, mut terms: Vec<OrderedTerm>)
+    needs { std.tasks.Tasks } fails { Error } {
+    let extra = index.segments.len() - ranges
+    let groups = std.tasks.run_workers(workers) { i =>
+        let start = if i == 0 { 0u64 } else { extra + ranges * i / workers }
+        try resolve_range(index, plan, source, primary, exact, start, extra + ranges * (i + 1) / workers, stop)
+    }
+    // Even when cancelled, propagate failures from completed work.
+    for group in move groups {
+        let part = match move group { .Ok(value) => move value, .Err(e) => fail e }
+        if !stop.is_set() { for term in part { terms.push(term) } }
+    }
+}
+
+// Compute global weights in the ordinary order. Only
 // split counted unions: their block validation is independent of the
 // local heap floor. Keep single-list cutoffs and skewed queries serial.
 priv fn union_workers(index: Index, terms: Vec<OrderedTerm>, width: u64, ranges: u64,
