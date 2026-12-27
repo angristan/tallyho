@@ -215,28 +215,12 @@ priv fn evaluate(data: Collection) -> RelevanceReport fails { tallyho.Error } {
     move report
 }
 
-priv fn read_collection() -> Collection needs { std.sys.Stdio } fails { tallyho.Error } {
-    let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
-        if buf.len() > 32 * 1024 * 1024 { fail .Limit }
-    }
-    let raw = buf.to_str() catch { e => fail tallyho.Error.Invalid }
-    std.json.decode<Collection>(raw) catch { e => fail tallyho.Error.Invalid }
-}
-
 priv fn relevance() -> u8 needs { std.sys.Stdio } {
-    let data = read_collection() catch {
-        e => {
-            std.sys.Stdio.eprintln("relevance input: ${benchmark_error(e)}")
-            return 1
-        }
+    let data = read_json<Collection>(32 * 1024 * 1024) catch {
+        e => return report_error("relevance input", e)
     }
     let report = evaluate(data) catch {
-        e => {
-            std.sys.Stdio.eprintln("relevance: ${benchmark_error(e)}")
-            return 1
-        }
+        e => return report_error("relevance", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

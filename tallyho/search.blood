@@ -570,20 +570,6 @@ priv fn match_rows(seg: Segment, query: Query, plan: SearchPlan,
     rows
 }
 
-priv fn matches_for(index: Index, query: Query) -> Vec<Address> fails { Error } {
-    let plan = plan_index(index, query, 0)?
-    let fields = Map.new<str, FieldStats>()
-    let out: Vec<Address> = []
-    let json_work = JSON_QUERY_WORK
-    for s in 0..index.segments.len() {
-        let rows = match_rows(index.segments[s], query, plan, fields, mut json_work)?
-        for r in 0..rows.len() {
-            if !rows[r].blocked { out.push(Address { segment: s, row: r }) }
-        }
-    }
-    out
-}
-
 /// Evaluate all matching rows, including unranked and filtered requests.
 pub fn search_exhaustive(index: Index, query: Query) -> Page fails { Error } {
     general_search(index, query, false)?

@@ -96,37 +96,9 @@ priv fn builder_collect(field: Field, analyzer: Analyzer, base: u64, mut extents
     Number { name: field.name.clone(), value: count.to_i64() }
 }
 
-priv fn builder_field(field: Field, analyzer: Analyzer, row: u64, mut extents: Vec<u64>,
-                      mut lists: Map<(str, str), Vec<Posting>>) -> Number fails { Error } {
-    let positions: Map<str, Vec<u64>> = Map.new()
-    let length = builder_collect(field, analyzer, 0, mut extents, mut positions)?
-    for pair in move positions.into_entries() {
-        let (word, offsets) = move pair
-        lists.push_entry((field.name.clone(), move word), Posting { row, positions: move offsets })
-    }
-    move length
-}
-
-priv fn builder_term_order(a: ((str, str), Vec<Posting>), b: ((str, str), Vec<Posting>)) -> Ordering {
-    std.Ord.cmp(a.0, b.0)
-}
-
 priv fn builder_append(mut data: Vec<u8>, bytes: [u8]) fails { Error } {
     if bytes.len() > BUILDER_SEGMENT_LIMIT - data.len() { fail .Limit }
     data.push_bytes(bytes)
-}
-
-priv fn builder_dictionary(move lists: Map<(str, str), Vec<Posting>>, mut data: Vec<u8>) -> Vec<Term> fails { Error } {
-    let entries = lists.into_entries()
-    entries.sort_unstable_by(builder_term_order)
-    let terms: Vec<Term> = Vec.with_capacity(entries.len())
-    for pair in move entries {
-        let (key, items) = move pair
-        let (field, word) = move key
-        let encoded = encode_list(items)?
-        terms.push(builder_write_term(move field, move word, items.len(), encoded.view_of(), mut data)?)
-    }
-    terms
 }
 
 priv fn builder_write_term(move field: str, move word: str, df: u64, encoded: [u8],

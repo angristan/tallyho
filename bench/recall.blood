@@ -204,13 +204,7 @@ priv fn recall_query(data: RecallData, topic: RecallTopic, questions: bool = fal
 }
 
 priv fn recall_input() -> (RecallData, str) needs { std.sys.Stdio } fails { tallyho.Error } {
-    let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
-        // The full FiQA test collection with 768 F32 coordinates per item
-        // occupies about 390 MiB as JSON with hexadecimal vectors.
-        if buf.len() > 448 * 1024 * 1024 { fail .Limit }
-    }
-    let raw = buf.to_str() catch { _ => fail tallyho.Error.Invalid }
-    let data = std.json.decode<RecallData>(raw) catch { _ => fail tallyho.Error.Invalid }
-    (move data, std.enc.hex_str(std.crypto.sha256(raw)))
+    // The full FiQA test collection with 768 F32 coordinates per item
+    // occupies about 390 MiB as JSON with hexadecimal vectors.
+    hashed_input<RecallData>(448 * 1024 * 1024)?
 }

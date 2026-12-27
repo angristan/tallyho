@@ -21,13 +21,7 @@ priv struct PassageData {
 }
 
 priv fn passage_input() -> (PassageData, str) needs { std.sys.Stdio } fails { tallyho.Error } {
-    let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
-        if buf.len() > 96 * 1024 * 1024 { fail .Limit }
-    }
-    let raw = buf.to_str() catch { _ => fail tallyho.Error.Invalid }
-    let data = std.json.decode<PassageData>(raw) catch { _ => fail tallyho.Error.Invalid }
-    (move data, std.enc.hex_str(std.crypto.sha256(raw)))
+    hashed_input<PassageData>(96 * 1024 * 1024)?
 }
 
 priv fn check_conversation_id(id: str) fails { tallyho.Error } {
@@ -200,8 +194,7 @@ priv fn passage_run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.
 
 priv fn passages(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let output = passage_run(args) catch {
-        e => { std.sys.Stdio.eprintln("passages: ${benchmark_error(e)}"); return 1 }
+        e => return report_error("passages", e)
     }
-    std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(output)
 }

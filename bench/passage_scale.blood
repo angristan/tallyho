@@ -362,8 +362,7 @@ priv fn passage_scale(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std
     let q = if args.len() < 2 { 24u64 } else { (try std.num.parse_u64(args[1])).ok() ?? 0 }
     if n < 100 || n > 5000 || q == 0 || q > 128 { return 2 }
     let report = scale_study(n, q) catch {
-        e => { std.sys.Stdio.eprintln("passage-scale: ${benchmark_error(e)}"); return 1 }
+        e => return report_error("passage-scale", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

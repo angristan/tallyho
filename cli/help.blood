@@ -1,0 +1,99 @@
+namespace th
+
+priv fn help() -> str {
+    """
+    Usage: th COMMAND [INDEX [ARG]]
+      stats, headers, verify, compact, maintain, schema, analyzer, payload INDEX
+      gc INDEX    remove verified unreferenced segments in a dedicated index
+      get INDEX ID | get-typed INDEX ID | query INDEX TEXT | query-typed INDEX TEXT
+      query-index INDEX TEXT | header INDEX ID
+      parse-index, parse-index-lenient INDEX  {text, options?}
+    Read one JSON request from stdin:
+      commit INDEX                       Batch
+      append INDEX                       {documents: [AppendDocument], schema?, analyzer?, payload?, expected_generation?}
+      commit-typed INDEX                 TypedBatch
+      commit-vectors INDEX               {schema, analyzer?, storage?, documents?: [{id, fields?, stored?, embeddings?}], deletes?}
+                                          F64 (default) preserves bits; F32 and I8 permanently round stored vectors
+      knn INDEX                          {embedding, k?, min_cosine?, tags?, ranges?, allowed_ids?}
+      build-ann INDEX GRAPH.ann          HnswOptions; replaces GRAPH.ann
+      sync-ann INDEX GRAPH.ann           refresh and replace GRAPH.ann, no input
+      ann-knn INDEX GRAPH.ann            {query: KnnQuery, search?: AnnSearch}
+      ann-hybrid INDEX GRAPH.ann         {query: HybridQuery, search?: AnnSearch}
+      split-passages                     {messages: [PassageMessage], options?: PassageOptions}
+      plan-passages INDEX                PassageBatch; returns {generation, inputs}
+      commit-passages INDEX              {batch: PassageBatch, expected_generation?, vectors?: [{source, ordinal, text, values}]}
+                                          Supply vectors in plan order, preserving each input's source, ordinal and text.
+      search-passages INDEX              PassageQuery
+      ann-passages INDEX GRAPH.ann       {query: PassageQuery, search?: AnnSearch}
+      suggest, typo-search INDEX         {field, text, prefix?, max_edits?, allowed_ids?, limit?}
+      spelling-search INDEX              {field, text, max_edits?, max_alternatives?, limit?}
+      hybrid INDEX                       {lexical, embedding, k?, window?, fusion?, rank_constant?, lexical_weight?, vector_weight?, min_cosine?, evidence?, answer?}
+      search-notes INDEX                 {lexical, evidence, k?, window?}
+                                          fusion: Rrf (default) or Relative; evidence: {text, field?, intent?}
+      train-model MODEL                  {documents: [string], options?: LsaOptions}; replaces MODEL
+      model-info MODEL                   show model ID, dimensions and vocabulary size
+      encode-text MODEL                  {text, field?}
+      commit-text INDEX MODEL            {batch: TypedBatch, source?, field?}
+      search-text INDEX MODEL            {text, source?, field?, lexical?, k?, window?, rank_constant?, lexical_weight?, vector_weight?, min_cosine?}
+      import-json INDEX                  {schema, analyzer?, documents?: [{id, source: string}], deletes?}
+      import-json-with-payload INDEX     {batch: JsonBatch, payload: string}
+      commit-with-payload INDEX          {batch: Batch, payload: string}
+      commit-typed-with-payload INDEX    {batch: TypedBatch, payload: string}
+      search, top, count INDEX           Query
+      search-highlighted INDEX           {query, fields: [{field, mode?, width?, boundary?}]}
+      search-sorted INDEX                {query?, keys: [SortKey]}
+      top-hits INDEX                     {field, query?, size?, per_group?, prefix?}
+      fast-values INDEX                  {id, field, kind?: typed|number|keyword}
+      fast-field-values INDEX            {field, ids} -> first numeric value or null per ID
+      fast-json INDEX                    {id, field, keys, kind: Text|I64|U64|F64|Bool}
+      fast-json-stats INDEX              {field, keys, kind: Text|I64|U64|F64|Bool}
+      fast-stats INDEX                   {field, kind?: typed|number|keyword}
+      explain INDEX ID                   Query
+      similar INDEX ID                   Similarity
+      similar-text INDEX                 {text: [Field], options?: Similarity}
+      aggregate, typed-aggregate INDEX   {query?, aggregation}
+      aggregate-tree INDEX               {query?, tree: {specs: [{name, parent?, level, docvalue_fields?}], max_buckets?}}
+      numeric-buckets INDEX              {query?, buckets: {field, interval?, offset?, count_values?, min_doc_count?,
+                                           hard_bounds?, extended_bounds?, max_buckets?, max_work?}}
+      filter-buckets INDEX               {query?, buckets: {filters: [{name, query}], other?, nested?, max_buckets?, max_work?}}
+      missing-bucket INDEX               {query?, field, nested?}
+      multi-terms INDEX                  {query?, buckets: {fields, size?, max_buckets?, max_work?}}
+      multi-collect INDEX                {query, aggregations?: [{name, aggregation}], tree?, max_buckets?}
+      collect-facets INDEX               {query?, facets: {field, roots, size?, max_buckets?, max_work?}}
+      facet-filter INDEX                 {field, path} -> Query
+      snippet INDEX                      {query, id, field, width?}
+      best-passage INDEX                 {query, id, field, width?, open?, close?}
+      collapse INDEX                     {field, kind: keyword|number, query?}
+      field-stats INDEX                  {field}
+      term-stats INDEX                   {field, term}
+      terms INDEX                        {field, prefix?, after?, limit?, physical?}
+      terms-with-prefix INDEX            {field, prefix?, after?, limit?, physical?, filter?: Query}
+      term-vector INDEX                  {id, fields?}
+      document-similarity INDEX          {left, right, fields?}
+    Stream JSON Lines from one snapshot:
+      postings INDEX                     {field, term} (analyzed term; alias visit-postings)
+      visit-fast-json INDEX              {query?, selector: {field, keys, kind}}
+      search-after INDEX                 Query (offset 0, limit per page)
+      search-sorted-after INDEX          {query?, keys: [SortKey]} (offset 0, limit per page)
+    Convert JSON without opening an index:
+      encode-facet                       [string] -> canonical FacetEscaped path
+      decode-facet                       canonical FacetEscaped path -> [string]
+      tokenize                           {text, tokenizer?}
+      with-stopwords                     {preset, tokenizer?} -> Tokenizer
+      analyze-tokens                     {text, analyzer?}
+      question-clauses                   {text, analyzer?, field?}
+      support-clauses                    {text, analyzer?, field?}
+      split-compounds                    {text, dictionary, tokens?, preserve_original?}
+      shingles                           {tokens, width, preserve_original?}
+      parse, parse-lenient               {text, options?}
+      parse-typed, parse-typed-lenient   {schema, text, options?}
+      typed-document                     {schema, document}
+      typed-clause, typed-filter         {schema, field, value}
+      typed-range, typed-fast-range      {schema, field, lower?, upper?, include_lower?, include_upper?}
+    Examples:
+      echo '{"text":"Raincoat sale","dictionary":["rain","coat"]}' | th split-compounds
+      echo '{"buckets":{"fields":["team","region"]}}' | th multi-terms ./index
+      echo '{"field":"title","prefix":"da"}' | th terms ./index
+      echo '{"limit":100}' | th search-after ./index
+    """
+}

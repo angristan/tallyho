@@ -90,6 +90,18 @@ priv fn store_flat(documents: [Document], terms: Vec<Term>, mut common: Vec<u16>
     }
 }
 
+// Callers handle literal escapes (127) and check the ordinal against their own dictionary.
+@inline
+priv fn word_ordinal(seg: Segment, code: u8, bytes: [u8], mut r: bind.Reader) -> u64 fails { Error } {
+    if code < 127 {
+        if code.to_u64() >= seg.flat.common.len() { fail .Corrupt }
+        return seg.flat.common[code.to_u64()].to_u64()
+    }
+    if r.at >= bytes.len { fail .Corrupt }
+    r.at += 1
+    (code.to_u64() - 128) * 256 + bytes[r.at - 1].to_u64()
+}
+
 priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Document fails { Error } {
     let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
     let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
@@ -109,14 +121,7 @@ priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Docum
             r.at += n
             continue
         }
-        let ordinal = if code < 127 {
-            if code.to_u64() >= seg.flat.common.len() { fail .Corrupt }
-            seg.flat.common[code.to_u64()].to_u64()
-        } else {
-            if r.at >= bytes.len { fail .Corrupt }
-            r.at += 1
-            (code.to_u64() - 128) * 256 + bytes[r.at - 1].to_u64()
-        }
+        let ordinal = word_ordinal(seg, code, bytes, mut r)?
         if ordinal >= term_count(seg) { fail .Corrupt }
         let word = term_word(seg, ordinal)?
         if word.len() > size - buffer.len() { fail .Corrupt }

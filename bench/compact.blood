@@ -209,8 +209,7 @@ pub fn compact(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     let q = if args.len() < 2 { 32u64 } else { (try std.num.parse_u64(args[1])).ok() ?? 0 }
     if n < 100 || n > 100000 || q == 0 || q > 256 { return 2 }
     let report = compact_study(n, q) catch {
-        e => { std.sys.Stdio.eprintln("compact: ${benchmark_error(e)}"); return 1 }
+        e => return report_error("compact", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

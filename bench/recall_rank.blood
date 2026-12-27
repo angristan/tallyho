@@ -384,12 +384,11 @@ priv fn recall(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
         e => { std.sys.Stdio.eprintln("recall options: ${benchmark_error(e)}"); return 2 }
     }
     let (data, digest) = recall_input() catch {
-        e => { std.sys.Stdio.eprintln("recall input: ${benchmark_error(e)}"); return 1 }
+        e => return report_error("recall input", e)
     }
     let report = recall_study(data, options) catch {
-        e => { std.sys.Stdio.eprintln("recall: ${benchmark_error(e)}"); return 1 }
+        e => return report_error("recall", e)
     }
     report.input_sha256 = move digest
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

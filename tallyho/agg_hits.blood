@@ -275,7 +275,10 @@ priv struct HitSelector {
 // matching row and spec, even when the row belongs to many parent buckets.
 priv fn tree_sort(mut state: Collector, spec: u64, level: Level, columns: Columns, row: u64)
     -> Option<i64> fails { Error } {
-    while state.selectors.len() <= spec { state.selectors.push(HitSelector {}) }
+    if state.selectors.len() <= spec {
+        state.selectors.reserve(spec + 1 - state.selectors.len())
+        while state.selectors.len() <= spec { state.selectors.push(HitSelector {}) }
+    }
     if state.selectors[spec].visit == state.visit { return state.selectors[spec].value }
     let value: Option<i64> = .None
     charge_aggregation(mut state, 0, level.field.len())?

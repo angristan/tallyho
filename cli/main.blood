@@ -44,25 +44,23 @@ priv fn line(value: str) needs { std.sys.Stdio } fails { tallyho.Error } {
     std.sys.Stdio.write_out("$value\n") catch { _ => fail tallyho.Error.Io }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error, StaleAppend } {
-    if args.is_empty() { fail tallyho.Error.Invalid }
-    let op = args[0].replace("_", "-")
-    let arity: u64 = match op {
+priv fn command_arity(op: str) -> u64 fails { tallyho.Error } {
+    match op {
         "help" | "--help" | "-h" | "typed-document" | "typed-clause" | "typed-range" | "typed-fast-range" | "typed-filter" => 1,
         "encode-facet" | "decode-facet" | "split-passages" => 1,
         "tokenize" | "with-stopwords" | "analyze-tokens" | "question-clauses" | "support-clauses" |
         "split-compounds" | "shingles" |
         "parse" | "parse-lenient" | "parse-typed" | "parse-typed-lenient" => 1,
         "get" | "get-typed" | "query" | "query-typed" | "query-index" | "explain" | "similar" => 3,
+        "header" | "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" | "ann-passages" => 3,
+        "commit-text" | "search-text" => 3,
         "parse-index" | "parse-index-lenient" | "fast-json-stats" | "visit-fast-json" => 2,
         "search-sorted" | "top-hits" | "fast-values" | "fast-json" | "fast-stats" | "numeric-buckets" => 2,
         "filter-buckets" | "missing-bucket" | "multi-terms" | "multi-collect" |
         "collect-facets" | "facet-filter" | "best-passage" | "similar-text" => 2,
         "commit-vectors" | "knn" | "hybrid" | "search-notes" | "suggest" | "typo-search" | "spelling-search" => 2,
         "plan-passages" | "commit-passages" | "search-passages" => 2,
-        "header" | "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" | "ann-passages" => 3,
         "train-model" | "encode-text" | "model-info" => 2,
-        "commit-text" | "search-text" => 3,
         "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
         "commit-with-payload" | "commit-typed-with-payload" |
         "schema" | "analyzer" | "payload" | "typed-aggregate" | "aggregate-tree" |
@@ -73,7 +71,12 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
         "count" | "collapse" | "search-after" | "search-sorted-after" | "search-highlighted" => 2,
         _ => fail tallyho.Error.Invalid,
     }
-    if args.len() != arity { fail tallyho.Error.Invalid }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error, StaleAppend } {
+    if args.is_empty() { fail tallyho.Error.Invalid }
+    let op = args[0].replace("_", "-")
+    if args.len() != command_arity(op)? { fail tallyho.Error.Invalid }
     match op {
         "help" | "--help" | "-h" => line(help())?,
         "append" => append(args[1])?,

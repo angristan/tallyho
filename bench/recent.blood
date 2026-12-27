@@ -60,11 +60,7 @@ priv fn recent(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let repeats = (try std.num.parse_u64(args[1])).ok() ?? 0
     if size < 256 || size > 100_000 || repeats < 1 || repeats > 10_000 { return 2 }
     let report = recent_run(size, repeats) catch {
-        e => {
-            std.sys.Stdio.eprintln("recent: ${benchmark_error(e)}")
-            return 1
-        }
+        e => return report_error("recent", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

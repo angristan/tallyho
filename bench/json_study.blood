@@ -165,11 +165,7 @@ pub fn json_study(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let repeats = (try positive(args[5], 10000)).ok() ?? 0
     if n == 0 || repeats == 0 { return 2 }
     let report = projection_run(args[0], args[1], args[2], args[3] == "stored", n, repeats) catch {
-        e => {
-            std.sys.Stdio.eprintln("json-study: ${benchmark_error(e)}")
-            return 1
-        }
+        e => return report_error("json-study", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

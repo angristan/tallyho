@@ -4,7 +4,7 @@ priv fn json_agg_root(level: Level) -> AggregationTree {
     AggregationTree { specs: [AggSpec { name: "root", level: level.clone() }] }
 }
 
-priv fn check_bad_json_level(index: Index, level: Level) fails { Error } {
+priv fn check_bad_json_level(index: Index, level: Level) {
     let request = Aggregation { levels: [level.clone()] }
     let tree = json_agg_root(level)
     assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
@@ -21,26 +21,26 @@ test "JSON aggregation validates paths, scalar domains and combinations without 
     assert (try aggregate_tree(index, Query {}, json_agg_root(dates))) is .Err(.Invalid)
     let invalid: Vec<FieldKind> = [.Bytes, .Ip, .Json, .Facet, .Keyword]
     for kind in invalid {
-        check_bad_json_level(index, json_agg_level("terms", kind))?
+        check_bad_json_level(index, json_agg_level("terms", kind))
     }
     for level in [
         json_agg_level("stats", .Text), json_agg_level("numeric_cardinality", .Text),
         json_agg_level("sum", .Bool), json_agg_level("cardinality", .Bool),
         json_agg_level("date_histogram", .I64), json_agg_level("facet", .Text),
         json_agg_level("cardinality", .U64), json_agg_level("histogram", .F64),
-    ] { check_bad_json_level(index, level)? }
+    ] { check_bad_json_level(index, level) }
     let level = json_agg_level("terms", .U64)
     level.field = "j"
-    check_bad_json_level(index, level)?
+    check_bad_json_level(index, level)
     level.field = ""
     level.numeric_type = "i64"
-    check_bad_json_level(index, level)?
+    check_bad_json_level(index, level)
     level.numeric_type = ""
     level.missing = .Some("-1")
-    check_bad_json_level(index, level)?
+    check_bad_json_level(index, level)
     level.missing = .None
     level.json = .Some(JsonFastField { field: "j", keys: [], kind: .Text })
-    check_bad_json_level(index, level)?
+    check_bad_json_level(index, level)
     for keys in [Vec.filled(33, ""), [std.text.repeat("é", 256)]] {
         level.json = .Some(JsonFastField { field: "j", keys: keys.clone(), kind: .I64 })
         let request = Aggregation { levels: [level.clone()] }
@@ -100,7 +100,7 @@ test "empty JSON object keys and zero-shard ranges resolve their explicit domain
     assert reduce_aggregation_trees([], tree)?[0].path == ["root", "last"]
     assert reduce_aggregation_trees([], tree)?[0].count == 0
     level.ranges[0].from_value = .Some(-1)
-    check_bad_json_level(index, level)?
+    check_bad_json_level(index, level)
 }
 
 priv fn check_source_compatibility(left: Index, right: Index, level: Level, compatible: bool) fails { Error } {

@@ -60,11 +60,7 @@ priv fn typed_bound_value(text: str, mut at: u64, kind: FieldKind) -> Option<Typ
     .Some(typed_read_value(text, mut at, kind)?)
 }
 
-priv fn typed_operand(f: SchemaField, text: str, mut at: u64, operators: bool) -> Clause fails { Error } {
-    typed_operand_mode(f, text, mut at, operators, false)?
-}
-
-priv fn typed_operand_mode(f: SchemaField, text: str, mut at: u64, operators: bool, score_exact: bool)
+priv fn typed_operand(f: SchemaField, text: str, mut at: u64, operators: bool = false, score_exact: bool = false)
     -> Clause fails { Error } {
     if f.kind is .Json { return typed_json_operand(f, text, mut at)? }
     let field = f.name
@@ -156,7 +152,7 @@ priv fn typed_text_clause(text: str, mut at: u64, field: str, p: QueryParser) ->
         let b = text.byte(at)
         if b == '<' || b == '>' || b == '[' || b == '{' {
             let i = p.typed.names.get(field) catch { _ => fail .Invalid }
-            return typed_operand(p.typed.schema.fields[i], text, mut at, false)?
+            return typed_operand(p.typed.schema.fields[i], text, mut at)?
         }
         if b == '=' || b == '!' { fail .Invalid }
     }
@@ -181,8 +177,8 @@ priv fn typed_configured_operand(text: str, mut at: u64, mut p: QueryParser, fie
     let i = p.typed.names.get(field) catch { _ => fail .Invalid }
     let look = at
     if p.typed.schema.fields[i].kind is .Json || !query_keyword(text, mut look, "IN") || !query_take(text, mut look, '[') {
-        let clause = typed_operand_mode(p.typed.schema.fields[i], text, mut at, p.options.keyword_operators,
-                                        p.options.score_exact)?
+        let clause = typed_operand(p.typed.schema.fields[i], text, mut at, p.options.keyword_operators,
+                                   p.options.score_exact)?
         if !p.options.tantivy_boolean { clause.boost = query_boost(text, mut at)? }
         if required { clause.occur = "must" }
         if excluded { clause.occur = "not" }

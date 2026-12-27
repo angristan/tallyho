@@ -92,11 +92,7 @@ priv fn nested(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     let repeats = (try std.num.parse_u64(args[1])).ok() ?? 0
     if size < 256 || size > 100_000 || repeats < 1 || repeats > 10_000 { return 2 }
     let report = nested_run(size, repeats) catch {
-        e => {
-            std.sys.Stdio.eprintln("nested: ${benchmark_error(e)}")
-            return 1
-        }
+        e => return report_error("nested", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

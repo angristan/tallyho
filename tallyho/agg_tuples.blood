@@ -131,7 +131,10 @@ priv fn sort_tuples(groups: Vec<Group>, parent: u64, level: Level, plans: Vec<Fa
     let keys: Vec<Vec<i64>> = []
     for i in order {
         // Keep the original child indexes aligned with the metric keys.
-        while keys.len() < i { keys.push([]) }
+        if keys.len() < i {
+            keys.reserve(i + 1 - keys.len())
+            while keys.len() < i { keys.push([]) }
+        }
         let key: Vec<i64> = []
         let parts = std.json.decode<Vec<str>>(node.children.keys_view()[i]) catch { _ => fail .Corrupt }
         if parts.len() != plans.len() { fail .Corrupt }

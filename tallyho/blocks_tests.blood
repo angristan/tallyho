@@ -1,5 +1,180 @@
 namespace tallyho
 
+// Measure before reserving. The expanded budget alone does not bound the
+// wire size: a position delta can occupy ten bytes.
+priv fn block_size(items: Vec<Posting>, table: BlockTable) -> u64 fails { Error } {
+    let size = table.payload
+    let left = POSTING_UNITS - table.df * POSTING_COST
+    for b in 0..table.blocks {
+        let base = b * 128
+        let n = std.num.min(table.df - base, 128)
+        let bits: u64 = 0
+        for i in base..(base + n) {
+            let row = items[i].row
+            if row == std.u64.MAX || (i > 0 && row <= items[i - 1].row) { fail .Invalid }
+            if i > base { bits |= row - items[i - 1].row - 1 }
+            let p = items[i].positions.view_of()
+            if p.len == 0 { fail .Invalid }
+            if p.len > left { fail .Limit }
+            left -= p.len
+            if !(table.mode is .Position) {
+                if table.mode is .Freq { size += bind.varint_len(p.len) }
+                continue
+            }
+            size += bind.varint_len(p.len) + bind.varint_len(p[p.len - 1])
+            let prev: u64 = 0
+            for j in 0..(p.len - 1) {
+                if p[j] >= p[j + 1] { fail .Invalid }
+                size += bind.varint_len(p[j] - prev)
+                prev = p[j]
+            }
+        }
+        size += 1 + ((n - 1) * gap_width(bits) + 7) / 8
+        if size > POSTING_BYTES { fail .Limit }
+    }
+    size
+}
+
+priv fn encode_blocks(items: Vec<Posting>) -> Vec<u8> fails { Error } {
+    encode_blocks_mode(items, .Position)?
+}
+
+priv fn encode_blocks_mode(items: Vec<Posting>, mode: PostingMode) -> Vec<u8> fails { Error } {
+    if items.len() > POSTING_UNITS / POSTING_COST { fail .Limit }
+    let table = block_table(items.len(), std.u64.MAX)
+    table.mode = mode
+    let size = block_size(items, table)?
+    let out: Vec<u8> = Vec.with_capacity(size)
+    start_blocks(mut out, table)
+    let total: u64 = 0
+    for b in 0..table.blocks {
+        let base = b * 128
+        let n = std.num.min(table.df - base, 128)
+        let stats = write_payload(mut out, items, base, n, mode)
+        total += stats.total
+        finish_block(mut out, table, b, items[base].row, items[base + n - 1].row, stats, total)
+    }
+    out
+}
+
+priv fn write_payload(mut out: Vec<u8>, items: Vec<Posting>, base: u64, n: u64, mode: PostingMode) -> PayloadStats {
+    let total: u64 = 0
+    let bits: u64 = 0
+    for i in 1..n {
+        bits |= items[base + i].row - items[base + i - 1].row - 1
+    }
+    let width = gap_width(bits)
+    out.push(width.to_u8())
+    pack_gaps(mut out, n, width) { i => items[base + i].row }
+    if mode is .Basic { return PayloadStats { peak: 1, pos: out.len(), total: n } }
+    let peak: u64 = 0
+    for i in base..(base + n) {
+        let p = items[i].positions.view_of()
+        peak = std.num.max(peak, p.len)
+        total += p.len
+        bind.Pack.pack(p.len, mut out.items)
+        if mode is .Position { bind.Pack.pack(p[p.len - 1], mut out.items) }
+    }
+    let pos = out.len()
+    if mode is .Freq { return PayloadStats { peak, pos, total } }
+    for i in base..(base + n) {
+        let p = items[i].positions.view_of()
+        let prev: u64 = 0
+        for j in 0..(p.len - 1) {
+            bind.Pack.pack(p[j] - prev, mut out.items)
+            prev = p[j]
+        }
+    }
+    PayloadStats { peak, pos, total }
+}
+
+// The third byte alone would make a v2 df exceed the expansion budget.
+priv fn encode_list(items: Vec<Posting>) -> Vec<u8> fails { Error } {
+    encode_list_mode(items, .Position)?
+}
+
+priv fn encode_list_mode(items: Vec<Posting>, mode: PostingMode) -> Vec<u8> fails { Error } {
+    let n = items.len()
+    if n == 0 || n > 128 { return encode_blocks_mode(items, mode)? }
+    let limit = std.u32.MAX.to_u64()
+    let last = items[n - 1].row
+    if last > limit { return encode_blocks_mode(items, mode)? }
+    let table = block_table(n, std.u64.MAX)
+    table.mode = mode
+    let size = block_size(items, table)?
+    if !(mode is .Position) {
+        // The entire remainder is one payload, with no positions stream.
+        // Basic lists derive both frequency bounds directly from df.
+        let out: Vec<u8> = Vec.with_capacity(size - table.payload + 24)
+        let peak: u64 = 0
+        let total: u64 = 0
+        if mode is .Freq {
+            for item in items {
+                peak = std.num.max(peak, item.positions.len())
+                total += item.positions.len()
+            }
+        }
+        start_small(mut out, mode, n, items[0].row, last, peak, total)
+        let _ = write_payload(mut out, items, 0, n, mode)
+        return move out
+    }
+    let peak: u64 = 0
+    let total: u64 = 0
+    let counts: u64 = 1
+    let bits: u64 = 0
+    for i in 0..n {
+        let p = items[i].positions.view_of()
+        if p[p.len - 1] > limit { return encode_blocks(items)? }
+        peak = std.num.max(peak, p.len)
+        total += p.len
+        counts += bind.varint_len(p.len) + bind.varint_len(p[p.len - 1])
+        if i > 0 { bits |= items[i].row - items[i - 1].row - 1 }
+    }
+    counts += ((n - 1) * gap_width(bits) + 7) / 8
+    let first = items[0].row
+    let header = 3 + bind.varint_len(first) + bind.varint_len(total) + bind.varint_len(counts)
+    if n > 1 { header += bind.varint_len(last - first) + bind.varint_len(peak) }
+    let out: Vec<u8> = Vec.with_capacity(size - table.payload + header)
+    start_small(mut out, mode, n, first, last, peak, total)
+    bind.Pack.pack(counts, mut out.items)
+    let _ = write_payload(mut out, items, 0, n, mode)
+    out
+}
+
+priv fn block_bounds(data: [u8], rows: u64) -> Vec<BlockBound> fails { Error } {
+    let t = open_blocks(data, rows)?
+    let out: Vec<BlockBound> = Vec.with_capacity(t.blocks)
+    for b in 0..t.blocks {
+        let frame = block_frame(data, t, b)?
+        out.push(frame.bound)
+    }
+    out
+}
+
+priv fn block_counts(data: [u8], rows: u64) -> Vec<Frequency> fails { Error } {
+    block_counts_mode(data, rows, .Position)?
+}
+
+priv fn skip_blocks(data: [u8], rows: u64, start: u64, end: u64) -> Vec<Frequency> fails { Error } {
+    let t = open_blocks(data, rows)?
+    let out: Vec<Frequency> = []
+    if start >= end || start >= rows { return out }
+    let first = seek_block(data, t, start)?
+    let values: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    for b in first..t.blocks {
+        let f = block_frame(data, t, b)?
+        if f.bound.first >= end { break }
+        frame_counts(data, f, mut values)?
+        for i in 0..f.n {
+            let v = values[i]
+            if v.row >= end { return out }
+            if v.row >= start { out.push(v) }
+        }
+        if f.bound.last >= end - 1 { break }
+    }
+    out
+}
+
 priv fn compare_blocks(items: Vec<Posting>, rows: u64) -> Vec<u8> fails { Error } {
     let data = encode_blocks(items)?
     let decoded = decode_blocks(data.view_of(), rows)?

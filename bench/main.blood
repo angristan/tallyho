@@ -192,12 +192,7 @@ priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64)
 }
 
 priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
-    let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
-        if buf.len() > 1048576 { fail .Limit }
-    }
-    let raw = buf.to_str() catch { e => fail tallyho.Error.Invalid }
-    let request = std.json.decode<Request>(raw) catch { e => fail tallyho.Error.Invalid }
+    let request = read_json<Request>(1024 * 1024)?
     if request.repeats == 0 || request.repeats > 100000 { fail .Invalid }
     let begin = std.perf.now_ns()
     let index = if request.parallel_open { tallyho.open_index_parallel(root)? } else { tallyho.open_index(root)? }
@@ -220,13 +215,9 @@ pub fn main() -> u8 {
         if args.len() == 1 && args[0] == "--relevance" { return relevance() }
         if args.len() == 2 && args[0] == "--stream" {
             let report = ingest(args[1]) catch {
-                e => {
-                    std.sys.Stdio.eprintln("stream: ${benchmark_error(e)}")
-                    return 1
-                }
+                e => return report_error("stream", e)
             }
-            std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-            return 0
+            return write_report(std.json.encode(report))
         }
         if !args.is_empty() && args[0] == "--nested" {
             return nested(args.slice(1, args.len()))

@@ -65,14 +65,7 @@ priv fn compact_record(seg: Segment, row: u64, mut words: CompactWords) -> Optio
         let code = bytes[r.at]
         r.at += 1
         if code == 127 { return .None }
-        let ordinal = if code < 127 {
-            if code.to_u64() >= seg.flat.common.len() { fail .Corrupt }
-            seg.flat.common[code.to_u64()].to_u64()
-        } else {
-            if r.at >= bytes.len { fail .Corrupt }
-            r.at += 1
-            (code.to_u64() - 128) * 256 + bytes[r.at - 1].to_u64()
-        }
+        let ordinal = word_ordinal(seg, code, bytes, mut r)?
         if ordinal >= words.dictionary.len() { fail .Corrupt }
         if words.dictionary[ordinal].text.is_empty() &&
            !compact_word(seg, ordinal, mut words.dictionary[ordinal])? { return .None }

@@ -1,0 +1,43 @@
+namespace measure
+
+// Whole JSON requests only. Streaming ingestion limits each line separately.
+priv fn read_input(limit: u64) -> str needs { std.sys.Stdio } fails { tallyho.Error } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
+        if buf.len() > limit { fail .Limit }
+    }
+    buf.to_str() catch { _ => fail tallyho.Error.Invalid }
+}
+
+priv fn read_json<T: std.Json>(limit: u64) -> T needs { std.sys.Stdio } fails { tallyho.Error } {
+    let raw = read_input(limit)?
+    std.json.decode<T>(raw) catch { _ => fail tallyho.Error.Invalid }
+}
+
+priv fn hashed_input<T: std.Json>(limit: u64) -> (T, str) needs { std.sys.Stdio } fails { tallyho.Error } {
+    let raw = read_input(limit)?
+    let data = std.json.decode<T>(raw) catch { _ => fail tallyho.Error.Invalid }
+    (move data, std.enc.hex_str(std.crypto.sha256(raw)))
+}
+
+priv fn write_report(output: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn report_error(mode: str, e: tallyho.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${mode}: ${benchmark_error(e)}")
+    1
+}
+
+priv fn benchmark_error(e: tallyho.Error) -> str {
+    match e {
+        .Invalid => "invalid document or query",
+        .Corrupt => "corrupt index or unexpected benchmark result",
+        .Unsupported => "unsupported index",
+        .Limit => "size limit exceeded",
+        .Io => "I/O failure",
+        .Missing => "missing index or document",
+        .Uncertain => "publication outcome uncertain",
+    }
+}

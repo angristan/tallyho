@@ -3,7 +3,7 @@ namespace measure
 priv const ANN_DIM: u64 = 48
 priv const ANN_K: u64 = 10
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct AnnTiming {
     filtered: bool
     ef: u64
@@ -354,10 +354,9 @@ pub fn ann(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
         if args[2] != "clustered" && args[2] != "uniform" { return 2 }
         let search = tallyho.AnnSearch { ef: if args[0] == "read" { 200 } else { 100 }, adaptive: args[0] == "read-adaptive" }
         let read = ann_read(args[3], args[1], args[2] == "clustered", search) catch {
-            e => { std.sys.Stdio.eprintln("ann: ${benchmark_error(e)}"); return 1 }
+            e => return report_error("ann", e)
         }
-        std.sys.Stdio.write_out("${std.json.encode(read)}\n") catch { std.sys.IoError { .. } => return 1 }
-        return 0
+        return write_report(std.json.encode(read))
     }
     let mode = if args.is_empty() { "all" } else { args[0].clone() }
     let distribution = if args.len() < 2 { "clustered" } else { args[1].clone() }
@@ -368,11 +367,7 @@ pub fn ann(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
        n < 100 || n > 100000 || count == 0 || count > 10000 { return 2 }
     let output = if args.len() < 5 { "" } else { args[4].clone() }
     let report = ann_study(mode, distribution, n, count, output) catch {
-        e => {
-            std.sys.Stdio.eprintln("ann: ${benchmark_error(e)}")
-            return 1
-        }
+        e => return report_error("ann", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }

@@ -228,7 +228,7 @@ priv fn large_page(mut pages: std.bytes.Bytes, hits: Vec<tallyho.Hit>) fails { t
     }
 }
 
-priv fn large_timing(percent: u64, timing: AnnTiming, pages: std.bytes.Bytes) -> LargeTiming {
+priv fn large_timing(percent: u64, move timing: AnnTiming, pages: std.bytes.Bytes) -> LargeTiming {
     LargeTiming { percent, timing, pages_blake3: std.enc.hex_str(std.hash.blake3(pages.view_of())) }
 }
 
@@ -288,7 +288,7 @@ priv fn large_exact(index: tallyho.Index, dir: str, q: u64, mut report: LargeRep
             truth.winners.push(move ids)
         }
         let timing = ann_summary(mut samples, q * ANN_K, q * ANN_K, percent < 100, 0, false)
-        report.runs.push(large_timing(percent, timing, pages))
+        report.runs.push(large_timing(percent, move timing, pages))
     }
     truth.blake3 = large_checksum(truth)
     large_publish("$dir/truth.json", truth)?
@@ -357,7 +357,7 @@ priv fn large_search(reader: tallyho.Ann, dir: str, mut report: LargeReport)
             timing.adaptive = search.adaptive
             timing.mean_breadth = breadth.to_f64() / q.to_f64()
             timing.fallbacks = fallbacks
-            let run = large_timing(percent, timing, pages)
+            let run = large_timing(percent, move timing, pages)
             run.sign_queries = sign_queries
             run.sign_seeds = sign_seeds
             run.filtered_queries = filtered_queries
@@ -596,8 +596,7 @@ pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.ta
         .Some(std.json.decode_bytes<tallyho.AnnCheckpoint>(bytes.view_of()) catch { std.json.Bad { .. } => return 2 })
     } else { .None }
     let report = large_run(phase, args[1], value, receipt, parallel) catch {
-        e => { std.sys.Stdio.eprintln("ann-scale $phase: ${benchmark_error(e)}"); return 1 }
+        e => return report_error("ann-scale $phase", e)
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }
-    0
+    write_report(std.json.encode(report))
 }
