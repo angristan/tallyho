@@ -55,7 +55,7 @@ priv struct Sample {
     still_pending: bool
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Refresh {
     start_ns: u64
     served_ns: u64
@@ -63,6 +63,7 @@ priv struct Refresh {
     first: u64
     count: u64
     generation: u64
+    reloaded: bool
     ready: bool
 }
 
@@ -201,9 +202,9 @@ priv fn publish(root: str, request: Request, origin: u64, mut worker: Worker)
 priv fn sample(index: tallyho.Index, request: Request, parallel: bool, origin: u64, done: std.sync.Latch,
                start: u64, status: str, mut worker: Worker) -> bool
     needs { std.tasks.Tasks } fails { tallyho.Error } {
+    let searched = if status == "pinned" { start } else { std.perf.now_ns() }
     let query = (worker.samples.len() + worker.slot - 2) % request.queries.len()
     let q = request.queries[query]
-    let searched = if status == "pinned" { start } else { std.perf.now_ns() }
     let page = if parallel { tallyho.search_parallel(index, q)? } else { tallyho.search(index, q)? }
     let fetched = std.perf.now_ns()
     let get_ns: Option<u64> = .None
@@ -236,6 +237,12 @@ priv fn while_loading(index: tallyho.Index, progress: tallyho.ReloadProgress, re
     false
 }
 
+// A filesystem without reliable file identity or change timestamps can
+// require a full reopen even when the generation has not changed.
+priv fn check_progress(prior: u64, generation: u64, reloaded: bool) fails { tallyho.Error } {
+    if generation < prior || (generation > prior && !reloaded) { fail .Corrupt }
+}
+
 priv fn serve(root: str, request: Request, parallel: bool, origin: u64, done: std.sync.Latch,
               mut index: tallyho.Index, mut worker: Worker)
     needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
@@ -251,13 +258,14 @@ priv fn serve(root: str, request: Request, parallel: bool, origin: u64, done: st
             let end_ns = std.perf.now_ns() - origin
             let (ready, served_ns) = move served
             let generation = tallyho.stats(index).generation
-            if generation < prior || changed? != (generation > prior) { fail .Corrupt }
+            let reloaded = changed?
+            check_progress(prior, generation, reloaded)?
             worker.refreshes.push(Refresh { start_ns: start - origin, served_ns, end_ns,
-                first, count: worker.samples.len() - first, generation, ready: ready? })
+                first, count: worker.samples.len() - first, generation, reloaded, ready: ready? })
         } else {
             let refresh = tallyho.try_reload_if_changed(root, mut index)?
             let generation = tallyho.stats(index).generation
-            if generation < prior || (generation > prior) != (refresh == .Reloaded) { fail .Corrupt }
+            check_progress(prior, generation, refresh == .Reloaded)?
             let status = match refresh { .Busy => "busy", .Reloaded => "reloaded", .Unchanged => "unchanged" }
             let _ = sample(index, request, parallel, origin, done, start, status, mut worker)?
         }
@@ -421,8 +429,8 @@ priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
             if refresh.first != consumed || refresh.count == 0 || end > reader.samples.len() ||
                refresh.start_ns < prior_end || refresh.start_ns > reader.samples[refresh.first].start_ns ||
                reader.samples[end - 1].end_ns > refresh.served_ns || refresh.served_ns > refresh.end_ns ||
-               (!refresh.ready && end < reader.samples.len()) || refresh.end_ns > reader.stopped_ns ||
-               refresh.generation < pinned { fail .Corrupt }
+               (!refresh.ready && end < reader.samples.len()) || refresh.end_ns > reader.stopped_ns { fail .Corrupt }
+            check_progress(pinned, refresh.generation, refresh.reloaded)?
             let latest = if refresh.ready { refresh.served_ns } else { refresh.end_ns }
             check_refresh(report, refresh.start_ns, latest, refresh.generation, starts, mut even, mut odd)?
             for i in refresh.first..end {
@@ -441,7 +449,7 @@ priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
                s.reload_ns > s.end_ns - s.start_ns || s.generation < prior || s.generation > last ||
                s.documents.to_i64() != counts[s.generation - base] { fail .Corrupt }
             if !report.queued {
-                if (s.status == "reloaded") != (s.generation > prior) { fail .Corrupt }
+                check_progress(prior, s.generation, s.status == "reloaded")?
                 if s.status != "busy" {
                     check_refresh(report, s.start_ns, s.start_ns + s.reload_ns, s.generation, starts, mut even, mut odd)?
                 }
@@ -499,8 +507,18 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("contention: need 1..8 readers and BLOOD_THREADS >= readers + 2")
             return 2
         }
-        let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch { _ => return 1 }
-        let request = std.json.decode_bytes<Request>(bytes.view_of()) catch { _ => return 2 }
+        let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch {
+            _ => {
+                std.sys.Stdio.eprintln("contention: cannot read request (32 MiB limit)")
+                return 1
+            }
+        }
+        let request = std.json.decode_bytes<Request>(bytes.view_of()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("contention: invalid JSON request")
+                return 2
+            }
+        }
         if request.queued && std.tasks.Tasks.width() < readers * 2 + 2 {
             std.sys.Stdio.eprintln("contention: queued refresh needs BLOOD_THREADS >= 2 * readers + 2")
             return 2
@@ -518,8 +536,23 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { _ => return 1 }
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch {
+            _ => {
+                std.sys.Stdio.eprintln("contention: cannot write report")
+                return 1
+            }
+        }
         0
+    }
+}
+
+test "a reload may reopen a generation but only a reload can advance it" {
+    check_progress(7, 7, false)?
+    check_progress(7, 7, true)?
+    check_progress(7, 9, true)?
+    assert (try check_progress(7, 9, false)) is .Err(.Corrupt)
+    for changed in [false, true] {
+        assert (try check_progress(7, 6, changed)) is .Err(.Corrupt)
     }
 }
 
