@@ -153,3 +153,118 @@ test "split identifiers stay ambiguous when the next piece is denied, including 
         }
     }
 }
+
+priv fn ranked_replies(root: str) needs { std.sys.Fs } fails { Error } {
+    let batch = example_passages()
+    // Equal lengths and term frequencies give lexical order 0,1,2,3,4.
+    // Vector order is 0,1,4,3,2. Only the user mentions approval at 1.
+    let questions = ["Gate details?", "Gate approved?", "Gate options?", "Gate result?", "Gate revision?"]
+    let replies = ["North entrance.", "South entrance.", "Proposal: west.", "Confirmed: east.", "Approved: north."]
+    let source = PassageSource { id: "a", messages: [] }
+    for i in 0..questions.len() {
+        source.messages.push(PassageMessage { id: "q$i", role: "user", text: questions[i].clone() })
+        source.messages.push(PassageMessage { id: "a$i", role: "assistant", text: replies[i].clone() })
+    }
+    batch.sources = [move source, passage_source("b", ["Gate access for deliveries."])]
+    let _ = example_publish(example_update(root, batch)?, [
+        [1.0, 0.0], [1.0, 0.1], [1.0, 0.5], [1.0, 0.4], [1.0, 0.3], [1.0, 0.2]
+    ])?
+    batch.scope = "other"
+    batch.sources = [passage_source("outside", ["Gate"])]
+    let _ = example_publish(example_update(root, batch)?, [[1.0, 0.0]])?
+}
+
+test "inferred status follows the winning branch while source votes and ranks stay fixed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-branch-choice")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ranked_replies(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        q.lexical.clauses = [Clause { field: "body", text: "gate" }]
+        q.second_match = true
+        for lexical in [false, true] {
+            q.lexical_weight = if lexical { 2.0 } else { 0.5 }
+            q.evidence = .None
+            let base = search_passages(index, q)?
+            assert base.hits[0].id == passage_id("shop", "a", 0)
+            q.evidence = .Some(EvidenceQuery { text: "What did we decide?" })
+            let page = search_passages(index, q)?
+            assert page.candidates == 2 && page.hits.len() == 2
+            let hit = page.hits[0]
+            assert hit.source == "a" && page.hits[1].source == "b"
+            assert hit.score == base.hits[0].score && page.hits[1].score == base.hits[1].score
+            assert std.json.encode(hit.vector) == std.json.encode(base.hits[0].vector)
+            assert std.json.encode(hit.lexical) == std.json.encode(base.hits[0].lexical)
+            let ordinal: u64 = if lexical { 3 } else { 4 }
+            assert hit.id == passage_id("shop", "a", ordinal) && hit.promoted is .Some(.Current)
+            assert hit.preference_rank == .Some(if lexical { 4 } else { 3 })
+            let branch = if lexical { hit.lexical } else { hit.vector }
+            let .Some(best) = branch else { fail Error.Invalid }
+            assert best.ordinal == 0 && best.rank == 1
+            assert hit.second_match is .Some(s) && s.id == base.hits[0].id && s.score == best.score
+            assert hit.before.len() == 1 && hit.before[0].ordinal == ordinal - 1
+            if lexical { assert hit.after.len() == 1 && hit.after[0].ordinal == 4 }
+            else { assert hit.after.is_empty() }
+
+            q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?" })
+            let earlier = search_passages(index, q)?
+            let result = earlier.hits[0]
+            if lexical {
+                assert result.passage.ordinal == 2 && result.promoted is .Some(.Earlier)
+                assert result.preference_rank == .Some(3)
+            } else {
+                // Vector rank five is within the score band, but outside the four candidates.
+                assert result.passage.ordinal == 0 && result.promoted.is_none() && result.preference_rank.is_none()
+            }
+        }
+    }
+}
+
+test "deep preferences respect passage masks, context gaps and explicit or coded intent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-choice-mask")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ranked_replies(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        q.context = 3
+        q.evidence = .Some(EvidenceQuery { text: "What was decided?" })
+        let ids: Vec<str> = [passage_id("shop", "a", 0), passage_id("shop", "a", 1), passage_id("shop", "a", 2)]
+        ids.push(passage_id("shop", "a", 4))
+        q.lexical.allowed_ids = .Some(ids.clone())
+        let page = search_passages(index, q)?
+        assert page.candidates == 1 && page.hits[0].preference_rank == .Some(3)
+        assert page.hits[0].passage.ordinal == 4 && page.hits[0].before.is_empty()
+        assert page.hits[0].second_match.is_none()
+        q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?" })
+        let earlier = search_passages(index, q)?
+        assert earlier.hits[0].passage.ordinal == 2 && earlier.hits[0].preference_rank == .Some(4)
+        assert earlier.hits[0].promoted is .Some(.Earlier) && earlier.hits[0].after.is_empty()
+        q.evidence = .Some(EvidenceQuery { text: "What was decided?" })
+        ids.truncate(3)
+        q.lexical.allowed_ids = .Some(move ids)
+        let masked = search_passages(index, q)?
+        assert masked.hits[0].passage.ordinal == 0 && masked.hits[0].after.len() == 2
+        assert masked.hits[0].preference_rank.is_none() && masked.hits[0].promoted.is_none()
+        q.lexical.allowed_ids = .None
+        for evidence in [
+            EvidenceQuery { text: "What was decided?", intent: .Current },
+            EvidenceQuery { text: "What was decided?", intent: .Literal },
+            EvidenceQuery { text: "What was decided for XA-31?" }
+        ] {
+            q.evidence = .Some(evidence.clone())
+            let guarded = search_passages(index, q)?
+            assert guarded.hits[0].preference_rank.is_none()
+            if evidence.intent is .Current {
+                assert guarded.hits[0].passage.ordinal == 1 && guarded.hits[0].promoted is .Some(.Current)
+            } else {
+                assert guarded.hits[0].passage.ordinal == 0 && guarded.hits[0].promoted.is_none()
+            }
+        }
+    }
+}

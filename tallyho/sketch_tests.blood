@@ -1,0 +1,80 @@
+namespace tallyho
+
+test "sketch fits documents deterministically and folds accents and plurals" {
+    let model = fit_sketch(["Cafés", "cats", "cats"], SketchOptions {})?
+    let again = fit_sketch(["cats", "cafes", "cats"], SketchOptions {})?
+    assert sketch_info(model).model == sketch_info(again).model
+    assert sketch_info(model).terms == 2
+    let .Some(a) = embed_sketch(model, "dense", "The cafés")? else { fail Error.Invalid }
+    let .Some(b) = embed_sketch(again, "dense", "le cafe")? else { fail Error.Invalid }
+    assert a.values == b.values
+    assert embed_sketch(model, "dense", "the et de")?.is_none()
+    assert embed_sketch(model, "dense", "unseen")?.is_some()
+}
+
+test "sketch has bounded head, stable tail and compact storage" {
+    let docs: Vec<str> = []
+    for i in 0..96 { docs.push("term$i common") }
+    let model = fit_sketch(docs, SketchOptions { dimensions: 64 })?
+    let info = sketch_info(model)
+    assert info.dimensions == 64 && info.terms == 48
+    assert info.model != sketch_info(fit_sketch(docs, SketchOptions { dimensions: 128 })?).model
+    assert info.model != sketch_info(fit_sketch(["common"], SketchOptions { dimensions: 64 })?).model
+    let .Some(a) = embed_sketch(model, "dense", "common common term95 term200")? else { fail Error.Invalid }
+    let field = embedding_field_as(a, .I8)?
+    let .Bytes(bytes) = field.value else { fail Error.Invalid }
+    assert bytes.len() < 64 + 100
+    let decoded = decode_embedding(field)?
+    assert decoded.model == info.model && decoded.values.len() == 64
+    let norm = 0.0
+    for i in 0..a.values.len() {
+        assert (a.values[i] - decoded.values[i]).abs() < 0.005
+        norm += a.values[i] * a.values[i]
+    }
+    assert (norm - 1.0).abs() < 1e-12
+}
+
+test "sketch checks fit, field and work limits, including discarded terms" {
+    assert (try fit_sketch([], SketchOptions {})) is .Err(.Invalid)
+    assert (try fit_sketch(["the"], SketchOptions {})) is .Err(.Invalid)
+    assert (try fit_sketch(["abcd"], SketchOptions { dimensions: 63 })) is .Err(.Invalid)
+    assert (try fit_sketch(["abcd"], SketchOptions { dimensions: 4097 })) is .Err(.Limit)
+    assert (try fit_sketch(Vec.filled<str>(2049, "test"), SketchOptions {})) is .Err(.Limit)
+    let model = fit_sketch(["abcd"], SketchOptions {})?
+    assert (try embed_sketch(model, "bad field", "hello")) is .Err(.Invalid)
+    assert (try embed_sketch(model, std.text.repeat("x", 1025), "hello")) is .Err(.Limit)
+    assert (try embed_sketch(model, "dense", std.text.repeat(" ", 262145))) is .Err(.Limit)
+    assert embed_sketch(model, "dense", std.text.repeat("x", 129))?.is_none()
+    assert embed_sketch(model, "dense", "été 鉄道 🚄")?.is_some()
+    let discarded = std.text.repeat("a ", 131072)
+    assert (try fit_sketch(Vec.filled<str>(9, discarded), SketchOptions {})) is .Err(.Limit)
+}
+
+test "sketch distinguishes an exact stem, a related prefix and unrelated text" {
+    let model = fit_sketch(["navigateur", "navigation", "apricot"], SketchOptions {})?
+    let .Some(a) = embed_sketch(model, "dense", "navigateur")? else { fail Error.Invalid }
+    let .Some(b) = embed_sketch(model, "dense", "navigation")? else { fail Error.Invalid }
+    let .Some(c) = embed_sketch(model, "dense", "apricot")? else { fail Error.Invalid }
+    let related = 0.0
+    let unrelated = 0.0
+    for i in 0..a.values.len() {
+        related += a.values[i] * b.values[i]
+        unrelated += a.values[i] * c.values[i]
+    }
+    assert related > 0.0 && related < 1.0 && related > unrelated
+}
+
+test "sketch counts each stem once per document and caps the fitting vocabulary" {
+    let a = fit_sketch(["saffron saffron blue", "blue"], SketchOptions {})?
+    let b = fit_sketch(["blue", "saffron blue"], SketchOptions {})?
+    assert sketch_info(a).model == sketch_info(b).model
+    let .Some(e) = embed_sketch(a, "dense", "blue saffron")? else { fail Error.Invalid }
+    assert e.values[1] > e.values[0]
+    let docs: Vec<str> = []
+    for i in 0..17 {
+        let text = ""
+        for j in 0..4096 { text.push("n${i * 4096 + j} ") }
+        docs.push(move text)
+    }
+    assert (try fit_sketch(docs, SketchOptions {})) is .Err(.Limit)
+}

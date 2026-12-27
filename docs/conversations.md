@@ -225,7 +225,17 @@ the other branch's best passage. For a time preference it compares close
 matches in the first eight sources. With `Auto`, only the reply or
 unlabelled text can supply a requested value or status. A bare
 confirmation cannot displace a supplied value on wording alone.
-`Auto` keeps the leading citation when these signals tie. With explicit
+`Auto` keeps the leading citation when these signals tie. If it infers
+a time preference without a single distinct code, it can also inspect
+eligible passages at ranks three and four of the winning branch. Each
+must be within 0.15 cosine or at least half the original lexical score.
+A change to either citation sets `preference_rank` to 3 or 4. The
+extra passages have no effect on branch scores or the source rank.
+The check stops once a favorable, unambiguous reply supplies the
+requested kind of value. Explicit intent and exact code selection
+keep the original two-citation comparison.
+
+With explicit
 `Earlier` or `Current`, chronology can break a tie in status within
 0.08 cosine or at least 80% of the best lexical score. Earlier ordinals
 win for `Earlier`, later ones for `Current`. Passage queries support

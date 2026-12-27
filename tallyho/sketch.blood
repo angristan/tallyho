@@ -1,0 +1,145 @@
+namespace tallyho
+
+/// Fixed-width lexical sketch for short English and French texts. Store with
+/// add_embedding_as(..., .I8) for one byte per coordinate plus the THV header.
+@derive(Copy, std.Json)
+pub struct SketchOptions {
+    /// 64 through 4096, inclusive.
+    pub dimensions: u64 = 2048
+}
+
+pub struct SketchModel {
+    priv plan: TokenPlan
+    priv dimensions: u64
+    priv vocabulary: Map<str, u64> = Map.new()
+    priv weights: Vec<f64> = []
+    priv fallback: f64
+    priv identity: str = ""
+}
+
+/// The terms count includes only stems with a dedicated coordinate.
+pub fn sketch_info(model: SketchModel) -> ModelInfo {
+    ModelInfo { model: model.identity.clone(), dimensions: model.dimensions, terms: model.weights.len() }
+}
+
+priv fn sketch_plan() -> TokenPlan fails { Error } {
+    let base = Tokenizer {
+        ascii_folding: true, max_token_bytes: 128,
+        stopwords: ["i", "my", "you", "your", "we", "our", "he", "she", "its", "were", "been",
+                    "do", "did", "does", "have", "has", "had", "from", "can", "could", "would",
+                    "what", "where", "which", "who", "when", "how", "why",
+                    "quoi", "comment", "quand", "pourquoi"]
+    }
+    let config = with_stopwords(with_stopwords(base, "en")?, "fr")?
+    // Use one stemmer across mixed-language documents. Folding and prefix
+    // overlap also cover French forms that Porter2 leaves distinct.
+    config.language = "en_snowball"
+    token_plan(move config)?
+}
+
+priv fn sketch_counts(plan: TokenPlan, text: str, mut stream: TokenStream) -> Map<str, u64> fails { Error } {
+    if text.len() > 262144 { fail .Limit }
+    let counts = Map.new<str, u64>()
+    for token in token_stream(text, plan, mut stream)? {
+        let i = counts.ensure_str(token.text, 0)
+        let values = counts.values_view_mut()
+        values[i] += 1
+    }
+    move counts
+}
+
+// Split the IDF between the document and query in a symmetric dot product.
+priv fn sketch_weight(n: u64, df: u64) -> f64 {
+    std.f64.sqrt(1.0 + std.f64.ln((1 + n).to_f64() / (1 + df).to_f64()))
+}
+
+/// Fit on at most 2,048 documents. Refit on the same sample to recreate the
+/// space. Limits: 256 KiB per text, 16 MiB total, 1,048,576 candidate words
+/// before filtering, 65,536 distinct stems. Tokens over 128 bytes are skipped.
+pub fn fit_sketch(documents: Vec<str>, options: SketchOptions) -> SketchModel fails { Error } {
+    let dimensions = options.dimensions
+    if dimensions < 64 || documents.is_empty() { fail .Invalid }
+    if dimensions > 4096 || documents.len() > 2048 { fail .Limit }
+    let plan = sketch_plan()?
+    let stream = TokenStream { candidates: 1_048_576 }
+    let remaining = BUILDER_DOCUMENT_LIMIT
+    let df = Map.new<str, u64>()
+    for text in documents {
+        if text.len() > remaining { fail .Limit }
+        remaining -= text.len()
+        let counts = sketch_counts(plan, text, mut stream)?
+        for word in counts.keys_view() {
+            let at = df.ensure_str(word, 0)
+            if df.len() > 65536 { fail .Limit }
+            let values = df.values_view_mut()
+            values[at] += 1
+        }
+    }
+    if df.len() == 0 { fail .Invalid }
+    let order = Vec.with_capacity<u64>(df.len())
+    for i in 0..df.len() { order.push(i) }
+    order.sort_unstable_by { a, b =>
+        df.values_view()[b].cmp(df.values_view()[a]).then(df.keys_view()[a].cmp(df.keys_view()[b]))
+    }
+    // Reserve at least a quarter of the space for morphology and unseen
+    // words. The most frequent stems never collide with this hashed tail.
+    let keep = std.num.min(df.len(), dimensions * 3 / 4)
+    let fallback = sketch_weight(documents.len(), df.values_view()[order[keep - 1]])
+    let model = SketchModel { plan: move plan, dimensions, fallback }
+    // Version the feature recipe and fingerprint the normalized token plan
+    // and weights. Document order cannot affect the resulting coordinates.
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(std.json.encode(model.plan.tokenizer), mut bytes.items)
+    bytes.push_u64_le(dimensions)
+    bytes.push_u64_le(fallback.to_bits())
+    for i in 0..keep {
+        let at = order[i]
+        let word = df.keys_view()[at]
+        let weight = sketch_weight(documents.len(), df.values_view()[at])
+        model.vocabulary.insert_str_view(word, i)
+        model.weights.push(weight)
+        bind.Pack.pack(word, mut bytes.items)
+        bytes.push_u64_le(weight.to_bits())
+    }
+    model.identity = "sketch-v1:${std.enc.hex_str(std.hash.blake3(bytes.view_of()))}"
+    move model
+}
+
+// Two disjoint signed projections reduce the effect of any single collision.
+priv fn sketch_hash(mut values: Vec<f64>, start: u64, word: str, weight: f64) {
+    let hash = std.hash.crc32(word).to_u64()
+    let width = (values.len() - start) / 2
+    for i in 0..2 {
+        let slot = start + i * width + (hash >> 1) % width
+        values[slot] += if hash & 1 == 0 { weight } else { -weight }
+        hash >>= 16
+    }
+}
+
+/// Encode a document or query. None indicates no usable features. A sketch
+/// measures lexical and prefix overlap; hash collisions can create false hits.
+pub fn embed_sketch(model: SketchModel, field: str, text: str) -> Option<Embedding> fails { Error } {
+    if field.len() > 1024 { fail .Limit }
+    if !valid_name(field) { fail .Invalid }
+    let stream = TokenStream {}
+    let counts = sketch_counts(model.plan, text, mut stream)?
+    if counts.len() == 0 { return .None }
+    let values = Vec.filled<f64>(model.dimensions, 0.0)
+    let start = model.weights.len()
+    for i in 0..counts.len() {
+        let word = counts.keys_view()[i]
+        let tf = 1.0 + std.f64.ln(counts.values_view()[i].to_f64())
+        if model.vocabulary.lookup_str(word) is .Some(slot) {
+            values[slot] = tf * model.weights[slot]
+        } else {
+            sketch_hash(mut values, start, word, tf * model.fallback * 0.5)
+        }
+        // A weaker shared feature connects nearby spellings. Only cut at
+        // a character boundary, including on scripts left intact by folding.
+        if word.len() >= 4 && word.is_char_boundary(4) {
+            sketch_hash(mut values, start, word[0..4], tf * 0.65)
+        }
+    }
+    if !unit_vector(mut values) { return .None }
+    .Some(Embedding { field: field.clone(), model: model.identity.clone(), values: move values })
+}

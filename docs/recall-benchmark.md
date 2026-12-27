@@ -126,6 +126,56 @@ uses the default local model and fits at most 2,048 evenly spaced
 documents in input order. A missing projection yields no dense hits;
 the fused order then falls back to the lexical branch with ID ties.
 
+### Compare question plans and isolated scopes
+
+Use `--recall questions lexical` to measure
+[question clauses and lexical answer decisions](hybrid.md#search-short-notes-without-a-vector).
+The `questions` prefix also accepts `lsa`, `sketch 2048` or a vector
+configuration such as `768 F32`. Omit the prefix to retain the original
+BM25 clauses. The [sketch](lsa.md#try-a-lexical-sketch) takes a width
+from 64 through 4,096 and stores I8 vectors. Both local models fit the
+same document sample. The report flags `questions` and `term_answers`.
+With a missing projection the `questions` replay also runs lexical
+evidence and assessment. `report.py` checks lexical scores within each
+query plan and exact vector order across plans.
+
+A `scope` filter limits eligible hits. For fully separate statistics
+and local models, partition the input first. For example, with the
+encoded notes, Python 3.12+ and both benchmark binaries:
+
+```bash
+i=0
+while IFS= read -r part; do
+  i=$((i + 1))
+  input="$work/scope-$i.json"
+  printf '%s' "$part" > "$input"
+  reports=()
+  for version in old new; do
+    bin=./bench-013
+    forms=(lexical lsa 768-F32)
+    if [[ $version == new ]]; then
+      bin=./bench-th
+      forms+=(questions-lexical questions-lsa questions-sketch-2048 questions-768-F32)
+    fi
+    for form in "${forms[@]}"; do
+      IFS=- read -ra args <<< "$form"
+      out="$work/scope-$i-$version-$form.json"
+      "$bin" --recall "${args[@]}" < "$input" > "$out"
+      reports+=("$out")
+    done
+  done
+  python3 -ISB tests/recall/report.py --check-cosine "$input" "${reports[@]}" \
+    > "$work/summary-$i.json"
+done < <(jq -c '. as $d | [.queries[].scope] | unique[] as $s |
+  $d | .documents |= map(select(.scope == $s)) |
+  .queries |= map(select(.scope == $s))' "$work/encoded.json")
+```
+
+Keep per-question IDs for paired counts. Sum correct, returned and
+positive counts before computing precision and coverage across scopes.
+A missing assessment counts as abstention. For the original clause plan
+the lexical-only arm has no answer policy.
+
 ## JSON contract
 
 Each document needs `id`, `title` and `body`; each query needs `id`,

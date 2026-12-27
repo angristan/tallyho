@@ -20,6 +20,12 @@ priv struct EvidencePlan {
     need: ValueKind = .Any
     asked: Set<str> = Set.new()
     multiple: bool = false
+    local: bool = false
+    anchors: Set<str> = Set.new()
+    measure: Measure = .Any
+    counted: str = ""
+    subject: str = ""
+    confirmation: bool = false
 }
 
 priv fn use_evidence(plan: EvidencePlan) -> bool {
@@ -83,7 +89,7 @@ priv fn question_intent(words: Vec<str>) -> EvidenceIntent {
     let current = false
     for word in words {
         match word {
-            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" |
+            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" | "before" | "avant" |
             "rejected" | "abandoned" | "discarded" | "proposal" | "proposed" | "suggested" | "draft" |
             "ancienne" | "ancien" | "origine" | "initiale" | "initialement" | "auparavant" | "départ" |
             "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" |
@@ -92,12 +98,12 @@ priv fn question_intent(words: Vec<str>) -> EvidenceIntent {
             "decide" | "decided" | "decision" | "pick" | "picked" | "choose" | "chosen" | "settle" |
             "settled" | "current" | "currently" | "now" | "latest" | "revised" | "updated" | "actual" |
             "correct" | "corrected" | "correction" | "instead" | "replaced" | "replacement" |
-            "actually" | "amended" | "agree" | "chose" | "adopted" |
+            "actually" | "amended" | "agree" | "chose" | "adopted" | "choosing" | "vote" | "won" |
             "finale" | "finalement" | "retenu" | "retenue" | "décidé" | "décision" | "choisi" | "choisie" |
             "validé" | "validée" | "confirmé" | "confirmée" | "définitif" | "définitive" | "désormais" |
             "actuel" | "actuelle" | "maintenant" | "corrigé" | "corrigée" | "rectifié" | "rectifiée" |
             "remplace" | "remplacé" | "remplacée" | "réellement" | "vrai" | "vraie" | "rectification" |
-            "approuvé" | "approuvée" | "adopté" | "adoptée" => current = true,
+            "approuvé" | "approuvée" | "adopté" | "adoptée" | "réservé" | "réservée" | "retenir" | "vérification" => current = true,
             _ => {}
         }
     }
@@ -120,8 +126,36 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
         let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic: q.intent is .Auto }
         if assess || (plan.automatic && !(intent is .Literal)) {
             plan.need = requested_value(words)
+            if plan.need is .Number {
+                plan.measure = requested_measure(words, mut plan.counted)
+                plan.subject = measurement_subject(words)
+            }
             if !(plan.need is .Any) {
-                for word in words { let _ = plan.asked.insert_str_view(word) }
+                for word in words {
+                    let _ = plan.asked.insert_str_view(word)
+                    // Also recognize "150 g" when the question used "150g".
+                    if plan.need is .Number {
+                        let n = numeric_prefix(word)
+                        if n != 0 && n < word.len() && !(measure_unit(word[n..]) is .Any) {
+                            let _ = plan.asked.insert_str_view(word[0..n])
+                        }
+                    }
+                }
+            }
+            // An optional answer check must never change a preference.
+            if assess || !plan.subject.is_empty() {
+                for word in words {
+                    if word.len() > 2 && question_weight(word) == 1.0 && status_word(word) is .Literal {
+                        let _ = plan.anchors.insert(english_stem(word))
+                    }
+                }
+            }
+            if assess && !words.is_empty() {
+                plan.confirmation = match words[0] {
+                    "do" | "does" | "did" | "is" | "are" | "can" | "was" | "were" | "has" | "have" |
+                    "est" | "peut" | "a" | "ont" | "sont" => true,
+                    _ => false
+                }
             }
             if assess && plan.code.is_empty() {
                 let at: u64 = 0
@@ -142,26 +176,38 @@ priv struct EvidenceSignals {
     confirmed: bool = false
     reply: bool = false
     supplied: bool = false
+    matched: u64 = 0
+}
+
+priv fn status_word(word: str) -> EvidenceIntent {
+    match word {
+        "proposal" | "proposed" | "suggest" | "suggested" | "idea" | "tentative" | "draft" |
+        "initial" | "original" | "originally" | "initially" | "provisional" |
+        "previous" | "previously" | "formerly" | "first" | "anciennement" | "avant" | "auparavant" |
+        "pending" | "pencilled" | "penciled" | "maybe" | "perhaps" |
+        "could" | "might" | "superseded" | "obsolete" | "rejected" |
+        "proposerais" | "propose" | "proposé" | "proposition" | "idée" | "projet" | "brouillon" |
+        "pourrait" | "pourrions" | "envisage" | "envisageait" | "provisoire" | "initiale" |
+        "ancienne" | "ancien" | "écarté" | "écartée" | "abandonné" | "abandonnée" => .Earlier,
+        "final" | "agreed" | "approved" | "confirmed" | "decided" | "chosen" | "signed" | "fixed" |
+        "correction" | "corrected" | "actually" | "instead" | "update" | "updated" | "now" | "revised" |
+        "amended" | "amend" | "fix" | "typo" | "voted" | "settled" | "adopted" | "mistake" | "chose" |
+        "correct" | "booked" | "ratified" | "replaced" |
+        "decision" | "décision" | "signé" | "signée" | "trompé" | "trompée" | "remplacer" |
+        "finale" | "validé" | "validée" | "confirmé" | "confirmée" | "décidé" | "retenu" | "retenue" |
+        "tranché" | "définitif" | "définitive" | "corrigé" | "corrigée" | "rectificatif" |
+        "désormais" | "finalement" | "remplace" | "rectification" | "rectifié" | "rectifiée" |
+        "corriger" | "coquille" | "adopté" | "adoptée" | "acté" | "voté" | "choisi" | "choisie" |
+        "approuvé" | "approuvée" | "réservé" | "réservée" | "remplacé" | "remplacée" => .Current,
+        _ => .Literal
+    }
 }
 
 priv fn read_status(mut signals: EvidenceSignals, words: Vec<str>) {
     for word in words {
-        match word {
-            "proposal" | "proposed" | "suggest" | "suggested" | "idea" | "tentative" | "draft" |
-            "initial" | "original" | "originally" | "initially" | "provisional" |
-            "pending" | "pencilled" | "penciled" | "maybe" | "perhaps" |
-            "could" | "might" | "superseded" | "obsolete" | "rejected" |
-            "proposerais" | "propose" | "proposé" | "proposition" | "idée" | "projet" | "brouillon" |
-            "pourrait" | "pourrions" | "envisage" | "envisageait" | "provisoire" | "initiale" |
-            "ancienne" | "ancien" | "écarté" | "écartée" | "abandonné" | "abandonnée" => signals.tentative = true,
-            "final" | "agreed" | "approved" | "confirmed" | "decided" | "chosen" | "signed" | "fixed" |
-            "correction" | "corrected" | "actually" | "instead" | "update" | "updated" | "now" | "revised" |
-            "amended" | "amend" | "fix" | "typo" | "voted" | "settled" | "adopted" |
-            "finale" | "validé" | "validée" | "confirmé" | "confirmée" | "décidé" | "retenu" | "retenue" |
-            "tranché" | "définitif" | "définitive" | "corrigé" | "corrigée" | "rectificatif" |
-            "désormais" | "finalement" | "remplace" | "rectification" | "rectifié" | "rectifiée" |
-            "corriger" | "coquille" | "adopté" | "adoptée" | "acté" | "voté" | "choisi" | "choisie" |
-            "approuvé" | "approuvée" => signals.confirmed = true,
+        match status_word(word) {
+            .Earlier => signals.tentative = true,
+            .Current => signals.confirmed = true,
             _ => {}
         }
     }

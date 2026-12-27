@@ -1,9 +1,14 @@
 namespace tallyho
 
+/// Auto uses lexical support for the built-in LSA and sketch spaces.
+@derive(Copy, std.Json)
+pub enum AnswerBasis { Auto, Cosine, Terms }
+
 /// An optional first-answer check for short bilingual notes. Calibrate
 /// the cosine floor and separation on examples from the chosen encoder.
 @derive(Copy, std.Json)
 pub struct AnswerPolicy {
+    pub basis: AnswerBasis = .Auto
     pub min_cosine: f64 = 0.72
     /// Required lead over the next cosine when no exact code or
     /// unambiguous status cue supports the candidate.
@@ -18,7 +23,7 @@ pub enum AnswerDecision {
 }
 
 @derive(Copy)
-priv enum ValueKind { Any, Number, Time, Clock, Color, Name }
+priv enum ValueKind { Any, Number, Time, Date, Clock, Color, Name }
 
 // Recognize a few requests whose answer should contain an observable
 // value. A topic match can be strong even when that value is missing.
@@ -37,7 +42,7 @@ priv fn requested_value(words: Vec<str>) -> ValueKind {
         if i > 0 && words[i - 1] == "how" {
             match w {
                 "many" | "much" | "long" | "far" | "deep" | "high" | "tall" |
-                "wide" | "heavy" | "fast" | "old" | "thick" => return .Number,
+                "wide" | "heavy" | "fast" | "old" | "thick" | "expensive" => return .Number,
                 _ => {}
             }
         }
@@ -45,9 +50,18 @@ priv fn requested_value(words: Vec<str>) -> ValueKind {
             "combien" | "quantity" | "quantité" | "cost" | "price" | "prix" | "coût" |
             "paid" | "fee" | "tarif" | "duration" | "durée" | "distance" | "poids" | "weight" |
             "width" | "largeur" | "hauteur" | "height" | "profondeur" | "depth" |
-            "longueur" | "length" | "température" | "temperature" | "ph" => return .Number,
+            "longueur" | "length" | "température" | "temperature" | "ph" | "diameter" | "diamètre" |
+            "épaisseur" | "thickness" | "age" | "âge" | "mass" | "masse" | "pèse" | "weigh" | "weighs" |
+            "coûte" | "coûtent" | "budget" | "salaire" | "salary" | "montant" | "volume" | "pourcentage" |
+            "percentage" | "percent" | "count" | "nombre" => return .Number,
+            "time" if i + 2 < words.len() && words[i + 1] == "of" && words[i + 2] == "day" => return .Time,
             "time" | "heure" if i > 0 && (words[i - 1] == "what" || words[i - 1] == "quelle") => return .Clock,
-            "date" | "deadline" | "échéance" => need = .Time,
+            "date" | "deadline" | "échéance" => need = .Date,
+            "day" | "jour" | "year" | "année" if i > 0 && (words[i - 1] == "which" || words[i - 1] == "what" ||
+                words[i - 1] == "quel" || words[i - 1] == "quelle") => need = .Date,
+            "number" if i + 1 < words.len() && words[i + 1] == "of" => return .Number,
+            "insured" if i + 1 < words.len() && words[i + 1] == "value" => return .Number,
+            "valeur" if i + 1 < words.len() && words[i + 1] == "assurée" => return .Number,
             "name" | "names" | "nom" | "noms" => need = .Name,
             "color" | "colour" | "couleur" => return .Color,
             _ => {}
@@ -77,18 +91,60 @@ priv fn number_word(word: str) -> bool {
     }
 }
 
-priv fn time_word(word: str) -> bool {
+priv fn calendar_word(word: str) -> bool {
     match word {
         "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" |
         "lundi" | "mardi" | "mercredi" | "jeudi" | "vendredi" | "samedi" | "dimanche" |
-        "morning" | "noon" | "evening" | "midnight" | "afternoon" | "tonight" | "tomorrow" |
-        "matin" | "midi" | "soir" | "minuit" | "demain" | "today" | "yesterday" | "hier" |
+        "tomorrow" | "demain" | "today" | "yesterday" | "hier" |
         "janvier" | "février" | "mars" | "avril" | "mai" | "juin" | "juillet" | "août" |
         "septembre" | "octobre" | "novembre" | "décembre" | "january" | "february" | "march" |
         "april" | "may" | "june" | "july" | "august" | "september" | "october" | "november" |
-        "december" | "before" | "after" | "during" | "avant" | "après" | "pendant" => true,
+        "december" => true,
         _ => false,
     }
+}
+
+priv fn time_word(word: str) -> bool {
+    match word {
+        "morning" | "noon" | "evening" | "midnight" | "afternoon" | "tonight" |
+        "matin" | "midi" | "soir" | "minuit" | "lunch" | "dinner" | "breakfast" |
+        "déjeuner" | "dîner" => true,
+        _ => calendar_word(word),
+    }
+}
+
+// Calendar shapes only. A count, clock or project number alone is not
+// evidence of a date. Numeric dates can supply a new day in a known month.
+priv fn date_part(word: str, maximum: u64) -> bool {
+    if word.len() > 2 || !digit_word(word) { return false }
+    let n: u64 = 0
+    for i in 0..word.len() { n = n * 10 + (word.byte(i) - '0').to_u64() }
+    n > 0 && n <= maximum
+}
+
+priv fn calendar_support(words: Vec<str>, i: u64) -> bool {
+    let word = words[i]
+    if calendar_word(word) {
+        // "May" can be a modal verb. Require an adjacent day, year or preposition.
+        if word != "may" { return true }
+        return (i > 0 && (digit_word(words[i - 1]) || words[i - 1] == "in")) ||
+               (i + 1 < words.len() && digit_word(words[i + 1]))
+    }
+    if date_part(word, 31) {
+        if i > 0 && calendar_word(words[i - 1]) { return true }
+        if i + 1 < words.len() && calendar_word(words[i + 1]) { return true }
+        if i >= 2 && date_part(words[i - 1], 12) && year_digits(words[i - 2]) { return true }
+        if i + 2 < words.len() && date_part(words[i + 1], 12) && year_digits(words[i + 2]) { return true }
+    }
+    if !year_digits(word) { return false }
+    if words.len() == 1 { return true }
+    if i + 2 < words.len() && date_part(words[i + 1], 12) && date_part(words[i + 2], 31) { return true }
+    if i >= 2 && date_part(words[i - 1], 12) && date_part(words[i - 2], 31) { return true }
+    i > 0 && (words[i - 1] == "in" || words[i - 1] == "en" || calendar_word(words[i - 1]))
+}
+
+priv fn year_digits(word: str) -> bool {
+    word.len() == 4 && digit_word(word) && (word.byte(0) == '1' || word.byte(0) == '2')
 }
 
 priv fn color_word(word: str) -> bool {
@@ -212,10 +268,12 @@ priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool 
         let word = words[i]
         if plan.asked.contains(word) { continue }
         match plan.need {
-            .Number => { if number_word(word) { return true } },
+            .Number => { if quantity_support(words, i, plan) { return true } },
             .Color => { if color_word(word) { return true } },
-            .Clock | .Time => {
-                if clock_word(word) || (plan.need is .Time && (time_word(word) || number_word(word))) {
+            .Clock => { if clock_word(word) { return true } },
+            .Date => { if calendar_support(words, i) { return true } },
+            .Time => {
+                if clock_word(word) || calendar_support(words, i) || (time_word(word) && !calendar_word(word)) {
                     return true
                 }
             },
@@ -228,10 +286,23 @@ priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool 
 priv fn read_reply(mut signals: EvidenceSignals, text: str, plan: EvidencePlan) {
     if text.trim().is_empty() { return }
     signals.reply = true
-    if plan.intent is .Literal && (plan.need is .Any || signals.supplied) { return }
+    if plan.anchors.len() == 0 && plan.intent is .Literal && (plan.need is .Any || signals.supplied) { return }
     let clean = without_codes(text)
-    let words = value_words(clean)
+    let words = if plan.measure is .Money {
+        value_words(clean.replace("€", " eur ").replace("$$", " usd ").replace("£", " gbp "))
+    } else if plan.measure is .Percent { value_words(clean.replace("%", " percent ")) }
+    else { value_words(clean) }
     if !(plan.intent is .Literal) { read_status(mut signals, words) }
+    if plan.anchors.len() != 0 {
+        let found = Set.new<str>()
+        for word in words {
+            if !(status_word(word) is .Literal) { continue }
+            let stem = english_stem(word)
+            if plan.anchors.contains(stem) { let _ = found.insert(move stem) }
+        }
+        signals.matched = std.num.max(signals.matched, found.len())
+        if !plan.subject.is_empty() && found.len() > 0 && !found.contains(plan.subject) { return }
+    }
     if plan.need is .Any || signals.supplied { return }
     signals.supplied = supplies_value(clean, words, plan)
 }
@@ -243,8 +314,11 @@ priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
     if hits.is_empty() { return .NoMatch }
     if plan.multiple { return .Ambiguous }
     let top = hits[0]
-    let .Some(v) = top.vector else { return .NoVector }
-    if v.score < policy.min_cosine { return .Weak }
+    let terms = policy.basis is .Terms || (policy.basis is .Auto && plan.local)
+    if !terms {
+        let .Some(v) = top.vector else { return .NoVector }
+        if v.score < policy.min_cosine { return .Weak }
+    }
     let signals = document_signals(index, plan, top, true, true) catch {
         Error.Limit => return .TooLong,
         e => fail e
@@ -252,8 +326,14 @@ priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
     if !signals.reply { return .MissingText }
     if !plan.code.is_empty() && !signals.literal { return .MissingCode }
     if !(plan.need is .Any) && !signals.supplied { return .MissingValue }
+    // The same code may refer to a different object in the eligible scope.
+    // For longer descriptions look for support beyond the code itself.
+    if signals.literal && !signals.supplied && signals.matched == 0 &&
+       (plan.confirmation || plan.anchors.len() >= 3) { return .MissingValue }
     let quality = signal_quality(signals, plan.intent)
     if quality == 0 { return .ConflictingStatus }
+    if terms { return assess_terms(hits, plan, signals, quality) }
+    let .Some(v) = top.vector else { return .NoVector }
     let second: Option<f64> = .None
     for i in 1..hits.len() {
         if hits[i].vector is .Some(other) {
@@ -265,5 +345,24 @@ priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
     let .Some(rival) = second else { return .Ambiguous }
     if direct && top.promoted.is_some() && v.score >= rival - 0.08 { return .Show }
     if v.rank != 1 || v.score - rival < policy.min_gap { return .Ambiguous }
+    .Show
+}
+
+// Corpus-fitted word vectors can yield cosines near one on a single
+// shared word. Demand independent support from the returned text and
+// the lexical window. An unopposed ID alone does not assert a fact.
+priv fn assess_terms(hits: Vec<HybridHit>, plan: EvidencePlan, signals: EvidenceSignals,
+                     quality: u64) -> AnswerDecision {
+    let .Some(top) = hits[0].lexical else { return .Weak }
+    if top.score <= 0.0 { return .Weak }
+    let rival = 0.0
+    for i in 1..hits.len() {
+        if hits[i].lexical is .Some(other) { rival = std.num.max(rival, other.score) }
+    }
+    let direct = signals.literal || quality == 2
+    let covered = signals.matched >= 2 && signals.matched * 2 >= plan.anchors.len()
+    if !covered && !(direct && signals.matched > 0) && !(signals.literal && signals.supplied) { return .Weak }
+    if top.rank != 1 && !(direct && hits[0].promoted.is_some() && top.score >= rival * 0.5) { return .Ambiguous }
+    if !direct && (rival <= 0.0 || top.score < rival * 1.4) { return .Ambiguous }
     .Show
 }

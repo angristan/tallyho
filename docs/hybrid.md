@@ -291,6 +291,50 @@ model's input field and query text, so its `evidence` takes the intent
 string directly. [Passage search](conversations.md#read-the-evidence)
 can also choose another exchange in the same conversation.
 
+## Search short notes without a vector
+
+For ordinary browsing, use a `Query` and `search`. To get a suggested
+answer as well, call `search_notes` on a typed index with a stored text
+field. It takes the lexical query (including permissions and filters),
+the original question as `EvidenceQuery`, `k` and `window`. It applies
+the same preferences as hybrid search, then checks lexical support
+before trimming. The returned `HybridPage` contains only lexical votes.
+The single branch uses RRF with constant 1. Read `hit.lexical` for the
+original BM25 rank and score.
+
+```blood
+let words = tallyho.analyze(text, tallyho.Analyzer {})?
+let clauses = tallyho.question_clauses("body", words.view_of())?
+let query = tallyho.Query { clauses: move clauses, allowed_ids: .Some(allowed) }
+let page = tallyho.search_notes(index, query, tallyho.EvidenceQuery { text }, 5, 100)?
+```
+
+Use the field's analyzer. [`question_clauses`](../tallyho/question.blood)
+is optional. It keeps each original token once, gives function words
+and common question cues less weight, then adds simple English stems
+or plural variants. It accepts 1–256 analyzed tokens of up to 1,024
+bytes each, including duplicates. Expansion stops at 256 clauses. Use
+your normal query builder for phrase syntax or a different language.
+An empty token list is invalid.
+
+The CLI accepts the same inputs. For example, on a fresh index:
+
+```sh
+./th commit-typed notes <<'JSON'
+{"schema":{"fields":[{"name":"body","kind":"Text"}]},
+ "documents":[{"id":"a","fields":[{"name":"body","value":{"Text":{"value":"R8-4: six cases."}}}]}]}
+JSON
+question='How many cases for R8-4?'
+terms=$(jq -nc --arg text "$question" '{text:$text}' | ./th question-clauses)
+jq -nc --argjson terms "$terms" --arg text "$question" \
+  '{lexical:{clauses:$terms,allowed_ids:["a"]},evidence:{text:$text},k:1}' |
+  ./th search-notes notes
+```
+
+This returns `Show`. Replacing “six cases” with “6 kg” leaves the hit
+visible with `MissingValue`. Both CLI questions and evidence text are
+limited to 8,192 bytes. `search-notes` defaults to `k: 10, window: 100`.
+
 ## Decide whether to show an answer
 
 For short notes, a good topic match can still lack the requested fact.
@@ -327,12 +371,31 @@ An ANN miss, a small `window` or a vector cutoff can hide a competitor.
 | --- | --- |
 | `NoMatch` | No eligible hit in either window |
 | `NoVector` | The winner has no vote from the vector branch |
-| `Weak` | Its cosine falls below the policy floor |
+| `Weak` | Its cosine falls below the floor or it lacks lexical support |
 | `MissingText`, `TooLong` | No nonblank evidence, or its assessment exceeds the read limit |
 | `MissingCode`, `MissingValue` | A requested code or recognized kind of value is absent |
 | `ConflictingStatus` | The text indicates the opposite of the requested status |
 | `Ambiguous` | Several distinct codes in the question, or insufficient support for this winner |
 | `Show` | The winner passed the checks below |
+
+`answer.basis` selects the test:
+
+- `Auto` uses `Terms` for built-in vector spaces and `Cosine` otherwise.
+  Built-in IDs start with `lsa-v1:` or `sketch-v1:` followed by exactly
+  64 lowercase hexadecimal digits. Use `Cosine` explicitly for an
+  external model with that naming scheme. On a missing `search_text`
+  projection, `Auto` returns `NoVector` for a lexical winner. Choose
+  `Terms` to assess the lexical fallback.
+- `Terms` requires a positive lexical score and supporting words in the
+  stored text. Normally at least two distinct stems and half the topical
+  query stems must match. The lexical winner must lead another eligible
+  hit by a factor of at least 1.4. A matching code or clear status allows
+  one shared topical stem and can waive the lead. A code plus a requested
+  value can also qualify. Status words alone cannot supply that stem.
+  A promoted result still needs at least half the best competing lexical
+  score. `search_notes` always uses this basis.
+- `Cosine` uses the floor and gap below. This is the default for a
+  pretrained encoder with its own model ID.
 
 `answer: {}` uses the example's defaults. `answer.min_cosine` is a
 finite number in [−1, 1] and never filters retrieval. `answer.min_gap`
@@ -344,8 +407,10 @@ singleton. The same support can qualify a promoted hit within 0.08
 of the best competing cosine. The cosine floor still applies.
 
 The check recognizes a limited set of English and French requests for
-numbers, dates, times, colors and names. It looks for a value beyond
-the question's own words. For example, `GX-21 at 07:30` supplies a
+counts, measurements, dates, times, colors and names. It looks for a
+value beyond the question's own words. For recognized measurements
+it checks the unit, and for some counts it checks the counted noun.
+A calendar date and a time of day are distinct. For example, `GX-21 at 07:30` supplies a
 time but gives no seat count. If the question mentions `7:30`,
 `07:30` and `7 h 30` repeat the same time. A capitalized place can look
 like a person, and an unrelated quantity can pass. Tune thresholds on

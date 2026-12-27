@@ -14,6 +14,7 @@ priv struct PassageResult {
     score: f64
     messages: Vec<str> = []
     @std.Json(omit_empty: true) promoted: Option<tallyho.EvidenceIntent> = .None
+    @std.Json(omit_empty: true) preference_rank: Option<u64> = .None
     @std.Json(omit_empty: true) second: Option<SecondResult> = .None
     @std.Json(omit_empty: true) neighbors: Vec<str> = []
 }
@@ -61,6 +62,7 @@ priv struct PassageStudy {
 
 @derive(std.Json)
 priv struct PassageReport {
+    questions: bool = false
     input_sha256: str
     model: str
     dimensions: u64
@@ -73,7 +75,7 @@ priv struct PassageReport {
 
 // Build the same probes for both indexes. Only the text and its embedding
 // participate in ranking; judgments are consumed after search.
-priv fn passage_requests(data: PassageData, space: RecallSpace)
+priv fn passage_requests(data: PassageData, space: RecallSpace, questions: bool = false)
     -> Vec<tallyho.PassageQuery> fails { tallyho.Error } {
     let requests: Vec<tallyho.PassageQuery> = []
     let plain = RecallData { documents: [], queries: [] }
@@ -81,7 +83,7 @@ priv fn passage_requests(data: PassageData, space: RecallSpace)
         let topic = RecallTopic { id: q.id.clone(), text: q.text.clone(), judgments: [] }
         requests.push(tallyho.PassageQuery {
             scope: data.scope.clone(), k: 5, window: 12, context: 1,
-            lexical: recall_query(plain, topic)?,
+            lexical: recall_query(plain, topic, questions)?,
             embedding: recall_embedding(space, data.dimensions, q.text, q.vector)?
         })
     }
@@ -119,7 +121,7 @@ priv fn passage_record(mut method: PassageMethod, topic: PassageTopic, page: tal
                                exact_fallback: page.exact_fallback, missing_embedding: missing }
     for hit in page.hits {
         let result = PassageResult { source: hit.source.clone(), ordinal: hit.passage.ordinal,
-                                     score: hit.score, promoted: hit.promoted }
+                                     score: hit.score, promoted: hit.promoted, preference_rank: hit.preference_rank }
         let first = row.hits.is_empty()
         for part in hit.passage.parts { result.messages.push(part.message_id.clone()) }
         let other_answer = false

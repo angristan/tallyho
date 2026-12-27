@@ -31,7 +31,7 @@ def check_text():
                "typed-aggregate", "tokenize", "with-stopwords", "analyze-tokens", "parse", "parse-lenient",
                "commit-with-payload", "commit-typed-with-payload", "import-json-with-payload", "append INDEX",
                "query-typed", "parse-typed", "train-model", "encode-text", "model-info",
-               "commit-text", "search-text", "commit-vectors", "knn", "hybrid",
+               "commit-text", "search-text", "commit-vectors", "knn", "hybrid", "question-clauses", "search-notes",
                "build-ann", "sync-ann", "ann-knn", "ann-hybrid", "suggest", "typo-search", "spelling-search",
                "split-passages", "plan-passages", "commit-passages", "search-passages", "ann-passages",
                "fast-values", "fast-field-values", "terms-with-prefix", "fast-stats",
@@ -600,6 +600,27 @@ def check_vector_frames(root):
     assert value("get-typed", index, "copy") == raw
 
 
+def check_notes(index):
+    text = "How many cases for R8-4?"
+    clauses = json.loads(invoke("question-clauses", data=dict(text=text)))
+    assert all(c["field"] == "body" and c["kind"] == "raw_term" for c in clauses)
+    assert [c["text"] for c in clauses][:6] == ["how", "many", "cases", "for", "r8", "4"]
+    assert clauses[0]["boost"] < clauses[2]["boost"]
+    schema = dict(fields=[dict(name="body", kind="Text")])
+    docs = [dict(id=k, fields=[dict(name="body", value=dict(Text=dict(value=v)))])
+            for k, v in [("a", "R8-4: six cases."), ("b", "R8-4: 6 kg.")]]
+    value("commit-typed", index, schema=schema, documents=docs)
+    for key, decision in (("a", "Show"), ("b", "MissingValue")):
+        result = value("search-notes", index, lexical=dict(clauses=clauses, allowed_ids=[key]),
+                       evidence=dict(text=text), k=1, window=2)
+        assert result["answer"] == decision and result["candidates"] == 1
+        assert result["hits"][0]["id"] == key and result["hits"][0]["vector"] is None
+    invoke("search-notes", index, data=dict(lexical={}, evidence=dict(text=text), k=2, window=1), reject=True)
+    invoke("question-clauses", data=dict(text=" "), reject=True)
+    invoke("question-clauses", data=dict(text="word " * 257), reject=True)
+    invoke("question-clauses", data=dict(text=" " * 8192 + "a"), reject=True)
+
+
 def check_ann_and_suggestions(root):
     index, graph = root + "/books", root + "/books.ann"
     schema = dict(fields=[dict(name="body", kind="Text"),
@@ -754,6 +775,7 @@ def check_semantic(root):
 
 with TemporaryDirectory() as root:
     check_vector_frames(root)
+    check_notes(root + "/notes")
     check_ann_and_suggestions(root)
     check_passages(root)
     check_semantic(root)

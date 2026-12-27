@@ -80,6 +80,9 @@ def check_hits(hits, chunks, mode, context):
             require((-h["score"], pos) < (-second["score"], second["ordinal"]), context + ": pair order")
         neighbors = (parts[pos - 1] if pos else []) + (parts[pos + 1] if pos + 1 < len(parts) else [])
         require(h.get("neighbors", []) == neighbors, context + ": neighbors")
+        if "preference_rank" in h:
+            require(h.get("promoted") in ("Earlier", "Current") and h["preference_rank"] in (3, 4)
+                    and h["preference_rank"] <= len(parts), context + ": additional citation")
         if "promoted" in h:
             require(mode in BASE and h["promoted"] in ("Literal", "Earlier", "Current"), context + ": promotion")
     tail = hits[1:] if hits and hits[0].get("promoted") == "Literal" else hits
@@ -110,8 +113,11 @@ def preference(hits, base, context, query, codes, whole):
             require(h == old or (h is hits[0] and old is not base[0] and h == dict(old, promoted="Literal")),
                     context + ": spurious promotion")
         else:
+            deeper = "preference_rank" in h
+            require(not deeper or len(identifiers(query["text"])) != 1, context + ": code restricts preference")
             require("promoted" in h and h.get("second", {}).get("ordinal") == old["ordinal"]
-                    and (h["promoted"] == "Literal" or h["ordinal"] == old.get("second", {}).get("ordinal")),
+                    and (h["promoted"] == "Literal" or
+                         (old.get("second") and ((h["ordinal"] != old["second"]["ordinal"]) == deeper))),
                     context + ": citation swap")
 
 
@@ -135,6 +141,8 @@ def quality(samples, whole):
 
 def verify(data, chunks, codes, report):
     run = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted")}
+    run["questions"] = report.get("questions", False)
+    require(type(run["questions"]) is bool, "bad question plan")
     dim = run["dimensions"]
     if dim and not run["fitted"]:
         require(run["model"] == f"{data['model']}/d{dim}" and dim <= data["dimensions"], "model mismatch")
@@ -166,6 +174,9 @@ def verify(data, chunks, codes, report):
                     require(missing.setdefault(i, skipped) == skipped, context + ": inconsistent projection")
                     if not skipped or mode == "vector":
                         require(len(hits) == (0 if skipped else min(5, len(parts))), context + ": dense page")
+                    else:
+                        fallback = "lexical_evidence" if mode == "evidence" else "lexical"
+                        require(hits == methods[fallback]["queries"][i]["hits"], context + ": lexical fallback")
                 check_hits(hits, parts, mode, context)
                 if mode in BASE:
                     base = methods[BASE[mode]]["queries"][i]
@@ -179,7 +190,7 @@ def verify(data, chunks, codes, report):
             require(all(method[k] == v for k, v in scores.items()), f"{layout} {mode}: counts")
             run[layout][mode] = dict(**scores, groups={k: dict(queries=len(g), **quality(g, whole))
                                                        for k, g in groups.items()})
-    return dict(**run, ranking_sha256=fingerprint.hexdigest())
+    return dict(**run, missing_projections=sum(missing.values()), ranking_sha256=fingerprint.hexdigest())
 
 
 def summarize(path, reports, reference_th=None):

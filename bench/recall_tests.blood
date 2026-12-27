@@ -156,3 +156,28 @@ test "a custom replay with no answerable queries still reports the route" {
         assert report.positives == 0 && route.hit1 == 0 && route.mrr5 == 0.0 && report.queries.len() == 1
     }
 }
+
+test "question replay keeps lexical matches and records lexical fallback for missing local projections" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = recall_sample()
+        data.documents[0].body = "what"
+        data.queries[0].text = "what"
+        data.queries[0].judgments = [Judgment { id: "lexical", grade: 1 }]
+        let options = recall_options(["questions", "sketch", "128"])?
+        assert options.sketch && options.questions && options.dimensions == 128 && options.storage is .I8
+        let report = recall_study(data, options)?
+        assert report.questions && report.term_answers && report.assess_answers
+        let row = report.queries[0]
+        assert !row.projected && row.vector.is_empty() && row.answer is .Some(.Weak)
+        assert row.hybrid == ["lexical"] && row.evidence == row.hybrid && row.evidence_skipped.is_empty()
+        assert report.positives == 1 && report.evidence.hit1 == 1 && report.vector.hit1 == 0
+        let plain = recall_study(data, recall_options(["questions", "lexical"])?)?
+        assert plain.term_answers && plain.assess_answers && plain.queries[0].answer is .Some(.Weak)
+        assert plain.queries[1].answer is .Some(.NoMatch)
+        let invalid: Vec<Vec<str>> = [["questions"], ["sketch", "63"], ["sketch", "4097"],
+                                      ["questions", "questions", "lexical"], ["questions", "sketch", "100", "300"]]
+        for args in invalid {
+            assert (try recall_options(args)).is_err()
+        }
+    }
+}

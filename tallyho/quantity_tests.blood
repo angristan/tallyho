@@ -1,0 +1,75 @@
+namespace tallyho
+
+priv fn supplies_example(index: Index, question: str, text: str) -> bool fails { Error } {
+    let plan = evidence_plan(index, .Some(EvidenceQuery { text: question.clone() }), true)?
+    let signals = EvidenceSignals {}
+    read_reply(mut signals, text, plan)
+    signals.supplied
+}
+
+test "counts and units require a compatible value beyond the question" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?
+    defer close(move index)
+    for question in ["Combien de temps faut-il attendre ?", "What is the duration?", "How many minutes?"] {
+        for answer in ["Attendre huit minutes.", "Wait for 35 min.", "Take a 10min break.", "Deux heures.", "3 h."] {
+            assert supplies_example(index, question, answer)?
+        }
+        for answer in ["Call at 17:30", "Fifteen seats", "Le 18 octobre.", "It is 10 cm", "PX-45"] {
+            assert !supplies_example(index, question, answer)?
+        }
+    }
+    assert supplies_example(index, "How many jars?", "Pack six green jars.")?
+    assert supplies_example(index, "Combien de boîtes ?", "Il reste trois boîtes.")?
+    assert !supplies_example(index, "How many boxes?", "Six pairs per box.")?
+    assert !supplies_example(index, "How many boxes?", "Six kg boxes.")?
+    assert !supplies_example(index, "How many boxes beyond 12?", "12 boxes.")?
+    assert supplies_example(index, "What is the price?", "It costs $$42.")?
+    assert supplies_example(index, "Quel est le prix ?", "Devis : 15 €.")?
+    assert supplies_example(index, "How heavy is it?", "It weighs 150g.")?
+    assert supplies_example(index, "Quel pourcentage ?", "Environ 25 %.")?
+    assert !supplies_example(index, "How much was paid?", "In 2020 we got 2 kg.")?
+    assert !supplies_example(index, "How long is the pause in the concert?", "The concert starts in ten minutes.")?
+    assert supplies_example(index, "How long is the pause in the concert?", "The concert has a ten minute pause.")?
+}
+
+test "a date needs calendar support and a clock needs a time" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?
+    defer close(move index)
+    for q in ["Quelle est la date ?", "Which day is it?", "Quand doit-on partir ?"] {
+        for answer in ["Le 7 mai.", "On Wednesday.", "Due on 2026-03-16.", "Le 17/11/2027", "May 6"] {
+            assert supplies_example(index, q, answer)?
+        }
+        for answer in ["There are 6 boxes.", "You may order more.", "On TZ-30.", "Après 7 tests."] {
+            assert !supplies_example(index, q, answer)?
+        }
+    }
+    assert !supplies_example(index, "Quelle date ?", "Le rendez-vous est à 7 h 30.")?
+    assert !supplies_example(index, "Quelle date après le 12 juin ?", "Le 12 juin.")?
+    assert supplies_example(index, "Quelle date après le 12 juin ?", "Le 13 juin.")?
+    assert !supplies_example(index, "À quelle heure ?", "Demain.")?
+    assert supplies_example(index, "When should I leave?", "At 10:15.")?
+}
+
+test "an unrelated attribute for an exact code abstains and leaves the match visible" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "AB-82 identifies a spare wheel.", 1.0, 0.0)?
+    ] })?
+    defer close(move index)
+    for question in ["What fuel powers engine AB-82?", "Does AB-82 contain nickel?", "Quel est le prix de AB-82 ?"] {
+        let page = hybrid_search(index, answer_query(question))?
+        assert page.hits[0].id == "a" && page.answer is .Some(.MissingValue)
+    }
+    assert hybrid_search(index, answer_query("Which spare wheel is AB-82?"))?.answer is .Some(.Show)
+}
+
+test "qualifiers retain the counted noun and a unit change in spacing cannot supply a new value" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false) })?
+    defer close(move index)
+    let question = "How many red cases for R8-4?"
+    assert !supplies_example(index, question, "R8-4: 6 kg.")?
+    assert supplies_example(index, question, "R8-4: six red cases.")?
+    for q in ["What is the new weight for R8-4 after 150g?", "What is the new weight for R8-4 after 150 g?"] {
+        for text in ["R8-4: 150 g.", "R8-4: 150g."] { assert !supplies_example(index, q, text)? }
+        assert supplies_example(index, q, "R8-4: 125g.")?
+    }
+}

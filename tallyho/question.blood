@@ -1,0 +1,89 @@
+namespace tallyho
+
+// Function words still participate. They can be useful when the question
+// has no other terms. In particular, never turn an empty OR into match-all.
+priv fn question_weight(word: str) -> f64 {
+    match word {
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "been" | "being" | "but" | "by" |
+        "can" | "could" | "did" | "do" | "does" | "for" | "from" | "had" | "has" | "have" |
+        "he" | "her" | "his" | "how" | "i" | "if" | "in" | "into" | "is" | "it" | "its" |
+        "me" | "my" | "of" | "on" | "or" | "our" | "s" | "she" | "should" | "that" |
+        "the" | "their" | "them" | "there" | "these" | "they" | "this" | "those" | "to" |
+        "us" | "was" | "we" | "were" | "what" | "when" | "where" | "which" | "who" |
+        "whose" | "why" | "will" | "with" | "would" | "you" | "your" |
+        "à" | "ai" | "au" | "aux" | "avec" | "avait" | "avoir" | "avons" | "c" | "ce" |
+        "ces" | "cet" | "cette" | "comment" | "d" | "dans" | "de" | "des" | "du" | "elle" |
+        "elles" | "en" | "est" | "et" | "été" | "était" | "être" | "il" | "ils" | "j" |
+        "je" | "l" | "la" | "le" | "les" | "leur" | "leurs" | "ma" | "mes" | "mon" |
+        "ne" | "nos" | "notre" | "nous" | "ont" | "ou" | "où" | "par" | "pour" | "pourquoi" |
+        "qu" | "quand" | "que" | "quel" | "quelle" | "quelles" | "quels" | "qui" | "quoi" |
+        "sa" | "se" | "ses" | "si" | "son" | "sont" | "sous" | "sur" | "t" | "tu" |
+        "un" | "une" | "vos" | "votre" | "vous" => 0.04,
+        "decide" | "decided" | "agree" | "agreed" | "choose" | "chosen" | "pick" | "picked" |
+        "finally" | "current" | "corrected" | "revised" | "now" | "original" | "originally" |
+        "finalement" | "choisi" | "choisie" | "décidé" | "retenu" | "retenue" | "après" |
+        "actuel" | "actuelle" | "corrigé" | "corrigée" | "combien" | "many" | "much" => 0.3,
+        _ => 1.0,
+    }
+}
+
+priv fn question_variant(field: str, word: str, mut seen: Set<str>, mut clauses: Vec<Clause>) {
+    if clauses.len() == 256 || word.len() < 3 || !seen.insert_str_view(word) { return }
+    clauses.push(Clause { field: field.clone(), kind: "raw_term", text: word.clone(), boost: 0.6 })
+}
+
+/// Build an optional English/French bag of words for questions on a
+/// simple text field. Pass the tokens from analyze, never query syntax.
+/// Keep each original term once, then add lower-weight inflections in
+/// the remaining clause budget. Attach access filters to the usual Query.
+pub fn question_clauses(field: str, words: [str]) -> Vec<Clause> fails { Error } {
+    if words.len == 0 || !valid_name(field) { fail .Invalid }
+    if words.len > 256 || field.len() > 1024 { fail .Limit }
+    let clauses: Vec<Clause> = []
+    let seen = Set.new<str>()
+    for word in words {
+        if word.is_empty() { fail .Invalid }
+        if word.len() > 1024 { fail .Limit }
+        if seen.insert_str_view(word) {
+            clauses.push(Clause { field: field.clone(), kind: "raw_term", text: word.clone(),
+                                  boost: question_weight(word) })
+        }
+    }
+    for word in words {
+        if clauses.len() == 256 { break }
+        if word.len() < 3 || word.len() > 64 || question_weight(word) < 1.0 { continue }
+        let plain = for c in word.chars() {
+            if !std.text.is_alphabetic(c) { break false }
+        } else { true }
+        if !plain { continue }
+        let stem = english_stem(word)
+        if stem != word { question_variant(field, stem, mut seen, mut clauses) }
+        else if word.ends_with("ch") || word.ends_with("sh") || word.ends_with("x") || word.ends_with("z") {
+            question_variant(field, "${word}es", mut seen, mut clauses)
+        } else if !word.ends_with("s") { question_variant(field, "${word}s", mut seen, mut clauses) }
+    }
+    move clauses
+}
+
+/// Use the same evidence checks without fitting a model or supplying a
+/// vector. Rank and assess before trimming, just as in hybrid_search.
+pub fn search_notes(index: Index, lexical: Query, evidence: EvidenceQuery,
+                    k: u64 = 10, window: u64 = 100) -> HybridPage fails { Error } {
+    let request = Fusion { k, window, method: .Rrf, rank_constant: 1, lexical_weight: 1.0,
+                           vector_weight: 0.0, min_cosine: .None, answer: .Some(AnswerPolicy { basis: .Terms }) }
+    check_fusion(lexical, request)?
+    let plan = evidence_plan(index, .Some(evidence.clone()), true)?
+    let budget = HitBudget {}
+    let ranked = fusion_lexical(index, lexical, window, std.u64.MAX, mut budget)?
+    let hits: Vec<HybridHit> = []
+    let slots = Map.new<str, u64>()
+    fuse_hits(mut hits, mut slots, ranked, true, request)?
+    finish_fusion(index, request, plan, move hits)?
+}
+
+priv fn local_space(model: str) -> bool {
+    let start = if model.starts_with("lsa-v1:") { 7u64 }
+                else if model.starts_with("sketch-v1:") { 10u64 }
+                else { return false }
+    model.len() == start + 64 && (try check_hex(model[start..])).is_ok()
+}

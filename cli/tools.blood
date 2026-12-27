@@ -7,7 +7,7 @@ priv struct TokenRequest { text: str, tokenizer: tallyho.Tokenizer = tallyho.Tok
 priv struct StopwordRequest { preset: str, tokenizer: tallyho.Tokenizer = tallyho.Tokenizer {} }
 
 @derive(std.Json)
-priv struct AnalysisRequest { text: str, analyzer: tallyho.Analyzer = tallyho.Analyzer {} }
+priv struct AnalysisRequest { text: str, analyzer: tallyho.Analyzer = tallyho.Analyzer {}, field: str = "body" }
 
 @derive(std.Json)
 priv struct CompoundRequest {
@@ -41,6 +41,12 @@ priv fn inspect_text(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Err
     if op == "tokenize" {
         let item = request<TokenRequest>()?
         return std.json.encode(tallyho.tokenize(item.text, item.tokenizer)?)
+    }
+    if op == "question-clauses" {
+        let item = request<AnalysisRequest>()?
+        if item.text.len() > 8192 { fail .Limit }
+        let words = tallyho.analyze(item.text, item.analyzer)?
+        return std.json.encode(tallyho.question_clauses(item.field, words.view_of())?)
     }
     if op == "analyze-tokens" {
         let item = request<AnalysisRequest>()?
@@ -287,7 +293,8 @@ priv fn help() -> str {
       ann-passages INDEX GRAPH.ann       {query: PassageQuery, search?: AnnSearch}
       suggest, typo-search INDEX         {field, text, prefix?, max_edits?, allowed_ids?, limit?}
       spelling-search INDEX              {field, text, max_edits?, max_alternatives?, limit?}
-      hybrid INDEX                       {lexical, embedding, k?, window?, fusion?, rank_constant?, lexical_weight?, vector_weight?, min_cosine?, evidence?}
+      hybrid INDEX                       {lexical, embedding, k?, window?, fusion?, rank_constant?, lexical_weight?, vector_weight?, min_cosine?, evidence?, answer?}
+      search-notes INDEX                 {lexical, evidence, k?, window?}
                                           fusion: Rrf (default) or Relative; evidence: {text, field?, intent?}
       train-model MODEL                  {documents: [string], options?: LsaOptions}; replaces MODEL
       model-info MODEL                   show model ID, dimensions and vocabulary size
@@ -340,6 +347,7 @@ priv fn help() -> str {
       tokenize                           {text, tokenizer?}
       with-stopwords                     {preset, tokenizer?} -> Tokenizer
       analyze-tokens                     {text, analyzer?}
+      question-clauses                   {text, analyzer?, field?}
       split-compounds                    {text, dictionary, tokens?, preserve_original?}
       shingles                           {tokens, width, preserve_original?}
       parse, parse-lenient               {text, options?}
@@ -353,4 +361,19 @@ priv fn help() -> str {
       echo '{"field":"title","prefix":"da"}' | th terms ./index
       echo '{"limit":100}' | th search-after ./index
     """
+}
+
+@derive(std.Json)
+priv struct NoteSearch {
+    lexical: tallyho.Query
+    evidence: tallyho.EvidenceQuery
+    k: u64 = 10
+    window: u64 = 100
+}
+
+priv fn note_search(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+    let q = request<NoteSearch>()?
+    let index = tallyho.open_index(root)?
+    defer tallyho.close(move index)
+    std.json.encode(tallyho.search_notes(index, q.lexical, q.evidence, q.k, q.window)?)
 }

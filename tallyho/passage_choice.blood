@@ -87,6 +87,7 @@ priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan
             else { fail .Corrupt }
         let first = passage_signals(primary, policy, codes, pair, legacy)
         let found = first.literal
+        let chosen = first
         let choice: Option<PassageScore> = .None
         let reason = policy.intent
         if hits[i].second is .Some(second) {
@@ -99,6 +100,26 @@ priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan
                 found = true
             } else if pair && prefer_runner_up(hits[i], first, other, policy.intent, policy.automatic) {
                 choice = .Some(second)
+                chosen = other
+            }
+        }
+        // An inferred decision or correction may be outside the leading
+        // pair. Stay inside the winning branch, its original score band
+        // and the same scope and filters. Never infer status from a user
+        // message, chronological position or the other branch's score.
+        if pair && policy.automatic && policy.code.is_empty() {
+            for j in 0..2 {
+                let .Some(score) = hits[i].extra[j] else { break }
+                if !comparable_evidence(hits[i].selected.score, score.score, hits[i].from_lexical) { break }
+                if signal_quality(chosen, policy.intent) == 2 && (policy.need is .Any || chosen.supplied) { break }
+                let .Some(chunk) = passage_at(index, request, source, score.ordinal, filter, plan)?
+                    else { fail .Corrupt }
+                let other = passage_signals(chunk, policy, false, true, legacy)
+                if other.reply && prefer_status(chosen, other, policy) {
+                    choice = .Some(score)
+                    hits[i].preference_rank = .Some(j + 3)
+                    chosen = other
+                }
             }
         }
         // The other branch can point to an exact code outside the winning

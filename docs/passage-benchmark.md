@@ -87,6 +87,14 @@ stay unquantized. The LSA baseline fits one model on up to 2,048
 evenly spaced passage texts from the current corpus, then uses it for
 both layouts. It never trains on the questions.
 
+For the [0.14 comparison](benchmarks/retrieval-014-candidate.md), repeat
+the same runs with `questions` before the mode. Use `--passages questions
+sketch 2048` for the lexical sketch. The local encoders fit on passages
+alone and use that one space for both layouts. The verifier counts absent
+query projections as `missing_projections` once per question. It checks
+that the vector page is empty and that every other affected method
+returns the corresponding lexical page, including any preference.
+
 ### Input contract
 
 `export` reads `scope`, ordered `sources` and `queries`. A source

@@ -41,16 +41,33 @@ priv struct RecallOptions {
     storage: tallyho.EmbeddingStorage = .F64
     ef: u64 = 0
     lsa: bool = false
+    sketch: bool = false
+    questions: bool = false
 }
 
 priv struct RecallSpace {
     model: str
     dimensions: u64
     fitted: u64 = 0
+    sketch: Option<tallyho.SketchModel> = .None
     local: Option<tallyho.TextModel> = .None
 }
 
 priv fn recall_options(args: Vec<str>) -> RecallOptions fails { tallyho.Error } {
+    if args.len() >= 2 && args.len() <= 4 && args[0] == "questions" {
+        let options = recall_base(args.slice(1, args.len()))?
+        options.questions = true
+        return options
+    }
+    recall_base(args)?
+}
+
+priv fn recall_base(args: Vec<str>) -> RecallOptions fails { tallyho.Error } {
+    if args.len() == 2 && args[0] == "sketch" {
+        let dimensions = positive(args[1], 4096)?
+        if dimensions < 64 { fail .Invalid }
+        return RecallOptions { sketch: true, dimensions, storage: .I8 }
+    }
     if args.len() == 1 && args[0] == "lsa" { return RecallOptions { lsa: true } }
     if args.len() == 1 && args[0] == "lexical" { return RecallOptions {} }
     if args.len() != 2 && args.len() != 3 { fail .Invalid }
@@ -65,11 +82,16 @@ priv fn recall_options(args: Vec<str>) -> RecallOptions fails { tallyho.Error } 
 priv fn recall_text(doc: RecallDocument) -> str { "${doc.title}\n${doc.body}" }
 
 priv fn recall_space(data: RecallData, options: RecallOptions) -> RecallSpace fails { tallyho.Error } {
-    if options.lsa {
-        // Fit a document-only, regularly spaced sample under LSA's token budget.
+    if options.lsa || options.sketch {
+        // Fit a document-only, regularly spaced sample under the token budget.
         let fitted = std.num.min<u64>(2048, data.documents.len())
         let examples: Vec<str> = []
         for i in 0..fitted { examples.push(recall_text(data.documents[i * data.documents.len() / fitted])) }
+        if options.sketch {
+            let model = tallyho.fit_sketch(examples, tallyho.SketchOptions { dimensions: options.dimensions })?
+            let info = tallyho.sketch_info(model)
+            return RecallSpace { model: move info.model, dimensions: info.dimensions, fitted, sketch: .Some(move model) }
+        }
         let model = tallyho.train_text_model(examples, tallyho.LsaOptions { analyzer: data.batch.analyzer.clone() })?
         let info = tallyho.model_info(model)
         return RecallSpace { model: move info.model, dimensions: info.dimensions, fitted, local: .Some(move model) }
@@ -82,6 +104,7 @@ priv fn recall_space(data: RecallData, options: RecallOptions) -> RecallSpace fa
 
 priv fn recall_embedding(space: RecallSpace, width: u64, text: str, vector: str)
     -> Option<tallyho.Embedding> fails { tallyho.Error } {
+    if space.sketch is .Some(model) { return tallyho.embed_sketch(model, "dense", text)? }
     if space.local is .Some(model) { return tallyho.embed_text(model, "dense", text)? }
     if space.dimensions == 0 { return .None }
     if vector.len() != width * 8 { fail .Invalid }
@@ -144,9 +167,9 @@ priv fn recall_batch(data: RecallData, space: RecallSpace, storage: tallyho.Embe
     move batch
 }
 
-priv fn recall_query(data: RecallData, topic: RecallTopic) -> tallyho.Query fails { tallyho.Error } {
+priv fn recall_query(data: RecallData, topic: RecallTopic, questions: bool = false) -> tallyho.Query fails { tallyho.Error } {
     if topic.lexical is .Some(lexical) {
-        if data.batch.documents.is_empty() || !topic.scope.is_empty() || topic.exclude_self ||
+        if questions || data.batch.documents.is_empty() || !topic.scope.is_empty() || topic.exclude_self ||
            topic.term_limit != 0 { fail .Invalid }
         let q = lexical.clone()
         q.limit = 100
@@ -157,7 +180,10 @@ priv fn recall_query(data: RecallData, topic: RecallTopic) -> tallyho.Query fail
     let terms = tallyho.analyze(topic.text, data.batch.analyzer)?
     if topic.term_limit > 0 && terms.len() > topic.term_limit { terms.truncate(topic.term_limit) }
     if terms.is_empty() || terms.len() > 256 { fail .Invalid }
-    for term in terms { q.clauses.push(tallyho.Clause { field: "body", kind: "raw_term", text: term.clone() }) }
+    if questions { q.clauses = tallyho.question_clauses("body", terms.view_of())? }
+    else {
+        for term in terms { q.clauses.push(tallyho.Clause { field: "body", kind: "raw_term", text: term.clone() }) }
+    }
     if !topic.scope.is_empty() { q.tags.push(tallyho.Field { name: "scope", value: topic.scope.clone() }) }
     if topic.exclude_self {
         let allowed: Vec<str> = []

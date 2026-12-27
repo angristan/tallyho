@@ -47,6 +47,8 @@ pub struct PassageHit {
     @std.Json(omit_empty: true) pub second_match: Option<PassageAlternative> = .None
     /// Why the selected passage or its conversation moved ahead.
     @std.Json(omit_empty: true) pub promoted: Option<EvidenceIntent> = .None
+    /// Original rank in the winning branch for a preference beyond the top pair.
+    @std.Json(omit_empty: true) pub preference_rank: Option<u64> = .None
     pub before: Vec<PassageChunk> = []
     pub after: Vec<PassageChunk> = []
 }
@@ -129,7 +131,8 @@ priv fn passage_hits(index: Index, request: PassageQuery, filter: Query, plan: S
         let id = passage_id(request.scope, candidate.source, ordinal)
         let hit = PassageHit {
             id: move id, source: move candidate.source, score: candidate.score,
-            lexical: candidate.lexical, vector: candidate.vector, passage: move passage, promoted: candidate.promoted
+            lexical: candidate.lexical, vector: candidate.vector, passage: move passage, promoted: candidate.promoted,
+            preference_rank: candidate.preference_rank
         }
         if request.second_match && candidate.second is .Some(second) {
             let .Some(other) = passage_at(index, request, hit.source, second.ordinal, filter, plan)?
@@ -162,6 +165,7 @@ priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: Passage
     let (fusion, legacy) = passage_fusion(index, request)?
     let preference = evidence_plan(index, request.evidence)?
     let second = request.second_match || use_evidence(preference)
+    let deeper = preference.automatic && preference.code.is_empty() && !(preference.intent is .Literal)
     // One scoped query and one ID membership set for both branches, any
     // secondary scoring pass, the fallback scan and context lookups.
     let lexical = request.lexical.clone()
@@ -177,12 +181,12 @@ priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: Passage
         let needed = if fusion.lexical_weight > 0.0 { request.window }
             else if !preference.code.is_empty() { std.num.max(request.k, std.num.min<u64>(8, request.window)) }
             else { request.k }
-        let (winners, exact) = vector_passages(index, reader, search, request, lexical, plan, needed, second)?
+        let (winners, exact) = vector_passages(index, reader, search, request, lexical, plan, needed, second, deeper)?
         fallback = exact
         merge_passages(mut hits, mut slots, winners, false, fusion)?
     }
     if fusion.lexical_weight > 0.0 {
-        let winners = lexical_passages(index, lexical, plan, request.window, second)?
+        let winners = lexical_passages(index, lexical, plan, request.window, second, deeper)?
         merge_passages(mut hits, mut slots, winners, true, fusion)?
     }
     passage_hits(index, request, lexical, plan, move hits, fallback, preference, legacy)?

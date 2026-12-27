@@ -7,12 +7,14 @@ priv struct PassageWinner {
     source: str
     best: PassageScore
     second: Option<PassageScore> = .None
+    extra: [Option<PassageScore>; 2] = [.None; 2]
 }
 
 // Exact scans keep at most two windows, independent of the corpus size.
 priv struct SourceWindow {
     limit: u64
     second_match: bool
+    deeper: bool
     pruned: bool = false
     replay: bool = false
     slots: Map<str, u64> = Map.new()
@@ -36,15 +38,38 @@ priv fn better_passage(a: PassageScore, b: PassageScore) -> bool {
     a.score > b.score || (a.score == b.score && a.ordinal < b.ordinal)
 }
 
-priv fn improve_passage(mut winner: PassageWinner, current: PassageScore, second_match: bool) {
-    let best = winner.best
-    if current.ordinal == best.ordinal { return }
-    if better_passage(current, best) {
-        if second_match { winner.second = .Some(best) }
-        winner.best = current
-    } else if second_match {
-        if winner.second is .Some(other) && !better_passage(current, other) { return }
-        winner.second = .Some(current)
+// Replay and ANN refinement can see a retained ordinal twice. Insert once
+// in score/ordinal order, keeping two extra candidates only for automatic
+// status checks. The best two remain the ordinary page and second match.
+priv fn improve_passage(mut winner: PassageWinner, current: PassageScore, second_match: bool, deeper: bool) {
+    if current.ordinal == winner.best.ordinal { return }
+    let item = current
+    if better_passage(item, winner.best) {
+        item = std.mem.replace(mut winner.best, item)
+    }
+    if !second_match { return }
+    if winner.second is .Some(other) {
+        if item.ordinal == other.ordinal { return }
+        if better_passage(item, other) {
+            winner.second = .Some(item)
+            item = other
+        }
+    } else {
+        winner.second = .Some(item)
+        return
+    }
+    if !deeper { return }
+    for i in 0..2 {
+        if winner.extra[i] is .Some(other) {
+            if item.ordinal == other.ordinal { return }
+            if better_passage(item, other) {
+                winner.extra[i] = .Some(item)
+                item = other
+            }
+        } else {
+            winner.extra[i] = .Some(item)
+            return
+        }
     }
 }
 
@@ -58,7 +83,8 @@ priv fn offer_passage(mut window: SourceWindow, row: Row, score: f64) fails { Er
     let current = PassageScore { ordinal: passage_ordinal(row)?, score }
     if slot < window.winners.len() {
         let second = window.second_match
-        improve_passage(mut window.winners[slot], current, second)
+        let deeper = window.deeper
+        improve_passage(mut window.winners[slot], current, second, deeper)
         return
     }
     window.winners.push(PassageWinner { source: source.to_owned(), best: current })
@@ -81,9 +107,9 @@ priv fn complete_window(mut window: SourceWindow) -> bool {
     false
 }
 
-priv fn lexical_passages(index: Index, lexical: Query, plan: SearchPlan, limit: u64, second_match: bool)
-    -> Vec<PassageWinner> fails { Error } {
-    let window = SourceWindow { limit, second_match }
+priv fn lexical_passages(index: Index, lexical: Query, plan: SearchPlan, limit: u64, second_match: bool,
+                         deeper: bool) -> Vec<PassageWinner> fails { Error } {
+    let window = SourceWindow { limit, second_match, deeper }
     loop {
         let _ = scan_scored_rows(index, lexical, plan, std.sync.WaitFlag.new()) { at, score =>
             offer_passage(mut window, index.segments[at.segment].meta.rows[at.row], score)?
@@ -105,6 +131,7 @@ priv fn refine_sources(index: Index, scope: str, embedding: Embedding, scoring: 
     }
     let .Some(schema) = index.schema else { fail .Invalid }
     let second = window.second_match
+    let deeper = window.deeper
     visit_passage_sources(index, scope, targets) { at, slot =>
         let seg = index.segments[at.segment]
         if allowed(seg, at.row, filter, plan) {
@@ -113,7 +140,7 @@ priv fn refine_sources(index: Index, scope: str, embedding: Embedding, scoring: 
                 let score = cosine_score(scoring.query, scoring.norm, e)?
                 if score >= scoring.minimum {
                     let current = PassageScore { ordinal: passage_ordinal(seg.meta.rows[at.row])?, score }
-                    improve_passage(mut window.winners[slot], current, second)
+                    improve_passage(mut window.winners[slot], current, second, deeper)
                 }
             }
         }
@@ -122,8 +149,8 @@ priv fn refine_sources(index: Index, scope: str, embedding: Embedding, scoring: 
 }
 
 priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearch,
-                        request: PassageQuery, filter: Query, plan: SearchPlan, needed: u64, second_match: bool)
-    -> (Vec<PassageWinner>, bool) fails { Error } {
+                        request: PassageQuery, filter: Query, plan: SearchPlan, needed: u64, second_match: bool,
+                        deeper: bool) -> (Vec<PassageWinner>, bool) fails { Error } {
     let .Some(embedding) = request.embedding else { fail .Invalid }
     let scoring = match reader {
         .Some(graph) => {
@@ -133,7 +160,7 @@ priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearc
         .None => exact_scoring(index, embedding, request.min_cosine)?
     }
     let limit = request.window
-    let window = SourceWindow { limit, second_match }
+    let window = SourceWindow { limit, second_match, deeper }
     if reader is .Some(graph) {
         let scan = scan_ann(graph, embedding, scoring, search, filter, plan) { row, score =>
             offer_passage(mut window, row, score)?
@@ -148,7 +175,7 @@ priv fn vector_passages(index: Index, reader: Option<view Ann>, search: AnnSearc
             }
             return (move window.winners, scan.exact)
         }
-        window = SourceWindow { limit, second_match }
+        window = SourceWindow { limit, second_match, deeper }
     }
     let _ = scan_cosines(index, embedding, scoring, filter, plan) { row, score =>
         offer_passage(mut window, row, score)?
@@ -166,7 +193,9 @@ priv struct PassageCandidate {
     selected: PassageScore = PassageScore { ordinal: 0, score: 0.0 }
     from_lexical: bool = false
     promoted: Option<EvidenceIntent> = .None
+    preference_rank: Option<u64> = .None
     second: Option<PassageScore> = .None
+    extra: [Option<PassageScore>; 2] = [.None; 2]
     lexical: Option<PassageEvidence> = .None
     vector: Option<PassageEvidence> = .None
 }
@@ -195,6 +224,7 @@ priv fn merge_passages(mut hits: Vec<PassageCandidate>, mut slots: Map<str, u64>
             hits[slot].selected = best
             hits[slot].from_lexical = lexical
             hits[slot].second = winner.second
+            hits[slot].extra = winner.extra
         }
         if lexical { hits[slot].lexical = .Some(evidence) }
         else { hits[slot].vector = .Some(evidence) }

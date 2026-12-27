@@ -169,3 +169,35 @@ older embeddings invisible to the vector branch; lexical search continues
 to work. Re-encode the corpus before switching models. The loader checks
 the digest, bounds, vocabulary, finite weights, unit norms and pairwise
 orthogonality. Unknown versions fail with `Unsupported`.
+
+## Try a lexical sketch
+
+To use local vectors without training an LSA projection, fit a
+[`SketchModel`](../tallyho/sketch.blood) on a sample of documents.
+Use the same model for documents and queries. It needs no external
+encoder. It measures shared stems and prefixes; unrelated words can
+collide and translations may share no features.
+
+```blood
+let model = tallyho.fit_sketch(examples, tallyho.SketchOptions {})?
+let info = tallyho.sketch_info(model)
+if tallyho.embed_sketch(model, "dense", text)? is .Some(vector) {
+    tallyho.add_embedding_as(schema, mut doc, vector, .I8)?
+}
+```
+
+The width defaults to 2,048 and accepts 64–4,096. Use `info.model` and
+`info.dimensions` to identify the vector space. `info.terms` counts
+stems with a dedicated coordinate. Keep the sample to refit on reopen:
+there is no sketch file format. Check the resulting ID before reusing
+stored vectors. With a different ID, regenerate all vectors in that
+space. Empty projections return `.None`; keep a lexical query available.
+
+The fitter accepts 1–2,048 documents of up to 256 KiB each, 16 MiB
+total, 1,048,576 candidate words and 65,536 distinct stems. It folds
+accents, drops common English and French words, and applies the English
+Snowball stemmer. Tokens longer than 128 bytes are skipped. The most
+frequent stems get at most three quarters of the coordinates; two
+signed hashes place other stems and four-byte prefixes in the remainder.
+An encoded text is also limited to 256 KiB. See [answer assessment](hybrid.md#decide-whether-to-show-an-answer)
+for why lexical support matters with this model.

@@ -1,0 +1,129 @@
+namespace tallyho
+
+// A numeric token alone cannot supply a unit. Keep this vocabulary
+// deliberately small: an unrecognized measurement may cause abstention.
+@derive(Copy, std.Eq)
+priv enum Measure { Any, Count, Money, Length, Duration, Span, Mass, Volume, Temperature, Percent }
+
+priv fn measure_unit(word: str) -> Measure {
+    match word {
+        "eur" | "usd" | "gbp" | "euro" | "euros" | "dollar" | "dollars" | "cents" | "centimes" => .Money,
+        "mm" | "cm" | "m" | "km" | "meters" | "meter" | "metre" | "metres" | "mètre" | "mètres" |
+        "kilometer" | "kilometers" | "kilometres" | "kilomètres" | "centimètres" | "centimeters" |
+        "inch" | "inches" | "feet" | "foot" | "ft" | "mile" | "miles" | "yard" | "yards" => .Length,
+        "s" | "sec" | "secs" | "second" | "seconds" | "seconde" | "secondes" | "min" | "mins" |
+        "minute" | "minutes" | "h" | "hr" | "hrs" | "hour" | "hours" | "heure" | "heures" | "jour" |
+        "jours" | "day" | "days" | "night" | "nights" | "nuit" | "nuits" | "week" | "weeks" |
+        "semaine" | "semaines" | "mois" | "month" | "months" | "year" | "years" | "an" | "ans" |
+        "année" | "années" => .Duration,
+        "mg" | "g" | "kg" | "kilogram" | "kilograms" | "kilogramme" | "kilogrammes" | "kilo" |
+        "kilos" | "gram" | "grams" | "gramme" | "grammes" | "tonne" | "tonnes" | "lb" | "lbs" |
+        "pound" | "pounds" | "oz" | "ounce" | "ounces" => .Mass,
+        "ml" | "cl" | "dl" | "l" | "litre" | "litres" | "liter" | "liters" | "gallon" | "gallons" => .Volume,
+        "c" | "f" | "celsius" | "fahrenheit" | "degree" | "degrees" | "degré" | "degrés" => .Temperature,
+        "percent" | "pct" => .Percent,
+        _ => .Any
+    }
+}
+
+// In "how long is the break in the program?", the program can match a
+// note about an entirely different duration. Only infer a subject for
+// simple noun phrases with a second, explicit qualifier.
+priv fn measurement_subject(words: Vec<str>) -> str {
+    if words.len() < 6 { return "" }
+    if words[0] != "how" || !(words[2] == "is" || words[2] == "was" || words[2] == "are" || words[2] == "were") {
+        return ""
+    }
+    let at: u64 = 3
+    while at < words.len() && question_weight(words[at]) < 1.0 { at += 1 }
+    if at + 2 >= words.len() { return "" }
+    match words[at + 1] {
+        "in" | "on" | "at" | "for" | "of" | "from" | "during" => english_stem(words[at]),
+        _ => "",
+    }
+}
+
+priv fn requested_measure(words: Vec<str>, mut counted: str) -> Measure {
+    let kind = Measure.Any
+    for i in 0..words.len() {
+        let w = words[i]
+        match w {
+            "cost" | "price" | "prix" | "coût" | "coûte" | "coûtent" | "paid" | "fee" | "tarif" |
+            "budget" | "salaire" | "salary" | "montant" | "expensive" | "insured" | "assurée" => return .Money,
+            "distance" | "width" | "largeur" | "hauteur" | "height" | "profondeur" | "depth" |
+            "longueur" | "length" | "diameter" | "diamètre" | "épaisseur" | "thickness" => return .Length,
+            "age" | "âge" | "duration" | "durée" => return .Duration,
+            "poids" | "weight" | "mass" | "masse" | "pèse" | "weigh" | "weighs" => return .Mass,
+            "température" | "temperature" => return .Temperature,
+            "pourcentage" | "percentage" | "percent" => return .Percent,
+            "volume" => return .Volume,
+            _ => {}
+        }
+        if i > 0 && words[i - 1] == "how" {
+            match w {
+                "long" => kind = .Span,
+                "old" => kind = .Duration,
+                "heavy" => kind = .Mass,
+                "far" | "wide" | "deep" | "high" | "tall" | "thick" => kind = .Length,
+                _ => {}
+            }
+        }
+        if i == 0 { continue }
+        if (w == "many" && words[i - 1] == "how") ||
+           (w == "of" && (words[i - 1] == "number" || words[i - 1] == "count")) ||
+           ((w == "de" || w == "d") && (words[i - 1] == "combien" || words[i - 1] == "nombre")) {
+            let at = i + 1
+            while at < words.len() && color_word(words[at]) { at += 1 }
+            if at == words.len() { continue }
+            let noun = words[at]
+            if noun == "temps" { return .Duration }
+            let unit = measure_unit(noun)
+            if !(unit is .Any) { return unit }
+            if question_weight(noun) == 1.0 {
+                counted = english_stem(noun)
+                kind = .Count
+            }
+        }
+    }
+    kind
+}
+
+priv fn matches_measure(kind: Measure, unit: Measure) -> bool {
+    if kind is .Span { return unit is .Duration || unit is .Length }
+    if kind is .Any || kind is .Count { return false }
+    kind == unit
+}
+
+priv fn numeric_prefix(word: str) -> u64 {
+    let at: u64 = 0
+    while at < word.len() && std.text.is_ascii_digit(word.byte(at)) { at += 1 }
+    at
+}
+
+priv fn quantity_support(words: Vec<str>, i: u64, plan: EvidencePlan) -> bool {
+    let word = words[i]
+    let kind = plan.measure
+    let at = numeric_prefix(word)
+    if at != 0 && at < word.len() {
+        let suffix = word[at..]
+        if plan.asked.contains(word[0..at]) { return false }
+        // Parsed clock minutes must not become an independent count.
+        if suffix.starts_with("h") && suffix.len() > 1 { return false }
+        return matches_measure(kind, measure_unit(suffix))
+    }
+    if !number_word(word) { return false }
+    // A calendar day followed by a month is not a measurement.
+    if calendar_support(words, i) { return false }
+    if kind is .Any { return true }
+    if kind is .Money && i > 0 && measure_unit(words[i - 1]) is .Money { return true }
+    if i + 1 == words.len() { return false }
+    let next = words[i + 1]
+    if kind is .Count {
+        if english_stem(next) == plan.counted { return true }
+        // Permit one intervening adjective, but not a different unit or
+        // a per-item rate such as "six pairs per box".
+        return i + 2 < words.len() && measure_unit(next) is .Any && question_weight(next) == 1.0 &&
+               next != "per" && english_stem(words[i + 2]) == plan.counted
+    }
+    matches_measure(kind, measure_unit(next))
+}

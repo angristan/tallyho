@@ -25,7 +25,7 @@ def neighbors(query, documents):
     for source, vectors in documents.items():
         pairs = [(min(1.0, max(-1.0, math.sumprod(values, v) / (norm * length))), i)
                  for i, (v, length) in enumerate(vectors)]
-        best[source] = sorted(pairs, key=lambda p: (-p[0], p[1]))[:2]
+        best[source] = sorted(pairs, key=lambda p: (-p[0], p[1]))[:4]
     return dict(sorted(best.items(), key=lambda item: (-item[1][0][0], item[0]))[:12])
 
 
@@ -58,7 +58,7 @@ def literal_choices(text, codes, whole, lexical, vector, selected):
     for key in set(list(lexical)[:8] + list(vector)[:8]):
         kind, pair = selected[key]
         alternate = vector if kind == "lexical" else lexical
-        for candidates in (pair, alternate.get(key, [])[:1]):
+        for candidates in (pair[:2], alternate.get(key, [])[:1]):
             found = {i for _, i in candidates if wanted <= codes[key, "whole" if whole else i]}
             if found:
                 choices[key] = found
@@ -66,7 +66,7 @@ def literal_choices(text, codes, whole, lexical, vector, selected):
     return choices
 
 
-def check_page(hits, totals, selected, context, counts, choices=None):
+def check_page(hits, totals, selected, context, counts, choices=None, single_code=False):
     order = sorted(totals, key=lambda k: (-totals[k], k))
     front = next((k for k in order if choices and k in choices), None)
     moved = front is not None and front != order[0]
@@ -90,9 +90,13 @@ def check_page(hits, totals, selected, context, counts, choices=None):
         # A source promotion can mask a simultaneous change of citation.
         if not forced and (pos != pair[0][1] or ("promoted" in h and not literal)):
             floor = pair[0][0] * 0.5 if kind == "lexical" else pair[0][0] - 0.15
-            require(choices is not None and "promoted" in h and order.index(key) < 8 and len(pair) == 2
-                    and pos == pair[1][1] and pair[1][0] >= floor - 1e-12, context + ": temporal match")
-        other = pair[1:] if pos == pair[0][1] else pair[:1]
+            rank = h.get("preference_rank", 2)
+            require(choices is not None and "promoted" in h and order.index(key) < 8 and 2 <= rank <= len(pair)
+                    and (rank == 2 or not single_code)
+                    and pos == pair[rank - 1][1] and pair[rank - 1][0] >= floor - 1e-12,
+                    context + ": temporal match")
+            counts["temporal_rank_" + str(rank)] += 1
+        other = pair[1:2] if pos == pair[0][1] else pair[:1]
         require(bool(other) == ("second" in h), context + ": runner-up presence")
         if other:
             score, ordinal = other[0]
@@ -115,8 +119,11 @@ def audit(data, report, th, codes):
     def cli(*command, **request):
         return json.loads(subprocess.check_output([th, *command], input=json.dumps(request).encode()))
 
-    clauses = [[dict(field="body", kind="raw_term", text=t["text"])
-                for t in cli("analyze-tokens", text=q["text"])] for q in data["queries"]]
+    if report.get("questions"):
+        clauses = [cli("question-clauses", text=q["text"]) for q in data["queries"]]
+    else:
+        clauses = [[dict(field="body", kind="raw_term", text=t["text"])
+                    for t in cli("analyze-tokens", text=q["text"])] for q in data["queries"]]
     with tempfile.TemporaryDirectory() as tmp:
         for layout in ("whole", "passage"):
             index = Path(tmp) / layout
@@ -133,11 +140,21 @@ def audit(data, report, th, codes):
                 vectors[source].append(decode(doc, width))
             methods = {m["method"]: m["queries"] for m in report[layout]["methods"]}
             require("evidence" in methods, "expected 0.10 methods")
+            # Regroup ordinary scored hits independently, including ranks
+            # three and four. Rebuild IDs using UTF-8 byte lengths.
+            scope = data["scope"]
+            ids = {f"p1:{len(scope.encode())}:{scope}:{len(key.encode())}:{key}:{100000+i}": (key, i)
+                   for key, items in vectors.items() for i in range(len(items))}
             for i, q in enumerate(data["queries"]):
-                page = cli("search-passages", index, scope=data["scope"], lexical=dict(clauses=clauses[i]),
-                           k=12, window=12, context=0, second_match=not whole)
-                lexical = {h["source"]: [(p["score"], p["passage"]["ordinal"])
-                                         for p in [h, h.get("second_match")] if p] for h in page["hits"]}
+                page = cli("search", index, clauses=clauses[i], limit=len(ids),
+                           tags=[dict(name="scope", value=scope)])
+                grouped = collections.defaultdict(list)
+                require(len(page["hits"]) == page["total"], "truncated lexical reference")
+                for hit in page["hits"]:
+                    key, pos = ids[hit["id"]]
+                    grouped[key].append((hit["score"], pos))
+                order = sorted(grouped, key=lambda key: (-grouped[key][0][0], key))
+                lexical = {key: sorted(grouped[key], key=lambda v: (-v[0], v[1]))[:4] for key in order[:12]}
                 vector = neighbors(decode(q, width), vectors)
                 counts["cosines"] += report[layout]["documents"]
                 for name, constant, weight in (("lexical", None, 0), ("vector", None, 1), ("hybrid", 60, 1),
@@ -150,6 +167,7 @@ def audit(data, report, th, codes):
                     if name in ("lexical", "rrf6"):
                         choices = literal_choices(q["text"], codes, whole, words, dense, pairs)
                         method = "lexical_evidence" if name == "lexical" else "evidence"
-                        check_page(methods[method][i]["hits"], scores, pairs, where + " preference", counts, choices)
+                        check_page(methods[method][i]["hits"], scores, pairs, where + " preference", counts,
+                                   choices, len(identifiers(q["text"])) == 1)
                         counts["pairs"] += 1
     return dict(counts)

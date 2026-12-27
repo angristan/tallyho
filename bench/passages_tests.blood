@@ -74,3 +74,34 @@ test "passage replay excludes adjacent answers from ranked message hits" {
         assert primary.hit5 == 0 && paired.hit1 == 1 && adjacent.hit5 == 0
     }
 }
+
+test "an unprojectable question counts as a vector miss and keeps both lexical passage pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = passage_sample()
+        data.sources[0].messages[1].text = "what train"
+        data.queries[0].text = "what"
+        data.queries[0].message = "a"
+        let docs = passage_documents(data)?
+        data.documents = move docs
+        let options = recall_options(["questions", "sketch", "128"])?
+        let space = passage_space(data, options)?
+        let requests = passage_requests(data, space, options.questions)?
+        assert requests[0].embedding.is_none()
+        for whole in [true, false] {
+            let study = passage_study(data, space, options, requests, whole)?
+            assert study.methods.len() == 8
+            for i in 0..study.methods.len() {
+                let mode = study.methods[i]
+                let row = mode.queries[0]
+                assert row.missing_embedding == (i >= 2)
+                if mode.method == "vector" {
+                    assert row.hits.is_empty() && mode.parent.hit1 == 0
+                } else {
+                    let control = if mode.method == "evidence" { 1u64 } else { 0u64 }
+                    assert mode.parent.hit1 == 1 && row.hits.len() == 1
+                    assert std.json.encode(row.hits) == std.json.encode(study.methods[control].queries[0].hits)
+                }
+            }
+        }
+    }
+}

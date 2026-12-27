@@ -1,0 +1,146 @@
+namespace tallyho
+
+priv fn note_question(question: str) -> Query fails { Error } {
+    let words = analyze(question, Analyzer {})?
+    Query { clauses: question_clauses("body", words.view_of())? }
+}
+
+test "question terms are unique, original first and bounded before expansion" {
+    let clauses = question_clauses("body", ["what", "the", "foxes", "fox", "the", "café", "AB12", "boxes"])?
+    assert clauses.len() == 9
+    assert clauses[0].text == "what" && clauses[0].boost < 0.1
+    assert clauses[2].text == "foxes" && clauses[2].boost == 1.0 && clauses[3].text == "fox"
+    assert clauses[4].text == "café" && clauses[5].text == "AB12" && clauses[6].text == "boxes"
+    assert clauses[7].text == "cafés" && clauses[7].boost == 0.6 && clauses[8].text == "box"
+    for clause in clauses { assert clause.kind == "raw_term" && clause.field == "body" }
+    let many: Vec<str> = ["plums", "grapes"]
+    for i in 0..253 { many.push("t$i") }
+    let full = question_clauses("body", many.view_of())?
+    assert full.len() == 256 && full[254].text == "t252" && full[255].text == "plum"
+    many.push("last")
+    assert question_clauses("body", many.view_of())?[255].text == "last"
+    many.push("overflow")
+    assert (try question_clauses("body", many.view_of())) is .Err(.Limit)
+    assert (try question_clauses("body", [])) is .Err(.Invalid)
+    assert (try question_clauses("body", ["ok", ""])) is .Err(.Invalid)
+    assert (try question_clauses("bad field", ["ok"])) is .Err(.Invalid)
+    assert (try question_clauses("body", [std.text.repeat("x", 1025)])) is .Err(.Limit)
+}
+
+test "note search applies eligibility and measures the lexical lead before trimming" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Flight vouchers cover the shuttle.", 0.0, 0.0)?,
+        vector_doc("b", "Flight documents are on the table.", 0.0, 0.0)?,
+        vector_doc("denied", "Flight vouchers cover the shuttle.", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let evidence = EvidenceQuery { text: "Which shuttle accepts a flight voucher?" }
+    let q = note_question(evidence.text)?
+    let both = search_notes(index, q, evidence, 1, 3)?
+    assert both.hits.len() == 1 && both.candidates == 3 && both.answer is .Some(.Ambiguous)
+    q.allowed_ids = .Some(["a", "b"])
+    let page = search_notes(index, q, evidence, 1, 3)?
+    assert page.hits.len() == 1 && page.hits[0].id == "a" && page.candidates == 2
+    assert page.hits[0].lexical is .Some(l) && l.rank == 1 && l.score == top_k(index, q)?[0].score
+    assert page.hits[0].vector.is_none() && page.answer is .Some(.Show)
+    assert search_notes(index, q, evidence, 1, 1)?.answer is .Some(.Ambiguous)
+    q.allowed_ids = .Some([])
+    assert search_notes(index, q, evidence)?.answer is .Some(.NoMatch)
+    q.offset = 1
+    assert (try search_notes(index, q, evidence)) is .Err(.Invalid)
+    q.offset = 0
+    assert (try search_notes(index, q, evidence, 3, 2)) is .Err(.Invalid)
+    assert (try search_notes(index, q, evidence, 1, VECTOR_WINDOW + 1)) is .Err(.Limit)
+}
+
+test "automatic local confidence depends on lexical evidence in exact and graph search" {
+    let digest = std.text.repeat("12af", 16)
+    let names = ["lsa-v1:$digest", "sketch-v1:$digest", "external", "lsa-v1:example",
+                 "sketch-v1:example", "lsa-v1:${std.text.repeat("z", 64)}", "sketch-v1:${digest}a"]
+    for i in 0..names.len() {
+        let identity = names[i]
+        assert local_space(identity) == (i < 2)
+        let options = ann_example()
+        options.model = identity.clone()
+        let batch = TypedBatch { schema: vector_schema(true, false) }
+        for id in ["a", "b"] {
+            let item = vector_doc(id, if id == "a" { "kitten" } else { "bird" }, 0.0, 0.0)?
+            let v = if id == "a" { sample_embedding(1.0, 0.0) } else { sample_embedding(0.0, 1.0) }
+            v.model = identity.clone()
+            item.fields.push(embedding_field(v)?)
+            batch.documents.push(move item)
+        }
+        let reader = build_ann(in_memory_typed(batch)?, options)?
+        defer close_ann(move reader)
+        let q = answer_query("Where is the kitten?")
+        q.lexical_weight = 1.0
+        q.embedding.model = identity.clone()
+        for basis in [AnswerBasis.Auto, .Cosine, .Terms] {
+            q.answer = .Some(AnswerPolicy { basis })
+            let page = hybrid_search(ann_index(reader), q)?
+            assert page.hits[0].id == "a" && page.hits[0].vector is .Some(v) && v.score == 1.0
+            if basis is .Cosine || (basis is .Auto && i >= 2) {
+                assert page.answer is .Some(.Show)
+            } else { assert page.answer is .Some(.Weak) }
+            assert std.json.encode(ann_hybrid(reader, q, AnnSearch {})?) == std.json.encode(page)
+        }
+    }
+}
+
+test "a missing projection retains lexical ranks and makes the evidence basis explicit" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "JM-83: the final cost is 72 euros.", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let model = topic_model()?
+    let q = TextSearch { text: "JM-83", lexical: .Some(note_question("JM-83")?),
+                         evidence: .Some(.Auto), answer: .Some(AnswerPolicy {}) }
+    assert embed_text(model, "dense", q.text)?.is_none()
+    let page = search_text(index, model, q)?
+    assert page.hits.len() == 1 && page.hits[0].id == "a" && page.answer is .Some(.NoVector)
+    q.answer = .Some(AnswerPolicy { basis: .Terms })
+    assert search_text(index, model, q)?.answer is .Some(.Weak)
+    let evidence = EvidenceQuery { text: "What is the final price for JM-83?" }
+    let lexical = note_question(evidence.text)?
+    assert search_notes(index, lexical, evidence)?.answer is .Some(.Show)
+    assert (try search_notes(index, lexical, EvidenceQuery { text: "" })) is .Err(.Invalid)
+    assert (try search_notes(index, lexical, EvidenceQuery { text: std.text.repeat("x", 8193) })) is .Err(.Limit)
+}
+
+test "an inferred measurement subject protects the same ranking with and without assessment" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "The concert starts in ten minutes.", 1.0, 0.0)?,
+        vector_doc("b", "The pause lasts five minutes.", 0.99, 0.01)?
+    ] })?, ann_example())?
+    defer close_ann(move reader)
+    let q = answer_query("How long is the pause in the concert now?")
+    q.k = 2
+    let page = hybrid_search(ann_index(reader), q)?
+    assert page.hits[0].id == "b" && page.hits[0].promoted is .Some(.Current)
+    assert std.json.encode(page) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
+    q.answer = .None
+    page.answer = .None
+    assert std.json.encode(page) == std.json.encode(hybrid_search(ann_index(reader), q)?)
+    assert std.json.encode(page) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
+}
+
+test "status vocabulary cannot be the only topic supporting a term answer" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Confirmed.", 0.0, 0.0)?,
+        vector_doc("b", "The approved fare is 12 euros.", 0.0, 0.0)?,
+        vector_doc("c", "Confirmed: the bridge will close on Friday.", 0.0, 0.0)?,
+        vector_doc("d", "Décision confirmée.", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    for (id, question) in [("a", "What was confirmed about the bridge?"),
+                           ("b", "What is the final price of the bicycle?"),
+                           ("c", "What was confirmed about the bridge?"),
+                           ("d", "Quelle décision a été confirmée pour le pont ?")] {
+        let q = note_question(question)?
+        q.allowed_ids = .Some([id.clone()])
+        let page = search_notes(index, q, EvidenceQuery { text: question.clone() })?
+        assert page.hits[0].id == id
+        if id == "c" { assert page.answer is .Some(.Show) }
+        else { assert page.answer is .Some(.Weak) }
+    }
+}
