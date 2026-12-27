@@ -29,6 +29,43 @@ def neighbors(query, documents):
     return dict(sorted(best.items(), key=lambda item: (-item[1][0][0], item[0]))[:12])
 
 
+def relative_window(query, documents, window, counts):
+    """Keep the independent order. Replay f64 rounding before dividing by a narrow range.
+
+    >>> counts = collections.Counter()
+    >>> q = ((1., 0.), 1.)
+    >>> relative_window(q, {"s": [q]}, {"s": [(1., 0)]}, counts)
+    {'s': [(1.0, 0)]}
+    >>> relative_window(q, {"s": [q]}, {"s": [(0.99, 0)]}, counts)
+    Traceback (most recent call last):
+    ...
+    ValueError: relative cosine
+    """
+    def scaled(pair):
+        scale = max(map(abs, pair[0]))
+        values = [v / scale for v in pair[0]]
+        norm = 0.0
+        for v in values:
+            norm += v * v
+        return values, norm
+
+    x, nx = scaled(query)
+    replay = {}
+    for key, pairs in window.items():
+        replay[key] = []
+        for score, pos in pairs:
+            y, ny = scaled(documents[key][pos])
+            dot = 0.0
+            for a, b in zip(x, y, strict=True):
+                dot += a * b
+            actual = min(1.0, max(-1.0, dot / math.sqrt(nx * ny)))
+            diff = abs(score - actual)
+            require(diff < 1e-12, "relative cosine")
+            counts["max_cosine_error"] = max(counts["max_cosine_error"], diff)
+            replay[key].append((actual, pos))
+    return replay
+
+
 def fuse(lexical, vector, constant, weight):
     """Keep the original top pair from the stronger branch. Vector wins equal votes."""
     totals, strongest, selected = collections.Counter(), {}, {}
@@ -172,6 +209,19 @@ def audit(data, report, th, codes):
                     words = {} if name == "vector" else lexical
                     dense = vector if weight else {}
                     scores, pairs = fuse(words, dense, constant, weight)
+                    if name == "relative":
+                        rounded = relative_window(decode(q, width), vectors, dense, counts)
+                        replay, replay_pairs = fuse(words, rounded, constant, weight)
+                        # The accurate reference still decides the order and which
+                        # branch supplied each passage. Check both orders and the
+                        # actual score against a separate, operation-order replay.
+                        order = sorted(scores, key=lambda k: (-scores[k], k))
+                        require(order[:5] == sorted(replay, key=lambda k: (-replay[k], k))[:5],
+                                "relative source order")
+                        for k in order[:5]:
+                            require(pairs[k][0] == replay_pairs[k][0], "relative citation branch")
+                            counts["max_relative_error"] = max(counts["max_relative_error"], abs(scores[k] - replay[k]))
+                        scores = replay
                     where = f"{layout} {name} query {i}"
                     check_page(methods[name][i]["hits"], scores, pairs, where, counts)
                     if name in ("lexical", "rrf6"):

@@ -4,7 +4,8 @@ The [passage search API](conversations.md) returns a conversation and
 the exchange that matched. The first benchmark asks how often each is
 correct. The second measures the cost and recall of grouped search as
 the index grows. Both use a native Blood executable and disposable
-indexes. See [0.14 citation selection at two lengths](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange),
+indexes. See [0.15 answer types](benchmarks/retrieval-015.md),
+[0.14 citation selection at two lengths](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange),
 [0.12 reply selection](benchmarks/retrieval-012.md#which-exchange-answers-the-question),
 [0.10 answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
 the [earlier passage study](benchmarks/passages.md) and
@@ -14,7 +15,7 @@ the [earlier passage study](benchmarks/passages.md) and
 
 Build `bench-th` as in [Prepare the workspace](benchmark.md#prepare-the-workspace).
 Run the examples from the root of that disposable checkout, with a
-private temporary directory. All six fixtures are fictional:
+private temporary directory. All seven fixtures are fictional:
 
 | Input | Conversations | Exchanges | Questions |
 | --- | ---: | ---: | ---: |
@@ -24,6 +25,7 @@ private temporary directory. All six fixtures are fictional:
 | [0.12 evaluation](../tests/recall/conversations-012.json) | 24 | 167 | 96 |
 | [0.14 evaluation](../tests/recall/conversations-014.json) | 28 | 171 | 112 |
 | [0.14 confirmation](../tests/recall/conversations-014-confirm.json) | 28 | 182 | 112 |
+| [0.15 evaluation](../tests/recall/conversations-015.json) | 28 | 175 | 112 |
 
 Each question identifies one source and one complete assistant reply.
 The first two fixtures cover identifiers, paraphrases, French–English
@@ -32,7 +34,7 @@ and [0.12](benchmarks/retrieval-012-plan.md) studies each reserved a fresh
 fixture for evaluation. The long version interleaves
 64 extra exchanges per source. It preserves the original questions,
 replies and relative order. The extra exchanges come from the same
-[81 fictional notes](../tests/recall/memory.json) for all six fixtures.
+[81 fictional notes](../tests/recall/memory.json) for all seven fixtures.
 They are distinct within each conversation and recur across sources.
 This isolates the effect of extra material. Count each question once
 when reporting the number of independent judgments.
@@ -47,7 +49,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
 for set in passages passages-heldout conversations-blind conversations-012 \
-           conversations-014 conversations-014-confirm; do
+           conversations-014 conversations-014-confirm conversations-015; do
   input="tests/recall/$set.json"
   ./bench-th --passages export < "$input" > "$work/$set.json"
   ./bench-th --passages export-long tests/recall/memory.json \
@@ -91,6 +93,12 @@ prefix. Prefix truncation happens after inference. Query coordinates
 stay unquantized. The LSA baseline fits one model on up to 2,048
 evenly spaced passage texts from the current corpus, then uses it for
 both layouts. It never trains on the questions.
+
+For [0.15](benchmarks/retrieval-015-candidate.md), repeat each run with
+`types` before the mode. For example, `--passages types lexical` keeps
+the original query clauses and asks for `AnswerType` evidence. The
+report sets `answer_type` and records `promoted: "AnswerType"` when
+that choice changes a citation.
 
 For the [0.14 confirmation](benchmarks/retrieval-014-confirm.md),
 repeat the runs with `questions` before the mode. This enables question
@@ -212,13 +220,14 @@ Set `reference` to the path of that trusted executable. Use Python
 3.12+ in the same shell as the pretrained replay. Run the command
 from the checkout containing the checker. For [0.14](benchmarks/retrieval-014.md),
 use the 0.14 checker and set `reference` to each measured revision's
-own CLI. For `questions` and `expanded`, use the corresponding report
+own CLI. For 0.15 use the current checker with each build's CLI.
+For `questions`, `types` and `expanded`, use the corresponding report
 filename in place of `768-F32.json` and a separate output file.
 The benchmark revisions `4cc5c0c` and `77fd193` predate `--reference-th`.
 
 ```bash
 for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long} \
-            {conversations-014,conversations-014-confirm}{,-long}; do
+            {conversations-014,conversations-014-confirm,conversations-015}{,-long}; do
   python3 -ISB tests/recall/passages.py --reference-th "$reference" \
     "$work/$name-encoded.json" "$work/$name-768-F32.json" \
     > "$work/$name-checked.json"
@@ -238,7 +247,26 @@ Equal votes select the vector branch for citations.
 `runs[0].oracle` counts source hits checked across both layouts and
 all five ranks. The six base methods must agree on source order,
 primary ordinal and runner-up. Absolute score errors must be below
-`1e-12`. For preference runs it checks scores, eligible code matches
+`1e-12`. Relative fusion divides by the branch's score range, which
+can amplify tiny differences between dot products. The checker uses
+`math.sumprod` and `math.hypot` for the independent order. For relative
+scores it also replays the scaled, sequential binary64 operations.
+The cosines in the retained window must agree within `1e-12`, both
+calculations must pick the same five sources in order and the same
+citation branches, and the reported scores must match the sequential
+replay within `1e-12`. `max_relative_error` records the largest
+absolute difference between the two fused calculations at ranks 1–5.
+
+We added this second calculation after scoring the 0.15 fixtures.
+Both versions failed the original check on the same long, whole-source
+`questions` query (zero-based index 39). Its cosine range was only
+0.006616025. For source `9e1b431a`, the relative scores differed by
+`1.0445e-12`. The largest raw cosine difference in that run was
+`2.45e-15` or less. Replaying the operation order reproduced that
+source's score exactly. The change only affects validation. We kept
+the original reports, judgments, rankings and decision rules.
+
+For preference runs the checker verifies scores, eligible code matches
 and citation changes, including retention of the original winner.
 It does not predict which language cues should trigger a promotion.
 The check requires the full input width, F32 storage and exact search.
