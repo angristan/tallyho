@@ -24,6 +24,7 @@ pub struct AnnCache {
     priv digests: Vec<u8> = []
     priv signs: AnnSigns = AnnSigns {}
     priv modified: bool = false
+    priv offsets: Vec<u32> = []
 }
 
 pub fn ann_index(reader: Ann) -> view Index { reader.index }
@@ -47,6 +48,7 @@ pub fn close_ann(move reader: Ann) {
 pub fn detach_ann(move reader: Ann) -> AnnCache {
     let Ann { index, cache, backing, .. } = move reader
     close(move index)
+    thaw_slots(mut cache, backing.view_of())
     thaw_graph(mut cache.graph, backing.view_of())
     unmap(move backing)
     move cache
@@ -113,21 +115,26 @@ pub fn sync_ann(move index: Index, move cache: AnnCache) -> Ann fails { Error } 
     sync_graph(move index, move cache, std.ReadMap.empty())?
 }
 
-priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.ReadMap) -> Ann fails { Error } {
-    errdefer close(move index)
-    errdefer unmap(move backing)
+// An ordinary serial scan and a completed parallel scan hand the same
+// state to the retirement and insertion pass. Keep addresses in snapshot
+// order so replacements produce the same graph as a serial open.
+priv struct AnnValidation {
+    longest_id: u64 = 0
+    changes: AnnChanges = AnnChanges {}
+    pending: Vec<Address> = []
+    seen: Vec<u8>
+}
+
+priv fn ann_serial_rows(index: Index, mut cache: AnnCache, bytes: [u8], schema: Schema,
+                        column: bool, projection: ProjectionPlan, building: bool) -> AnnValidation fails { Error } {
     let options = hnsw_options(cache.graph).to_owned()
-    let .Some(schema) = index.schema else { fail .Invalid }
-    let column = embedding_column(schema, options.field)?
-    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
-    let building = cache.slots.len() == 0 && backing.len() == 0
     let scan = ann_sync_buffers(options, column && !building)
     let changes = AnnChanges {}
     let longest_id: u64 = 0
     let pending: Vec<Address> = []
     // Keep the existing table in place. Each old slot can be matched by
     // at most one live row. Missing and replaced slots retire after the scan.
-    let seen = Vec.filled<u8>(cache.slots.len(), 0)
+    let seen = Vec.filled<u8>(ann_slot_count(cache), 0)
     for s in 0..index.segments.len() {
         let seg = index.segments[s]
         for row in 0..seg.meta.rows.len() {
@@ -145,13 +152,34 @@ priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.Re
                 continue
             }
             let count = changes.unchanged + pending.len()
-            let .Some(same) = ann_match_row(cache, backing.view_of(), seg, row, schema, projection,
+            let .Some(same) = ann_match_row(cache, bytes, seg, row, schema, projection,
                                             column, count, mut scan, mut seen)? else { continue }
             if same { changes.unchanged += 1 }
             else { pending.push(Address { segment: s, row }) }
         }
     }
+    AnnValidation { longest_id, changes, pending: move pending, seen: move seen }
+}
+
+priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.ReadMap,
+                   move checked: Option<AnnValidation> = .None) -> Ann fails { Error } {
+    errdefer close(move index)
+    errdefer unmap(move backing)
+    let options = hnsw_options(cache.graph).to_owned()
+    let .Some(schema) = index.schema else { fail .Invalid }
+    let column = embedding_column(schema, options.field)?
+    let projection = if column { ProjectionPlan {} } else { projection_plan(schema)? }
+    let building = cache.slots.len() == 0 && backing.len() == 0
+    let validation = match move checked {
+        .Some(done) => move done,
+        .None => ann_serial_rows(index, mut cache, backing.view_of(), schema, column, projection, building)?
+    }
+    let AnnValidation { longest_id, changes, pending, seen } = move validation
     if !building {
+        if !cache.offsets.is_empty() && changes.unchanged == seen.len() && pending.is_empty() {
+            return ann_ready(move index, move cache, move backing, 0, longest_id)
+        }
+        thaw_slots(mut cache, backing.view_of())
         // Removing backwards only moves an already checked survivor.
         if changes.unchanged != seen.len() {
             let i = seen.len()
@@ -164,8 +192,35 @@ priv fn sync_graph(move index: Index, move cache: AnnCache, move backing: std.Re
             }
         }
         changes.upserts = pending.len()
-        ann_apply(index, schema, projection, column, pending, changes, mut cache, mut backing, mut scan.scratch)?
+        let scratch: Vec<u8> = []
+        ann_apply(index, schema, projection, column, pending, changes, mut cache, mut backing, mut scratch)?
     }
     ann_prepare_signs(cache.graph, backing.view_of(), mut cache.signs)
     Ann { index: move index, cache: move cache, backing: move backing, changes, reused: 0, longest_id }
+}
+
+priv fn ann_slot_count(cache: AnnCache) -> u64 {
+    if cache.offsets.is_empty() { cache.slots.len() } else { cache.offsets.len() }
+}
+
+priv fn ann_slot_id(cache: AnnCache, i: u64) -> view str {
+    if cache.offsets.is_empty() { return cache.slots.keys_view()[i] }
+    cache.graph.nodes[i].id
+}
+
+priv fn ann_slot_digest(cache: AnnCache, bytes: [u8], i: u64) -> [u8] {
+    if cache.offsets.is_empty() { return cache.digests.view_of()[i * 32..i * 32 + 32] }
+    let offset = cache.offsets[i].to_u64()
+    bytes[offset..offset + 32]
+}
+
+priv fn thaw_slots(mut cache: AnnCache, bytes: [u8]) {
+    if cache.offsets.is_empty() { return }
+    cache.slots = cache.graph.latest.clone()
+    cache.digests.reserve(cache.offsets.len() * 32)
+    for offset in cache.offsets {
+        let start = offset.to_u64()
+        cache.digests.push_bytes(bytes[start..start + 32])
+    }
+    cache.offsets = []
 }

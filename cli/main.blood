@@ -44,7 +44,7 @@ priv fn line(value: str) needs { std.sys.Stdio } fails { tallyho.Error } {
     std.sys.Stdio.write_out("$value\n") catch { _ => fail tallyho.Error.Io }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error, StaleAppend } {
     if args.is_empty() { fail tallyho.Error.Invalid }
     let op = args[0].replace("_", "-")
     let arity: u64 = match op {
@@ -262,7 +262,7 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run(std.os.args()) catch {
             StaleAppend { .. } => {
                 std.sys.Stdio.eprintln("th: stale writer; check the current generation and payload before retrying")

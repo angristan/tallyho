@@ -1,0 +1,177 @@
+namespace tallyho
+
+priv const ANN_WORKERS: u64 = 12
+
+priv struct AnnPart {
+    decoded: SegmentParts
+    digest: [u8; 32]
+}
+
+// Tasks borrow bytes from distinct pinned maps. Decode newest first like
+// snapshot_suffix, but keep ownership of every map on the calling thread.
+// Stop at a failed batch; never publish partial columns or partial hashes.
+priv fn ann_parts(pinned: Mapped, hashes: bool, mut digests: Vec<[u8; 32]>)
+    -> Vec<SegmentParts> needs { std.tasks.Tasks } fails { Error } {
+    let n = pinned.maps.len()
+    let parts: Vec<SegmentParts> = []
+    if n < 4 || n > 1024 || pinned.maps[n - 1].len() + pinned.maps[n - 2].len() < 1048576 {
+        return move parts
+    }
+    let repeated = repeated_fields(pinned.list.schema)
+    let width = std.num.min(ANN_WORKERS, std.tasks.Tasks.width())
+    let end = n
+    while end != 0 {
+        let take = std.num.min(width, end)
+        let batch = std.tasks.run_workers(take) { i =>
+            let slot = end - 1 - i
+            let bytes = pinned.maps[slot].view_of()
+            let result = try decode_segment(bytes, pinned.list.segments[slot], pinned.list.analyzer,
+                                            repeated, .None, pinned.list.guards)
+            match move result {
+                .Err(e) => Result<AnnPart, Error>.Err(e),
+                .Ok(value) => {
+                    let digest = if hashes { std.hash.blake3(bytes) } else { [0u8; 32] }
+                    release_directory(pinned.maps[slot])
+                    Result<AnnPart, Error>.Ok(AnnPart { decoded: move value, digest })
+                },
+            }
+        }
+        for item in move batch {
+            let part = match move item { .Ok(value) => move value, .Err(e) => fail e }
+            if hashes { digests.push(part.digest) }
+            parts.push(move part.decoded)
+        }
+        end -= take
+    }
+    // Digests are already in reader order. Metadata is popped with the
+    // maps from the end of the manifest.
+    parts.reverse()
+    move parts
+}
+
+priv fn ann_open_index(root: str, checkpoint: Option<AnnCheckpoint>, mut digests: Vec<[u8; 32]>)
+    -> Index needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let pinned = pin(root)?
+    let hashes = checkpoint is .Some(saved) && ann_receipt_for(saved, last_id(pinned.list))
+    let parts = ann_parts(pinned, hashes, mut digests) catch { e => { close_maps(move pinned); fail e } }
+    finish_index(snapshot_suffix(move pinned, .None, 0, move parts)?)?
+}
+
+priv fn ann_parallel_file(size: u64, width: u64) -> bool {
+    size >= 16 * 1024 * 1024 && width >= 2
+}
+
+/// Open the same verified snapshot as open_ann, using the caller's Tasks
+/// scheduler for large sidecars. One worker or a file under 16 MiB takes
+/// the serial path. Only pass a receipt kept in trusted application state.
+pub fn open_ann_parallel(root: str, path: str, checkpoint: Option<AnnCheckpoint> = .None)
+    -> Ann needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let backing = ann_backing(path)?
+    if !ann_parallel_file(backing.len(), std.tasks.Tasks.width()) {
+        let file = ann_file(move backing)?
+        let index = open_index(root) catch { e => { close_ann_map(move file); fail e } }
+        return sync_mapped_ann(move index, move file, checkpoint)?
+    }
+    open_ann_workers(root, move backing, checkpoint)?
+}
+
+priv fn open_ann_workers(root: str, move backing: std.ReadMap, checkpoint: Option<AnnCheckpoint>)
+    -> Ann needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let digests: Vec<[u8; 32]> = []
+    let (cache, index) = {
+        errdefer unmap(move backing)
+        scope {
+            let bytes = backing.view_of()
+            let task = fork { try read_ann(bytes, true) }
+            let index = ann_open_index(root, checkpoint, mut digests) catch {
+                e => {
+                    let result = task.join_ok()
+                    if result is .Err(err) { fail err }
+                    fail e
+                }
+            }
+            errdefer close(move index)
+            let result = task.join_ok()
+            let cache = match move result { .Ok(c) => move c, .Err(e) => fail e }
+            (move cache, move index)
+        }
+    }
+    if checkpoint is .Some(saved) && ann_receipt_for(saved, index.generation) &&
+       ann_binding(index, backing.view_of(), saved.longest_id, digests.view_of()) is .Some(current) &&
+       current.checksum == saved.checksum {
+        let n = cache.graph.count
+        return ann_ready(move index, move cache, move backing, n, saved.longest_id)
+    }
+    let checked: Option<AnnValidation> = if ann_parallel_rows(index.count, ann_slot_count(cache), index.segments.len()) &&
+                    index.schema is .Some(schema) && (try embedding_column(schema, cache.graph.options.field)) is .Ok(true) {
+        ann_validate_rows(index, cache, backing.view_of(), schema)
+    } else { .None }
+    sync_graph(move index, move cache, move backing, move checked)?
+}
+
+priv fn ann_parallel_rows(count: u64, slots: u64, segments: u64) -> bool {
+    count >= 32768 && count == slots && segments >= 4
+}
+
+// Workers borrow disjoint rows but can see any old slot. Merge their
+// evidence in snapshot order and check each slot globally before reuse.
+// Mixed models, masked rows or errors go through the ordinary decoder.
+priv fn ann_partition(index: Index, cache: AnnCache, bytes: [u8], schema: Schema,
+                      start: u64, end: u64, offset: u64) -> Option<(u64, Vec<u32>, Vec<Address>)> fails { Error } {
+    let scan = ann_sync_buffers(cache.graph.options, true)
+    let seen: Vec<u8> = []
+    let pending: Vec<Address> = []
+    let longest: u64 = 0
+    let n = offset
+    for s in start..end {
+        let seg = index.segments[s]
+        for row in 0..seg.meta.rows.len() {
+            if !row_live(seg, row) { return .None }
+            let .Some(same) = ann_match_row(cache, bytes, seg, row, schema, ProjectionPlan {}, true,
+                                            n, mut scan, mut seen)? else { return .None }
+            if !same { pending.push(Address { segment: s, row }) }
+            longest = std.num.max(longest, seg.meta.rows[row].id.len())
+            n += 1
+        }
+    }
+    .Some((longest, move scan.matched, move pending))
+}
+
+priv fn ann_validate_rows(index: Index, cache: AnnCache, bytes: [u8], schema: Schema)
+    -> Option<AnnValidation> needs { std.tasks.Tasks } {
+    let n = index.segments.len()
+    let offsets = Vec.with_capacity<u64>(n)
+    let at: u64 = 0
+    for seg in index.segments {
+        offsets.push(at)
+        at += seg.meta.rows.len()
+    }
+    if at != index.count || at != ann_slot_count(cache) || n == 0 { return .None }
+    let parts = {
+        let width = std.num.min(std.num.min(n, ANN_WORKERS), std.tasks.Tasks.width())
+        std.tasks.run_workers(width) { i =>
+            let start = n * i / width
+            try ann_partition(index, cache, bytes, schema, start, n * (i + 1) / width, offsets[start])
+        }
+    }
+    let result = AnnValidation { seen: Vec.filled<u8>(at, 0) }
+    for part in move parts {
+        let .Ok(.Some((size, matched, edits))) = move part else { return .None }
+        result.longest_id = std.num.max(result.longest_id, size)
+        result.changes.unchanged += matched.len()
+        for slot in matched {
+            if slot.to_u64() >= at || result.seen[slot.to_u64()] != 0 { return .None }
+            result.seen[slot.to_u64()] = 1
+        }
+        for edit in edits {
+            let id = index.segments[edit.segment].meta.rows[edit.row].id
+            if ann_lookup(cache, id) is .Some(slot) {
+                if slot >= at || result.seen[slot] != 0 { return .None }
+                result.seen[slot] = 2
+            }
+            result.pending.push(edit)
+        }
+    }
+    if result.changes.unchanged + result.pending.len() != at { return .None }
+    .Some(move result)
+}

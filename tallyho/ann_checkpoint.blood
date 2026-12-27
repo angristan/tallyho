@@ -9,12 +9,23 @@ pub struct AnnCheckpoint {
     priv checksum: str
 }
 
+priv fn ann_receipt_for(saved: AnnCheckpoint, generation: u64) -> bool {
+    saved.generation == generation && saved.checksum.len() == 64 && (try check_hex(saved.checksum)).is_ok()
+}
+
+priv fn ann_segment_hash(seg: Segment) -> [u8; 32] {
+    normal_read_ahead(seg)
+    let value = std.hash.blake3(seg.map.view_of())
+    release_directory(seg.map)
+    value
+}
+
 // Bind a *verified pair*. The THA trailer covers the whole graph and ID
 // table and was computed by encode_ann or checked by map_ann. Include
 // even the stored records: an embedding need not be a projected field.
 // The version covers interpretation as well as framing. Bump it if the
 // same bytes can acquire different vector or visibility semantics.
-priv fn ann_binding(index: Index, file: [u8], longest_id: u64) -> Option<AnnCheckpoint> {
+priv fn ann_binding(index: Index, file: [u8], longest_id: u64, chunks: [[u8; 32]]) -> Option<AnnCheckpoint> {
     if index.stamps.is_empty() || index.stamps.len() != index.segments.len() || index.schema.is_none() ||
        index.selected_tags.is_some() || file.len < 32 { return .None }
     let header: Vec<u8> = [84, 72, 65, 67, 1]
@@ -30,9 +41,11 @@ priv fn ann_binding(index: Index, file: [u8], longest_id: u64) -> Option<AnnChec
     hash.update(header.view_of())
     for seg in index.segments {
         if seg.map.len() == 0 { return .None }
-        normal_read_ahead(seg)
-        hash.update(std.hash.blake3(seg.map.view_of()))
-        release_directory(seg.map)
+    }
+    if chunks.len == index.segments.len() {
+        for digest in chunks { hash.update(digest) }
+    } else {
+        for seg in index.segments { hash.update(ann_segment_hash(seg)) }
     }
     .Some(AnnCheckpoint { generation: index.generation, longest_id, checksum: std.enc.hex_str(hash.finish()) })
 }

@@ -359,11 +359,10 @@ priv fn unmap(move backing: std.ReadMap) {
     let _ = (try std.ReadMap.close(move backing)).ok()
 }
 
-priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields,
+priv fn read_metadata(raw: [u8], id: u64, analyzer: Analyzer, repeated: RepeatedFields,
                       mut has_columns: bool, mut flat: FlatDirectory, mut lengths: Vec<u32>,
                       selected: Option<Vec<str>>, mut source: TagSource, mut table: ColumnDirectory,
                       mut columns: Columns) -> Metadata fails { Error } {
-    let raw = backing.view_of()
     if raw.len() > MAX_FILE { fail .Corrupt }
     let start = check_frame(raw, SEG_MAGIC)?
     let end = raw.len() - 4
@@ -411,19 +410,47 @@ priv fn read_metadata(backing: std.ReadMap, id: u64, analyzer: Analyzer, repeate
     move meta
 }
 
-priv fn mapped_segment(move backing: std.ReadMap, id: u64, analyzer: Analyzer, repeated: RepeatedFields,
-                       selected: Option<Vec<str>>) -> Segment fails { Error } {
-    errdefer unmap(move backing)
+priv struct SegmentParts {
+    meta: Metadata
+    flat: FlatDirectory
+    lengths: Vec<u32>
+    source: TagSource
+    table: ColumnDirectory
+    columns: Columns
+}
+
+priv fn decode_segment(raw: [u8], id: u64, analyzer: Analyzer, repeated: RepeatedFields,
+                       selected: Option<Vec<str>>, guards: u32) -> SegmentParts fails { Error } {
     let has_columns = false
     let flat = FlatDirectory {}
     let lengths: Vec<u32> = []
     let source = TagSource {}
     let table = ColumnDirectory {}
     let columns = empty_columns()
-    let meta = read_metadata(backing, id, analyzer, repeated, mut has_columns, mut flat, mut lengths,
+    let meta = read_metadata(raw, id, analyzer, repeated, mut has_columns, mut flat, mut lengths,
                              selected, mut source, mut table, mut columns)?
     if !meta.split && selected is .Some(names) { select_tags(names, mut meta.rows, mut source) }
     if has_columns { columns = read_columns(mut meta.rows, repeated.byte_columns)? }
+    // Check CURRENT here so an older decode error cannot mask a newer
+    // guard failure when segments are decoded concurrently.
+    if (meta.path_ids && (guards & JSON_PATH_FORMAT) == 0) ||
+       (meta.packed && ((guards & PACKED_FORMAT) == 0 ||
+        (!meta.record_blocks.is_empty() && (guards & RECORD_FORMAT) == 0))) ||
+       (meta.impacts && (guards & IMPACT_FORMAT) == 0) ||
+       (meta.split && (guards & SPLIT_FORMAT) == 0) ||
+       (meta.mapped_table && (guards & MAPPED_TABLE_FORMAT) == 0) ||
+       (meta.patterns && (guards & PATTERN_FORMAT) == 0) ||
+       (meta.flat && (guards & FLAT_FORMAT) == 0) ||
+       (meta.paged && (guards & PAGED_FORMAT) == 0) {
+        fail .Corrupt
+    }
+    SegmentParts { meta: move meta, columns: move columns, source: move source,
+                   table: move table, flat: move flat, lengths: move lengths }
+}
+
+priv fn attach_segment(move backing: std.ReadMap, move parts: SegmentParts) -> Segment fails { Error } {
+    errdefer unmap(move backing)
+    let SegmentParts { meta, flat, lengths, source, table, columns } = move parts
     let start = 12 + std.bytes.load_u32_le(backing.view_of(), 8).to_u64()
     let version = segment_format(std.bytes.load_u32_le(backing.view_of(), 4))?
     let size = backing.len() - start - 4
@@ -503,9 +530,11 @@ priv fn snapshot_projected(move pinned: Mapped, selected: Option<Vec<str>>) -> I
 }
 
 // Earlier maps are already owned by a validated snapshot.
-priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix: u64) -> Index fails { Error } {
+priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix: u64,
+                        move decoded: Vec<SegmentParts> = []) -> Index fails { Error } {
     defer close_maps(move pinned)
     if selected.is_some() && pinned.list.schema.is_some() { fail .Invalid }
+    if !decoded.is_empty() && decoded.len() != pinned.maps.len() { fail .Corrupt }
     let index = empty()
     errdefer close(move index)
     index.stamps = std.mem.take(mut pinned.stamps)
@@ -520,20 +549,14 @@ priv fn snapshot_suffix(move pinned: Mapped, selected: Option<Vec<str>>, prefix:
     let n = pinned.list.segments.len()
     while n > prefix {
         n -= 1
-        let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
-        let seg = mapped_segment(move backing, pinned.list.segments[n], pinned.list.analyzer, repeated, selected)?
-        if (seg.meta.path_ids && (pinned.list.guards & JSON_PATH_FORMAT) == 0) ||
-           (seg.meta.packed && ((pinned.list.guards & PACKED_FORMAT) == 0 ||
-            (!seg.meta.record_blocks.is_empty() && (pinned.list.guards & RECORD_FORMAT) == 0))) ||
-           (seg.meta.impacts && (pinned.list.guards & IMPACT_FORMAT) == 0) ||
-           (seg.meta.split && (pinned.list.guards & SPLIT_FORMAT) == 0) ||
-           (seg.meta.mapped_table && (pinned.list.guards & MAPPED_TABLE_FORMAT) == 0) ||
-           (seg.meta.patterns && (pinned.list.guards & PATTERN_FORMAT) == 0) ||
-           (seg.meta.flat && (pinned.list.guards & FLAT_FORMAT) == 0) ||
-           (seg.meta.paged && (pinned.list.guards & PAGED_FORMAT) == 0) {
-            close_segment(move seg)
-            fail .Corrupt
+        let parts = if decoded.is_empty() {
+            decode_segment(pinned.maps[n - prefix].view_of(), pinned.list.segments[n], pinned.list.analyzer,
+                           repeated, selected, pinned.list.guards)?
+        } else {
+            decoded.pop() catch { _ => fail .Corrupt }
         }
+        let backing = pinned.maps.pop_linear() catch { e => fail .Corrupt }
+        let seg = attach_segment(move backing, move parts)?
         index.segments.push_linear(move seg)
     }
     move index

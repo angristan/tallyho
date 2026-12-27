@@ -1,6 +1,7 @@
 # Measure ANN recall, latency and storage
 
-See [0.12 opening times](benchmarks/performance-012.md#opening-a-million-vector-index)
+See [0.14 serial and parallel opening times](benchmarks/ann-014.md),
+[0.12 opening times](benchmarks/performance-012.md#opening-a-million-vector-index)
 for the public reader with and without a save receipt, and
 [0.11 results](benchmarks/ann-011.md) for updates at capacity,
 large deletions, memory use and recall. See
@@ -157,6 +158,14 @@ done
   names. The driver never removes them. Search phases take a shared
   directory lease; all other phases require an exclusive lease. A
   conflict fails immediately. Keep other writers out of the fixture.
+
+Use `parallel` and `parallel-receipt` in place of `open` and
+`open-receipt` to time [the scheduler API](ann.md#open-large-sidecars-with-a-scheduler).
+The report retains the corresponding serial phase name. `parallel_api`
+records the requested scheduler width, including one when testing serial
+fallback. It does not count threads used. Set `BLOOD_THREADS` explicitly
+for a reproducible comparison. All four phases check the same nine
+search configurations against the saved exact pages.
 
 ### Check churn at capacity and bulk deletions
 

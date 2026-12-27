@@ -14,13 +14,13 @@ priv struct AnnPassageRequest { query: tallyho.PassageQuery, search: tallyho.Ann
 
 // Every invocation pins the authoritative snapshot. Only explicit build
 // and sync commands replace a sidecar, never a read-only query.
-priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
     if !path.ends_with(".ann") { fail .Invalid }
     let reader = if op == "build-ann" {
         let options = request<tallyho.HnswOptions>()?
         tallyho.build_ann(tallyho.open_index(root)?, options)?
     } else {
-        tallyho.open_ann(root, path)?
+        tallyho.open_ann_parallel(root, path)?
     }
     defer tallyho.close_ann(move reader)
     if op == "ann-knn" {

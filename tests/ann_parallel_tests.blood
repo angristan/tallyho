@@ -1,0 +1,54 @@
+namespace measure
+
+// Optional release-mode integration test. Exercise the public dispatcher
+// with real files above both thresholds, including the stale receipt path.
+test "parallel public ANN opens validate a large v1 file, refresh, resave and corruptions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-parallel-scale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "study")?
+        let root = "$dir/index"
+        let path = "$dir/graph.ann"
+        let _ = large_run("index", dir, 40000)?
+        let initial = large_run("build", dir, 0)?
+        assert initial.segments >= 4 && initial.sidecar_bytes >= 16 * 1024 * 1024
+        let _ = large_run("exact", dir, 3)?
+        let saved = large_run("checkpoint", dir, 0)?
+        let original = large_run("open", dir, 0)?
+        let ordinary = large_run("open", dir, 0, .None, true)?
+        let trusted = large_run("open-receipt", dir, 0, saved.checkpoint, true)?
+        assert ordinary.reused == 0 && trusted.reused == 40000
+        assert ordinary.parallel_api == .Some(std.tasks.Tasks.width()) && trusted.parallel_api == ordinary.parallel_api
+        assert ordinary.sidecar_blake3 == saved.sidecar_blake3 && ordinary.runs.len() == 9
+        for i in 0..9 {
+            assert ordinary.runs[i].pages_blake3 == original.runs[i].pages_blake3
+            assert trusted.runs[i].pages_blake3 == original.runs[i].pages_blake3
+        }
+        let kept = tallyho.open_ann_parallel(root, path, saved.checkpoint)?
+        let _ = large_run("grow", dir, 40100) catch { e => { tallyho.close_ann(move kept); fail e } }
+        let refreshed = tallyho.refresh_ann(root, move kept)?
+        defer tallyho.close_ann(move refreshed)
+        assert tallyho.ann_reused(refreshed) == 40000 && tallyho.ann_changes(refreshed).upserts == 100
+        let stale = tallyho.open_ann_parallel(root, path, saved.checkpoint)?
+        assert tallyho.ann_reused(stale) == 0 && tallyho.ann_changes(stale).unchanged == 40100
+        let owned = tallyho.detach_ann(move stale)
+        let paired = tallyho.sync_ann(tallyho.open_index(root)?, move owned)?
+        defer tallyho.close_ann(move paired)
+        let receipt = tallyho.save_ann_checkpoint(path, paired)?
+        let loaded = tallyho.open_ann(root, path, .Some(receipt))?
+        defer tallyho.close_ann(move loaded)
+        assert tallyho.ann_reused(loaded) == 40100
+        let broken = "$dir/broken.ann"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1
+        std.sys.Fs.write(broken, bytes)?
+        assert (try large_probe(root, broken)) is .Err(.Corrupt)
+        bytes[3] = 2
+        std.sys.Fs.write(broken, bytes)?
+        assert (try large_probe("$dir/absent", broken)) is .Err(.Unsupported)
+    }
+}
+
+priv fn large_probe(root: str, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    tallyho.close_ann(tallyho.open_ann_parallel(root, path)?)
+}

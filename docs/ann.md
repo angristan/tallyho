@@ -253,8 +253,12 @@ sync, call `close_ann_map(move file)` to release the `AnnMap`.
 It checks the BLAKE3 trailer, the [graph frame](hnsw.md#mutations-and-storage)
 including every coordinate and link, and agreement between live graph IDs
 and the digest table. Only sync establishes agreement with the snapshot.
-The reader owns IDs, lookup tables, digests, offsets and inverse norms.
+The reader owns graph IDs, lookup tables, offsets and inverse norms.
 It reads coordinates and links directly from the read-only mapping.
+When every graph node is live and IDs line up in both tables, it also
+reads digests from the mapping, retaining one four-byte offset per slot.
+A graph mutation or detachment materializes the digest table. An owned
+load, a different ID order or retired nodes use the full table.
 
 **Never edit or truncate a mapped file in place.** Atomic replacement or
 removal leaves existing readers pinned to the original file. `ann_mapped`
@@ -279,7 +283,7 @@ Only new or changed vectors need graph upserts.
 Deletes, missing embeddings and model changes remove old entries.
 Retired slots retain IDs and coordinates for traversal until reuse or
 pruning. Compaction of the typed index alone preserves the live vectors.
-Full sync reuses the saved ID and digest tables. It needs one byte per
+Serial sync reuses the saved ID and digest tables. It needs one byte per
 old slot to track matches, plus a list of row addresses for new and
 changed vectors. Canonical projected F64 frames and projected I8 frames
 with a quantized graph share scratch buffers across rows. The digest
@@ -297,6 +301,40 @@ target and updating both checksums as they go. Checksums detect accidental
 damage; use only trusted caches. Saving runs independently of index
 commits. A failed save can leave the old cache or, on `Uncertain`, a
 published replacement. Either needs sync on load.
+
+### Open large sidecars with a scheduler
+
+`open_ann_parallel(root, cache_path, checkpoint)` accepts the same optional
+receipt and returns the same `Ann` as `open_ann`. It also needs
+`std.tasks.Tasks`. For example, inside a function that can fail with
+`tallyho.Error`:
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks } {
+    let reader = tallyho.open_ann_parallel(root, cache_path)?
+    defer tallyho.close_ann(move reader)
+    // Reuse reader across requests.
+}
+```
+
+The CLI uses this opener for saved graphs. A scheduler width of one
+(`BLOOD_THREADS=1` with native `PoolTasks`) or a sidecar under 16 MiB
+uses the serial path. An application can always use `open_ann` directly.
+For a large graph, the [parallel opener](../tallyho/ann_parallel.blood)
+validates it while opening the pinned snapshot. It uses up to 12 workers
+per batch to decode segments and, for plausible receipts, compute segment
+hashes. This batching requires 4–1,024 segments and at least 1 MiB across
+the newest two. The caller retains the maps and checks results in snapshot
+order. A bad sidecar still takes precedence over an index error.
+
+Without a matching receipt, the opener can also check projected vectors
+in parallel. This requires at least four segments, 32,768 live documents
+and one old slot per live document. Workers return matching slot numbers
+and addresses of edits. The caller checks slot uniqueness and applies
+replacements in the same order as serial sync. Masks, missing vectors,
+mixed models or validation errors can require a serial scan. A single
+late replacement in an otherwise eligible snapshot keeps the completed
+checks. See [measurements and memory costs](benchmarks/ann-014.md).
 
 ### Reuse a verified pair
 

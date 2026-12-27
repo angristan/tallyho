@@ -16,14 +16,16 @@ priv struct AnnEncoder {
 priv fn ann_chunk(cache: AnnCache, bytes: [u8], mut state: AnnEncoder, mut data: Vec<u8>) -> bool fails { Error } {
     let start = data.len()
     if state.written == 0 {
+        if !cache.offsets.is_empty() && cache.offsets[cache.offsets.len() - 1].to_u64() + 32 > bytes.len {
+            fail .Invalid
+        }
         data.push_bytes([84, 72, 65, 1])
-        bind.Pack.pack(cache.slots.len(), mut data.items)
+        bind.Pack.pack(ann_slot_count(cache), mut data.items)
     }
-    while state.entry < cache.slots.len() && data.len() - start < GRAPH_CHUNK {
-        let id = cache.slots.keys_view()[state.entry]
-        let slot = cache.slots.values_view()[state.entry]
+    while state.entry < ann_slot_count(cache) && data.len() - start < GRAPH_CHUNK {
+        let id = ann_slot_id(cache, state.entry)
         bind.Pack.pack(id, mut data.items)
-        data.push_bytes(cache.digests.view_of()[slot * 32..slot * 32 + 32])
+        data.push_bytes(ann_slot_digest(cache, bytes, state.entry))
         state.entry += 1
     }
     let done = data.len() - start < GRAPH_CHUNK && graph_chunk(cache.graph, bytes, mut state.graph, mut data)?
@@ -49,6 +51,21 @@ priv fn decode_ann(bytes: [u8]) -> AnnCache fails { Error } {
     read_ann(bytes, false)?
 }
 
+// Compact readers can defer allocating the table when every ID matches
+// a verified live node. Preserve the table's error precedence if a later
+// graph frame also has an unsupported version or exceeds its size limit.
+priv fn ann_owned_table(data: [u8], mut r: bind.Reader, n: u64) -> (Map<str, u64>, Vec<u8>) fails { Error } {
+    let slots = Map.with_capacity<str, u64>(n)
+    let digests: Vec<u8> = Vec.with_capacity(n * 32)
+    for i in 0..n {
+        let id = json_row_text(data, mut r, HNSW_ID)?
+        if id.is_empty() || data.len - r.at < 32 || slots.ensure(move id, i) != i { fail .Corrupt }
+        digests.push_bytes(data[r.at..r.at + 32])
+        r.at += 32
+    }
+    (move slots, move digests)
+}
+
 priv fn read_ann(bytes: [u8], mapped: bool) -> AnnCache fails { Error } {
     if bytes.len > ANN_BYTES { fail .Limit }
     if bytes.len < 37 || bytes[0] != 84 || bytes[1] != 72 || bytes[2] != 65 { fail .Corrupt }
@@ -58,16 +75,46 @@ priv fn read_ann(bytes: [u8], mapped: bool) -> AnnCache fails { Error } {
     if !std.bytes.eq(digest, bytes[data.len..bytes.len]) { fail .Corrupt }
     let r = bind.reader_with_budget(4, ANN_BYTES, 0)
     let n = json_row_count(data, mut r, HNSW_SLOTS, 34)?
-    let slots = Map.with_capacity<str, u64>(n)
-    let digests: Vec<u8> = Vec.with_capacity(n * 32)
-    for i in 0..n {
-        let id = json_row_text(data, mut r, HNSW_ID)?
-        if id.is_empty() || data.len - r.at < 32 || slots.ensure(move id, i) != i { fail .Corrupt }
-        digests.push_bytes(data[r.at..r.at + 32])
+    // With no retired slots and identical ID order, the checked graph
+    // already owns the complete unique ID table. Keep file offsets for
+    // the digests instead of copying a second map and every digest.
+    if !mapped {
+        let (slots, digests) = ann_owned_table(data, mut r, n)?
+        let graph = read_hnsw(data[r.at..data.len], 0)?
+        return ann_with_slots(move graph, move slots, move digests)?
+    }
+    let table = r
+    let offsets = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        let size = json_row_count(data, mut r, HNSW_ID, 1)?
+        if size == 0 || data.len - r.at - size < 32 { fail .Corrupt }
+        r.at += size
+        offsets.push(r.at.to_u32())
         r.at += 32
     }
-    let graph = read_hnsw(data[r.at..data.len], if mapped { r.at } else { 0u64 })?
-    if hnsw_count(graph) != n { fail .Corrupt }
+    let graph = read_hnsw(data[r.at..data.len], r.at) catch {
+        e => {
+            if !(e is .Corrupt) { let _ = ann_owned_table(data, mut table, n)? }
+            fail e
+        }
+    }
+    if graph.count != n { fail .Corrupt }
+    if graph.nodes.len() == n {
+        let same = true
+        let pos = table
+        for i in 0..n {
+            let size = json_row_count(data, mut pos, HNSW_ID, 1)?
+            if !std.bytes.eq(data[pos.at..pos.at + size], graph.nodes[i].id) { same = false; break }
+            pos.at += size + 32
+        }
+        if same { return AnnCache { graph: move graph, offsets: move offsets } }
+    }
+    let (slots, digests) = ann_owned_table(data, mut table, n)?
+    ann_with_slots(move graph, move slots, move digests)?
+}
+
+priv fn ann_with_slots(move graph: Hnsw, move slots: Map<str, u64>, move digests: Vec<u8>) -> AnnCache fails { Error } {
+    if graph.count != slots.len() { fail .Corrupt }
     // Fresh graphs usually follow digest order. Recycled slots and
     // retirements can change it, so verify each hint before using it.
     let live: u64 = 0
@@ -92,7 +139,7 @@ priv fn stage_ann(file: std.sys.AtomicFile, reader: Ann, checkpoint: bool)
         if done { break }
     }
     if !checkpoint { return .None }
-    let .Some(receipt) = ann_binding(reader.index, data.view_of(), reader.longest_id) else { fail .Invalid }
+    let .Some(receipt) = ann_binding(reader.index, data.view_of(), reader.longest_id, []) else { fail .Invalid }
     .Some(move receipt)
 }
 
@@ -102,7 +149,7 @@ priv fn publish_ann(path: str, reader: Ann, checkpoint: bool)
     if ann_mapped(reader) {
         // Atomic replacement leaves this mapping on the old inode.
         let bytes = reader.backing.view_of()
-        let receipt: Option<AnnCheckpoint> = if checkpoint { ann_binding(reader.index, bytes, reader.longest_id) } else { .None }
+        let receipt: Option<AnnCheckpoint> = if checkpoint { ann_binding(reader.index, bytes, reader.longest_id, []) } else { .None }
         if checkpoint && receipt.is_none() { fail .Invalid }
         publish(path, bytes, true)?
         return move receipt
@@ -144,6 +191,10 @@ pub fn close_ann_map(move file: AnnMap) {
 }
 
 pub fn map_ann(path: str) -> AnnMap needs { std.sys.Fs } fails { Error } {
+    ann_file(ann_backing(path)?)?
+}
+
+priv fn ann_backing(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => {
             if e.kind is .NotFound { fail .Missing }
@@ -157,6 +208,11 @@ pub fn map_ann(path: str) -> AnnMap needs { std.sys.Fs } fails { Error } {
     let backing = std.sys.Fs.mmap_ro_fd(fd) catch { _ => fail .Io }
     errdefer unmap(move backing)
     if backing.len() != stat.len { fail .Io }
+    move backing
+}
+
+priv fn ann_file(move backing: std.ReadMap) -> AnnMap fails { Error } {
+    errdefer unmap(move backing)
     let cache = read_ann(backing.view_of(), true)?
     AnnMap { cache: move cache, backing: move backing }
 }
@@ -166,14 +222,11 @@ pub fn map_ann(path: str) -> AnnMap needs { std.sys.Fs } fails { Error } {
 pub fn sync_mapped_ann(move index: Index, move file: AnnMap, checkpoint: Option<AnnCheckpoint> = .None)
     -> Ann fails { Error } {
     let AnnMap { cache, backing } = move file
-    if checkpoint is .Some(saved) && saved.generation == index.generation &&
-       saved.checksum.len() == 64 && (try check_hex(saved.checksum)).is_ok() &&
-       ann_binding(index, backing.view_of(), saved.longest_id) is .Some(current) &&
+    if checkpoint is .Some(saved) && ann_receipt_for(saved, index.generation) &&
+       ann_binding(index, backing.view_of(), saved.longest_id, []) is .Some(current) &&
        current.checksum == saved.checksum {
-        ann_prepare_signs(cache.graph, backing.view_of(), mut cache.signs)
         let reused = cache.graph.count
-        return Ann { index: move index, cache: move cache, backing: move backing,
-                     changes: AnnChanges { unchanged: reused }, reused, longest_id: saved.longest_id }
+        return ann_ready(move index, move cache, move backing, reused, saved.longest_id)
     }
     sync_graph(move index, move cache, move backing)?
 }
@@ -185,4 +238,12 @@ pub fn open_ann(root: str, path: str, checkpoint: Option<AnnCheckpoint> = .None)
     let file = map_ann(path)?
     let index = open_index(root) catch { e => { close_ann_map(move file); fail e } }
     sync_mapped_ann(move index, move file, checkpoint)?
+}
+
+priv fn ann_ready(move index: Index, move cache: AnnCache, move backing: std.ReadMap,
+                  reused: u64, longest_id: u64) -> Ann {
+    ann_prepare_signs(cache.graph, backing.view_of(), mut cache.signs)
+    let unchanged = cache.graph.count
+    Ann { index: move index, cache: move cache, backing: move backing,
+          changes: AnnChanges { unchanged }, reused, longest_id }
 }

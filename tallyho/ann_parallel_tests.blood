@@ -1,0 +1,316 @@
+namespace tallyho
+
+priv fn inspect_ann_workers(root: str, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    close_ann(open_ann_workers(root, ann_backing(path)?, .None)?)
+}
+
+priv fn inspect_parallel_ann(root: str, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    close_ann(open_ann_parallel(root, path)?)
+}
+
+test "ANN workers bind segment hashes in snapshot order and thaw compact slots on append" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-workers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let schema = vector_schema(true, false)
+        schema.fields[4].fast = .Some(true)
+        schema.fields[4].stored = .Some(false)
+        // Pad the newest segments past the parallel decode threshold.
+        for i in 0..4 {
+            let batch = TypedBatch { schema: schema.clone() }
+            for j in 0..16 {
+                let id = if i == 1 && j == 0 { "long-identifier-δ" } else { "item-$i-$j" }
+                let doc = vector_doc(id, "note", (i + j).to_f64(), 1.0)?
+                if i >= 2 {
+                    doc.fields.push(TypedField { name: "other", value: .Bytes(Vec.filled(24576, j.to_u8())) })
+                }
+                batch.documents.push(move doc)
+            }
+            let _ = commit_typed(root, batch)?
+        }
+        let original = build_ann(open_index(root)?, ann_example())?
+        defer close_ann(move original)
+        assert original.index.segments.len() == 4
+        assert original.index.segments[0].map.len() + original.index.segments[1].map.len() >= 1048576
+        let saved = save_ann_checkpoint(path, original)?
+        let bytes = std.sys.Fs.read(path)?
+        let hit = open_ann_workers(root, ann_backing(path)?, .Some(saved.clone()))?
+        defer close_ann(move hit)
+        assert ann_reused(hit) == 64 && ann_changes(hit).unchanged == 64 && ann_mapped(hit)
+        assert hit.cache.offsets.len() == 64 && hit.cache.slots.is_empty() && hit.cache.digests.is_empty()
+        assert ann_validate_rows(hit.index, hit.cache, hit.backing.view_of(), schema) is .Some(v) &&
+               v.longest_id == "long-identifier-δ".len() && v.pending.is_empty()
+        assert ann_bytes(hit.cache, hit.backing.view_of())? == bytes
+        assert std.json.encode(save_ann_checkpoint(path, hit)?) == std.json.encode(saved)
+        assert (try encode_ann(hit.cache)) is .Err(.Invalid)
+        let detached = detach_ann(open_ann_workers(root, ann_backing(path)?, .Some(saved.clone()))?)
+        assert detached.offsets.is_empty() && detached.slots.len() == 64 && detached.digests.len() == 64 * 32
+        assert encode_ann(detached)? == bytes
+        let invalid = saved.clone()
+        invalid.longest_id = 1
+        let miss = open_ann_workers(root, ann_backing(path)?, .Some(invalid))?
+        defer close_ann(move miss)
+        assert ann_reused(miss) == 0 && ann_changes(miss).unchanged == 64 && miss.longest_id == hit.longest_id
+        // Replace an older segment atomically while the original stays pinned.
+        let segment = "$root/seg-2.th"
+        let intact = std.sys.Fs.read(segment)?
+        let damaged = intact.clone()
+        damaged[12] = damaged[12] ^ 1
+        publish(segment, damaged.view_of(), true)?
+        assert (try inspect_ann_workers(root, path)) is .Err(.Corrupt)
+        publish(segment, intact.view_of(), true)?
+        let edit = TypedBatch { schema: schema.clone(), deletes: ["item-0-0"],
+            documents: [vector_doc("item-2-0", "edit", -1.0, 0.0)?] }
+        let before = open_ann_workers(root, ann_backing(path)?, .Some(saved.clone()))?
+        let after = ann_commit_refresh(root, move before, [move edit])?
+        defer close_ann(move after)
+        assert ann_reused(after) == 62 && ann_changes(after).deletes == 1 && ann_changes(after).upserts == 1
+        assert after.cache.offsets.is_empty() && after.cache.slots.len() == 63 && after.cache.digests.len() == 63 * 32
+        let stale = open_ann_workers(root, ann_backing(path)?, .Some(saved))?
+        defer close_ann(move stale)
+        assert ann_reused(stale) == 0 && ann_changes(stale).unchanged == 62
+        assert ann_validate_rows(stale.index, hit.cache, hit.backing.view_of(), schema).is_none()
+        let q = KnnQuery { embedding: sample_embedding(-1.0, 0.0), k: 3 }
+        let page = ann_knn(after, q, AnnSearch {})?
+        assert page.hits.len() == 3 && page.hits[0].id == "item-2-0"
+        assert std.json.encode(page) == std.json.encode(ann_knn(stale, q, AnnSearch {})?)
+        let receipt = save_ann_checkpoint(path, after)?
+        let reopened = open_ann_parallel(root, path, .Some(receipt))?
+        defer close_ann(move reopened)
+        assert ann_reused(reopened) == 63 && reopened.cache.offsets.is_empty()
+        assert std.json.encode(page) == std.json.encode(ann_knn(reopened, q, AnnSearch {})?)
+    }
+}
+
+test "ANN partitions verify IDs, digests and coordinates across reordered slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let schema = vector_schema(true, false)
+        for i in 0..4 {
+            let doc = vector_doc("v$i", "note", (i % 3).to_f64(), 1.0)?
+            let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [move doc] })?
+        }
+        mapped_ann_write(root, path, ann_example())?
+        let index = open_index(root)?
+        defer close(move index)
+        let owned = load_ann(path)?
+        let reversed = AnnCache { graph: owned.graph.clone() }
+        for i in 0..4 {
+            reversed.slots.insert(owned.slots.keys_view()[3 - i].clone(), i)
+            reversed.digests.push_bytes(ann_slot_digest(owned, [], 3 - i))
+        }
+        let bytes = encode_ann(reversed)?
+        publish(path, bytes.view_of(), true)?
+        let file = map_ann(path)?
+        defer close_ann_map(move file)
+        assert file.cache.offsets.is_empty() && file.cache.slots.len() == 4 && file.cache.digests.len() == 128
+        assert ann_bytes(file.cache, file.backing.view_of())? == bytes
+        assert ann_validate_rows(index, file.cache, file.backing.view_of(), schema) is .Some(v) && v.longest_id == 2 &&
+               v.changes.unchanged == 4 && v.pending.is_empty()
+        let reader = open_ann_workers(root, ann_backing(path)?, .None)?
+        defer close_ann(move reader)
+        assert ann_changes(reader).unchanged == 4 && ann_reused(reader) == 0 && ann_mapped(reader)
+        // Reseal invalid tables so the outer checksum cannot mask decoder errors.
+        for id in [reversed.slots.keys_view()[1].clone(), "xx"] {
+            let bad = bytes.slice(0, bytes.len() - 32)
+            let r = bind.reader_with_budget(4, ANN_BYTES, 0)
+            let _ = json_row_count(bad.view_of(), mut r, HNSW_SLOTS, 34)?
+            let _ = json_row_count(bad.view_of(), mut r, HNSW_ID, 1)?
+            bad[r.at] = id.byte(0)
+            bad[r.at + 1] = id.byte(1)
+            let sum = std.hash.blake3(bad.view_of())
+            bad.push_bytes(sum)
+            publish(path, bad.view_of(), true)?
+            assert (try inspect_ann_workers(root, path)) is .Err(.Corrupt)
+            assert (try decode_ann(bad.view_of())) is .Err(.Corrupt)
+            if id == reversed.slots.keys_view()[1] {
+                // A duplicate ID takes precedence over a later unknown THG version.
+                bad.truncate(bad.len() - 32)
+                let graph = bad.len() - encode_hnsw(reversed.graph)?.len()
+                bad[graph + 3] = 2
+                let seal = std.hash.blake3(bad.view_of())
+                bad.push_bytes(seal)
+                assert (try read_ann(bad.view_of(), true)) is .Err(.Corrupt)
+            }
+        }
+        let mismatch = owned.clone()
+        mismatch.digests[0] = mismatch.digests[0] ^ 1
+        publish(path, encode_ann(mismatch)?.view_of(), true)?
+        let changed = map_ann(path)?
+        defer close_ann_map(move changed)
+        let .Some(checked) = ann_validate_rows(index, changed.cache, changed.backing.view_of(), schema)
+            else { fail Error.Invalid }
+        assert checked.changes.unchanged == 3 && checked.pending.len() == 1 && checked.seen[0] == 2
+        let actual = sync_graph(open_index(root)?, changed.cache.clone(), ann_backing(path)?, .Some(move checked))?
+        defer close_ann(move actual)
+        let expected = open_ann(root, path)?
+        defer close_ann(move expected)
+        assert ann_changes(actual).upserts == 1 && ann_changes(actual).deletes == 0
+        assert ann_bytes(actual.cache, actual.backing.view_of())? == ann_bytes(expected.cache, expected.backing.view_of())?
+        owned.graph.nodes[0].vector = hnsw_vector(ann_example(), sample_embedding(1.0, 0.0), true)?
+        publish(path, encode_ann(owned)?.view_of(), true)?
+        let wrong = map_ann(path)?
+        defer close_ann_map(move wrong)
+        assert ann_validate_rows(index, wrong.cache, wrong.backing.view_of(), schema).is_none()
+        assert (try inspect_ann_workers(root, path)) is .Err(.Corrupt)
+        // Simulate duplicate live rows in separate partitions. Both coordinates
+        // match v0, so only checking each row independently would accept them.
+        assert index.segments[0].meta.rows[0].id == "v3"
+        index.segments[0].meta.rows[0].id = "v0"
+        assert ann_validate_rows(index, file.cache, file.backing.view_of(), schema).is_none()
+    }
+}
+
+test "parallel ANN opens report missing and corrupt files and preserve sidecar error precedence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-errors")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        assert (try inspect_parallel_ann(root, path)) is .Err(.Missing)
+        let _ = commit_typed(root, mapped_ann_docs(4)?)?
+        mapped_ann_write(root, path, ann_example())?
+        publish("$root/seg-1.th", [1, 2, 3], true)?
+        assert (try inspect_ann_workers(root, path)) is .Err(.Corrupt)
+        let bytes = std.sys.Fs.read(path)?
+        bytes[3] = 2
+        publish(path, bytes.view_of(), true)?
+        assert (try inspect_ann_workers(root, path)) is .Err(.Unsupported)
+        assert (try inspect_parallel_ann(root, path)) is .Err(.Unsupported)
+    }
+}
+
+test "parallel dispatch bounds keep serial openings and candidate scans distinct" {
+    let edge: u64 = 16 * 1024 * 1024
+    assert !ann_parallel_file(edge - 1, 4) && !ann_parallel_file(edge, 1)
+    assert ann_parallel_file(edge, 2)
+    assert !ann_parallel_rows(32767, 32767, 4) && !ann_parallel_rows(32768, 32768, 3)
+    assert !ann_parallel_rows(32768, 32767, 4) && ann_parallel_rows(32768, 32768, 4)
+}
+
+priv fn ann_worker_snapshot(root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let hashes: Vec<[u8; 32]> = []
+    close(ann_open_index(root, .None, mut hashes)?)
+}
+
+priv fn ann_serial_snapshot(root: str) needs { std.sys.Fs } fails { Error } {
+    close(open_index(root)?)
+}
+
+test "parallel decode checks a newer segment guard before reporting an older unsupported frame" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-guards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [Document { id: "x" }] })?
+        let _ = commit(root, Batch { documents: [Document { id: "y" }] })?
+        // A column of high-entropy digits stays above the threshold even
+        // after the writer compresses its stored records.
+        let pad = Batch {}
+        let seed: u64 = 17
+        for i in 0..44 {
+            let text = ""
+            for _ in 0..6300 {
+                seed = seed * 48271 % 2147483647
+                std.text.push_u64(mut text, seed)
+            }
+            pad.documents.push(Document { id: "p$i", stored: move text })
+        }
+        let _ = commit(root, pad)?
+        let _ = commit(root, flat_fixture())?
+        let list = manifest(root)?
+        assert list.segments.len() == 4 && (list.guards & FLAT_FORMAT) != 0
+        assert std.sys.Fs.lstat("$root/seg-3.th")?.len + std.sys.Fs.lstat("$root/seg-4.th")?.len >= 1048576
+        let segment = "$root/seg-2.th"
+        let bytes = std.sys.Fs.read(segment)?
+        bytes[4] = 0xff
+        publish(segment, bytes.view_of(), true)?
+        assert (try ann_worker_snapshot(root)) is .Err(.Unsupported)
+        list.guards = 0
+        save_manifest(root, list)?
+        assert (try ann_serial_snapshot(root)) is .Err(.Corrupt)
+        assert (try ann_worker_snapshot(root)) is .Err(.Corrupt)
+    }
+}
+
+test "lexical additions and metadata replacements retain digest offsets until a graph mutation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-lexical")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let schema = vector_schema(true, false)
+        let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            vector_doc("a", "initial", 1.0, 0.0)?, vector_doc("b", "second", 0.0, 1.0)?
+        ] })?
+        mapped_ann_write(root, path, ann_example())?
+        let change = TypedBatch { schema: schema.clone(), deletes: ["absent"], documents: [
+            vector_doc("a", "new", 1.0, 0.0)?, vector_doc("long-lexical-id", "no vector", 0.0, 0.0)?
+        ] }
+        let add = TypedBatch { schema, documents: [vector_doc("c", "third", -1.0, 0.0)?] }
+        let before = open_ann_parallel(root, path)?
+        let after = ann_commit_refresh(root, move before, [move change])?
+        assert ann_mapped(after) && after.cache.offsets.len() == 2 && after.cache.slots.is_empty()
+        assert ann_reused(after) == 1 && ann_changes(after).unchanged == 2 && after.longest_id == 15
+        let grown = ann_commit_refresh(root, move after, [move add])?
+        defer close_ann(move grown)
+        assert !ann_mapped(grown) && grown.cache.offsets.is_empty() && grown.cache.slots.len() == 3
+        assert ann_reused(grown) == 2 && ann_changes(grown).upserts == 1
+    }
+}
+
+test "parallel ANN reconciliation keeps snapshot order across replacements, new IDs and reordered slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ann-mixed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.join(temp, "base")?
+        let root = std.r#test.TempDir.join(temp, "new")?
+        let path = std.r#test.TempDir.join(temp, "graph.ann")?
+        let schema = vector_schema(true, false)
+        // No masks: use two different snapshots at exactly the same generation.
+        for i in 0..8 {
+            let before = vector_doc("v$i", "old", i.to_f64(), 1.0)?
+            let _ = commit_typed(base, TypedBatch { schema: schema.clone(), documents: [move before] })?
+            let id = if i == 2 { "replacement" } else { "v$i" }
+            let x = if i == 0 || i == 5 || i == 7 { (i + 11).to_f64() } else { i.to_f64() }
+            let after = vector_doc(id, "new", x, 1.0)?
+            let _ = commit_typed(root, TypedBatch { schema: schema.clone(), documents: [move after] })?
+        }
+        mapped_ann_write(base, path, ann_example())?
+        let cache = load_ann(path)?
+        let reversed = AnnCache { graph: cache.graph.clone() }
+        for i in 0..8 {
+            reversed.slots.insert(cache.slots.keys_view()[7 - i].clone(), i)
+            reversed.digests.push_bytes(ann_slot_digest(cache, [], 7 - i))
+        }
+        for original in [true, false] {
+            if !original { publish(path, encode_ann(reversed)?.view_of(), true)? }
+            let file = map_ann(path)?
+            defer close_ann_map(move file)
+            assert file.cache.offsets.is_empty() == !original
+            let index = open_index(root)?
+            defer close(move index)
+            let .Some(checked) = ann_validate_rows(index, file.cache, file.backing.view_of(), schema)
+                else { fail Error.Invalid }
+            assert checked.changes.unchanged == 4 && checked.pending.len() == 4
+            for i in 0..4 {
+                let edit = checked.pending[i]
+                let ids = ["v7", "v5", "replacement", "v0"]
+                assert index.segments[edit.segment].meta.rows[edit.row].id == ids[i]
+            }
+            let actual = sync_graph(open_index(root)?, file.cache.clone(), ann_backing(path)?, .Some(move checked))?
+            defer close_ann(move actual)
+            let expected = open_ann(root, path)?
+            defer close_ann(move expected)
+            let changes = ann_changes(actual)
+            assert changes.upserts == 4 && changes.deletes == 1 && changes.unchanged == 4
+            assert std.json.encode(changes) == std.json.encode(ann_changes(expected))
+            assert ann_bytes(actual.cache, actual.backing.view_of())? == ann_bytes(expected.cache, expected.backing.view_of())?
+        }
+    }
+}

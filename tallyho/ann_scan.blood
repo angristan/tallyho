@@ -1,6 +1,7 @@
 namespace tallyho
 
 priv struct AnnSync {
+    matched: Vec<u32> = []
     prefix: str = ""
     compact: str = ""
     binary_prefix: Vec<u8> = []
@@ -128,7 +129,7 @@ priv fn ann_match_row(cache: AnnCache, bytes: [u8], seg: Segment, row: u64, sche
     if column && ann_projected(seg, row, o.field, mut scan)? is .Some(payload) {
         let .Some(slot) = ann_match_slot(cache, id, count)? else { return .Some(false) }
         let digest = std.hash.blake3(scan.coordinates.view_of())
-        if !ann_match_digest(cache, slot, digest, mut seen)? { return .Some(false) }
+        if !ann_match_digest(cache, bytes, slot, digest, mut seen, mut scan.matched)? { return .Some(false) }
         match payload {
             .Floats(scale) => ann_check_vector(cache.graph, bytes, id, scan.values.view_of(), scale, slot)?,
             .Codes(inverse) => {
@@ -145,7 +146,7 @@ priv fn ann_match_row(cache: AnnCache, bytes: [u8], seg: Segment, row: u64, sche
     if item.value.values.len() != o.dimensions { fail .Invalid }
     let .Some(slot) = ann_match_slot(cache, id, count)? else { return .Some(false) }
     let digest = ann_digest(item, mut scan.scratch)
-    if !ann_match_digest(cache, slot, digest, mut seen)? { return .Some(false) }
+    if !ann_match_digest(cache, bytes, slot, digest, mut seen, mut scan.matched)? { return .Some(false) }
     ann_check_vector(cache.graph, bytes, id, item.value.values.view_of(), item.scale, slot)?
     .Some(true)
 }
@@ -155,13 +156,18 @@ priv fn ann_match_slot(cache: AnnCache, id: str, count: u64) -> Option<u64> fail
     if count >= HNSW_SLOTS || id.len() > HNSW_ID { fail .Limit }
     // A freshly saved table often has the scan order, but refresh and
     // compaction may permute it. Always compare IDs before using a hint.
-    if count < cache.slots.len() && cache.slots.keys_view()[count] == id { return .Some(count) }
-    cache.slots.lookup(id)
+    if count < ann_slot_count(cache) && ann_slot_id(cache, count) == id { return .Some(count) }
+    ann_lookup(cache, id)
 }
 
-priv fn ann_match_digest(cache: AnnCache, slot: u64, digest: [u8; 32], mut seen: Vec<u8>) -> bool fails { Error } {
+priv fn ann_match_digest(cache: AnnCache, bytes: [u8], slot: u64, digest: [u8; 32], mut seen: Vec<u8>, mut matched: Vec<u32>) -> bool fails { Error } {
+    if seen.is_empty() {
+        if !std.bytes.eq(digest, ann_slot_digest(cache, bytes, slot)) { return false }
+        matched.push(slot.to_u32())
+        return true
+    }
     if seen[slot] != 0 { fail .Corrupt }
-    if !std.bytes.eq(digest, cache.digests.view_of()[slot * 32..slot * 32 + 32]) {
+    if !std.bytes.eq(digest, ann_slot_digest(cache, bytes, slot)) {
         seen[slot] = 2
         return false
     }

@@ -1,7 +1,7 @@
 namespace measure
 
 test "ann-scale rejects invalid phases, sizes and extra arguments" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
         assert ann_scale([]) == 2
         assert ann_scale(["unknown", "unused"]) == 2
         assert ann_scale(["index", "", "2000"]) == 2
@@ -18,6 +18,8 @@ test "ann-scale rejects invalid phases, sizes and extra arguments" {
         assert ann_scale(["reopen", "unused", "1"]) == 2
         assert ann_scale(["open", "unused", "1"]) == 2
         assert ann_scale(["open-receipt", "unused", "1"]) == 2
+        assert ann_scale(["parallel", "unused", "1"]) == 2
+        assert ann_scale(["parallel-receipt", "unused", "1"]) == 2
         assert ann_scale(["sync", "unused", "1"]) == 2
         for q in ["0", "1001", "bad"] { assert ann_scale(["exact", "unused", q.clone()]) == 2 }
     }
@@ -42,7 +44,7 @@ test "ann-scale checks bucket membership, uniqueness and deleted IDs" {
 }
 
 test "ann-scale recovers a lagging graph without repeating growth or churn" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-scale-repair")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = std.r#test.TempDir.join(temp, "study")?
@@ -140,7 +142,7 @@ test "ann-scale checks filtered totals and distinguishes tied pages and score ch
 }
 
 test "ann-scale reuses one graph across growth, mixed commits and mapped replays" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-ann-scale")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = std.r#test.TempDir.join(temp, "study")?
@@ -168,11 +170,17 @@ test "ann-scale reuses one graph across growth, mixed commits and mapped replays
         let trusted = large_run("open-receipt", dir, 0, saved.checkpoint)?
         assert ordinary.open_ann_ns.is_some() && trusted.open_ann_ns.is_some() && opened.open_ann_ns.is_none()
         assert ordinary.reused == 0 && trusted.reused == 1600
+        let concurrent = large_run("open", dir, 0, .None, true)?
+        let with_receipt = large_run("open-receipt", dir, 0, saved.checkpoint, true)?
+        assert ordinary.parallel_api.is_none() && concurrent.parallel_api.is_some() && with_receipt.parallel_api.is_some()
+        assert concurrent.reused == 0 && with_receipt.reused == 1600
         let owned = large_run("owned", dir, 0)?
         assert saved.sidecar_blake3 == grown.sidecar_blake3 && before.sidecar_blake3 == grown.sidecar_blake3
         assert opened.sidecar_blake3 == saved.sidecar_blake3 && owned.sidecar_blake3 == saved.sidecar_blake3
         assert owned.reused == 0 && owned.runs.len() == before.runs.len()
         for i in 0..opened.runs.len() {
+            assert concurrent.runs[i].pages_blake3 == before.runs[i].pages_blake3
+            assert with_receipt.runs[i].pages_blake3 == before.runs[i].pages_blake3
             assert ordinary.runs[i].pages_blake3 == before.runs[i].pages_blake3
             assert trusted.runs[i].pages_blake3 == before.runs[i].pages_blake3
             assert opened.runs[i].pages_blake3 == before.runs[i].pages_blake3
@@ -244,7 +252,7 @@ test "ann-scale pruning preserves legacy JSON and balances every bucket" {
 }
 
 test "ann-scale prunes once, recovers a stale sidecar and rebuilds on survivors" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("tallyho-scale-prune")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = std.r#test.TempDir.join(temp, "study")?

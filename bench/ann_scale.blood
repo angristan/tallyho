@@ -75,6 +75,7 @@ priv struct LargeTiming {
 @derive(std.Json)
 priv struct LargeReport {
     phase: str
+    @std.Json(omit_empty: true) parallel_api: Option<u64> = .None
     options: tallyho.HnswOptions
     k: u64 = ANN_K
     state: LargeState
@@ -491,8 +492,9 @@ priv fn large_check_reader(reader: tallyho.Ann, mut report: LargeReport) fails {
        std.json.encode(tallyho.ann_options(reader)) != std.json.encode(report.options) { fail .Corrupt }
 }
 
-priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnCheckpoint> = .None)
-    -> LargeReport needs { std.sys.Fs } fails { tallyho.Error } {
+priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnCheckpoint> = .None,
+                   parallel: bool = false)
+    -> LargeReport needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
     if (phase == "reopen" || phase == "open-receipt") != receipt.is_some() { fail .Invalid }
     let root = "$dir/index"
     let path = "$dir/graph.ann"
@@ -509,10 +511,13 @@ priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnC
         report.ingest_ns = std.perf.now_ns() - start
     }
     let begin = std.perf.now_ns()
-    // The public API maps the graph first. Measure it intact, without
-    // directory accounting or timing calls between the two opens.
+    // Measure the public call intact, without directory accounting or timing hooks.
     if public_open {
-        let reader = tallyho.open_ann(root, path, receipt)?
+        // Scheduler width requested through the public parallel opener.
+        // Small files and single-worker schedulers still take the serial path.
+        if parallel { report.parallel_api = .Some(std.tasks.Tasks.width()) }
+        let reader = if parallel { tallyho.open_ann_parallel(root, path, receipt)? }
+                     else { tallyho.open_ann(root, path, receipt)? }
         defer tallyho.close_ann(move reader)
         report.open_ann_ns = .Some(std.perf.now_ns() - begin)
         large_snapshot(tallyho.ann_index(reader), root, mut report)?
@@ -570,9 +575,10 @@ priv fn large_run(phase: str, dir: str, value: u64, receipt: Option<tallyho.AnnC
     move report
 }
 
-pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     if args.len() < 2 || args.len() > 3 || args[1].is_empty() { return 2 }
-    let phase = args[0]
+    let parallel = args[0] == "parallel" || args[0] == "parallel-receipt"
+    let phase = match args[0] { "parallel" => "open", "parallel-receipt" => "open-receipt", _ => args[0].clone() }
     let value = if args.len() == 3 { (try std.num.parse_u64(args[2])).ok() ?? 0 } else { 0u64 }
     let valid = match phase {
         "index" | "uniform" => large_fits(value, 0),
@@ -589,7 +595,7 @@ pub fn ann_scale(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         let bytes = std.sys.Stdio.read_all_bytes(4096) catch { std.sys.IoError { .. } => return 2 }
         .Some(std.json.decode_bytes<tallyho.AnnCheckpoint>(bytes.view_of()) catch { std.json.Bad { .. } => return 2 })
     } else { .None }
-    let report = large_run(phase, args[1], value, receipt) catch {
+    let report = large_run(phase, args[1], value, receipt, parallel) catch {
         e => { std.sys.Stdio.eprintln("ann-scale $phase: ${benchmark_error(e)}"); return 1 }
     }
     std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { std.sys.IoError { .. } => return 1 }

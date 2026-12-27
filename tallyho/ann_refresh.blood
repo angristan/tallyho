@@ -41,6 +41,21 @@ priv fn ann_remove(mut cache: AnnCache, id: str) -> bool fails { Error } {
     true
 }
 
+// A metadata-only replacement or a lexical-only append leaves the
+// sidecar usable without copying the complete ID and digest tables.
+priv fn ann_lookup(cache: AnnCache, id: str) -> Option<u64> {
+    if !cache.offsets.is_empty() { return cache.graph.latest.lookup(id) }
+    cache.slots.lookup(id)
+}
+
+priv fn ann_drop(mut cache: AnnCache, bytes: [u8], id: str) -> bool fails { Error } {
+    if !cache.offsets.is_empty() {
+        if !cache.graph.latest.contains(id) { return false }
+        thaw_slots(mut cache, bytes)
+    }
+    ann_remove(mut cache, id)?
+}
+
 priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: std.ReadMap,
                    mut longest_id: u64, mut changes: AnnChanges, mut reused: u64) fails { Error } {
     let options = hnsw_options(cache.graph).to_owned()
@@ -56,7 +71,7 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: s
         // A later segment can reinsert a deleted ID. Process only the
         // final visible version, even across several missed generations.
         for id in seg.meta.deletes {
-            if locate_id(index, id).is_none() && ann_remove(mut cache, id)? { changes.deletes += 1 }
+            if locate_id(index, id).is_none() && ann_drop(mut cache, backing.view_of(), id)? { changes.deletes += 1 }
         }
         for row in 0..seg.meta.rows.len() {
             if !row_live(seg, row) { continue }
@@ -67,25 +82,27 @@ priv fn ann_append(index: Index, added: u64, mut cache: AnnCache, mut backing: s
                item.value.model == options.model {
                 if item.value.values.len() != options.dimensions { fail .Invalid }
                 if id.len() > HNSW_ID { fail .Limit }
-                if cache.slots.lookup(id) is .Some(slot) {
+                if ann_lookup(cache, id) is .Some(slot) {
                     let digest = ann_digest(item, mut scratch)
-                    if std.bytes.eq(digest, cache.digests.view_of()[slot * 32..slot * 32 + 32]) {
+                    if std.bytes.eq(digest, ann_slot_digest(cache, backing.view_of(), slot)) {
                         ann_check_vector(cache.graph, backing.view_of(), id, item.value.values.view_of(), item.scale)?
                         checked += 1
                         continue
                     }
-                    if !ann_remove(mut cache, id)? { fail .Corrupt }
+                    if !ann_drop(mut cache, backing.view_of(), id)? { fail .Corrupt }
                 }
                 if pending.len() >= HNSW_SLOTS { fail .Limit }
                 pending.push(Address { segment: s, row })
-            } else if ann_remove(mut cache, id)? { changes.deletes += 1 }
+            } else if ann_drop(mut cache, backing.view_of(), id)? { changes.deletes += 1 }
         }
     }
-    changes.unchanged = cache.slots.len()
+    changes.unchanged = ann_slot_count(cache)
     if checked > changes.unchanged { fail .Corrupt }
     reused = changes.unchanged - checked
     changes.upserts = pending.len()
     if changes.unchanged + pending.len() > HNSW_SLOTS { fail .Limit }
+    if !cache.offsets.is_empty() && pending.is_empty() { return }
+    thaw_slots(mut cache, backing.view_of())
     ann_apply(index, schema, projection, column, pending, changes, mut cache, mut backing, mut scratch)?
 }
 
