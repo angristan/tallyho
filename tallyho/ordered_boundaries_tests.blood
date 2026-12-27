@@ -1,0 +1,91 @@
+namespace tallyho
+
+test "cancelled table scans publish no hint and warm six-bit lengths preserve late winners" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-table-length")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["a", "m", "z"] {
+            let batch = mapped_fixture(1025)
+            for i in 0..batch.documents.len() {
+                batch.documents[i].id = "$prefix${10000 + i}"
+                // Only the last partial block can improve on the first range.
+                let length = if prefix == "a" { 65u64 } else if i < 1024 { 68u64 }
+                             else if prefix == "m" { 64u64 } else { 63u64 }
+                let title = "match "
+                title.push(std.text.repeat("pad ", length - 1))
+                batch.documents[i].text[0].value = move title
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 2, clauses: [Clause { field: "title", text: "match" }] }
+        let plan = plan_index(index, q, index.count)?
+        let seg = index.segments[ordered_slot(index, 1)]
+        let stop = std.sync.WaitFlag.new()
+        let term = resolve_ordered(seg, plan.clauses[0], true, stop)?
+        let weight = clause_weight(collect_stats(index, plan)?, "title", plan.clauses[0])?
+        let scorers: Vec<TableScorer> = [table_scorer(weight, 1.0, true)?]
+        let scores: Vec<f64> = []
+        let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+        let run = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
+        assert term.candidates == 1025 && live_hint(seg, term.ordinal).is_none()
+        stop.notify_all()
+        ordered_table(seg, 1, [term], scorers, plan, q, false, true, mut scores, mut heap, mut run, stop)?
+        assert run.decoded_blocks == 0 && run.page.total == 0 && heap.len() == 0
+        assert live_hint(seg, term.ordinal).is_none()
+
+        assert check_competitive(index, q, true)?.page.total == 3075
+        let .Some(hint) = live_hint(seg, term.ordinal) else { fail Error.Invalid }
+        assert hint.minima == 63 && hint.df == 1025
+        // 64 and 65 tie only with rounded norms. In either mode, 63 wins.
+        for rounded in [true, false] {
+            q.tantivy_norms = rounded
+            for exact in [true, false] {
+                let warm = check_competitive(index, q, exact)?
+                assert warm.page.hits[0].id == "z11024"
+                assert warm.page.hits[1].id == (if rounded { "a10000" } else { "m11024" })
+            }
+        }
+    }
+}
+
+test "cancellation after sparse cursor setup preserves the heap and leaves the next count exact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-sparse-stop")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["a", "z"] {
+            let batch = Batch {}
+            for i in 0..8192u64 {
+                let text = if i == 0 { "red blue" } else if i % 64 == 0 { "red" }
+                           else if i % 64 == 1 && i != 1 { "blue" } else { "pad pad pad pad" }
+                batch.documents.push(competitive_doc("$prefix${10000 + i}", text))
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 1, clauses: [Clause { field: "body", text: "red" },
+                                           Clause { field: "body", text: "blue" }] }
+        let best = search_exhaustive(index, q)?
+        assert best.total == 510 && best.hits[0].id == "a10000"
+        let plan = plan_index(index, q, index.count)?
+        let seg = index.segments[ordered_slot(index, 1)]
+        let stop = std.sync.WaitFlag.new()
+        let cursors = score_cursors(seg, plan, collect_stats(index, plan)?, stop)?
+        assert seg.flat.norms != 0 && cursors.len() == 2
+        assert cursors[0].table.df + cursors[1].table.df == 256
+        let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+        heap.push(OrderedHit { range: 0, row: 0, score: best.hits[0].score })
+        let run = Execution { page: Page { generation: index.generation, total: 255, hits: [] } }
+        stop.notify_all()
+        assert ordered_rare(seg, cursors, 1, plan.k, OrderedFactors {}, mut heap, mut run, stop)?
+        assert run.decoded_blocks == 0 && run.page.total == 255 && run.scored_rows == 0
+        let .Some(kept) = heap.pop() else { fail Error.Invalid }
+        assert heap.len() == 0 && kept.range == 0 && kept.score == best.hits[0].score
+        let retry = check_competitive(index, q, true)?
+        assert retry.pruned_windows == 1 && retry.page.total == 510 && retry.scored_rows == 256
+    }
+}
