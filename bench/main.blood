@@ -54,6 +54,7 @@ priv struct Request {
     top_first: bool = false
     cached_impacts: bool = false
     cached_exact: bool = false
+    parallel_exact: bool = false
 }
 
 @derive(std.Json)
@@ -77,21 +78,41 @@ priv struct Report {
     top_k: Vec<Timing> = []
 }
 
+@derive(Copy)
+priv enum Collector { Default, Cached, Parallel, Exhaustive }
+
+priv fn counted(index: tallyho.Index, q: tallyho.Query, mode: Collector)
+    -> tallyho.Page needs { std.tasks.Tasks } fails { tallyho.Error } {
+    match mode {
+        .Default => tallyho.search(index, q)?,
+        .Cached => tallyho.search_cached_impacts(index, q)?,
+        .Parallel => tallyho.search_parallel(index, q)?,
+        .Exhaustive => tallyho.search_exhaustive(index, q)?,
+    }
+}
+
 priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exact: bool,
-                      first_cold: bool = false, exhaustive: bool = false,
-                      cached: bool = false) -> Timing fails { tallyho.Error } {
+                      first_cold: bool = false, exhaustive: bool = false) -> Timing fails { tallyho.Error } {
+    provide { std.tasks.Tasks.Deterministic } {
+        let mode = if exhaustive { Collector.Exhaustive } else { Collector.Default }
+        measure_query_mode(index, q, repeats, exact, first_cold, mode)?
+    }
+}
+
+priv fn measure_query_mode(index: tallyho.Index, q: tallyho.Query, repeats: u64, exact: bool,
+                           first_cold: bool, mode: Collector)
+    -> Timing needs { std.tasks.Tasks } fails { tallyho.Error } {
     let total: Option<u64> = .None
     let first_ns: u64 = 0
     let hits: Vec<tallyho.Hit> = if exact {
         let begin = std.perf.now_ns()
-        let page = if exhaustive { tallyho.search_exhaustive(index, q)? }
-                   else if cached { tallyho.search_cached_impacts(index, q)? } else { tallyho.search(index, q)? }
+        let page = counted(index, q, mode)?
         first_ns = std.perf.now_ns() - begin
         total = .Some(page.total)
         std.mem.take(mut page.hits)
     } else {
         let begin = std.perf.now_ns()
-        let found = if cached { tallyho.top_k_cached_impacts(index, q)? } else { tallyho.top_k(index, q)? }
+        let found = if mode is .Cached { tallyho.top_k_cached_impacts(index, q)? } else { tallyho.top_k(index, q)? }
         first_ns = std.perf.now_ns() - begin
         move found
     }
@@ -99,13 +120,12 @@ priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exac
     for _ in 0..repeats {
         if exact {
             let begin = std.perf.now_ns()
-            let page = if exhaustive { tallyho.search_exhaustive(index, q)? }
-                   else if cached { tallyho.search_cached_impacts(index, q)? } else { tallyho.search(index, q)? }
+            let page = counted(index, q, mode)?
             samples.push(std.perf.now_ns() - begin)
             if total != .Some(page.total) || !same_ranking(page.hits, hits) { fail .Corrupt }
         } else {
             let begin = std.perf.now_ns()
-            let found = if cached { tallyho.top_k_cached_impacts(index, q)? } else { tallyho.top_k(index, q)? }
+            let found = if mode is .Cached { tallyho.top_k_cached_impacts(index, q)? } else { tallyho.top_k(index, q)? }
             samples.push(std.perf.now_ns() - begin)
             if !same_ranking(found, hits) { fail .Corrupt }
         }
@@ -120,7 +140,12 @@ priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exac
     }
 }
 
-priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64) -> Report fails { tallyho.Error } {
+priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64)
+    -> Report needs { std.tasks.Tasks } fails { tallyho.Error } {
+    if request.cached_exact && request.parallel_exact { fail .Invalid }
+    let exact = if request.parallel_exact { Collector.Parallel }
+                else if request.cached_exact { Collector.Cached } else { Collector.Default }
+    let top = if request.cached_impacts { Collector.Cached } else { Collector.Default }
     let stats = tallyho.stats(index)
     let report = Report { open_ns: elapsed, segments: stats.segments, documents: stats.documents }
     if request.get_id is .Some(id) {
@@ -132,17 +157,20 @@ priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64) -> R
     for q in request.queries {
         let cold = report.exact.is_empty() && report.get_ns.is_none()
         if request.top_first {
-            report.top_k.push(measure_query(index, q, request.repeats, false, cold, false, request.cached_impacts)?)
+            report.top_k.push(measure_query_mode(index, q, request.repeats, false, cold, top)?)
         }
         let i = report.exact.len()
-        report.exact.push(measure_query(index, q, request.repeats, true, cold && !request.top_first, false, request.cached_exact)?)
+        report.exact.push(measure_query_mode(index, q, request.repeats, true, cold && !request.top_first, exact)?)
         if !request.top_first {
-            report.top_k.push(measure_query(index, q, request.repeats, false, false, false, request.cached_impacts)?)
+            report.top_k.push(measure_query_mode(index, q, request.repeats, false, false, top)?)
         }
         if !same_ranking(report.exact[i].hits, report.top_k[i].hits) { fail .Corrupt }
-        if request.cached_exact {
-            // Untimed: two cache users could agree on an incorrect count.
-            let reference = tallyho.search(index, q)?
+    }
+    // A reference read can populate caches for the next timed query.
+    // Validate alternate counts only after all measurements finish.
+    if request.cached_exact || request.parallel_exact {
+        for i in 0..request.queries.len() {
+            let reference = tallyho.search(index, request.queries[i])?
             if report.exact[i].total != .Some(reference.total) ||
                !same_ranking(reference.hits, report.exact[i].hits) { fail .Corrupt }
         }
@@ -150,7 +178,7 @@ priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64) -> R
     move report
 }
 
-priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
     let buf = std.bytes.Bytes.new()
     while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
         if buf.len() > 1048576 { fail .Limit }

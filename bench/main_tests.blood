@@ -17,12 +17,12 @@ test "top-only can run first on a new reader without changing report order" {
     defer tallyho.close(move index)
     let request = Request { queries: [tallyho.parse("migration")?, tallyho.parse("release")?],
                             repeats: 1, top_first: true }
-    let report = measure_index(index, request, 123)?
+    let report = test_index(index, request, 123)?
     assert report.top_k[0].first_cold && !report.top_k[1].first_cold
     assert !report.exact[0].first_cold && !report.exact[1].first_cold
     assert report.exact[0].total == .Some(10) && report.exact[1].total == .Some(90)
     request.get_id = .Some("doc0")
-    let warm = measure_index(index, request, 123)?
+    let warm = test_index(index, request, 123)?
     assert !warm.top_k[0].first_cold && !warm.exact[0].first_cold
 }
 
@@ -44,18 +44,18 @@ test "a preceding stored read has its own timer on the same reader" {
     defer tallyho.close(move index)
     let request = std.json.decode<Request>("{\"queries\":[],\"repeats\":1}")?
     request.queries.push(tallyho.parse("migration")?)
-    let direct = measure_index(index, request, 123)?
+    let direct = test_index(index, request, 123)?
     assert direct.open_ns == 123 && direct.exact[0].first_cold && direct.get_ns.is_none()
     assert !std.json.encode(direct).contains("get_ns")
     request.get_id = .Some("doc0")
-    let after = measure_index(index, request, 456)?
+    let after = test_index(index, request, 456)?
     assert after.open_ns == 456 && after.get_ns.is_some()
     assert !after.exact[0].first_cold && !after.top_k[0].first_cold
     assert after.exact[0].total == direct.exact[0].total
     assert same_ranking(direct.exact[0].hits, after.exact[0].hits)
     assert same_ranking(direct.top_k[0].hits, after.top_k[0].hits)
     request.get_id = .Some("missing")
-    assert (try measure_index(index, request, 0)) is .Err(.Missing)
+    assert (try test_index(index, request, 0)) is .Err(.Missing)
 }
 
 test "independent impact cache options preserve counted totals in either timing order" {
@@ -66,11 +66,33 @@ test "independent impact cache options preserve counted totals in either timing 
             for first in [false, true] {
                 let request = Request { queries: [tallyho.parse("migration")?], repeats: 2,
                                         cached_exact: counted, cached_impacts: top, top_first: first }
-                let report = measure_index(index, request, 0)?
+                let report = test_index(index, request, 0)?
                 assert report.exact[0].total == .Some(10) && report.top_k[0].total.is_none()
                 assert report.exact[0].first_cold != first && report.top_k[0].first_cold == first
                 assert same_ranking(report.exact[0].hits, report.top_k[0].hits)
             }
         }
+    }
+}
+
+priv fn test_index(index: tallyho.Index, request: Request, elapsed: u64) -> Report fails { tallyho.Error } {
+    provide { std.tasks.Tasks.Deterministic } { measure_index(index, request, elapsed)? }
+}
+
+test "parallel counting checks totals and leaves the top-only collector independent" {
+    let index = tallyho.in_memory(corpus(100))?
+    defer tallyho.close(move index)
+    provide { std.tasks.PoolTasks } {
+        let request = Request { queries: [tallyho.parse("migration release")?], repeats: 1,
+                                parallel_exact: true, cached_impacts: true }
+        for first in [false, true] {
+            request.top_first = first
+            let report = measure_index(index, request, 0)?
+            assert report.exact[0].total == .Some(100) && report.top_k[0].total.is_none()
+            assert report.exact[0].first_cold != first && report.top_k[0].first_cold == first
+            assert same_ranking(report.exact[0].hits, report.top_k[0].hits)
+        }
+        request.cached_exact = true
+        assert (try measure_index(index, request, 0)) is .Err(.Invalid)
     }
 }

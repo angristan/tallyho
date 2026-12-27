@@ -8,7 +8,9 @@ priv fn compare_ordered(index: Index, q: Query) fails { Error } {
     let expected = search_exhaustive(index, q)?
     for exact in [true, false] {
         let run = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
-        assert ordered_query(index, plan, q, filtered, exact, mut run, std.sync.WaitFlag.new())?
+        provide { std.tasks.Tasks.Deterministic } {
+            assert ordered_query(index, plan, q, filtered, exact, mut run, std.sync.WaitFlag.new())?
+        }
         if exact { assert run.page.total == expected.total }
         assert std.json.encode(run.page.hits) == std.json.encode(expected.hits)
     }

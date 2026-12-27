@@ -47,19 +47,34 @@ priv fn ordinal(id: str) -> u64 fails { tallyho.Error } {
     row
 }
 
-priv fn check_page(index: tallyho.Index, q: tallyho.Query, count: u64, values: Vec<f64>) fails { tallyho.Error } {
+priv fn compare_hits(a: Vec<tallyho.Hit>, b: Vec<tallyho.Hit>) fails { tallyho.Error } {
+    if a.len() != b.len() { fail .Corrupt }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].score.to_bits() != b[i].score.to_bits() { fail .Corrupt }
+    }
+}
+
+priv fn check_page(index: tallyho.Index, q: tallyho.Query, count: u64, values: Vec<f64>)
+    needs { std.tasks.Tasks } fails { tallyho.Error } {
     let page = tallyho.search(index, q)?
     let top = tallyho.top_k(index, q)?
     if page.total != count || page.hits.len() != std.num.min(count, q.limit) || top.len() != page.hits.len() {
         fail .Corrupt
     }
+    let parallel = tallyho.search_parallel(index, q)?
+    let cached = tallyho.search_cached_impacts(index, q)?
+    if parallel.total != count || cached.total != count ||
+       parallel.generation != page.generation || cached.generation != page.generation { fail .Corrupt }
+    compare_hits(page.hits, parallel.hits)?
+    compare_hits(page.hits, cached.hits)?
+    compare_hits(page.hits, tallyho.top_k_cached_impacts(index, q)?)?
+    compare_hits(page.hits, top)?
     if top.is_empty() { return }
     let shown = Set.new<u64>()
     let last: u64 = 0
     for i in 0..top.len() {
         let row = ordinal(top[i].id)?
         if row >= values.len() || values[row] < 0.0 || values[row].to_bits() != top[i].score.to_bits() ||
-           page.hits[i].id != top[i].id || page.hits[i].score.to_bits() != top[i].score.to_bits() ||
            !shown.insert(row) { fail .Corrupt }
         if i > 0 && (values[last] < values[row] || (values[last] == values[row] && last > row)) { fail .Corrupt }
         last = row
@@ -69,7 +84,7 @@ priv fn check_page(index: tallyho.Index, q: tallyho.Query, count: u64, values: V
     }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.Error } {
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { tallyho.Error } {
     if args.len() < 3 { fail .Invalid }
     let raw = std.sys.Fs.read_text(args[1]) catch { e => fail .Io }
     let request = std.json.decode<Request>(raw) catch { e => fail .Invalid }
@@ -111,7 +126,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { tallyho.
 // order from d00000000. Deleted IDs are 0 everywhere; replacements keep
 // their ID and live byte 1. Scores for absent IDs and nonmatches are -1.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run(std.os.args()) catch {
             e => {
                 let reason = match e {

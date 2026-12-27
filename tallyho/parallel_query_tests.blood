@@ -1,0 +1,113 @@
+namespace tallyho
+
+priv fn check_parallel_page(index: Index, q: Query, workers: u64) needs { std.tasks.Tasks } fails { Error } {
+    let stop = std.sync.WaitFlag.new()
+    let .Some(run) = competitive_run(index, q, true, stop)? else { fail .Invalid }
+    assert run.workers == workers
+    let serial = check_competitive(index, q, true)?
+    assert serial.workers == 1
+    assert std.json.encode(run.page) == std.json.encode(serial.page)
+    let page = search_parallel(index, q)?
+    assert page.generation == index.generation && page.total == serial.page.total
+    assert page.hits.len() == serial.page.hits.len()
+    for i in 0..page.hits.len() {
+        assert page.hits[i].id == serial.page.hits[i].id
+        assert page.hits[i].score.to_bits() == serial.page.hits[i].score.to_bits()
+    }
+}
+
+test "parallel counting merges ties, late winners, masks and overlapping edits in ID order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-union")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["p", "a", "m", "z", "g"] {
+            let batch = Batch {}
+            for i in 0..16384u64 {
+                let text = if i % 2 == 0 { "red blue" } else { "red pad" }
+                if i == 16383 { text = "red blue blue blue" }
+                if i == 9 { text = "rare green" }
+                batch.documents.push(competitive_doc("$prefix${10000 + i}", text))
+            }
+            let _ = commit(root, batch)?
+        }
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.direct_ids && ordered_size(index) == 5
+        let workers = std.num.min(std.tasks.Tasks.width(), 5)
+        if std.sys.Env.var("TALLYHO_REQUIRE_PARALLEL") == .Some("1") { assert workers > 1 }
+        let q = Query { offset: 2, limit: 33, clauses: [
+            Clause { field: "body", text: "red" },
+            Clause { field: "body", text: "blue", boost: 1.25 },
+            Clause { field: "body", text: "blue", boost: 0.6 },
+        ] }
+        check_parallel_page(index, q, workers)?
+        let .Some(top) = competitive_run(index, q, false, std.sync.WaitFlag.new())? else { fail Error.Invalid }
+        assert top.workers == 1
+        assert std.json.encode(top.page.hits) == std.json.encode(search_parallel(index, q)?.hits)
+        assert search_parallel(index, q)?.hits[0].id == "m26383"
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert search_parallel_cancellable(index, q, stop)?.is_none()
+        let edit = Batch { deletes: ["z26383", "g10000", "p10000"], documents: [
+            competitive_doc("a10000", "pad"), competitive_doc("a09999", "red blue blue blue"),
+            competitive_doc("p10001", "red blue blue blue"),
+        ] }
+        let _ = commit(root, edit)?
+        assert reload_if_changed(root, mut index)? && !index.direct_ids && ordered_size(index) == 5
+        q.offset = 0
+        for physical in [true, false] {
+            q.tantivy_stats = physical
+            q.tantivy_norms = physical
+            check_parallel_page(index, q, workers)?
+            assert search_parallel(index, q)?.hits[0].id == "a09999"
+        }
+        q.limit = 256
+        for clause in mut q.clauses { clause.boost = std.f64.from_bits(1) }
+        check_parallel_page(index, q, workers)?
+        q.offset = 1
+        check_parallel_page(index, q, 1)?
+        q.offset = 0
+        q.clauses[1].text = "rare"
+        check_parallel_page(index, q, 1)?
+        q.tantivy_f32 = .Some(true)
+        assert (try search_parallel(index, q)) is .Err(.Invalid)
+        for clause in mut q.clauses { clause.boost = 1.0 }
+        assert std.json.encode(search_parallel(index, q)?) == std.json.encode(search(index, q)?)
+
+        // Replace a file without altering the pinned reader. The faulty
+        // position is hidden by a deletion in the last ID range.
+        let seg = index.segments[ordered_slot(index, 4)]
+        let path = "$root/seg-4.th"
+        assert seg.flat.norms != 0 && !seg.all_live && row_id(seg, 16383) == "z26383"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[seg.flat.norms + 16383] = 1
+        bytes.put_u32_le(bytes.len() - 4, std.hash.crc32(bytes.view_of()[0..seg.start]))
+        publish(path, bytes.view_of(), false)?
+        let damaged = open_index(root)?
+        defer close(move damaged)
+        q.tantivy_f32 = .None
+        q.clauses[1].text = "blue"
+        q.tantivy_stats = true
+        assert (try search_parallel(damaged, q)) is .Err(.Corrupt)
+        assert (try search(damaged, q)) is .Err(.Corrupt)
+        assert search_parallel_cancellable(damaged, q, stop)?.is_none()
+        assert search_parallel(index, q)?.total == 81912
+    }
+}
+
+test "a cancelled merge preserves the earliest worker error after a successful range" {
+    let stop = std.sync.WaitFlag.new()
+    let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+    let run = Execution { page: Page { generation: 1, total: 0, hits: [] } }
+    for cancelled in [false, true] {
+        let first = Execution { page: Page { generation: 1, total: 1, hits: [] } }
+        let parts: Vec<Result<OrderedPart, Error>> = [
+            .Ok(OrderedPart { run: move first, best: [OrderedHit { range: 0, row: 1, score: 0.0 }] }),
+            .Err(.Corrupt), .Err(.Invalid),
+        ]
+        if cancelled { stop.notify_all() }
+        assert (try merge_ranges(move parts, 1, mut heap, mut run, stop)) is .Err(.Corrupt)
+        assert heap.len() == 1 && run.page.total == 1
+    }
+}

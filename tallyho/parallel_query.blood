@@ -1,0 +1,107 @@
+namespace tallyho
+
+/// Like search. For broad disjunctions the caller's task pool can score
+/// disjoint ID ranges concurrently. Small or ineligible requests stay serial.
+pub fn search_parallel(index: Index, query: Query) -> Page needs { std.tasks.Tasks } fails { Error } {
+    let .Some(page) = search_parallel_cancellable(index, query, std.sync.WaitFlag.new())? else { fail .Limit }
+    move page
+}
+
+/// Signal stop to discard the result. All tasks join before this returns.
+pub fn search_parallel_cancellable(index: Index, query: Query, stop: std.sync.WaitFlag)
+    -> Option<Page> needs { std.tasks.Tasks } fails { Error } {
+    if stop.is_set() { return .None }
+    if exact_intersection(index, query, stop)? is .Some(page) { return .Some(move page) }
+    if stop.is_set() { return .None }
+    if competitive_run(index, query, true, stop)? is .Some(run) {
+        let Execution { page, .. } = move run
+        return .Some(move page)
+    }
+    scan_page(index, query, true, stop)?
+}
+
+// Resolve terms and compute global weights in the ordinary order. Only
+// split counted unions: their block validation is independent of the
+// local heap floor. Keep single-list cutoffs and skewed queries serial.
+priv fn union_workers(index: Index, terms: Vec<OrderedTerm>, width: u64, ranges: u64,
+                      stop: std.sync.WaitFlag) -> u64 needs { std.tasks.Tasks } {
+    let workers = std.num.min(std.num.min(std.tasks.Tasks.width(), 8), ranges)
+    if workers < 2 { return 1 }
+    for range in 0..ranges {
+        if stop.is_set() { return 1 }
+        let slot = ordered_slot(index, range)
+        let seg = index.segments[slot]
+        if !seg.has_live || (!seg.all_live && seg.hidden.is_empty()) || !cached_lengths(seg) { return 1 }
+        let active: u64 = 0
+        let frequency: u64 = 0
+        for i in 0..width {
+            let term = terms[slot * width + i]
+            if term.candidates == 0 { continue }
+            active += 1
+            frequency += term.info.df
+        }
+        // Avoid both the single-list path and the sparse intersection
+        // shortcut: the latter depends on the earlier ranges' floor.
+        if active < 2 || frequency <= row_count(seg) / 16 { return 1 }
+    }
+    workers
+}
+
+priv struct OrderedPart {
+    run: Execution
+    best: Vec<OrderedHit>
+}
+
+priv fn range_partition(index: Index, plan: SearchPlan, terms: Vec<OrderedTerm>, weights: [Weight; 8],
+                        factors: OrderedFactors, start: u64, end: u64, stop: std.sync.WaitFlag)
+    -> OrderedPart fails { Error } {
+    let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+    let run = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
+    let width = plan.clauses.len()
+    for range in start..end {
+        if stop.is_set() { break }
+        let slot = ordered_slot(index, range)
+        let seg = index.segments[slot]
+        let lists = terms.view_of()[slot * width..(slot + 1) * width]
+        let cursors = ordered_cursors(seg, lists, plan, weights, stop)?
+        if stop.is_set() { break }
+        ordered_union(seg, mut cursors, range, plan.k, true, factors, mut heap, mut run, stop)?
+    }
+    OrderedPart { run: move run, best: std.BinaryHeap.into_vec(move heap) }
+}
+
+// Each discarded row has k better rows in its own partition. Merge the
+// survivors by the full key: the heap's iteration order is arbitrary.
+priv fn collect_ranges(index: Index, plan: SearchPlan, terms: Vec<OrderedTerm>, weights: [Weight; 8],
+                       factors: OrderedFactors, workers: u64, ranges: u64,
+                       mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution, stop: std.sync.WaitFlag)
+    needs { std.tasks.Tasks } fails { Error } {
+    let parts = std.tasks.run_workers(workers) { i =>
+        try range_partition(index, plan, terms, weights, factors, ranges * i / workers,
+                            ranges * (i + 1) / workers, stop)
+    }
+    merge_ranges(move parts, plan.k, mut heap, mut run, stop)?
+}
+
+// run_workers returns results in range order. Cancellation discards
+// the page, but errors from work already performed still propagate.
+priv fn merge_ranges(move parts: Vec<Result<OrderedPart, Error>>, k: u64, mut heap: std.BinaryHeap<OrderedHit>,
+                     mut run: Execution, stop: std.sync.WaitFlag) fails { Error } {
+    for part in move parts {
+        let batch = match move part { .Ok(value) => move value, .Err(e) => fail e }
+        if stop.is_set() { continue }
+        run.page.total += batch.run.page.total
+        run.decoded_blocks += batch.run.decoded_blocks
+        run.skipped_blocks += batch.run.skipped_blocks
+        run.pruned_windows += batch.run.pruned_windows
+        run.scored_rows += batch.run.scored_rows
+        run.sparse_windows += batch.run.sparse_windows
+        run.dense_windows += batch.run.dense_windows
+        for hit in batch.best {
+            if heap.len() < k { heap.push(hit) }
+            else if heap.peek_view() is .Some(worst) && hit.cmp(worst) is .Less {
+                let _ = heap.replace_top(hit)
+            }
+        }
+    }
+}
