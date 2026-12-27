@@ -55,6 +55,7 @@ priv struct Request {
     cached_impacts: bool = false
     cached_exact: bool = false
     parallel_exact: bool = false
+    parallel_open: bool = false
 }
 
 @derive(std.Json)
@@ -187,7 +188,7 @@ priv fn persistent(root: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks
     let request = std.json.decode<Request>(raw) catch { e => fail tallyho.Error.Invalid }
     if request.repeats == 0 || request.repeats > 100000 { fail .Invalid }
     let begin = std.perf.now_ns()
-    let index = tallyho.open_index(root)?
+    let index = if request.parallel_open { tallyho.open_index_parallel(root)? } else { tallyho.open_index(root)? }
     defer tallyho.close(move index)
     let elapsed = std.perf.now_ns() - begin
     let report = measure_index(index, request, elapsed)?

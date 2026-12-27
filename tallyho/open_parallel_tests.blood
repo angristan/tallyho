@@ -122,3 +122,109 @@ test "parallel projection returns the newest decode failure and reopens repaired
         try_projection(root, [])?
     }
 }
+
+priv fn full_ready(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Some(index) = try_open_index_parallel(root)? else { return false }
+    close(move index)
+    true
+}
+
+test "parallel full opens preserve the writer lease, typed fields and repeated edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-open-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert (try full_ready(root)) is .Err(.Missing)
+        let schema = vector_schema(true, false)
+        schema.fields[4].fast = .Some(true)
+        for i in 0..3u64 {
+            let input = TypedBatch { schema: schema.clone() }
+            for j in 0..12u64 {
+                let doc = vector_doc("row:$i:$j", "notes", j.to_f64(), 1.0)?
+                doc.fields.push(TypedField { name: "other", value: .Bytes(Vec.filled(24576, i.to_u8())) })
+                input.documents.push(move doc)
+            }
+            let _ = commit_typed(root, input)?
+            assert std.sys.Fs.lstat("$root/seg-${i + 1}.th")?.len >= 262144
+        }
+        {
+            let writer = lease(root, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move writer)
+            assert !full_ready(root)?
+        }
+        let reader = open_index_parallel(root)?
+        defer close(move reader)
+        assert reader.selected_tags.is_none() && same_schema(index_schema(reader), .Some(schema.clone()))
+        for i in 0..3u64 {
+            let _ = commit_typed(root, TypedBatch { schema: schema.clone(), deletes: ["row:$i:0"] })?
+            assert reload_if_changed(root, mut reader)?
+            let .Some(current) = try_open_index_parallel(root)? else { fail Error.Invalid }
+            defer close(move current)
+            let serial = open_index(root)?
+            defer close(move serial)
+            verify(current)?
+            assert std.json.encode(stats(current)) == std.json.encode(stats(serial))
+            assert std.json.encode(stats(reader)) == std.json.encode(stats(serial))
+            assert (try get_typed(current, "row:$i:0")) is .Err(.Missing)
+            let expected = std.json.encode(get_typed(serial, "row:$i:1")?)
+            assert std.json.encode(get_typed(reader, "row:$i:1")?) == expected
+            assert std.json.encode(get_typed(current, "row:$i:1")?) == expected
+        }
+    }
+}
+
+test "batched parallel decoding preserves the newest error across small tail maps" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-open-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for _ in 0..2u64 { let _ = commit(root, mapped_fixture(6144))? }
+        for i in 0..27u64 {
+            let _ = commit(root, Batch { documents: [Document { id: "tail:$i" }] })?
+        }
+        let pinned = pin(root)?
+        {
+            defer close_maps(move pinned)
+            let hashes: Vec<[u8; 32]> = []
+            let decoded = parallel_parts(pinned, .None, true, mut hashes)?
+            let n = pinned.maps.len()
+            assert n == 29 && hashes.len() == decoded.len()
+            assert decoded.len() == (if std.tasks.Tasks.width() == 1 { 0u64 } else { n })
+            assert decode_cuts(pinned, n, 3, 1) == [n, n - 3]
+            assert decode_cuts(pinned, n, 2, 2) == [n, n - 1, n - 2]
+            for width in [2u64, 4, 8, 12] {
+                let cuts = decode_cuts(pinned, n, n, width)
+                assert cuts.len() == width + 1 && cuts[0] == n && cuts[width] == 0
+                for i in 0..width { assert cuts[i] > cuts[i + 1] }
+                assert cuts[width - 1] == 1
+            }
+            for i in 0..decoded.len() {
+                assert hashes[i] == std.hash.blake3(pinned.maps[n - 1 - i].view_of())
+                assert decoded[i].meta.generation == i + 1
+            }
+        }
+        let a = std.sys.Fs.read("$root/seg-1.th")?
+        let b = std.sys.Fs.read("$root/seg-2.th")?
+        assert a.len() >= 262144 && b.len() >= 262144
+        for newer in [true, false] {
+            let first = a.clone()
+            let last = b.clone()
+            first[if newer { 0u64 } else { 4 }] = 0xff
+            last[if newer { 4u64 } else { 0 }] = 0xff
+            publish("$root/seg-1.th", first.view_of(), true)?
+            publish("$root/seg-2.th", last.view_of(), true)?
+            let result = try full_ready(root)
+            if newer { assert result is .Err(.Unsupported) } else { assert result is .Err(.Corrupt) }
+            let writer = lease(root, .ExclusiveNonBlocking)?
+            defer std.sys.Fs.close_quiet(move writer)
+        }
+        publish("$root/seg-1.th", a.view_of(), true)?
+        publish("$root/seg-2.th", b.view_of(), true)?
+        let index = open_index_parallel(root)?
+        defer close(move index)
+        let serial = open_index(root)?
+        defer close(move serial)
+        verify(index)?
+        assert std.json.encode(headers(index)) == std.json.encode(headers(serial))
+    }
+}

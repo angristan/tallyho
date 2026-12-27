@@ -33,7 +33,7 @@ test "ANN workers bind segment hashes in snapshot order and thaw compact slots o
         let original = build_ann(open_index(root)?, ann_example())?
         defer close_ann(move original)
         assert original.index.segments.len() == 4
-        assert original.index.segments[0].map.len() + original.index.segments[1].map.len() >= 1048576
+        for i in 0..2u64 { assert original.index.segments[i].map.len() >= 262144 }
         let saved = save_ann_checkpoint(path, original)?
         let bytes = std.sys.Fs.read(path)?
         let hit = open_ann_workers(root, ann_backing(path)?, .Some(saved.clone()))?
@@ -222,10 +222,14 @@ test "parallel decode checks a newer segment guard before reporting an older uns
             pad.documents.push(Document { id: "p$i", stored: move text })
         }
         let _ = commit(root, pad)?
-        let _ = commit(root, flat_fixture())?
+        let flat = flat_fixture()
+        for i in 0..4096u64 {
+            flat.documents[i].stored = pad.documents[i % pad.documents.len()].stored[0..128].clone()
+        }
+        let _ = commit(root, flat)?
         let list = manifest(root)?
         assert list.segments.len() == 4 && (list.guards & FLAT_FORMAT) != 0
-        assert std.sys.Fs.lstat("$root/seg-3.th")?.len + std.sys.Fs.lstat("$root/seg-4.th")?.len >= 1048576
+        for i in [3u64, 4] { assert std.sys.Fs.lstat("$root/seg-$i.th")?.len >= 262144 }
         let segment = "$root/seg-2.th"
         let bytes = std.sys.Fs.read(segment)?
         bytes[4] = 0xff

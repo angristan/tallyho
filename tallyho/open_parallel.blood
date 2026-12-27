@@ -5,6 +5,55 @@ priv struct DecodedPart {
     digest: [u8; 32]
 }
 
+priv fn decode_range(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool, repeated: RepeatedFields,
+                     start: u64, stop: u64) -> Vec<DecodedPart> fails { Error } {
+    let group = Vec.with_capacity<DecodedPart>(start - stop)
+    let slot = start
+    while slot > stop {
+        slot -= 1
+        let bytes = pinned.maps[slot].view_of()
+        let decoded = decode_segment(bytes, pinned.list.segments[slot], pinned.list.analyzer,
+                                     repeated, selected, pinned.list.guards)?
+        let digest = if hashes { std.hash.blake3(bytes) } else { [0u8; 32] }
+        if selected.is_none() { release_directory(pinned.maps[slot]) }
+        group.push(DecodedPart { decoded: move decoded, digest })
+    }
+    move group
+}
+
+// Split contiguous ranges by approximate work. Count-based slices can
+// give one worker both large directories after a long, tiny edit tail.
+// Charge each map a small fixed cost and cap the contribution of stored
+// records, which need no decoding here.
+priv fn decode_cuts(pinned: Mapped, end: u64, take: u64, workers: u64) -> Vec<u64> {
+    let mass: u64 = 0
+    let start = end - take
+    for i in start..end { mass += decode_cost(pinned.maps[i].len()) }
+    let cuts = Vec.with_capacity<u64>(workers + 1)
+    cuts.push(end)
+    let pos = end
+    for worker in 1..workers {
+        let left = workers - worker
+        let target = mass / (left + 1)
+        let used: u64 = 0
+        while pos > start + left {
+            let cost = decode_cost(pinned.maps[pos - 1].len())
+            if used != 0 && used + cost / 2 >= target { break }
+            used += cost
+            pos -= 1
+        }
+        cuts.push(pos)
+        mass -= used
+    }
+    cuts.push(start)
+    move cuts
+}
+
+@inline
+priv fn decode_cost(n: u64) -> u64 {
+    std.num.clamp(n, 4096, 16 * 1024 * 1024)
+}
+
 // Tasks borrow bytes from distinct pinned maps. Decode newest first like
 // snapshot_suffix, but keep ownership of every map on the calling thread.
 // Stop at a failed batch; never publish partial columns or partial hashes.
@@ -13,43 +62,34 @@ priv fn parallel_parts(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool,
     let n = pinned.maps.len()
     let parts: Vec<SegmentParts> = []
     if n < 2 || n > 1024 { return move parts }
-    if selected.is_some() {
-        // A small inline tail may follow much larger base segments.
-        // Look for enough work across at least two separate maps.
-        let large: u64 = 0
-        for i in 0..n {
-            if pinned.maps[i].len() >= 262144 { large += 1 }
-            if large == 2 { break }
-        }
-        if large < 2 { return move parts }
-    } else if n < 4 || pinned.maps[n - 1].len() + pinned.maps[n - 2].len() < 1048576 {
-        return move parts
+    // A small inline tail may follow much larger base segments.
+    // Look for enough work across at least two separate maps.
+    let large: u64 = 0
+    for i in 0..n {
+        if pinned.maps[i].len() >= 262144 { large += 1 }
+        if large == 2 { break }
     }
+    if large < 2 { return move parts }
     // Asking for the width can start a native pool even on a cached read.
     let width = std.num.min(ANN_WORKERS, std.tasks.Tasks.width())
     if width < 2 { return move parts }
     let repeated = repeated_fields(pinned.list.schema)
+    // Bound speculative decoding and amortize dispatch over consecutive
+    // maps. A worker stops at its first error. Join results newest first.
     let end = n
     while end != 0 {
-        let take = std.num.min(width, end)
-        let batch = std.tasks.run_workers(take) { i =>
-            let slot = end - 1 - i
-            let bytes = pinned.maps[slot].view_of()
-            let result = try decode_segment(bytes, pinned.list.segments[slot], pinned.list.analyzer,
-                                            repeated, selected, pinned.list.guards)
-            match move result {
-                .Err(e) => Result<DecodedPart, Error>.Err(e),
-                .Ok(value) => {
-                    let digest = if hashes { std.hash.blake3(bytes) } else { [0u8; 32] }
-                    if selected.is_none() { release_directory(pinned.maps[slot]) }
-                    Result<DecodedPart, Error>.Ok(DecodedPart { decoded: move value, digest })
-                },
-            }
+        let take = std.num.min(width * 12, end)
+        let workers = std.num.min(width, take)
+        let cuts = decode_cuts(pinned, end, take, workers)
+        let batch = std.tasks.run_workers(workers) { i =>
+            try decode_range(pinned, selected, hashes, repeated, cuts[i], cuts[i + 1])
         }
         for item in move batch {
-            let part = match move item { .Ok(value) => move value, .Err(e) => fail e }
-            if hashes { digests.push(part.digest) }
-            parts.push(move part.decoded)
+            let group = match move item { .Ok(value) => move value, .Err(e) => fail e }
+            for part in move group {
+                if hashes { digests.push(part.digest) }
+                parts.push(move part.decoded)
+            }
         }
         end -= take
     }
@@ -59,12 +99,24 @@ priv fn parallel_parts(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool,
     move parts
 }
 
+/// Open the same snapshot as open_index. Pin under one shared lease, then
+/// decode large directories on the caller's pool and attach newest first.
+pub fn open_index_parallel(root: str) -> Index needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    open_parts(pin(root)?, .None)?
+}
+
+/// Return None if a writer holds the lease. Once acquired, I/O and
+/// validation are the same as for open_index_parallel.
+pub fn try_open_index_parallel(root: str) -> Option<Index> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    try_open_parts(root, .None)?
+}
+
 /// Open the same snapshot as open_projected. Decode independent segment
 /// directories on the caller's task pool when there is enough work.
 pub fn open_projected_parallel(root: str, tags: Vec<str>) -> Index
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     check_tag_names(tags)?
-    projected_parts(pin(root)?, tags)?
+    open_parts(pin(root)?, .Some(tags.clone()))?
 }
 
 /// Return None if a writer holds the lease. Once the lease is acquired
@@ -72,19 +124,23 @@ pub fn open_projected_parallel(root: str, tags: Vec<str>) -> Index
 pub fn try_open_projected_parallel(root: str, tags: Vec<str>) -> Option<Index>
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     check_tag_names(tags)?
+    try_open_parts(root, .Some(tags.clone()))?
+}
+
+priv fn try_open_parts(root: str, selected: Option<Vec<str>>) -> Option<Index>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Some(lock) = try_shared_lease(root)? else { return .None }
     let pinned = {
         defer std.sys.Fs.close_quiet(move lock)
         pin_manifest(root, lock, manifest(root)?)?
     }
-    .Some(projected_parts(move pinned, tags)?)
+    .Some(open_parts(move pinned, selected)?)
 }
 
-priv fn projected_parts(move pinned: Mapped, tags: Vec<str>) -> Index needs { std.tasks.Tasks } fails { Error } {
-    let selected = Option.Some(tags.clone())
+priv fn open_parts(move pinned: Mapped, selected: Option<Vec<str>>) -> Index needs { std.tasks.Tasks } fails { Error } {
     let parts = {
         errdefer close_maps(move pinned)
-        if pinned.list.schema.is_some() { fail .Invalid }
+        if selected.is_some() && pinned.list.schema.is_some() { fail .Invalid }
         let digests: Vec<[u8; 32]> = []
         parallel_parts(pinned, selected, false, mut digests)?
     }
