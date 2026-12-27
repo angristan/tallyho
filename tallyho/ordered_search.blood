@@ -228,16 +228,124 @@ priv fn ordered_add(seg: Segment, mut c: ScoreCursor, mut block: DenseBlock, sta
     }
 }
 
+@inline
+@overflow(trap)
+priv fn ordered_window(mut run: Execution, exact: bool, count: u64) {
+    if exact { run.page.total += count }
+    if count > 1024 { run.dense_windows += 1 }
+    else if count > 0 { run.sparse_windows += 1 }
+}
+
+// One byte per row records the matching clauses, including repeated
+// terms. The two bitmaps locate overlaps in ID order, 1024 rows at a time.
+priv struct RareMatches {
+    masks: [u8; 65536] = [0; 65536]
+    overlaps: [u64; 1024] = [0; 1024]
+    groups: u64 = 0
+    counts: [u64; 16] = [0; 16]
+}
+
+@inline(always)
+@overflow(trap)
+priv fn rare_posting(mut matches: RareMatches, norms: [u8], hidden: [u64],
+                     row: u64, last: u64, bit: u8) fails { Error } {
+    if row >= norms.len || last >= norms[row].to_u64() { fail .Corrupt }
+    if hidden.len != 0 && hidden[row / 64] & (1u64 << (row % 64)) != 0 { return }
+    let prior = matches.masks[row]
+    matches.masks[row] = prior | bit
+    if prior == 0 { matches.counts[row / 4096] += 1 }
+    else {
+        matches.overlaps[row / 64] |= 1u64 << (row % 64)
+        matches.groups |= 1u64 << (row / 1024)
+    }
+}
+
+// If each list has one occurrence per posting, its first block ceiling
+// applies throughout. When every singleton loses (including ties against
+// earlier ID ranges), only overlaps need scores. Check the cumulative
+// frequency before decoding so a late repeat takes the ordinary path.
+@overflow(wrap)
+priv fn ordered_rare(seg: Segment, cursors: Vec<ScoreCursor>, range: u64, k: u64,
+                     factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
+                     stop: std.sync.WaitFlag) -> bool fails { Error } {
+    let floor = ordered_floor(heap, k)
+    for c in cursors {
+        if c.frame.bound.max_tf != 1 || block_ceiling(c, c.frame) > floor { return false }
+        if c.table.blocks > 1 {
+            let at = c.info.offset + c.table.payload - 4
+            if std.bytes.load_u32_le(segment_bytes(seg), at).to_u64() != c.table.df { return false }
+        }
+    }
+    let n = row_count(seg)
+    let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + n]
+    let hidden = seg.hidden.view_of()
+    let matches = RareMatches {}
+    let block = DenseBlock {}
+    for j in 0..cursors.len() {
+        let c = cursors[j]
+        let t = c.info
+        let data = segment_bytes(seg)[t.offset..t.offset + t.length]
+        let bit = (1u64 << j).to_u8()
+        for b in 0..c.table.blocks {
+            if stop.is_set() { return true }
+            let f = if b == 0 { c.frame } else { block_frame(data, c.table, b)? }
+            if f.bound.max_tf != 1 { fail .Corrupt }
+            run.decoded_blocks += 1
+            let width = ordered_width(data, f)?
+            if width <= 8 {
+                ordered_walk(data, f, width, 0) { _, row, _, last =>
+                    rare_posting(mut matches, norms, hidden, row, last, bit)?
+                }?
+            } else {
+                frame_counts(data, f, mut block.items)?
+                for i in 0..f.n {
+                    let item = block.items[i]
+                    rare_posting(mut matches, norms, hidden, item.row, item.last, bit)?
+                }
+            }
+        }
+    }
+    run.pruned_windows += 1
+    for count in matches.counts { ordered_window(mut run, true, count) }
+    // Take low bits first for ID order, then for clause-order addition.
+    let candidates = matches.groups
+    while candidates != 0 {
+        if stop.is_set() { return true }
+        let start = candidates.trailing_zeros() * 16
+        candidates &= candidates - 1
+        for p in start..(start + 16) {
+            let bits = matches.overlaps[p]
+            run.scored_rows += bits.popcount()
+            while bits != 0 {
+                let row = p * 64 + bits.trailing_zeros()
+                bits &= bits - 1
+                let mask = matches.masks[row].to_u64()
+                let score = 0.0
+                while mask != 0 {
+                    score += ordered_score(cursors[mask.trailing_zeros()], factors, norms[row].to_u64(), 1)?
+                    mask &= mask - 1
+                }
+                ordered_offer(mut heap, k, range, row, score, mut floor)?
+            }
+        }
+    }
+    true
+}
+
 // Accumulate in clause order. Negative zero marks untouched rows: adding
 // any nonnegative contribution (including underflow to +0) clears its sign.
 priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k: u64, exact: bool,
                       factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
                       stop: std.sync.WaitFlag) fails { Error } {
-    let blocks: Vec<DenseBlock> = Vec.with_capacity(cursors.len())
-    for _ in cursors { blocks.push(DenseBlock {}) }
     let n = row_count(seg)
     let df: u64 = 0
     for c in cursors { df += c.table.df }
+    // Bound the clause masks and amortize clearing them. Very short
+    // lists and denser unions keep the ordinary window collector.
+    if exact && seg.flat.norms != 0 && n <= 65536 && df >= 256 && df >= n / 128 && df <= n / 16 &&
+       ordered_rare(seg, cursors, range, k, factors, mut heap, mut run, stop)? { return }
+    let blocks: Vec<DenseBlock> = Vec.with_capacity(cursors.len())
+    for _ in cursors { blocks.push(DenseBlock {}) }
     let sparse = df < n || seg.flat.norms == 0
     let scores: [f64; 4096] = [-0.0; 4096]
     let floor = ordered_floor(heap, k)
@@ -304,10 +412,8 @@ priv fn ordered_union(seg: Segment, mut cursors: Vec<ScoreCursor>, range: u64, k
                 slot += 4
             }
         }
-        if exact { run.page.total += count }
+        ordered_window(mut run, exact, count)
         run.scored_rows += count
-        if count > 1024 { run.dense_windows += 1 }
-        else if count > 0 { run.sparse_windows += 1 }
         start = next
     }
 }

@@ -272,9 +272,12 @@ test "a tied impact in the same range can win by ID at a greater length" {
 
 priv fn check_cached_impacts(index: Index, q: Query) fails { Error } {
     let expected = search_exhaustive(index, q)?
+    let exact = search_cached_impacts(index, q)?
+    assert exact.total == expected.total && exact.generation == expected.generation
     let hits = top_k_cached_impacts(index, q)?
-    assert hits.len() == expected.hits.len()
+    assert hits.len() == expected.hits.len() && exact.hits.len() == hits.len()
     for i in 0..hits.len() {
+        assert exact.hits[i].id == hits[i].id && exact.hits[i].score.to_bits() == hits[i].score.to_bits()
         assert hits[i].id == expected.hits[i].id
         assert hits[i].score.to_bits() == expected.hits[i].score.to_bits()
     }
@@ -485,5 +488,84 @@ test "colliding common terms retain exact counts without displacing each other a
         assert live_hint(seg, 64).is_some()
         info.crc ^= 1
         assert (try ordered_frequency(seg, 0, info, stop)) is .Err(.Corrupt)
+    }
+}
+
+test "deep pages reuse only validated later ranges and still check the summary and any fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-deep-crc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        commit_impact_ranges(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { offset: 32, limit: 1, clauses: [Clause { field: "body", text: "common" }] }
+        let expected = search_exhaustive(index, q)?
+        assert expected.total == 16384 && expected.hits[0].id.starts_with("a")
+        let path = "$root/seg-2.th"
+        let bytes = std.sys.Fs.read(path)?
+        let later = index.segments[0]
+        let primary = later.start + term_info(later, 0)?.offset
+        assert cached_impact_df(later, 0, 1) == 0
+        check_cached_impacts(index, q)?
+        assert cached_impact_df(later, 0, 1) == 8192
+        // Model damage after validation without changing a live mapping.
+        bytes[primary] ^= 1
+        publish(path, bytes.view_of(), true)?
+        let damaged = open_index(root)?
+        defer close(move damaged)
+        assert (try search_cached_impacts(damaged, q)) is .Err(.Corrupt)
+        assert (try top_k_cached_impacts(damaged, q)) is .Err(.Corrupt)
+        assert cached_impact_df(damaged.segments[0], 0, 1) == 0
+        std.mem.swap(mut damaged.segments[0].validated, mut index.segments[0].validated)
+        assert std.json.encode(search_cached_impacts(damaged, q)?) == std.json.encode(expected)
+        assert std.json.encode(top_k_cached_impacts(damaged, q)?) == std.json.encode(expected.hits)
+        assert (try search(damaged, q)) is .Err(.Corrupt)
+        assert (try top_k(damaged, q)) is .Err(.Corrupt)
+        // The earlier range cannot fill this page, so the primary is needed.
+        q.offset = 8192
+        assert (try search_cached_impacts(damaged, q)) is .Err(.Corrupt)
+        assert (try top_k_cached_impacts(damaged, q)) is .Err(.Corrupt)
+        q.offset = 32
+        damaged.segments[0].flat.impacts[0].crc ^= 1
+        assert (try search_cached_impacts(damaged, q)) is .Err(.Corrupt)
+        assert (try top_k_cached_impacts(damaged, q)) is .Err(.Corrupt)
+        // Rounding all scores to zero still leaves the earlier IDs ahead.
+        q.clauses[0].boost = std.f64.from_bits(1)
+        check_cached_impacts(index, q)?
+    }
+}
+
+test "deep impacts count hidden rows only through the current mask and preserve earlier ties" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-deep-edits")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        commit_impact_ranges(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { offset: 65, limit: 35, clauses: [Clause { field: "body", text: "common" }] }
+        check_cached_impacts(index, q)?
+        let changes = Batch { documents: [competitive_doc("a10023", "other"), competitive_doc("z10002", "other")] }
+        for i in 0..96u64 {
+            if i != 2 { changes.deletes.push("z${10000 + i}") }
+        }
+        let _ = commit(root, changes)?
+        assert reload_segments(root, mut index)? is .Some(1)
+        assert cached_impact_df(index.segments[1], 0, 1) == 0
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            for norms in [false, true] {
+                q.tantivy_norms = norms
+                let full = check_competitive(index, q, true)?
+                assert full.page.total == 16287 && full.skipped_blocks >= 64
+                assert full.page.hits[34].id.starts_with("a")
+                check_cached_impacts(index, q)?
+                check_cached_impacts(index, q)?
+            }
+        }
+        let stop = std.sync.WaitFlag.new()
+        stop.notify_all()
+        assert search_cancellable(index, q, stop)?.is_none()
     }
 }

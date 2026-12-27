@@ -57,3 +57,20 @@ test "a preceding stored read has its own timer on the same reader" {
     request.get_id = .Some("missing")
     assert (try measure_index(index, request, 0)) is .Err(.Missing)
 }
+
+test "independent impact cache options preserve counted totals in either timing order" {
+    let index = tallyho.in_memory(corpus(100))?
+    defer tallyho.close(move index)
+    for counted in [false, true] {
+        for top in [false, true] {
+            for first in [false, true] {
+                let request = Request { queries: [tallyho.parse("migration")?], repeats: 2,
+                                        cached_exact: counted, cached_impacts: top, top_first: first }
+                let report = measure_index(index, request, 0)?
+                assert report.exact[0].total == .Some(10) && report.top_k[0].total.is_none()
+                assert report.exact[0].first_cold != first && report.top_k[0].first_cold == first
+                assert same_ranking(report.exact[0].hits, report.top_k[0].hits)
+            }
+        }
+    }
+}

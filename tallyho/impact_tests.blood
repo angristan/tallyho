@@ -32,7 +32,12 @@ test "ordered impacts rescore across segments, offsets, ties and norm rounding" 
                 else { assert run.decoded_blocks == 0 && run.scored_rows <= 256 }
             }
             q.offset = 13
-            assert check_competitive(index, q, true)?.decoded_blocks == 80
+            // The first range needs the primary. Its 33rd hit beats all
+            // omissions in the second, even with bucketed field lengths.
+            for exact in [true, false] {
+                let deep = check_competitive(index, q, exact)?
+                assert deep.decoded_blocks == 40 && deep.skipped_blocks == 40
+            }
             q.offset = 0
             q.clauses[0].boost = std.f64.from_bits(1)
             assert check_competitive(index, q, true)?.decoded_blocks == 80

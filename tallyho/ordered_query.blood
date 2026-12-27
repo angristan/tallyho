@@ -155,8 +155,11 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
     let df: [u64; 8] = [0; 8]
     let largest: u64 = 0
     let need_live = !plan.tantivy_stats || width == 1
-    let impact_k = if reuse_impacts && !exact && width == 1 && same_field && plan.k <= IMPACT_K {
-        plan.k
+    // A validated count remains exact even for a deeper page. The
+    // per-group cutoff proof runs after scoring the earlier ranges;
+    // if it fails, ordered_bytes still checks the primary CRC.
+    let impact_k = if reuse_impacts && width == 1 && same_field {
+        1u64
     } else { 0u64 }
     for seg in index.segments {
         let first = terms.len()

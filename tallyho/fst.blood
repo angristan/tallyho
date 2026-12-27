@@ -254,6 +254,22 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
 
 priv fn fst_expand(data: [u8], terms: Vec<Term>, field: str, word: str, kind: str,
                    maximum: u64, single: str = "", words: u64 = 0, bands: Vec<TermBand> = []) -> Vec<u64> fails { Error } {
+    // Exact paths need only the next UTF-8 scalar. A fuzzy traversal
+    // needs random access to neighboring scalars for edits and swaps.
+    if kind == "term" || kind == "prefix" {
+        return fst_traverse(data, terms, single, words, bands, field, false, kind == "prefix", maximum, 0u64,
+            { at => at == word.len() },
+            { at, c =>
+                if at == word.len() { return .None }
+                let b = word.byte(at)
+                if b < 128 {
+                    if b.to_u32() == c { return .Some(at + 1) }
+                    return .None
+                }
+                let next = std.text.decode_char(word, at)
+                if next.c == c { .Some(at + next.len) } else { .None }
+            })?
+    }
     let q: Vec<u32> = []
     for c: u32 in word.chars() { q.push(c) }
     let fuzzy = kind == "fuzzy" || kind == "fuzzy_prefix"

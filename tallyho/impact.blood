@@ -185,19 +185,25 @@ priv fn cached_impact_df(seg: Segment, ordinal: u64, k: u64) -> u64 {
 // For fixed TF, BM25 is nonincreasing with length, including rounded
 // arithmetic. A cutoff tie may cross either length boundary: an omitted
 // row of the cutoff length can precede a shorter retained row by ID.
-// Prove both strict drops before touching the heap.
+// Prove both strict drops or rule the whole omitted suffix out against
+// the previous ranges. A failed proof must leave the heap untouched.
 priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f64, range: u64,
                       k: u64, exact: bool, impact_only: bool, mut heap: std.BinaryHeap<OrderedHit>,
                       mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
-    if k > IMPACT_K { return false }
+    // At least one TF group must be truncated. Until the heap fills,
+    // only the primary list can establish the first deep-page cutoff.
+    if k > IMPACT_K && heap.len() < k && term.info.df > IMPACT_TF * IMPACT_K { return false }
     for slot in 0..seg.flat.impacts.len() {
         let list = seg.flat.impacts[slot]
         if list.term != term.ordinal { continue }
         let bytes = impact_bytes(seg, list)?
         let hint = impact_hint(seg, slot)
         let checked = hint.capacity
-        if checked != 0 && checked < k { return false }
         let capacity = if checked == 0 { IMPACT_K } else { checked }
+        // A deeper page used to open the primary even on clean maps.
+        // Keep that integrity check unless the caller opted into reuse.
+        let primary = !impact_only || k > IMPACT_K
+        let floor = ordered_floor(heap, k)
         let df = term.info.df
         let total: u64 = 0
         let prev: u64 = 0
@@ -214,22 +220,26 @@ priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f6
             prev = tf
             groups += 1
             if n > IMPACT_K {
-                // In a truncated group k retained, still-visible rows
-                // must precede every omission. Decide before offering.
-                if !seg.all_live && checked == 0 {
-                    let kept: u64 = 0
+                let length = std.bytes.load_u64_le(bytes, at - 8) >> 32
+                let first = std.bytes.load_u64_le(bytes, at - 8 * IMPACT_K) >> 32
+                if length < tf || first > length { fail .Corrupt }
+                let score = bm25_length(weight, length, tf)? * boost
+                // Every earlier range precedes this one by ID. Even a
+                // rounded tie at the maximum omitted score loses. Still
+                // measure the visibility bound for future shallow pages.
+                let ruled_out = primary && score <= floor
+                let kept = IMPACT_K
+                if !seg.all_live && (checked == 0 || (!ruled_out && k <= IMPACT_K && checked < k)) {
+                    kept = 0
                     for j in 0..IMPACT_K {
                         let row = std.bytes.load_u32_le(bytes, at - 8 * (j + 1)).to_u64()
                         if row >= row_count(seg) { fail .Corrupt }
                         if row_live(seg, row) { kept += 1 }
                     }
-                    if kept < k { return false }
                     capacity = std.num.min(capacity, kept)
                 }
-                let length = std.bytes.load_u64_le(bytes, at - 8) >> 32
-                let first = std.bytes.load_u64_le(bytes, at - 8 * IMPACT_K) >> 32
-                if length < tf || first > length { fail .Corrupt }
-                let score = bm25_length(weight, length, tf)? * boost
+                if ruled_out { continue }
+                if kept < k { return false }
                 if score <= bm25_length(weight, length + 1, tf)? * boost { return false }
                 if first < length && bm25_length(weight, length - 1, tf)? * boost <= score { return false }
             }
@@ -237,7 +247,6 @@ priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f6
         if total != df { fail .Corrupt }
         if checked == 0 { check_impact_keys(seg, bytes, groups)? }
         at = 0
-        let floor = ordered_floor(heap, k)
         while at < bytes.len {
             let tf = std.bytes.load_u32_le(bytes, at).to_u64()
             let n = std.bytes.load_u32_le(bytes, at + 4).to_u64()
@@ -270,13 +279,13 @@ priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f6
             }
             at = end
         }
-        if !impact_only && !term.checked && !term.cached_impact {
+        if primary && !term.checked && !term.cached_impact {
             let _ = ordered_frequency(seg, term.ordinal, term.info, stop)?
         }
         // Never publish a count from a cancelled or incomplete validation.
         // On clean snapshots the primary may never have been opened.
-        let live = if impact_only { 0u64 } else { term.candidates }
-        if (checked == 0 || hint.df != live) && seg.validated is .Some(bits) && !stop.is_set() {
+        let live = if primary { term.candidates } else { hint.df }
+        if capacity != 0 && (checked == 0 || hint.df != live) && seg.validated is .Some(bits) && !stop.is_set() {
             bits.with { checks =>
                 let impacts = checks.impacts.view_of()
                 impacts[slot].store((live << 8) | capacity, .Relaxed)

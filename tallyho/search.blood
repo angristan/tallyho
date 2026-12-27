@@ -678,13 +678,22 @@ pub fn search(index: Index, query: Query) -> Page fails { Error } {
     move page
 }
 
+/// Like search, including the exact count, with the same immutable-file
+/// requirement and deferred primary check as top_k_cached_impacts.
+pub fn search_cached_impacts(index: Index, query: Query) -> Page fails { Error } {
+    let stop = std.sync.WaitFlag.new()
+    if exact_intersection(index, query, stop)? is .Some(page) { return move page }
+    if competitive(index, query, true, stop, true)? is .Some(page) { return move page }
+    general_search(index, query, true)?
+}
+
 /// Skip noncompetitive windows when the caller does not need an exact total.
 pub fn top_k(index: Index, query: Query) -> Vec<Hit> fails { Error } {
     top_k_mode(index, query, false)?
 }
 
-/// Like top_k, but on edited snapshots a single term may reuse the exact
-/// live frequency of a previously checked paged impact list. Every use
+/// Like top_k, but a single term can reuse a validated live frequency
+/// after edits or on deep pages over clean ranges. Every use
 /// still checks the impact CRC and cutoff. When that summary suffices,
 /// damage to the primary postings after validation can go undetected.
 /// Use only with immutable files. Use top_k for the usual on-access checks.

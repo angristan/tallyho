@@ -39,14 +39,26 @@ priv fn table_offer(seg: Segment, mode: TableMode, row: u64, score: f64, range: 
     if score > floor { ordered_offer(mut heap, k, range, row, score, mut floor)? }
 }
 
+// For each TF, round the minimum length down to fit six bits. Zero
+// means absent. Fixed TF makes the score monotone in length even with
+// rounded norms. Recompute it with this query's statistics and boost.
+priv fn table_loses(scorer: TableScorer, minima: u64, floor: f64) -> bool fails { Error } {
+    if minima == 0 { return false }
+    for i in 0..4u64 {
+        let length = (minima >> (6 * i)) & 63
+        if length != 0 && table_score(scorer, length, i + 1)? > floor { return false }
+    }
+    true
+}
+
 // Inline at each call site so the mode is constant throughout the loop.
 // Direct lists rank in ID order; unions mask visibility and filters later.
 @inline(always)
 @overflow(wrap)
 priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: TableScorer,
-                      range: u64, k: u64, mode: TableMode, mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64,
-                      mut words: [u64], mut scores: [f64], mut run: Execution,
-                      stop: std.sync.WaitFlag) fails { Error } {
+                      range: u64, k: u64, exact: bool, mode: TableMode,
+                      mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, mut words: [u64],
+                      mut scores: [f64], mut run: Execution, stop: std.sync.WaitFlag) fails { Error } {
     let .Some(col) = seg.table.norms.get_view(field) else { fail .Corrupt }
     let lengths = col.values.view_of()
     let data = ordered_bytes(seg, term)?
@@ -54,6 +66,21 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
     if table.df != term.info.df || lengths.len != table.rows { fail .Corrupt }
     // Rejected rows still require the weight check normally made by bm25_length.
     if mode is .Validate && scorer.weight.average <= 0.0 { fail .Corrupt }
+    let direct = mode is .Direct || mode is .Masked
+    // The primary CRC was checked above or in this query's DF pass.
+    // Earlier ranges precede every row here, so even a tie loses.
+    if direct && floor >= 0.0 && live_hint(seg, term.ordinal) is .Some(hint) &&
+       table_loses(scorer, hint.minima, floor)? {
+        run.skipped_blocks += table.blocks
+        run.pruned_windows += 1
+        if exact { run.page.total += hint.df }
+        return
+    }
+    let before = run.scored_rows
+    let minima = [std.u64.MAX; 4]
+    // Keep the single-position loop free of indexed updates.
+    let shortest = std.u64.MAX
+    let bounded = true
     let block = DenseBlock {}
     for b in 0..table.blocks {
         if stop.is_set() { return }
@@ -66,6 +93,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
                 let length = lengths[row].to_u64()
                 if last >= length { fail .Corrupt }
                 if mode is .Validate { return }
+                if direct { minima[count - 1] = std.num.min(minima[count - 1], length) }
                 let score = if length < 128 { scorer.values[(count - 1) * 128 + length] }
                             else { bm25_length(scorer.weight, length, count)? * scorer.boost }
                 table_offer(seg, mode, row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
@@ -75,6 +103,7 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
         if f.patterns && f.bound.max_tf == 1 && scorer.cached {
             let done = table_positions(data, f, lengths) { row, length =>
                 if mode is .Validate { return }
+                if direct { shortest = std.num.min(shortest, length) }
                 let score = if length < 128 { scorer.values[length] }
                             else { bm25_length(scorer.weight, length, 1)? * scorer.boost }
                 table_offer(seg, mode, row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
@@ -87,9 +116,27 @@ priv fn table_matches(seg: Segment, term: OrderedTerm, field: str, scorer: Table
             let length = lengths[item.row].to_u64()
             if item.last >= length { fail .Corrupt }
             if mode is .Validate { continue }
+            if direct {
+                if item.count > 4 { bounded = false }
+                else { minima[item.count - 1] = std.num.min(minima[item.count - 1], length) }
+            }
             let score = table_score(scorer, length, item.count)?
             table_offer(seg, mode, item.row, score, range, k, mut heap, mut floor, mut words, mut scores, mut run)?
         }
+    }
+    if !direct || stop.is_set() { return }
+    if mode is .Direct { run.scored_rows += table.df }
+    let df = run.scored_rows - before
+    if exact { run.page.total += df }
+    // Including hidden rows can only loosen the bound. Count visible
+    // rows separately, even for a physical union reduced to one list.
+    if bounded {
+        minima[0] = std.num.min(minima[0], shortest)
+        let packed: u64 = 0
+        for i in 0..4u64 {
+            if minima[i] != std.u64.MAX { packed |= std.num.min(63, minima[i]) << (6 * i) }
+        }
+        remember_live(seg, term.ordinal, df, 0, packed)
     }
 }
 
@@ -193,7 +240,6 @@ priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: V
     if lists == 0 { return }
     let direct = !filtered && lists == 1
     let validate = filtered && table_disjoint(seg, query, stop)
-    let before = run.scored_rows
     // Reuse the largest score buffer across segments (at most TABLE_ROWS).
     // Reset every used row, including those filtered out of the last segment.
     let n = if direct || validate { 0u64 } else { row_count(seg) }
@@ -209,23 +255,19 @@ priv fn ordered_table(seg: Segment, range: u64, terms: [OrderedTerm], scorers: V
     for j in 0..plan.clauses.len() {
         if terms[j].candidates == 0 { continue }
         if validate {
-            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Validate,
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, exact, .Validate,
                           mut heap, mut floor, mut mask, mut values, mut run, stop)?
         } else if direct && seg.all_live {
-            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Direct,
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, exact, .Direct,
                           mut heap, mut floor, mut mask, mut values, mut run, stop)?
         } else if direct {
-            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Masked,
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, exact, .Masked,
                           mut heap, mut floor, mut mask, mut values, mut run, stop)?
         } else {
-            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, .Union,
+            table_matches(seg, terms[j], plan.clauses[j].field, scorers[j], range, plan.k, exact, .Union,
                           mut heap, mut floor, mut mask, mut values, mut run, stop)?
         }
         if stop.is_set() { return }
-        if direct {
-            if seg.all_live { run.scored_rows += terms[j].candidates }
-            if exact { run.page.total += run.scored_rows - before }
-        }
     }
     if direct || validate { return }
     if filtered { table_filters(seg, query, mut words, stop) }
