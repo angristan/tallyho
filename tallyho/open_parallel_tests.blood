@@ -179,29 +179,12 @@ test "batched parallel decoding preserves the newest error across small tail map
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.join(temp, "idx")?
         for _ in 0..2u64 { let _ = commit(root, mapped_fixture(6144))? }
-        for i in 0..27u64 {
+        // Leave the oldest map alone in the second batch at every
+        // parallel width, including pools larger than ANN_WORKERS.
+        let width = std.num.clamp(std.tasks.Tasks.width(), 2, ANN_WORKERS)
+        let count = width * 12 + 1
+        for i in 2..count {
             let _ = commit(root, Batch { documents: [Document { id: "tail:$i" }] })?
-        }
-        let pinned = pin(root)?
-        {
-            defer close_maps(move pinned)
-            let hashes: Vec<[u8; 32]> = []
-            let decoded = parallel_parts(pinned, .None, true, mut hashes)?
-            let n = pinned.maps.len()
-            assert n == 29 && hashes.len() == decoded.len()
-            assert decoded.len() == (if std.tasks.Tasks.width() == 1 { 0u64 } else { n })
-            assert decode_cuts(pinned, n, 3, 1) == [n, n - 3]
-            assert decode_cuts(pinned, n, 2, 2) == [n, n - 1, n - 2]
-            for width in [2u64, 4, 8, 12] {
-                let cuts = decode_cuts(pinned, n, n, width)
-                assert cuts.len() == width + 1 && cuts[0] == n && cuts[width] == 0
-                for i in 0..width { assert cuts[i] > cuts[i + 1] }
-                assert cuts[width - 1] == 1
-            }
-            for i in 0..decoded.len() {
-                assert hashes[i] == std.hash.blake3(pinned.maps[n - 1 - i].view_of())
-                assert decoded[i].meta.generation == i + 1
-            }
         }
         let a = std.sys.Fs.read("$root/seg-1.th")?
         let b = std.sys.Fs.read("$root/seg-2.th")?
@@ -218,8 +201,32 @@ test "batched parallel decoding preserves the newest error across small tail map
             let writer = lease(root, .ExclusiveNonBlocking)?
             defer std.sys.Fs.close_quiet(move writer)
         }
-        publish("$root/seg-1.th", a.view_of(), true)?
+        // The last iteration left an unsupported header on map one.
         publish("$root/seg-2.th", b.view_of(), true)?
+        assert (try full_ready(root)) is .Err(.Unsupported)
+        assert (try projection_ready(root, [])) is .Err(.Unsupported)
+        publish("$root/seg-1.th", a.view_of(), true)?
+        let pinned = pin(root)?
+        {
+            defer close_maps(move pinned)
+            let hashes: Vec<[u8; 32]> = []
+            let decoded = parallel_parts(pinned, .None, true, mut hashes)?
+            let n = pinned.maps.len()
+            assert n == count && hashes.len() == decoded.len()
+            assert decoded.len() == (if std.tasks.Tasks.width() == 1 { 0u64 } else { n })
+            assert decode_cuts(pinned, n, 3, 1) == [n, n - 3]
+            assert decode_cuts(pinned, n, 2, 2) == [n, n - 1, n - 2]
+            for workers in [2u64, 4, 8, 12] {
+                let cuts = decode_cuts(pinned, 25, 25, workers)
+                assert cuts.len() == workers + 1 && cuts[0] == 25 && cuts[workers] == 0
+                for i in 0..workers { assert cuts[i] > cuts[i + 1] }
+                assert cuts[workers - 1] == 1
+            }
+            for i in 0..decoded.len() {
+                assert hashes[i] == std.hash.blake3(pinned.maps[n - 1 - i].view_of())
+                assert decoded[i].meta.generation == i + 1
+            }
+        }
         let index = open_index_parallel(root)?
         defer close(move index)
         let serial = open_index(root)?

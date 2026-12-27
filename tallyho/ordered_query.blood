@@ -108,6 +108,15 @@ priv fn edit_candidates(seg: Segment, mut cursors: Vec<ScoreCursor>, mut run: Ex
     move words
 }
 
+// Cancellation can interrupt the serial retry of a failed probe, but
+// cannot turn a lookup error we have already seen into an empty result.
+@inline
+priv fn resolution_cancelled(stop: std.sync.WaitFlag, probe_error: Option<Error>) -> bool fails { Error } {
+    if !stop.is_set() { return false }
+    if probe_error is .Some(e) { fail e }
+    true
+}
+
 // Only disjoint ranges can break ties by (range,row). Finish all such
 // ranges first, then compare by ID when scoring overlapping or ordinary
 // lists. Both phases share one top-k budget.
@@ -181,10 +190,7 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
         let seg = index.segments[s]
         let first = s * width
         for j in 0..width {
-            if stop.is_set() {
-                if probe_error is .Some(e) { fail e }
-                return false
-            }
+            if resolution_cancelled(stop, probe_error)? { return false }
             if run.frequency_workers == 1 {
                 let term = if source[j] == j { resolve_ordered(seg, plan.clauses[j], need_live, stop, impact_k)? }
                            else { terms[first + source[j]] }

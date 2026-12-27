@@ -212,6 +212,21 @@ test "parallel counting merges ties, late winners, masks and overlapping edits i
     }
 }
 
+test "frequency cancellation preserves worker and probe errors" {
+    let stop = std.sync.WaitFlag.new()
+    // Let the serial retry search for an earlier error until cancelled.
+    assert !resolution_cancelled(stop, .Some(.Corrupt))?
+    stop.notify_all()
+    assert resolution_cancelled(stop, .None)?
+    assert (try resolution_cancelled(stop, .Some(.Corrupt))) is .Err(.Corrupt)
+    let terms = Vec.new<OrderedTerm>()
+    let groups: Vec<Result<Vec<OrderedTerm>, Error>> = [
+        .Ok([OrderedTerm { candidates: 7 }]), .Err(.Corrupt), .Err(.Invalid),
+    ]
+    assert (try merge_frequencies(move groups, stop, mut terms)) is .Err(.Corrupt)
+    assert terms.is_empty()
+}
+
 test "a cancelled merge preserves the earliest worker error after a successful range" {
     let stop = std.sync.WaitFlag.new()
     let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()

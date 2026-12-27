@@ -102,7 +102,13 @@ priv fn resolve_parallel(index: Index, plan: SearchPlan, source: [u64; 8], prima
         let start = if i == 0 { 0u64 } else { extra + ranges * i / workers }
         try resolve_range(index, plan, source, primary, exact, start, extra + ranges * (i + 1) / workers, stop)
     }
-    // Even when cancelled, propagate failures from completed work.
+    merge_frequencies(move groups, stop, mut terms)?
+}
+
+// Even when cancelled, propagate failures from completed work in
+// storage order. Only the successful terms can be discarded.
+priv fn merge_frequencies(move groups: Vec<Result<Vec<OrderedTerm>, Error>>, stop: std.sync.WaitFlag,
+                          mut terms: Vec<OrderedTerm>) fails { Error } {
     for group in move groups {
         let part = match move group { .Ok(value) => move value, .Err(e) => fail e }
         if !stop.is_set() { for term in part { terms.push(term) } }
