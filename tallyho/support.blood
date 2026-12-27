@@ -11,7 +11,7 @@ priv fn subject_word(word: str) -> bool {
     match word {
         "color" | "colour" | "couleur" | "quantity" | "quantité" | "count" | "speed" | "vitesse" |
         "name" | "names" | "nom" | "noms" | "brand" | "marque" | "manufacturer" | "fabricant" |
-        "size" | "taille" |
+        "size" | "taille" | "numbers" | "numéros" |
         "time" | "date" | "when" | "number" | "nombre" | "format" | "pointure" | "dimensions" |
         "code" | "reference" | "référence" | "identifier" | "identifiant" | "serial" | "numéro" | "série" |
         "far" | "wide" | "deep" | "high" | "tall" | "thick" | "heavy" | "long" | "fast" | "envergure" |
@@ -21,23 +21,28 @@ priv fn subject_word(word: str) -> bool {
 }
 
 priv fn support_value(words: Vec<str>) -> ValueKind {
-    // “Serial number of” does not ask for a count. Keep independent
-    // requests such as the colour of an item identified by its serial.
+    // Neither “serial number of” nor “phone number of” asks for a
+    // count. Preserve requests for other attributes of the same item.
+    let phone = false
+    let compound = false
     for i in 1..words.len() {
-        if words[i] == "number" && identifier_word(words[i - 1]) {
-            let attributes: Vec<str> = []
-            for j in 0..words.len() {
-                if j == 0 || words[j] != "number" || !identifier_word(words[j - 1]) {
-                    attributes.push(words[j].clone())
-                }
-            }
-            return support_attribute(attributes)
+        if words[i - 1] == "phone" && (words[i] == "number" || words[i] == "numbers") { phone = true }
+        if i >= 2 && words[i] == "téléphone" && words[i - 1] == "de" &&
+           (words[i - 2] == "numéro" || words[i - 2] == "numéros") { phone = true }
+        if words[i] == "number" && (words[i - 1] == "phone" || identifier_word(words[i - 1])) {
+            compound = true
         }
     }
-    support_attribute(words)
+    if !compound { return support_attribute(words, phone) }
+    let attributes: Vec<str> = []
+    for i in 0..words.len() {
+        if i > 0 && words[i] == "number" && (words[i - 1] == "phone" || identifier_word(words[i - 1])) { continue }
+        attributes.push(words[i].clone())
+    }
+    support_attribute(attributes, phone)
 }
 
-priv fn support_attribute(words: Vec<str>) -> ValueKind {
+priv fn support_attribute(words: Vec<str>, phone: bool) -> ValueKind {
     let kind = note_value(words)
     if !(kind is .Any) { return kind }
     for word in words {
@@ -47,13 +52,31 @@ priv fn support_attribute(words: Vec<str>) -> ValueKind {
             _ => {}
         }
     }
-    for i in 1..words.len() {
-        if words[i] == "number" && words[i - 1] == "phone" { return .Number }
-        if words[i] == "téléphone" && i >= 2 && words[i - 1] == "de" && words[i - 2] == "numéro" {
-            return .Number
+    // A verification code for a phone number can be alphanumeric.
+    if phone && !asks_identifier(words) { return .Phone }
+    kind
+}
+
+// Join digit groups before checking length. Commas still separate
+// numbers. This only checks the shape of the evidence, not dialability.
+priv fn phone_words(text: str) -> Vec<str> {
+    let joined = ""
+    let start: u64 = 0
+    let end: u64 = 0
+    for (at, c) in text.char_indices() {
+        if c >= '0' && c <= '9' {
+            if end != 0 && end < at {
+                joined.push(text[start..end])
+                start = at
+            }
+            end = at + 1
+        } else if c != ' ' && c != '-' && c != 0xa0 && c != 0x202f {
+            end = 0
         }
     }
-    kind
+    if start == 0 { return value_words(text) }
+    joined.push(text[start..])
+    value_words(joined)
 }
 
 // Require supporting text within the same stored value and sentence.
@@ -163,7 +186,8 @@ priv fn support_decision(plan: EvidencePlan, signals: EvidenceSignals, quality: 
     if first.rank != 1 && !(direct && promoted && first.score >= rival * 0.5) { return .Ambiguous }
     if signals.literal && (found > 0 || (typed && signals.supplied && n < 3)) { return .Show }
     if found == 0 || (plan.confirmation && quality != 2) { return .Weak }
-    if plan.need is .Name && found < 2 && n > 2 { return .Weak }
+    // A capitalized name and one modifier can describe another object.
+    if plan.need is .Name && found < 2 && n >= 2 { return .Weak }
     let covered = found >= 2 && found * 2 >= n
     if !covered && !(typed && signals.supplied && (found >= 2 || n <= 4)) &&
        !(quality == 2 && (found >= 2 || n <= 3)) { return .Weak }

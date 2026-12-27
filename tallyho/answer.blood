@@ -26,7 +26,7 @@ pub enum AnswerDecision {
 }
 
 @derive(Copy)
-priv enum ValueKind { Any, Number, Time, Date, Clock, Color, Name }
+priv enum ValueKind { Any, Number, Time, Date, Clock, Color, Name, Phone }
 
 // Recognize a few requests whose answer should contain an observable
 // value. A topic match can be strong even when that value is missing.
@@ -275,6 +275,7 @@ priv fn supplies_token(words: Vec<str>, i: u64, plan: EvidencePlan) -> bool {
     let word = words[i]
     if plan.asked.contains(word) { return false }
     match plan.need {
+        .Phone => word.len() >= 7 && word.len() <= 15 && digit_word(word),
         .Number => {
             if !plan.strict { return number_word(word) }
             if (plan.answer_type || plan.support) && (plan.measure is .Count || plan.measure is .Any) &&
@@ -301,6 +302,7 @@ priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool 
 }
 
 priv fn reply_words(clean: str, plan: EvidencePlan) -> Vec<str> {
+    if plan.need is .Phone { return phone_words(clean) }
     if (plan.answer_type || plan.support) && plan.measure is .Count {
         return value_words(clean.replace("€", " eur ").replace("$$", " usd ").replace("£", " gbp ").replace("%", " percent "))
     }

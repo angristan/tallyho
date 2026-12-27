@@ -178,8 +178,44 @@ test "support distinguishes a device from a request for a phone number" {
     }
     assert !(support_note("Where is my phone?", ["Confirmed: phone is in the cupboard."])? is .MissingValue)
     for question in ["What is the phone number?", "Quel est le numéro de téléphone ?"] {
-        assert support_value(value_words(question)) is .Number
+        assert support_value(value_words(question)) is .Phone
     }
     assert support_note("What is the confirmed phone number?", ["Confirmed phone in cupboard."])? is .MissingValue
     assert support_note("What is the confirmed phone number?", ["Confirmed phone number: 1234567."])? is .Show
+}
+
+test "support checks phone numbers in the plural" {
+    for q in ["What are the confirmed phone numbers?", "Quels sont les numéros de téléphone confirmés ?"] {
+        assert support_value(value_words(q)) is .Phone
+    }
+    let question = "What are the confirmed phone numbers?"
+    assert support_note(question, ["Confirmed phone in cupboard."])? is .MissingValue
+    assert support_note(question, ["Confirmed phone has 2 cameras."])? is .MissingValue
+    assert support_note(question, ["Confirmed phone numbers: 1234567, 2345678."])? is .Show
+    let branch = "What is the confirmed phone number of the branch?"
+    assert support_note(branch, ["Confirmed branch phone: 123 456 7890."])? is .Show
+    let fr = "Quel est le numéro de téléphone confirmé ?"
+    assert support_note(fr, ["Téléphone confirmé : 01 23 45 67 89."])? is .Show
+    for bad in ["1234 5678 9012 3456", "1234567890123456", "123, 4567"] {
+        assert support_note(question, ["Confirmed phone numbers: $bad."])? is .MissingValue
+    }
+    assert support_note(question, ["Confirmed phone numbers: 123 456 7890, 234 567 8901."])? is .Show
+    let repeat = "What is the confirmed phone number replacing 123 456 7890?"
+    assert support_note(repeat, ["Confirmed phone: 123-456-7890."])? is .MissingValue
+    assert support_note(repeat, ["Confirmed phone: 234\u{202f}567\u{00a0}8901."])? is .Show
+}
+
+test "a phone number can be the subject of an identifier request" {
+    let q = "What is the confirmed verification code for my phone number?"
+    assert support_note(q, ["Confirmed phone verification code: AB-123."])? is .Show
+    assert support_note(q, ["Confirmed phone has 2 cameras."])? is .MissingValue
+    let fr = "Quel est le code de vérification confirmé pour mon numéro de téléphone ?"
+    assert support_note(fr, ["Code de vérification du téléphone confirmé : AB-123."])? is .Show
+    assert support_note(fr, ["Téléphone confirmé avec 2 caméras."])? is .MissingValue
+}
+
+test "matching a modifier is insufficient to identify a manufacturer" {
+    let q = "What is the confirmed manufacturer of the blue bicycle?"
+    assert !(support_note(q, ["Confirmed blue curtain: Alpine."])? is .Show)
+    assert support_note(q, ["Confirmed blue bicycle: Alpine."])? is .Show
 }
