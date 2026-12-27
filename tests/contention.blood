@@ -1,0 +1,435 @@
+namespace measure
+
+// Stage as bench/main.blood. BLOOD_THREADS >= READERS + 2.
+// contention ROOT READERS [--parallel] < updates.json
+// Disposable untyped root, disjoint IDs, no other publishers. A failure can
+// leave a partial replay. All start times and joined_ns share a pre-open origin.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Request {
+    queries: Vec<tallyho.Query>
+    batches: Vec<tallyho.Batch>
+    compact: bool = false
+}
+
+@derive(std.Json)
+priv struct Write {
+    batch: u64
+    generation: u64
+    start_ns: u64
+    commit_ns: u64
+    lock_ns: u64
+}
+
+@derive(std.Json)
+priv struct Sample {
+    query: u64
+    start_ns: u64
+    end_ns: u64
+    status: str
+    generation: u64
+    documents: u64
+    total: u64
+    reload_ns: u64
+    search_ns: u64
+    get_ns: Option<u64>
+    still_pending: bool
+}
+
+@derive(std.Json)
+priv struct Worker {
+    // Slots 0 and 1 write even and odd batches. Reader IDs start at 2.
+    slot: u64
+    writes: Vec<Write> = []
+    samples: Vec<Sample> = []
+    overlapping: u64 = 0
+    truncated: bool = false
+    final_reload_ns: u64 = 0
+    final_generation: u64 = 0
+    final_documents: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Report {
+    width: u64
+    parallel: bool
+    before: tallyho.Stats
+    after: tallyho.Stats
+    joined_ns: u64
+    workers: Vec<Worker>
+}
+
+priv fn exists(index: tallyho.Index, id: str) -> bool fails { tallyho.Error } {
+    let _ = tallyho.get(index, id) catch { tallyho.Error.Missing => return false, _ => ? }
+    true
+}
+
+// Disjoint IDs make the live count deltas independent of publication order.
+priv fn validate(index: tallyho.Index, request: Request) -> Vec<i64> fails { tallyho.Error } {
+    if request.compact || request.queries.is_empty() || request.queries.len() > 16 ||
+       request.batches.len() < 2 || request.batches.len() > 1000 { fail .Invalid }
+    for q in request.queries {
+        if q.offset != 0 || q.limit == 0 || q.limit > 100 { fail .Invalid }
+        let _ = tallyho.search(index, q)?
+    }
+    let analyzer = std.json.encode(tallyho.index_analyzer(index))
+    let ids = Set.new<str>()
+    let deltas = Vec.new<i64>()
+    for batch in request.batches {
+        if std.json.encode(batch.analyzer) != analyzer ||
+           (batch.documents.is_empty() && batch.deletes.is_empty()) { fail .Invalid }
+        // This measurement expects one generation per batch (0.15 chunk budget).
+        if std.json.encode(batch).len() > 16 * 1024 * 1024 { fail .Limit }
+        let scratch = tallyho.in_memory(batch)?
+        tallyho.close(move scratch)
+        let delta: i64 = 0
+        for doc in batch.documents {
+            if !ids.insert(doc.id.clone()) { fail .Invalid }
+            if !exists(index, doc.id)? { delta += 1 }
+        }
+        for id in batch.deletes {
+            if !ids.insert(id.clone()) { fail .Invalid }
+            if exists(index, id)? { delta -= 1 }
+        }
+        deltas.push(delta)
+    }
+    move deltas
+}
+
+priv layer TimedLock(move state: Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        std.sys.Fs.lock(fd, how)?
+        let elapsed = std.perf.now_ns() - start
+        state.with_mutex { mut ns => ns += elapsed }
+    }
+    ..
+}
+
+priv fn publish(root: str, request: Request, origin: u64, mut worker: Worker)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    let batch = worker.slot
+    while batch < request.batches.len() {
+        let state = Shared.new_mutex(0u64)
+        defer Shared.release_mutex(move state)
+        let counter = state.share()
+        let start = std.perf.now_ns()
+        // Direct commits block on the lease. No writer error is retryable.
+        let generation = provide { TimedLock(move counter) } {
+            tallyho.commit(root, request.batches[batch])?
+        }
+        let commit_ns = std.perf.now_ns() - start
+        let lock_ns = state.with_mutex { mut ns => ns }
+        worker.writes.push(Write { batch, generation, start_ns: start - origin, commit_ns, lock_ns })
+        batch += 2
+    }
+}
+
+priv fn serve(root: str, request: Request, parallel: bool, origin: u64, done: std.sync.Latch,
+              mut index: tallyho.Index, mut worker: Worker)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    for round in 0..8192u64 {
+        let query = (round + worker.slot - 2) % request.queries.len()
+        let q = request.queries[query]
+        let prior = tallyho.stats(index).generation
+        let start = std.perf.now_ns()
+        let refresh = tallyho.try_reload_if_changed(root, mut index)?
+        let searched = std.perf.now_ns()
+        let page = if parallel { tallyho.search_parallel(index, q)? } else { tallyho.search(index, q)? }
+        let fetched = std.perf.now_ns()
+        let get_ns: Option<u64> = .None
+        if !page.hits.is_empty() {
+            let doc = tallyho.get(index, page.hits[0].id)?
+            get_ns = .Some(std.perf.now_ns() - fetched)
+            if doc.id != page.hits[0].id { fail .Corrupt }
+        }
+        let end_ns = std.perf.now_ns() - origin
+        let still_pending = !done.try_wait()
+        let stats = tallyho.stats(index)
+        if stats.generation < prior || (stats.generation > prior && refresh != .Reloaded) ||
+           page.generation != stats.generation || page.total > stats.documents ||
+           page.hits.len() != std.num.min(q.limit, page.total) { fail .Corrupt }
+        let status = match refresh { .Busy => "busy", .Reloaded => "reloaded", .Unchanged => "unchanged" }
+        worker.samples.push(Sample { query, start_ns: start - origin, end_ns, status, generation: stats.generation,
+            documents: stats.documents, total: page.total, reload_ns: searched - start,
+            search_ns: fetched - searched, get_ns, still_pending })
+        if !still_pending { break }
+        if round == 8191 { worker.truncated = true }
+    }
+    if !done.wait_timeout(std.time.seconds(60)) { fail .Limit }
+    let start = std.perf.now_ns()
+    if tallyho.try_reload_if_changed(root, mut index)? == .Busy { fail .Corrupt }
+    worker.final_reload_ns = std.perf.now_ns() - start
+    worker.final_generation = tallyho.stats(index).generation
+    worker.final_documents = tallyho.stats(index).documents
+}
+
+// All readers must open the original snapshot before either writer can
+// start. Release the other slots even on a failed open. Their empty
+// results let the caller report the original error in slot order.
+priv fn abort_start(ready: std.sync.Latch, failed: std.sync.WaitFlag) {
+    failed.notify_all()
+    ready.count_down()
+}
+
+priv fn arrive(ready: std.sync.Latch, failed: std.sync.WaitFlag, origin: u64) -> bool fails { tallyho.Error } {
+    let elapsed = std.perf.now_ns() - origin
+    let allowance = 30_000_000_000u64
+    if elapsed >= allowance { abort_start(ready, failed); fail .Limit }
+    ready.count_down()
+    if !ready.wait_timeout(std.time.nanos(allowance - elapsed)) { failed.notify_all(); fail .Limit }
+    !failed.is_set()
+}
+
+priv fn start_reader(root: str, base: u64, ready: std.sync.Latch, failed: std.sync.WaitFlag)
+    -> tallyho.Index needs { std.sys.Fs } fails { tallyho.Error } {
+    errdefer abort_start(ready, failed)
+    let index = tallyho.open_index(root)?
+    errdefer tallyho.close(move index)
+    if tallyho.stats(index).generation != base { fail .Corrupt }
+    move index
+}
+
+priv fn work(root: str, request: Request, parallel: bool, origin: u64, base: u64,
+             ready: std.sync.Latch, done: std.sync.Latch, failed: std.sync.WaitFlag, slot: u64)
+    -> Worker needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    let worker = Worker { slot }
+    if slot < 2 {
+        defer done.count_down()
+        if arrive(ready, failed, origin)? { publish(root, request, origin, mut worker)? }
+    } else {
+        let index = start_reader(root, base, ready, failed)?
+        defer tallyho.close(move index)
+        if arrive(ready, failed, origin)? {
+            serve(root, request, parallel, origin, done, mut index, mut worker)?
+        }
+    }
+    move worker
+}
+
+// Compare half-open intervals on the shared clock, including lock wait.
+// An overlapping operation need not have competed for the lock.
+priv fn overlaps(writes: Vec<Write>, sample: Sample, mut cursor: u64) -> bool {
+    while cursor < writes.len() {
+        let w = writes[cursor]
+        if w.start_ns + w.commit_ns > sample.start_ns { return w.start_ns < sample.end_ns }
+        cursor += 1
+    }
+    false
+}
+
+priv fn overlap_count(even: Vec<Write>, odd: Vec<Write>, samples: Vec<Sample>) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let count: u64 = 0
+    for sample in samples {
+        if overlaps(even, sample, mut i) || overlaps(odd, sample, mut j) { count += 1 }
+    }
+    count
+}
+
+priv fn check(report: Report, deltas: Vec<i64>) fails { tallyho.Error } {
+    let base = report.before.generation
+    let last = base + deltas.len()
+    let order = Vec.filled<u64>(deltas.len() + 1, deltas.len())
+    for slot in 0..2u64 {
+        let prior = base
+        for w in report.workers[slot].writes {
+            if w.generation <= prior || w.generation > last ||
+               order[w.generation - base] != deltas.len() || w.lock_ns > w.commit_ns { fail .Corrupt }
+            order[w.generation - base] = w.batch
+            prior = w.generation
+        }
+    }
+    let counts: Vec<i64> = [report.before.documents.to_i64()]
+    for i in 1..order.len() {
+        if order[i] == deltas.len() { fail .Corrupt }
+        let next = counts[i - 1] + deltas[order[i]]
+        counts.push(next)
+    }
+    if report.after.generation != last || report.after.documents.to_i64() != counts[deltas.len()] { fail .Corrupt }
+    for slot in 2..report.workers.len() {
+        let reader = report.workers[slot]
+        if reader.final_generation != last || reader.final_documents != report.after.documents { fail .Corrupt }
+        for s in reader.samples {
+            if s.generation < base || s.generation > last ||
+               s.documents.to_i64() != counts[s.generation - base] { fail .Corrupt }
+        }
+    }
+}
+
+priv fn replay(root: str, request: Request, readers: u64, parallel: bool)
+    -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    let width = std.tasks.Tasks.width()
+    if readers < 1 || readers > 8 || width < readers + 2 { fail .Invalid }
+    let (before, deltas) = {
+        let index = tallyho.open_index(root)?
+        defer tallyho.close(move index)
+        (tallyho.stats(index), validate(index, request)?)
+    }
+    let failed = std.sync.WaitFlag.new()
+    let ready = std.sync.Latch.new(readers + 2)
+    let done = std.sync.Latch.new(2)
+    let origin = std.perf.now_ns()
+    let results = std.tasks.run_workers(readers + 2) { slot =>
+        try work(root, request, parallel, origin, before.generation, ready, done, failed, slot)
+    }
+    let joined_ns = std.perf.now_ns() - origin
+    let workers = Vec.new<Worker>()
+    for result in move results {
+        match move result { .Ok(w) => workers.push(move w), .Err(e) => fail e }
+    }
+    for i in 2..workers.len() {
+        let overlapping = overlap_count(workers[0].writes, workers[1].writes, workers[i].samples)
+        workers[i].overlapping = overlapping
+    }
+    let final_index = tallyho.open_index(root)?
+    defer tallyho.close(move final_index)
+    let report = Report { width, parallel, before, after: tallyho.stats(final_index), joined_ns, workers: move workers }
+    check(report, deltas)?
+    for batch in request.batches {
+        for doc in batch.documents {
+            if std.json.encode(tallyho.get(final_index, doc.id)?) != std.json.encode(doc) { fail .Corrupt }
+        }
+        for id in batch.deletes { if exists(final_index, id)? { fail .Corrupt } }
+    }
+    move report
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 || (args.len() == 3 && args[2] != "--parallel") { return 2 }
+        let readers = std.num.parse_u64(args[1]) ?? 0
+        if readers < 1 || readers > 8 || std.tasks.Tasks.width() < readers + 2 {
+            std.sys.Stdio.eprintln("contention: need 1..8 readers and BLOOD_THREADS >= readers + 2")
+            return 2
+        }
+        let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch { _ => return 1 }
+        let request = std.json.decode_bytes<Request>(bytes.view_of()) catch { _ => return 2 }
+        let report = replay(args[0], request, readers, args.len() == 3) catch {
+            e => {
+                let reason = match e {
+                    .Invalid => "invalid fixture or overlapping IDs",
+                    .Limit => "resource limit or worker timeout",
+                    .Uncertain => "publication uncertain",
+                    .Corrupt => "corrupt index or inconsistent replay",
+                    _ => "index or file error",
+                }
+                std.sys.Stdio.eprintln("contention: $reason")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { _ => return 1 }
+        0
+    }
+}
+
+test "two publishers and independently refreshed readers converge" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("contention")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let request = Request { queries: [tallyho.Query { limit: 1 }], batches: [
+            tallyho.Batch { documents: [tallyho.Document { id: "x", stored: "changed" }] },
+            tallyho.Batch { deletes: ["y"] },
+            tallyho.Batch { documents: [tallyho.Document { id: "z" }] }
+        ] }
+        for parallel in [false, true] {
+            let root = std.r#test.TempDir.join(temp, "idx-$parallel")?
+            let seed = tallyho.Batch { documents: [tallyho.Document { id: "x" }, tallyho.Document { id: "y" }] }
+            assert tallyho.commit(root, seed)? == 1
+            let report = replay(root, request, 2, parallel)?
+            assert report.after.generation == 4 && report.after.documents == 2
+            assert report.workers[0].writes.len() == 2 && report.workers[1].writes.len() == 1
+            for i in 2..4u64 { assert !report.workers[i].samples.is_empty() }
+            let bad = request.clone()
+            bad.batches.push(tallyho.Batch { deletes: ["x"] })
+            assert (try replay(root, bad, 1, parallel)) is .Err(.Invalid)
+            assert tallyho.committed_generation(root)? == 4
+        }
+    }
+}
+
+test "one hundred batches split evenly and insufficient dispatch fails before writing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("contention")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert tallyho.commit(root, tallyho.Batch { documents: [tallyho.Document { id: "seed" }] })? == 1
+        let request = Request { queries: [tallyho.Query { limit: 3 }], batches: [] }
+        for i in 0..100u64 {
+            request.batches.push(tallyho.Batch { documents: [tallyho.Document { id: "new-$i" }] })
+        }
+        let rejected = provide { std.tasks.Tasks.Deterministic } { try replay(root, request, 1, false) }
+        assert rejected is .Err(.Invalid)
+        assert tallyho.committed_generation(root)? == 1
+        let report = replay(root, request, 1, false)?
+        let decoded = std.json.decode<Report>(std.json.encode(report))?
+        assert decoded.workers.len() == 3 && decoded.workers[2].final_generation == 101
+        assert report.after.generation == 101 && report.after.documents == 101
+        for slot in 0..2u64 { assert report.workers[slot].writes.len() == 50 }
+        for sample in report.workers[2].samples { assert sample.total == sample.documents }
+    }
+}
+
+test "failed reader startup releases writers without publishing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("contention")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert tallyho.commit(root, tallyho.Batch { documents: [tallyho.Document { id: "seed" }] })? == 1
+        let request = Request { queries: [], batches: [tallyho.Batch { deletes: ["seed"] }] }
+        let ready = std.sync.Latch.new(2)
+        let done = std.sync.Latch.new(1)
+        let failed = std.sync.WaitFlag.new()
+        let origin = std.perf.now_ns()
+        assert (try work(root, request, false, origin, 2, ready, done, failed, 2)) is .Err(.Corrupt)
+        let writer = work(root, request, false, origin, 2, ready, done, failed, 0)?
+        assert failed.is_set() && done.try_wait() && writer.writes.is_empty()
+        assert tallyho.committed_generation(root)? == 1
+    }
+}
+
+test "overlap counts a read once across two writers and excludes touching intervals" {
+    let w = Write { batch: 0, generation: 1, start_ns: 7, commit_ns: 4, lock_ns: 2 }
+    let next = Write { batch: 1, generation: 2, start_ns: 9, commit_ns: 10, lock_ns: 1 }
+    let samples: Vec<Sample> = []
+    for t in [1u64, 7, 9, 11, 18, 19] {
+        samples.push(Sample { query: 0, start_ns: t, end_ns: if t == 1 { 7 } else { t + 1 },
+            generation: 0, documents: 0, total: 0, status: "busy", reload_ns: 0, search_ns: 1,
+            get_ns: .None, still_pending: true })
+    }
+    assert overlap_count([w], [next], samples) == 4
+}
+
+test "a broad counted union joins nested tasks while two writers advance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("contention")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for prefix in ["p", "a", "m", "z"] {
+            let input = tallyho.Batch {}
+            for i in 0..16384u64 {
+                let body = if i % 2 == 0 { "red blue" } else { "red white" }
+                input.documents.push(tallyho.Document { id: "$prefix${10000 + i}",
+                    text: [tallyho.Field { name: "body", value: body }] })
+            }
+            let _ = tallyho.commit(root, input)?
+        }
+        let q = tallyho.Query { clauses: [
+            tallyho.Clause { field: "body", text: "red" }, tallyho.Clause { field: "body", text: "blue" }
+        ], limit: 33 }
+        let request = Request { queries: [q], batches: [] }
+        for i in 0..20u64 {
+            // Replace rows inside the original ranges. Every snapshot
+            // keeps four broad base lists, even after an early reload.
+            let doc = tallyho.Document { id: "m${10000 + i}", text: [tallyho.Field { name: "body", value: "red blue" }] }
+            request.batches.push(tallyho.Batch { documents: [doc] })
+        }
+        let report = replay(root, request, 2, true)?
+        assert report.after.generation == 24 && report.after.documents == 65536
+        for slot in 2..4u64 {
+            for s in report.workers[slot].samples { assert s.total == 65536 }
+        }
+    }
+}

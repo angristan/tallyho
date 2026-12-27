@@ -82,6 +82,16 @@ winning generation. Each case checks the recovered contents,
 checkpoint and [collection report](garbage-collection.md), then commits
 another batch and verifies the reopened index again.
 
+Two stops exercise compaction of an [ordered base](flat.md) with 4,096
+rows. A second commit replaces the first row, deletes the last and adds
+a new ID. The harness kills the compactor after installing segment 3
+and kills its retry just after replacing `CURRENT`. GC must remove
+segment 3 on the first attempt and segments 1 and 2 on the retry.
+Both snapshots must return the same live rows and checkpoint. Flipping
+a bit in the replacement record must leave the postings and another
+record readable while `get` on that ID, `verify`, `gc` and `compact`
+fail. Restoring the original bytes must allow another rewrite.
+
 Five more stops exercise [small commits](transactions.md#small-commits).
 An inline publication after generation 9 must reopen at generation 10
 with a compressed run.
@@ -92,6 +102,10 @@ pack and a retry publishes generation 11. Killing the writer after the
 rename must expose generation 11 and keep the referenced pack. The
 last two stops repeat those checks at generations 32 and 33. A full
 run of 24 compressed frames triggers this rollover without a gap.
+After publication the harness flips a bit in the last packed frame,
+truncates the pack digest and cuts into the inline frame in `CURRENT`,
+restoring and verifying the snapshot between cases. Each fault must
+block `verify`, `gc` and even a lookup in a standalone segment.
 
 A separate fixture retains an unpublished segment while one bit at a time
 is flipped in the manifest checksum, segment directory, postings, stored

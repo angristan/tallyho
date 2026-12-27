@@ -319,6 +319,64 @@ def interruptions(tmp):
         print(f"Passed: SIGKILL {point}, recovered generation {gen}, GC removed {removed}", flush=True)
 
 
+def interrupt_ordered(root):
+    def row(i, status):
+        return dict(id=f"{i:04}", text=[dict(name="body", value=f"dispatch {status}")],
+                    stored="edited payload" if i == 0 and status == "delayed" else "")
+
+    live = {}
+    for gen, request in enumerate((
+        batch([row(i, "scheduled") for i in range(4096)], "base"),
+        batch([row(0, "delayed"), row(4096, "delayed")], "edit", ["4095"]),
+    ), 1):
+        assert run(root, COMMIT, request) == dict(generation=gen)
+        apply(live, request)
+
+    def check_ordered(gen):
+        stats = run(root, "verify")
+        assert (stats["generation"], stats["documents"]) == (gen, len(live)), stats
+        assert run(root, "payload") == "edit"
+        seen, rows = read_text(root)
+        assert seen == gen
+        check_rows(gen, rows, live)
+        assert read_delayed(root) == (gen, {"0000", "4096"})
+        assert run(root, "get", None, "0000")["stored"] == "edited payload"
+
+    current = root / "CURRENT"
+    before = current.read_bytes()
+    output = root / "seg-3.th"
+    assert struct.unpack_from("<I", (root / "seg-1.th").read_bytes(), 4)[0] & 0x01000000
+    # Kill the first rewrite before publication, then its retry before retirement.
+    for gen, stop, removed in ((2, output.exists, [3]),
+                               (3, lambda: current.read_bytes() != before, [1, 2])):
+        crash(root, "compact", None, stop)
+        assert (current.read_bytes() == before) == (gen == 2)
+        raw = output.read_bytes()
+        assert struct.unpack_from("<I", raw, 4)[0] & 0x01000000
+        assert run(root, "gc") == dict(generation=gen, removed=removed, skipped=[], failed=[], synced=True)
+        assert all(not (root / f"seg-{i}.th").exists() for i in removed)
+        check_ordered(gen)
+
+    # The first record is the replacement. Its CRC is checked lazily.
+    # Keep both the format and the UTF-8 valid: only the checksum changes.
+    assert raw.count(b"edited payload") == 1
+    start = raw.index(b"edited payload")
+    published = current.read_bytes()
+    damaged = bytearray(raw)
+    damaged[start] ^= 1
+    output.write_bytes(damaged)
+    assert read_delayed(root) == (3, {"0000", "4096"})
+    assert run(root, "get", None, "4096")["id"] == "4096"
+    run(root, "get", None, "0000", corrupt=True)
+    for command in ("verify", "gc", "compact"):
+        run(root, command, corrupt=True)
+    assert output.read_bytes() == damaged and current.read_bytes() == published
+    output.write_bytes(raw)
+    assert run(root, "compact") == dict(generation=4)
+    check_ordered(4)
+    print("Passed: edited ordered base, interrupted compaction and record repair", flush=True)
+
+
 def interrupt_small_commits(tmp):
     # Exercise both a generation gap and a full 24-frame compressed run.
     for point in ("inline", "spill", "after-spill", "full-spill", "after-full-spill"):
@@ -351,6 +409,21 @@ def interrupt_small_commits(tmp):
         assert pack.exists() == (point != "inline")
         if point == "inline":
             assert int.from_bytes(current.read_bytes()[4:8], "little") & 0xC0000 == 0xC0000
+        if point == "after-full-spill":
+            # Even a lookup in a standalone segment must reject a damaged tail.
+            packed, manifest = pack.read_bytes(), current.read_bytes()
+            assert struct.unpack_from("<4sIQ", packed) == (b"THPK", 24, 9)
+            damaged = bytearray(packed)
+            damaged[-33] ^= 1  # Last frame byte before the pack digest.
+            for path, bad in ((pack, damaged), (pack, packed[:-1]), (current, manifest[:-33])):
+                path.write_bytes(bad)
+                run(root, "get", None, "old-1", corrupt=True)
+                for command in ("verify", "gc"):
+                    run(root, command, corrupt=True)
+                assert pack.read_bytes() == (bad if path == pack else packed)
+                assert current.read_bytes() == (bad if path == current else manifest)
+                path.write_bytes(packed if path == pack else manifest)
+                verify(root, gen + 1, live, "new")
         print(f"Passed: SIGKILL {point}, verified generation {gen + 1}", flush=True)
 
 
@@ -401,6 +474,7 @@ if __name__ == "__main__":
         tmp = Path(directory)
         # Complete all fork/trace work before starting Python threads.
         interruptions(tmp)
+        interrupt_ordered(tmp / "ordered")
         interrupt_small_commits(tmp)
         corruption(tmp / "damage")
         compete(tmp / "competition", args.rounds)
