@@ -87,13 +87,13 @@ priv fn ordered_score(c: ScoreCursor, factors: OrderedFactors, length: u64, coun
 @overflow(wrap)
 priv fn ordered_mixed(data: [u8], f: BlockFrame, norms: [u8], width: u64,
                       c: ScoreCursor, factors: OrderedFactors, range: u64, k: u64,
-                      mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, live: [bool]) -> u64 fails { Error } {
+                      mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, mask: [u64]) -> u64 fails { Error } {
     let scored: u64 = 0
     ordered_walk(data, f, width, 0) { _, row, count, last =>
         if row >= norms.len { fail .Corrupt }
         let length = norms[row].to_u64()
         if last >= length { fail .Corrupt }
-        if live.len != 0 && !live[row] { return }
+        if mask.len != 0 && hidden_row(mask, row) { return }
         scored += 1
         let score = ordered_score(c, factors, length, count)?
         ordered_offer(mut heap, k, range, row, score, mut floor)?
@@ -139,12 +139,12 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
                 let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
                 if frame.bound.max_tf == 1 {
                     let (scored, minimum) = ordered_unit(data, frame, norms, width, c, factors, range, k,
-                                                         mut heap, mut floor, seg.live.view_of())?
+                                                         mut heap, mut floor, seg.hidden.view_of())?
                     run.scored_rows += scored
                     shortest = std.num.min(shortest, minimum)
                 } else {
                     run.scored_rows += ordered_mixed(data, frame, norms, width, c, factors, range, k,
-                                                     mut heap, mut floor, seg.live.view_of())?
+                                                     mut heap, mut floor, seg.hidden.view_of())?
                 }
                 continue
             }

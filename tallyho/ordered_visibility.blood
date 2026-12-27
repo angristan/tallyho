@@ -101,8 +101,8 @@ priv fn clear_live_hints(seg: Segment) {
     }
 }
 
-// Keep the row mask for point lookups. A word at a time is cheaper for
-// range filters and lets a scorer skip unchanged portions of a segment.
+// Build a bitmap for ordered segments resolved through the ID map.
+// Compact bases set bits directly while applying edits.
 priv fn cache_hidden(mut seg: Segment) {
     seg.hidden = []
     clear_live_hints(seg)
@@ -140,12 +140,12 @@ priv fn mask_window(hidden: [u64], start: u64, end: u64, sparse: bool,
 // Like ordered_buffer, this consumes one 128-row packed block. A bad
 // gap can take a row past the segment before ordered_walk checks the end.
 @overflow(wrap)
-priv fn ordered_hidden(data: [u8], f: BlockFrame, width: u64, norms: [u8], live: [bool])
+priv fn ordered_hidden(data: [u8], f: BlockFrame, width: u64, norms: [u8], mask: [u64])
     -> u64 fails { Error } {
     let hidden: u64 = 0
     ordered_walk(data, f, width, 0) { _, row, _, last =>
         if row >= norms.len || last >= norms[row].to_u64() { fail .Corrupt }
-        if live.len != 0 && !live[row] { hidden += 1 }
+        if mask.len != 0 && hidden_row(mask, row) { hidden += 1 }
     }?
     hidden
 }
@@ -154,7 +154,7 @@ priv fn ordered_hidden(data: [u8], f: BlockFrame, width: u64, norms: [u8], live:
 // collect the shortest visible length at the same time. Later scans can
 // skip entire blocks, so they cannot establish this bound.
 @overflow(wrap)
-priv fn unit_frequency(data: [u8], t: BlockTable, norms: [u8], live: [bool], stop: std.sync.WaitFlag)
+priv fn unit_frequency(data: [u8], t: BlockTable, norms: [u8], mask: [u64], stop: std.sync.WaitFlag)
     -> Option<LiveHint> fails { Error } {
     let df = t.df
     let shortest = 255u64
@@ -167,7 +167,7 @@ priv fn unit_frequency(data: [u8], t: BlockTable, norms: [u8], live: [bool], sto
         if width <= 8 {
             ordered_walk(data, frame, width, 0) { _, row, _, last =>
                 if row >= norms.len || last >= norms[row].to_u64() { fail .Corrupt }
-                if live[row] { shortest = std.num.min(shortest, norms[row].to_u64()) }
+                if !hidden_row(mask, row) { shortest = std.num.min(shortest, norms[row].to_u64()) }
                 else { df -= 1 }
             }?
             continue
@@ -177,7 +177,7 @@ priv fn unit_frequency(data: [u8], t: BlockTable, norms: [u8], live: [bool], sto
             let hit = items[i]
             let length = norms[hit.row].to_u64()
             if hit.last >= length { fail .Corrupt }
-            if live[hit.row] { shortest = std.num.min(shortest, length) }
+            if !hidden_row(mask, hit.row) { shortest = std.num.min(shortest, length) }
             else { df -= 1 }
         }
     }
@@ -206,7 +206,7 @@ priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.
     if !checked && !seg.all_live && seg.flat.norms != 0 && t.df > 128 &&
        std.bytes.load_u32_le(data, t.payload - 4).to_u64() == t.df {
         let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + t.rows]
-        let .Some(hint) = unit_frequency(data, t, norms, seg.live.view_of(), stop)? else { return 0 }
+        let .Some(hint) = unit_frequency(data, t, norms, seg.hidden.view_of(), stop)? else { return 0 }
         mark_postings_checked(seg, ordinal)
         remember_live(seg, ordinal, hint.df, hint.shortest)
         return hint.df
@@ -233,7 +233,7 @@ priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.
             let width = ordered_width(data, f)?
             if width <= 8 {
                 let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
-                df -= ordered_hidden(data, f, width, norms, seg.live.view_of())?
+                df -= ordered_hidden(data, f, width, norms, seg.hidden.view_of())?
                 continue
             }
         }

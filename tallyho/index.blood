@@ -621,16 +621,19 @@ priv fn ordered_base(segments: Vec<Segment>) -> Vec<u64> {
     move order
 }
 
+priv fn hide_row(mut words: Vec<u64>, n: u64, row: u64) -> bool {
+    if words.is_empty() { words = Vec.filled<u64>((n + 63) / 64, 0) }
+    if hidden_row(words.view_of(), row) { return false }
+    words[row / 64] |= 1u64 << (row % 64)
+    true
+}
+
 // A newer live row and a still older tombstone can both name the same
 // base row. Mask it once for point reads, postings and live statistics.
 priv fn hide_base_id(mut segments: Vec<Segment>, order: Vec<u64>, id: str) -> u64 {
     let .Some(at) = ordered_address(segments, order, id) else { return 0 }
-    if segments[at.segment].live.is_empty() {
-        let n = row_count(segments[at.segment])
-        segments[at.segment].live = Vec.filled(n, true)
-    }
-    if !segments[at.segment].live[at.row] { return 0 }
-    segments[at.segment].live[at.row] = false
+    let n = row_count(segments[at.segment])
+    if !hide_row(mut segments[at.segment].hidden, n, at.row) { return 0 }
     segments[at.segment].all_live = false
     1
 }
@@ -766,16 +769,28 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
             base_count = resolve_base(mut index.segments, index.base_order, locations, deleted)
         }
         // Tantivy drops a segment once its last document disappears.
-        let implicit = compact_directory(index.segments[s]) && index.segments[s].all_live
-        if !implicit && !(index.direct_ids && row_count(index.segments[s]) != 0) && !index.segments[s].live.contains(true) {
-            index.segments[s].has_live = false
-            index.segments[s].all_live = false
-            continue
+        let n = row_count(index.segments[s])
+        if s >= first && !index.segments[s].all_live {
+            let removed = count_hidden(index.segments[s].hidden)
+            if removed == n {
+                index.segments[s].has_live = false
+                index.segments[s].hidden = []
+                continue
+            }
+            base_lengths(index.segments[s], index.segments[s].hidden, removed, mut fields)
+            prepare_validation(mut index.segments[s])
+        } else {
+            let implicit = compact_directory(index.segments[s]) && index.segments[s].all_live
+            if !implicit && !(index.direct_ids && n != 0) && !index.segments[s].live.contains(true) {
+                index.segments[s].has_live = false
+                index.segments[s].all_live = false
+                continue
+            }
+            let all_live = add_lengths(mut index.segments[s], mut fields)?
+            index.segments[s].all_live = all_live
+            cache_hidden(mut index.segments[s])
         }
-        index.physical_rows += row_count(index.segments[s])
-        let all_live = add_lengths(mut index.segments[s], mut fields)?
-        index.segments[s].all_live = all_live
-        cache_hidden(mut index.segments[s])
+        index.physical_rows += n
         if index.segments[s].version >= JSON_FORMAT && json_totals.len() != 0 {
             add_json_lengths(index.segments[s], mut json_totals)?
             let lists = build_json_postings(index.segments[s], json_totals, mut json_budget)
@@ -788,6 +803,49 @@ priv fn finish_index(move index: Index) -> Index fails { Error } {
     index.locations = move locations
     index.bytes = bytes
     move index
+}
+
+priv fn count_hidden(hidden: Vec<u64>) -> u64 {
+    let count: u64 = 0
+    for word in hidden { count += word.popcount() }
+    count
+}
+
+// The compact decoder summed the physical lengths. Visit whichever set
+// is smaller: subtract overwritten rows or add the remaining live ones.
+@inline
+priv fn visible_length(hidden: Vec<u64>, n: u64, removed: u64, physical: u64, length: u64 -> u64) -> u64 {
+    let survivors = removed > n / 2
+    let sum: u64 = 0
+    for i in 0..hidden.len() {
+        let bits = hidden[i]
+        if survivors { bits = ~bits & std.u64.mask_below(std.num.min(64u64, n - 64 * i)) }
+        while bits != 0 {
+            sum += length(64 * i + bits.trailing_zeros())
+            bits &= bits - 1
+        }
+    }
+    if survivors { sum } else { physical - sum }
+}
+
+priv fn base_lengths(seg: Segment, hidden: Vec<u64>, removed: u64, mut fields: Map<str, FieldTotals>) {
+    let n = row_count(seg)
+    if seg.flat.count != 0 {
+        let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
+        let totals = fields.values_view_mut()
+        totals[slot].physical_length += seg.flat.total
+        totals[slot].documents += n - removed
+        totals[slot].length += visible_length(hidden, n, removed, seg.flat.total) { r => cached_length(seg, r) }
+        return
+    }
+    for i in 0..seg.table.norms.len() {
+        let slot = fields.ensure_str(seg.table.norms.keys_view()[i], FieldTotals {})
+        let col = seg.table.norms.values_view()[i]
+        let totals = fields.values_view_mut()
+        totals[slot].physical_length += col.total
+        totals[slot].documents += n - removed
+        totals[slot].length += visible_length(hidden, n, removed, col.total) { r => col.values[r].to_u64() }
+    }
 }
 
 priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool fails { Error } {

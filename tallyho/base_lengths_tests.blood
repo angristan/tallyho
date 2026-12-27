@@ -1,0 +1,143 @@
+namespace tallyho
+
+// Compare live and physical totals with an ordinary ID map.
+// Include an empty field, the last partial bitmap word and an older
+// tombstone for a resurrected row.
+test "ordered base masks count deleted and resurrected rows once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mask-totals")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        batch.documents.push(competitive_doc("id14096", "blue blue"))
+        let _ = commit(root, batch)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let drop = Batch { deletes: ["id10000", "id14096"] }
+        for i in 1..255u64 { drop.deletes.push("id${10000 + i}") }
+        let _ = commit(root, drop)?
+        for i in 0..2u64 {
+            if i == 1 {
+                let edit = Batch { deletes: ["id10384"], documents: [competitive_doc("id10000", "updated")] }
+                let _ = commit(root, edit)?
+            }
+            assert reload_if_changed(root, mut reader)?
+            let fresh = open_index(root)?
+            defer close(move fresh)
+            let reference = full_map(root)?
+            defer close(move reference)
+            compare_base(fresh, reference)?
+            let s = fresh.segments.len() - 1
+            let seg = fresh.segments[s]
+            assert seg.live.is_empty() && reader.segments[s].live.is_empty()
+            assert seg.hidden.len() == 65 && seg.hidden[64] == 1
+            assert seg.hidden[0] == std.u64.MAX && seg.hidden[3] == std.u64.mask_below(63)
+            assert seg.hidden[6] == i
+            assert seg.hidden == reader.segments[s].hidden
+            for physical in [false, true] {
+                let q = Query { clauses: [Clause { field: "body", text: "blue" }], limit: 50, tantivy_stats: physical }
+                delta_page(reader, reference, q)?
+                delta_page(fresh, reference, q)?
+            }
+        }
+        let gone = Batch {}
+        for doc in batch.documents { gone.deletes.push(doc.id.clone()) }
+        let _ = commit(root, gone)?
+        let empty_view = open_index(root)?
+        defer close(move empty_view)
+        let last = empty_view.segments.len() - 1
+        assert !empty_view.segments[last].has_live && empty_view.segments[last].hidden.is_empty()
+        assert empty_view.physical_rows == 0 && empty_view.count == 0
+    }
+}
+
+test "bitmap statistics include exactly the smaller set across full and partial words" {
+    for n in [1u64, 63, 64, 65, 127, 128, 129, 513] {
+        let hidden = Vec.filled<u64>((n + 63) / 64, 0)
+        let total: u64 = 0
+        for r in 0..n { total += (r * 7) % 255 }
+        let visible = total
+        for i in 0..=n {
+            assert count_hidden(hidden) == i
+            let length = visible_length(hidden, n, i, total) { r =>
+                assert r < n
+                (r * 7) % 255
+            }
+            assert length == visible
+            if i == n { break }
+            let r = if i % 2 == 0 { n - 1 - i / 2 } else { i / 2 }
+            assert hide_row(mut hidden, n, r) && !hide_row(mut hidden, n, r)
+            visible -= (r * 7) % 255
+        }
+    }
+}
+
+test "retiring a segment keeps prior and new bitmap edits in surviving base fields" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mask-retire")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1153)
+        for prefix in ["a", "m", "z"] {
+            for i in 0..batch.documents.len() { batch.documents[i].id = "$prefix:${10000 + i}" }
+            let _ = commit(root, batch)?
+        }
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.direct_ids
+        let _ = commit(root, Batch { deletes: ["a:10063", "m:10064", "z:11152"] })?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        for s in 1..4u64 {
+            assert reader.segments[s].live.is_empty() && reader.segments[s].hidden.len() == 19
+        }
+        let changes = Batch { deletes: ["m:10064", "m:10065"] }
+        for i in 0..1153u64 { changes.deletes.push("a:${10000 + i}") }
+        let _ = commit(root, changes)?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        assert !reader.segments[4].has_live && reader.segments[4].hidden.is_empty()
+        assert reader.segments[3].hidden[1] == 3 && reader.segments[2].hidden[18] == 1
+        assert reader.physical_rows == 2306 && reader.count == 2303
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        let reference = full_map(root)?
+        defer close(move reference)
+        delta_compare(reader, reference)?
+        delta_compare(fresh, reference)?
+        for physical in [false, true] {
+            let q = Query { clauses: [Clause { field: "title", text: "café" }], limit: 32, tantivy_stats: physical }
+            delta_page(reader, reference, q)?
+            delta_page(fresh, reference, q)?
+        }
+    }
+}
+
+test "an overlapping appended compact range keeps its own bitmap through another range's retirement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-mask-appended")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1025)
+        for i in 0..batch.documents.len() { batch.documents[i].id = "id${10000 + i}" }
+        let _ = commit(root, batch)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        for i in 0..batch.documents.len() { batch.documents[i].id = "id${11000 + i}" }
+        let _ = commit(root, batch)?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        assert !reader.direct_ids && reader.base_order == [1] && reader.locations.len() == 1025
+        assert reader.segments[0].live.is_empty() && reader.segments[0].all_live
+        let _ = commit(root, Batch { deletes: ["id11063", "id11064", "id12024"] })?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        assert reader.segments[1].live.is_empty() && count_hidden(reader.segments[1].hidden) == 3
+        let gone = Batch {}
+        for i in 0..1000u64 { gone.deletes.push("id${10000 + i}") }
+        let _ = commit(root, gone)?
+        assert reload_segments(root, mut reader)? is .Some(1)
+        assert reader.physical_rows == 1025 && reader.count == 1022
+        let reference = full_map(root)?
+        defer close(move reference)
+        delta_compare(reader, reference)?
+        let q = Query { clauses: [Clause { field: "title", text: "café" }], limit: 32, tantivy_stats: true }
+        delta_page(reader, reference, q)?
+    }
+}

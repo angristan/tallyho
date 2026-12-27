@@ -302,17 +302,17 @@ test "dense byte norms keep TF 16 distinct and ignore absent lanes in the final 
         ordered_factors(weight, table.df, mut factors)?
         let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
         let floor = -1.0
-        let live = Vec.filled<bool>(256, true)
-        live[143] = false
+        let hidden = Vec.filled<u64>(4, 0)
+        hidden[2] = 1u64 << 15
         let lengths = [255u8; 256]
         lengths[143] = 15
         assert (try ordered_mixed(data, frame, lengths, 0, cursor, factors, 0, 33,
-                                  mut heap, mut floor, live.view_of())) is .Err(.Corrupt)
+                                  mut heap, mut floor, hidden.view_of())) is .Err(.Corrupt)
         lengths[143] = 255
         let damaged = frame
         damaged.bound.first += 1
         assert (try ordered_mixed(data, damaged, lengths, 0, cursor, factors, 0, 33,
-                                  mut heap, mut floor, live.view_of())) is .Err(.Corrupt)
+                                  mut heap, mut floor, hidden.view_of())) is .Err(.Corrupt)
         for norms in [false, true] {
             let q = Query { tantivy_norms: norms, limit: 20, offset: 13,
                             clauses: [Clause { field: "body", text: "red", boost: 1.7 },

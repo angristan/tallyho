@@ -57,7 +57,7 @@ priv fn dense_single(seg: Segment, c: ScoreCursor, k: u64, exact: bool, mut heap
         scored += frame.n
         for i in 0..frame.n {
             let item = items[i]
-            if !seg.all_live && !seg.live[item.row] {
+            if !row_live(seg, item.row) {
                 check_last(seg, item.row, term_field(seg, c.term), item.last, item.count)?
                 scored -= 1
                 continue
@@ -182,7 +182,7 @@ priv fn dense_segment(seg: Segment, mut cursors: Vec<ScoreCursor>, plan: SearchP
         }
         let count: u64 = 0
         for slot in 0..(end - start) {
-            if rows[slot].length == 0 || (!seg.all_live && !seg.live[start + slot]) { continue }
+            if rows[slot].length == 0 || !row_live(seg, start + slot) { continue }
             count += 1
             let score = rows[slot].score
             dense_hit(mut heap, plan.k, seg, start + slot, score)?

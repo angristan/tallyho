@@ -36,11 +36,18 @@ priv fn compact_directory(seg: Segment) -> bool {
     seg.flat.count != 0 || !seg.table.records.is_empty()
 }
 
-// All-live ordered segments allocate a visibility mask only when a
-// newer update or tombstone hides their first row.
+@inline(always)
+priv fn hidden_row(words: [u64], row: u64) -> bool {
+    (words[row / 64] & (1u64 << (row % 64))) != 0
+}
+
+// Compact ordered bases keep just the bitmap. Ordinary directories and
+// in-memory builders already own a row mask. Retired bases need neither.
 @inline
 priv fn row_live(seg: Segment, row: u64) -> bool {
-    seg.all_live || seg.live[row]
+    if seg.all_live { return true }
+    if !seg.live.is_empty() { return seg.live[row] }
+    seg.has_live && !hidden_row(seg.hidden.view_of(), row)
 }
 
 @inline

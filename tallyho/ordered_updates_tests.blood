@@ -689,19 +689,19 @@ test "packed frequency decoding bounds every row before probing visibility" {
     let frame = block_frame(bytes.view_of(), t, 0)?
     let width = ordered_width(bytes.view_of(), frame)?
     assert width == 1
-    let live = Vec.filled<bool>(255, true)
-    live[128] = false
+    let hidden = Vec.filled<u64>(4, 0)
+    hidden[2] = 1
     let lengths = Vec.filled<u8>(255, 2)
-    assert ordered_hidden(bytes.view_of(), frame, width, lengths.view_of(), live.view_of())? == 1
+    assert ordered_hidden(bytes.view_of(), frame, width, lengths.view_of(), hidden.view_of())? == 1
     for row in [126u64, 128] {
         lengths[row] = 1
-        assert (try ordered_hidden(bytes.view_of(), frame, width, lengths.view_of(), live.view_of())) is .Err(.Corrupt)
+        assert (try ordered_hidden(bytes.view_of(), frame, width, lengths.view_of(), hidden.view_of())) is .Err(.Corrupt)
         lengths[row] = 2
     }
     // The same gaps from a later start now put the last row past the norms.
     let damaged = frame
     damaged.bound.first += 1
-    assert (try ordered_hidden(bytes.view_of(), damaged, width, lengths.view_of(), live.view_of())) is .Err(.Corrupt)
+    assert (try ordered_hidden(bytes.view_of(), damaged, width, lengths.view_of(), hidden.view_of())) is .Err(.Corrupt)
 }
 
 priv fn mixed_ordered_pages(index: Index) fails { Error } {

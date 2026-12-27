@@ -123,22 +123,22 @@ test "unit validation checks hidden lengths and the suffix before returning a bo
     for i in 0..257u64 { rows.push(Posting { row: i * 2, positions: [1] }) }
     let bytes = encode_blocks(rows)?
     let norms = Vec.filled<u8>(513, 255)
-    let live = Vec.filled<bool>(513, true)
+    let hidden = Vec.filled<u64>(9, 0)
     let table = open_blocks(bytes.view_of(), 513)?
     let stop = std.sync.WaitFlag.new()
-    live[128] = false
-    let hint = unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)?
+    hidden[2] = 1
+    let hint = unit_frequency(bytes.view_of(), table, norms.view_of(), hidden.view_of(), stop)?
     assert hint is .Some(found) && found.shortest == 255 && found.df == 256
     for row in [128u64, 256, 512] {
         norms[row] = 1
-        assert (try unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)) is .Err(.Corrupt)
+        assert (try unit_frequency(bytes.view_of(), table, norms.view_of(), hidden.view_of(), stop)) is .Err(.Corrupt)
         norms[row] = 255
     }
-    std.slice.fill(mut live.items.slice_mut(0, 513), false)
-    let empty = unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)?
+    hidden = full_mask(513)
+    let empty = unit_frequency(bytes.view_of(), table, norms.view_of(), hidden.view_of(), stop)?
     assert empty is .Some(none) && none.shortest == 0 && none.df == 0
     stop.notify_all()
-    assert unit_frequency(bytes.view_of(), table, norms.view_of(), live.view_of(), stop)?.is_none()
+    assert unit_frequency(bytes.view_of(), table, norms.view_of(), hidden.view_of(), stop)?.is_none()
 }
 
 priv fn race_live_count(slots: [std.sync.Atomic<u64>], ordinal: u64, count: u64, length: u64) {

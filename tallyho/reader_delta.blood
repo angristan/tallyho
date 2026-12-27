@@ -122,14 +122,31 @@ priv fn reusable_directory(index: Index, list: Manifest) -> bool {
     true
 }
 
-priv fn mask_prior(index: Index, id: str, mut masks: Vec<Vec<bool>>, mut hidden: Vec<Address>) {
+// Stage just the representation the old segment needs. A compact base
+// has no byte-per-row live array, including after repeated reloads.
+priv struct PendingMask {
+    live: Vec<bool> = []
+    hidden: Vec<u64> = []
+    removed: u64 = 0
+    retired: bool = false
+}
+
+priv fn mask_prior(index: Index, id: str, mut masks: Vec<PendingMask>, mut hidden: Vec<Address>) {
     let .Some(at) = locate_id(index, id) else { return }
     let seg = index.segments[at.segment]
-    if masks[at.segment].is_empty() {
-        masks[at.segment] = if seg.live.is_empty() { Vec.filled(row_count(seg), true) } else { seg.live.clone() }
+    if seg.live.is_empty() {
+        if masks[at.segment].hidden.is_empty() {
+            masks[at.segment].hidden = seg.hidden.clone()
+            masks[at.segment].removed = count_hidden(seg.hidden)
+        }
+        if !hide_row(mut masks[at.segment].hidden, row_count(seg), at.row) { return }
+        masks[at.segment].removed += 1
+        masks[at.segment].retired = masks[at.segment].removed == row_count(seg)
+    } else {
+        if masks[at.segment].live.is_empty() { masks[at.segment].live = seg.live.clone() }
+        if !masks[at.segment].live[at.row] { return }
+        masks[at.segment].live[at.row] = false
     }
-    if !masks[at.segment][at.row] { return }
-    masks[at.segment][at.row] = false
     hidden.push(at)
 }
 
@@ -159,8 +176,7 @@ priv fn subtract_row(seg: Segment, row: u64, mut fields: Map<str, FieldTotals>) 
 priv fn extend_reader(mut index: Index, move fresh: Index) fails { Error } {
     errdefer close(move fresh)
     let added = fresh.segments.len()
-    let masks: Vec<Vec<bool>> = []
-    for _s in index.segments { masks.push([]) }
+    let masks = Vec.filled(index.segments.len(), PendingMask {})
     let hidden: Vec<Address> = []
     for seg in fresh.segments {
         for id in seg.meta.deletes { mask_prior(index, id, mut masks, mut hidden) }
@@ -170,9 +186,11 @@ priv fn extend_reader(mut index: Index, move fresh: Index) fails { Error } {
     }
     fresh.bytes += index.bytes
     fresh.count += index.count - hidden.len()
-    let retired = for mask in masks {
-        if !mask.is_empty() && !mask.contains(true) { break true }
-    } else { false }
+    let retired = false
+    for mask in mut masks {
+        if !mask.live.is_empty() { mask.retired = !mask.live.contains(true) }
+        if mask.retired { retired = true }
+    }
     if !retired {
         fresh.physical_rows += index.physical_rows
         for i in 0..index.fields.len() {
@@ -189,12 +207,15 @@ priv fn extend_reader(mut index: Index, move fresh: Index) fails { Error } {
         let unused: Vec<u32> = []
         for s in 0..index.segments.len() {
             let seg = index.segments[s]
-            if !seg.has_live { continue }
-            if masks[s].is_empty() {
-                let _ = sum_lengths(seg, seg.live, seg.all_live, mut fresh.fields, mut unused)?
+            if !seg.has_live || masks[s].retired { continue }
+            if !masks[s].hidden.is_empty() {
+                base_lengths(seg, masks[s].hidden, masks[s].removed, mut fresh.fields)
+            } else if !masks[s].live.is_empty() {
+                let _ = sum_lengths(seg, masks[s].live, false, mut fresh.fields, mut unused)?
+            } else if seg.live.is_empty() && !seg.all_live {
+                base_lengths(seg, seg.hidden, count_hidden(seg.hidden), mut fresh.fields)
             } else {
-                if !masks[s].contains(true) { continue }
-                let _ = sum_lengths(seg, masks[s], false, mut fresh.fields, mut unused)?
+                let _ = sum_lengths(seg, seg.live, seg.all_live, mut fresh.fields, mut unused)?
             }
             fresh.physical_rows += row_count(seg)
         }
@@ -205,21 +226,21 @@ priv fn extend_reader(mut index: Index, move fresh: Index) fails { Error } {
     let Index { segments, locations, direct_ids, id_order, base_order, .. } = move old
     let s: u64 = 0
     for seg in move segments {
-        if !masks[s].is_empty() {
+        if !masks[s].live.is_empty() || !masks[s].hidden.is_empty() {
             clear_live_hints(seg)
-            seg.live = std.mem.replace(mut masks[s], [])
+            if seg.live.is_empty() { seg.hidden = std.mem.take(mut masks[s].hidden) }
+            else { seg.live = std.mem.take(mut masks[s].live) }
             seg.all_live = false
-            seg.has_live = seg.live.contains(true)
+            seg.has_live = !masks[s].retired
             if !seg.has_live { seg.hidden = [] }
         }
         index.segments.push_linear(move seg)
         s += 1
     }
-    // Immutable rows can only become hidden. Reuse earlier bits and
-    // touch only the words affected by this batch.
+    // Ordinary ordered directories also maintain a bitmap for scorers.
     for at in hidden {
         let slot = at.segment + added
-        if !index.segments[slot].has_live || !index.segments[slot].ordered_ids { continue }
+        if index.segments[slot].live.is_empty() || !index.segments[slot].has_live || !index.segments[slot].ordered_ids { continue }
         if index.segments[slot].hidden.is_empty() {
             prepare_hidden(mut index.segments[slot])
         }
