@@ -4,156 +4,102 @@
 
 <h1 align="center">Tallyho</h1>
 
-Tallyho is an embedded search engine written in [Blood](https://github.com/anomalyco/blood).
-Your application can search in memory or keep an index in a local directory.
-You can also query and update an on-disk index by piping JSON to the
-`th` command.
+<p align="center">
+  Embedded full-text and vector search written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
 
-Full-text search and structured filters work without a server or a model.
-If you have embeddings, you can combine keyword and vector results.
+<p align="center">
+  <a href="examples/quickstart/README.md">Quickstart</a> ·
+  <a href="docs/contracts.md">Library API</a> ·
+  <a href="docs/cli.md">CLI</a> ·
+  <a href="docs/benchmarks/README.md">Benchmarks</a> ·
+  <a href="docs/README.md">Documentation</a>
+</p>
 
-[Run the example](#try-it) · [Blood API](#embed-the-library) ·
-[CLI](#use-the-cli) · [Documentation](docs/README.md) · [Benchmarks](docs/benchmarks/README.md)
+Tallyho runs in your process and keeps its index in memory or a local
+directory. The `th` command lets other languages query and update the
+same on-disk index using JSON.
+
+- **Full-text search.** [BM25](docs/scoring.md) ranking, field boosts,
+  [Boolean queries](docs/query.md), phrases, prefixes, regex and fuzzy matching.
+- **Structured data.** Filter on [typed fields](docs/schema.md) and
+  [JSON paths](docs/json-fields.md), count [facets](docs/facet-collector.md)
+  and compute [nested aggregations](docs/aggregation-tree.md).
+- **Hybrid search.** Combine text rankings with [exact cosine search](docs/hybrid.md)
+  or [HNSW](docs/ann.md) using reciprocal rank fusion. Supply embeddings
+  or [train an encoder locally](docs/lsa.md).
+- **Passage retrieval.** Find the [best excerpt](docs/passages.md) in a document
+  or [rank conversations](docs/conversations.md) by the exchange that matched.
+
+## How it works
+
+**Readers pin a [snapshot](docs/live-readers.md).** A search, its highlights
+and subsequent lookups see the same version of a document until the reader
+reloads. Writers publish a batch by atomically replacing the
+[`CURRENT` manifest](docs/transactions.md). An indexer can commit its
+position in a change stream alongside the documents it processed.
+
+**Ranking happens at query time.** A [finite-state transducer](docs/fst.md)
+maps field and term pairs to entries in each segment’s inverted index.
+For single-term queries on ordered segments, Tallyho can score a
+[short list of candidates](docs/impact.md) with current BM25 statistics.
+If it can’t prove the page is complete, it falls back to the full posting list.
+
+## Search performance
+
+How much does an exact count cost? In this benchmark, the term `w0`
+matched 9,683,707 documents after 100 batches of edits to an index built
+from 10 million synthetic documents.
+
+| Warm query | Tallyho 0.16 (serial) | Tantivy 0.26.2 |
+| --- | ---: | ---: |
+| Top 20 with exact count | 3.89 ms | 20.94 ms |
+| Top 20 only | 3.75 ms | 0.54 ms |
+
+Each cell is the median of ten per-process medians on an x86-64 Linux VM
+with Blood 0.0.25. [Tallyho’s timer](docs/benchmarks/parity-016.md#what-the-timers-cover)
+includes query planning and stable ID retrieval. Tantivy’s driver builds
+the query and fetches stored IDs outside the timer.
+
+[Full comparison](docs/benchmarks/parity-016.md) ·
+[Ranking quality on seven collections](docs/benchmarks/public-016.md)
 
 ## Try it
 
-The [example app](examples/quickstart/app/main.blood) indexes two notes and
-searches for `title:migartion~`. It finds **Database migration**: the `~`
-allows one edit, including swapping the `r` and `a`. Then the app renames
-the note to **Database cutover** before opening the search result.
-
-Run it with [Nix](https://nixos.org/download/) on
-[Linux x86-64-v3 or ARM64](docs/compatibility.md#build-targets):
+Run the [example](examples/quickstart/README.md) from the repository root
+with [Nix](https://nixos.org/download/) on [Linux x86-64-v3 or ARM64](docs/compatibility.md#build-targets):
 
 ```sh
-git clone --depth 1 https://github.com/angristan/tallyho.git
-cd tallyho
 out=$(nix-build examples/quickstart --no-out-link) && "$out/bin/quickstart"
 ```
 
-```text
-Matches: 1 (first ID: plan)
-Before reload: Database migration
-After reload: Database cutover
-Matches after reload: 0
-```
+### Embed the library
 
-**The reader keeps the version that matched.** Opening `plan` still shows
-the original title. Once the reader reloads, the same ID returns the new
-title and the old query has no matches. The app removes its temporary
-index on exit.
+Start with [in-memory search](examples/quickstart/README.md#embed-the-library)
+or see how the [standalone app](examples/quickstart/app/main.blood) searches
+a disk index, replaces a document and reloads the reader.
 
-## Embed the library
-
-Copy [`tallyho/`](tallyho/) into your [workspace](examples/quickstart/workspace.blood).
-The [example build](examples/quickstart/default.nix) also copies `pkg/regex`
-and its test dependency `pkg/verify` from the Blood release that matches
-the compiler. In your app’s [package manifest](examples/quickstart/app/package.blood),
-add this to `deps`:
-
-```blood
-Dep { name: "tallyho", caps: [.Fs, .Scheduler] }
-```
-
-For a small collection, build the index in memory:
-
-```blood
-priv fn search_notes() -> tallyho.Page fails { tallyho.Error } {
-    let index = tallyho.in_memory(tallyho.Batch { documents: [
-        tallyho.Document { id: "plan", text: [
-            tallyho.Field { name: "title", value: "Database migration" }
-        ] }
-    ] })?
-    defer tallyho.close(move index)
-    tallyho.search(index, tallyho.parse("title:migartion~")?)?
-}
-```
-
-On disk, `commit(root, batch)?` publishes the whole batch atomically.
-Reusing an ID replaces the entire document. Open a reader with
-`open_index(root)?` and reuse it for search, highlights and retrieval.
-Call `reload_if_changed(root, mut reader)?` between requests to pick up edits.
-See the [API guide](docs/contracts.md) for writes, snapshots and errors.
-
-## Use the CLI
-
-From the repository root, build `th` and run the same search:
+### Use the CLI
 
 ```sh
-(
-  set -eu
-  th="$(nix-build --no-out-link)/bin/th"
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-
-  "$th" commit "$tmp/notes" <<'JSON'
-{"documents":[
-  {"id":"plan","text":[{"name":"title","value":"Database migration"}]},
-  {"id":"backup","text":[{"name":"title","value":"Database backups"}]}
-]}
-JSON
-  "$th" query "$tmp/notes" 'title:migartion~'
-)
+out=$(nix-build --no-out-link) && "$out/bin/th" --help
 ```
 
-The first line confirms the commit. The second gives the snapshot
-generation, exact match count and ranked hits:
+The [Linux build](default.nix) produces a static binary that runs without
+Nix or Blood. See the [CLI example](examples/quickstart/README.md#use-the-cli)
+and [test instructions](docs/README.md#development-and-testing).
 
-```jsonl
-{"generation":1}
-{"generation":1,"total":1,"hits":[{"id":"plan","score":1.0}]}
-```
-
-Change the query to `'+title:database -backups'` to require `database` in
-the title and exclude `backups`. For JSON queries, use `th search` with
-a request on stdin.
-
-Each CLI read opens a fresh snapshot. A commit between `th query` and
-`th get` can change the document you retrieve. Use
-[`th search-highlighted`](docs/cli.md#highlight-matches) to get excerpts and
-hits from one snapshot. See the [CLI guide](docs/cli.md) for more examples.
-
-## Search features
-
-| Task | Guides |
-| --- | --- |
-| Rank text and handle typos | [Query syntax](docs/query.md) · [BM25](docs/scoring.md) · [Suggestions](docs/suggestions.md) |
-| Filter records and count groups | [Typed fields](docs/schema.md) · [JSON paths](docs/json-fields.md) · [Facets](docs/facet-collector.md) · [Aggregations](docs/aggregation-tree.md) |
-| Find and cite a passage | [Passages](docs/passages.md) · [Conversation search](docs/conversations.md) |
-| Combine text and vectors | [Hybrid search](docs/hybrid.md) · [Local encoders](docs/lsa.md) · [HNSW](docs/ann.md) |
-| Keep an index up to date | [Writers](docs/writer.md) · [Reader refresh](docs/live-readers.md) · [Maintenance](docs/maintenance.md) |
-
-## Index compatibility and recovery
+## Storage and compatibility
 
 Tallyho is experimental. Keep the source data so you can rebuild.
-It uses its [own index format](docs/format-v3.md) and cannot open Tantivy
-indexes. Read [compatibility and upgrades](docs/compatibility.md) before
-sharing an index across versions.
+Its [index format](docs/format-v3.md) is incompatible with Tantivy.
+Check [compatibility](docs/compatibility.md) before upgrading.
 
-Use a dedicated, trusted directory. Even fields hidden from results can
-remain on disk. Tallyho provides neither encryption nor secure erasure.
-Keep backups outside the index. If a commit returns `Uncertain`, reopen
-the index and check its generation and application checkpoint before
-retrying. See [transactions](docs/transactions.md) and [recovery](docs/garbage-collection.md).
-
-## Build and test
-
-The [Nix build](default.nix) pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-through [blood-nix v0.6.0](nix/blood.nix). On Linux it produces a static
-`th` binary that runs without Nix or Blood. The x86-64 compiler requires
-x86-64-v3; the CLI targets a generic CPU. To cross-compile for ARM64 on
-Linux, pass `--argstr target aarch64-linux`. See [build targets](docs/compatibility.md#build-targets)
-for experimental macOS support.
-
-The default build runs the engine tests, checks and lint. To also run the
-example, CLI integration tests and benchmark checks:
-
-```sh
-nix-build checks.nix --no-out-link
-```
-
-See [development and testing](docs/README.md#development-and-testing)
-for the source layout and independent comparisons.
+Use a dedicated, trusted directory and keep backups elsewhere. Even fields
+hidden from results can remain on disk. Tallyho provides neither encryption
+nor secure erasure. If a commit returns `Uncertain`, reopen the index and
+check the generation, checkpoint and affected documents before
+[retrying](docs/transactions.md#publication-and-recovery).
 
 ## License
 
