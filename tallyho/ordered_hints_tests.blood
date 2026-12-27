@@ -509,6 +509,12 @@ test "deep pages reuse only validated later ranges and still check the summary a
         assert cached_impact_df(later, 0, 1) == 0
         check_cached_impacts(index, q)?
         assert cached_impact_df(later, 0, 1) == 8192
+        // The first range fills the heap, but only 5461 rows have TF=2.
+        // The next hit after z's 32 retained TF=2 rows needs its primary.
+        let deep = q.clone()
+        deep.offset = 5461 + IMPACT_K
+        check_cached_impacts(index, deep)?
+        assert search_exhaustive(index, deep)?.hits[0].id == "z10049"
         // Model damage after validation without changing a live mapping.
         bytes[primary] ^= 1
         publish(path, bytes.view_of(), true)?
@@ -522,6 +528,8 @@ test "deep pages reuse only validated later ranges and still check the summary a
         assert std.json.encode(top_k_cached_impacts(damaged, q)?) == std.json.encode(expected.hits)
         assert (try search(damaged, q)) is .Err(.Corrupt)
         assert (try top_k(damaged, q)) is .Err(.Corrupt)
+        assert (try search_cached_impacts(damaged, deep)) is .Err(.Corrupt)
+        assert (try top_k_cached_impacts(damaged, deep)) is .Err(.Corrupt)
         // The earlier range cannot fill this page, so the primary is needed.
         q.offset = 8192
         assert (try search_cached_impacts(damaged, q)) is .Err(.Corrupt)
