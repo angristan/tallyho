@@ -76,7 +76,7 @@ priv fn pin_frames(mut pinned: Mapped, first: u64, count: u64, raw: [u8], st: Op
     }
 }
 
-priv fn pin_mixed(root: str, mut pinned: Mapped, mut budget: u64) needs { std.sys.Fs } fails { Error } {
+priv fn pin_mixed(root: str, mut pinned: Mapped, mut budget: u64, move spill: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     while pinned.stamps.len() < pinned.list.segments.len() {
         let i = pinned.stamps.len()
         if in_tail(pinned.list.tail, i) {
@@ -86,9 +86,12 @@ priv fn pin_mixed(root: str, mut pinned: Mapped, mut budget: u64) needs { std.sy
             pin_frames(mut pinned, first, count, bytes.view_of(), .None)?
             pinned.list.tail.bytes = move bytes
         } else if pack_at(pinned.list.tail, i) is .Some(pack) {
-            let (bytes, st) = read_pack(root, pinned.list.segments[pack.first], pack)?
             let first = pack.first
             let count = pack.count
+            // retained_files validated this pack and recorded its stamp under this lease.
+            let (bytes, st) = if i > first && !spill.is_empty() {
+                (std.mem.take(mut spill), pinned.stamps[first])
+            } else { read_pack(root, pinned.list.segments[first], pack)? }
             pin_frames(mut pinned, first, count, bytes.view_of()[PACK_HEADER..bytes.len() - TAIL_DIGEST], .Some(st))?
         } else {
             let backing = map_file(root, pinned.list, i, mut pinned.stamps, mut budget)?

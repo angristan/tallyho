@@ -514,7 +514,8 @@ priv fn pin_manifest(root: str, lock: std.os.Fd, move list: Manifest) -> Mapped 
 }
 
 // Stamps follow manifest order. The prefix already has pinned maps.
-priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps: Vec<std.sys.Stat>)
+priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps: Vec<std.sys.Stat>,
+                   move spill: Vec<u8> = [])
     -> Mapped needs { std.sys.Fs } fails { Error } {
     let pinned = Mapped { list: move list, maps: Vec.new_linear<std.ReadMap>(), stamps: move stamps }
     errdefer close_maps(move pinned)
@@ -522,7 +523,7 @@ priv fn pin_suffix(root: str, lock: std.os.Fd, move list: Manifest, move stamps:
     let end = pinned.list.segments.len()
     let budget = PREFETCH_CALLS
     if has_tail(pinned.list.tail) {
-        pin_mixed(root, mut pinned, mut budget)?
+        pin_mixed(root, mut pinned, mut budget, move spill)?
         check_lease(root, lock)?
         return move pinned
     }

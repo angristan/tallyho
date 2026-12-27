@@ -1,0 +1,116 @@
+namespace tallyho
+
+// Count starts of reads on this inode, independent of short reads or CURRENT I/O.
+priv layer CountPack(move reads: Shared<std.sync.Mutex<u64>>, target: std.sys.Stat): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 0 && std.sys.Fs.stat_fd(fd)?.file_id() == target.file_id() {
+            reads.with_mutex { mut n => n += 1 }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv fn counted_reload(root: str, mut reader: Index, expected: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let target = std.sys.Fs.lstat("$root/seg-9.th") catch { _ => fail .Io }
+    let reads = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move reads)
+    let counter = reads.share()
+    let result = provide { CountPack(move counter, target) } { try reload_segments(root, mut reader) }
+    assert reads.with_mutex { mut n => n } == expected
+    match move result { .Ok(value) => value, .Err(e) => fail e }
+}
+
+priv fn check_spill_snapshot(root: str, reader: Index) needs { std.sys.Fs } fails { Error } {
+    let fresh = open_index(root)?
+    defer close(move fresh)
+    assert reader.stamps == fresh.stamps && mapped_segment_bytes(reader) == mapped_segment_bytes(fresh)
+    delta_compare(reader, fresh)?
+    let q = parse("apple")?
+    assert std.json.encode(search(reader, q)?) == std.json.encode(search(fresh, q)?)
+}
+
+test "a lagging reader reads a straddling pack once and revalidates it on every reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-spill-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        for i in 9..=16u64 { assert commit(root, tail_edit("$i"))? == i }
+        let reader = open_index(root)?
+        defer close(move reader)
+        for i in 17..=33u64 { assert commit(root, tail_edit("$i"))? == i }
+        let path = "$root/seg-9.th"
+        let good = std.sys.Fs.read(path)?
+        let bad = good.clone()
+        bad[PACK_HEADER + 4] ^= 1
+        std.sys.Fs.write(path, bad)?
+        assert (try counted_reload(root, mut reader, 1)) is .Err(.Corrupt)
+        assert reader.generation == 16 && get(reader, "hit")?.stored == "16"
+        std.sys.Fs.write(path, good)?
+        assert counted_reload(root, mut reader, 1)? is .Some(17)
+        check_spill_snapshot(root, reader)?
+        assert counted_reload(root, mut reader, 1)? is .None
+        assert commit(root, tail_edit("next"))? == 34
+        assert counted_reload(root, mut reader, 1)? is .Some(1)
+        check_spill_snapshot(root, reader)?
+        // A byte-identical new inode still forces a full reopen and a fresh pack read.
+        std.sys.Fs.rename(path, "$root/old")?
+        std.sys.Fs.write(path, good)?
+        assert counted_reload(root, mut reader, 2)? is .Some(0)
+        check_spill_snapshot(root, reader)?
+    }
+}
+
+test "a weaker guard discards a validated spill and checks the retained base again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-spill-guard")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert commit(root, paged_fixture(10000))? == 1
+        for i in 2..=8u64 { assert commit(root, Batch { documents: [Document { id: "base$i" }] })? == i }
+        assert commit(root, tail_edit("old"))? == 9
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert commit(root, tail_edit("next"))? == 10
+        assert commit(root, Batch {})? == 11
+        assert commit(root, tail_edit("last"))? == 12
+        let saved = manifest(root)?
+        assert saved.tail.packs.len() == 1 && saved.tail.packs[0].count == 2
+        let broken = saved.clone()
+        assert (broken.guards & PAGED_FORMAT) != 0
+        broken.guards &= ~PAGED_FORMAT
+        save_manifest(root, broken)?
+        assert (try counted_reload(root, mut reader, 2)) is .Err(.Corrupt)
+        assert reader.generation == 9 && get(reader, "hit")?.stored == "old"
+        save_manifest(root, saved)?
+        assert counted_reload(root, mut reader, 1)? is .Some(3)
+        assert get(reader, "hit")?.stored == "last"
+        check_spill_snapshot(root, reader)?
+    }
+}
+
+test "a gap after the spill releases partial maps on failure and preserves append order on retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-spill-gap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        assert commit(root, tail_edit("old"))? == 9
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert commit(root, Batch { documents: [competitive_doc("middle", "apple")] })? == 10
+        assert commit(root, Batch {})? == 11
+        assert commit_with_payload(root, tail_edit("last"), "next")? == 12
+        std.sys.Fs.rename("$root/seg-11.th", "$root/saved")?
+        assert (try counted_reload(root, mut reader, 1)) is .Err(.Corrupt)
+        assert reader.generation == 9 && get(reader, "hit")?.stored == "old"
+        assert (try get(reader, "middle")) is .Err(.Missing)
+        verify(reader)?
+        std.sys.Fs.rename("$root/saved", "$root/seg-11.th")?
+        assert counted_reload(root, mut reader, 1)? is .Some(3)
+        assert get(reader, "hit")?.stored == "last" && payload(reader) == "next"
+        assert get(reader, "middle")?.id == "middle"
+        check_spill_snapshot(root, reader)?
+    }
+}

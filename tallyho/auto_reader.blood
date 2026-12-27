@@ -29,8 +29,32 @@ pub fn request_index(mut reader: AutoReader) -> view Index needs { std.sys.Fs } 
     reader.current
 }
 
+@derive(Copy, std.Eq)
+pub enum RefreshStatus { Skipped, Busy, Unchanged, Reloaded }
+
+/// Skipped means the interval has not elapsed. Busy leaves the check due.
+/// Only lease acquisition is nonblocking. Borrow the snapshot with current_index.
+pub fn try_check_reader(mut reader: AutoReader) -> RefreshStatus needs { std.sys.Fs } fails { Error } {
+    try_check_at(mut reader, std.perf.now_ns())?
+}
+
+priv fn check_due(reader: AutoReader, now: u64) -> bool {
+    now < reader.checked_ns || now - reader.checked_ns >= reader.interval_ns
+}
+
+priv fn try_check_at(mut reader: AutoReader, now: u64) -> RefreshStatus needs { std.sys.Fs } fails { Error } {
+    if !check_due(reader, now) { return .Skipped }
+    let status: RefreshStatus = match try_reload_if_changed(reader.root, mut reader.current)? {
+        .Busy => return .Busy,
+        .Unchanged => .Unchanged,
+        .Reloaded => .Reloaded,
+    }
+    reader.checked_ns = now
+    status
+}
+
 priv fn check_reader(mut reader: AutoReader, now: u64) needs { std.sys.Fs } fails { Error } {
-    if now >= reader.checked_ns && now - reader.checked_ns < reader.interval_ns { return }
+    if !check_due(reader, now) { return }
     let _ = reload_auto(mut reader)?
     reader.checked_ns = now
 }

@@ -5,12 +5,13 @@ namespace tallyho
 // and change times on every retained file. Missing identity means reopen.
 priv fn matching_files(root: str, index: Index, list: Manifest) -> bool needs { std.sys.Fs } fails { Error } {
     let stamps = index.stamps.clone()
-    retained_files(root, index, list, mut stamps)?
+    let spill: Vec<u8> = []
+    retained_files(root, index, list, mut stamps, mut spill)?
 }
 
 // A spill changes the backing but keeps each frame byte-for-byte.
 // Unlike an ordinary mmap, a copied pack does not pin the original inode.
-priv fn retained_files(root: str, index: Index, list: Manifest, mut stamps: Vec<std.sys.Stat>)
+priv fn retained_files(root: str, index: Index, list: Manifest, mut stamps: Vec<std.sys.Stat>, mut spill: Vec<u8>)
     -> bool needs { std.sys.Fs } fails { Error } {
     let n = index.segments.len()
     if stamps.len() != n || list.segments.len() < n { return false }
@@ -36,6 +37,8 @@ priv fn retained_files(root: str, index: Index, list: Manifest, mut stamps: Vec<
                    !std.bytes.eq(bytes, raw.view_of()[PACK_HEADER..PACK_HEADER + bytes.len]) { return false }
                 stamps[i] = st
                 for j in i + 1..i + index.tail.count { stamps[j] = frame_stamp() }
+                // Only a pack straddling the old reader's end also supplies new frames.
+                if i + index.tail.count == n && pack.count > index.tail.count { spill = move raw }
             }
             i += index.tail.count
             continue
@@ -89,12 +92,13 @@ priv fn reload_locked(root: str, mut index: Index, move lock: std.os.Fd) -> Opti
         let list = manifest(root)?
         let current = snapshot_current(index, list)?
         let stamps = index.stamps.clone()
-        if retained_files(root, index, list, mut stamps)? {
+        let spill: Vec<u8> = []
+        if retained_files(root, index, list, mut stamps, mut spill)? {
             if current { check_lease(root, lock)?; return .None }
             if reusable_directory(index, list) { prefix = index.stamps.len() }
         }
-        if prefix == 0 { stamps.clear() }
-        pin_suffix(root, lock, move list, move stamps)?
+        if prefix == 0 { stamps.clear(); spill = [] }
+        pin_suffix(root, lock, move list, move stamps, move spill)?
     }
     let fresh = finish_index(snapshot_suffix(move pinned, index.selected_tags, prefix)?)?
     if prefix == 0 {
