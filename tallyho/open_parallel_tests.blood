@@ -1,0 +1,96 @@
+namespace tallyho
+
+priv fn try_projection(root: str, tags: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    close(open_projected_parallel(root, tags)?)
+}
+
+test "parallel projection preserves tags, original headers, mixed tails and reloads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projection-workers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert (try try_projection(root, ["bad tag"])) is .Err(.Invalid)
+        assert (try try_projection(root, ["topic", "topic"])) is .Err(.Invalid)
+        assert (try try_projection(root, [])) is .Err(.Missing)
+        for group in 0..2u64 {
+            let input = mapped_fixture(6144)
+            for i in 0..input.documents.len() { input.documents[i].id = "record:$group:${10000 + i}" }
+            let _ = commit(root, input)?
+            assert std.sys.Fs.lstat("$root/seg-${group + 1}.th")?.len >= 262144
+        }
+        for i in 2..9u64 {
+            let item = Document { id: "x$i", tags: [
+                Field { name: "topic", value: "tail" }, Field { name: "extra", value: "hidden" }
+            ] }
+            let _ = commit(root, Batch { documents: [item] })?
+        }
+        let index = open_projected_parallel(root, ["topic"])?
+        defer close(move index)
+        let serial = open_projected(root, ["topic"])?
+        defer close(move serial)
+        verify(index)?
+        assert index.generation == 9 && index.selected_tags is .Some(t) && t == ["topic"]
+        assert std.json.encode(headers(index)) == std.json.encode(headers(serial))
+        for id in ["record:0:10000", "record:1:14095", "x8"] {
+            assert header(index, id)?.tags.len() == 1
+            let full = original_header(index, id)?
+            assert full.tags.len() > 1
+            assert std.json.encode(full) == std.json.encode(original_header(serial, id)?)
+            assert std.json.encode(get(index, id)?) == std.json.encode(get(serial, id)?)
+        }
+        let q = Query { clauses: [Clause { field: "title", text: "café" }], limit: 33 }
+        assert std.json.encode(search(index, q)?) == std.json.encode(search(serial, q)?)
+        let _ = commit(root, Batch { deletes: ["x8", "record:1:14095"] })?
+        assert reload_if_changed(root, mut index)?
+        assert (try header(index, "x8")) is .Err(.Missing)
+        assert header(index, "x7")?.tags.len() == 1 && original_header(index, "x7")?.tags.len() == 2
+        let hidden = open_projected_parallel(root, [])?
+        defer close(move hidden)
+        assert header(hidden, "record:0:10000")?.tags.is_empty()
+        assert original_header(hidden, "record:0:10000")?.tags.len() == 3
+        assert (try header(hidden, "record:1:14095")) is .Err(.Missing)
+    }
+}
+
+test "projected opens reject a typed manifest before decoding its segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projection-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = vector_schema(true, false)
+        let _ = commit_typed(root, TypedBatch { schema, documents: [vector_doc("a", "note", 1.0, 0.0)?] })?
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[4] = 0xff
+        publish(path, bytes.view_of(), false)?
+        assert (try try_projection(root, [])) is .Err(.Invalid)
+        assert (try open_bad_projection(root, [])) is .Err(.Invalid)
+    }
+}
+
+test "parallel projection returns the newest decode failure and reopens repaired files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-projection-reject")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for _ in 0..2u64 { let _ = commit(root, mapped_fixture(6144))? }
+        let a = std.sys.Fs.read("$root/seg-1.th")?
+        let b = std.sys.Fs.read("$root/seg-2.th")?
+        assert a.len() >= 262144 && b.len() >= 262144
+        for unsupported in [true, false] {
+            let first = a.clone()
+            let last = b.clone()
+            first[if unsupported { 0u64 } else { 4 }] = 0xff
+            last[if unsupported { 4u64 } else { 0 }] = 0xff
+            publish("$root/seg-1.th", first.view_of(), true)?
+            publish("$root/seg-2.th", last.view_of(), true)?
+            let serial = try open_bad_projection(root, [])
+            let parallel = try try_projection(root, [])
+            if unsupported { assert serial is .Err(.Unsupported) && parallel is .Err(.Unsupported) }
+            else { assert serial is .Err(.Corrupt) && parallel is .Err(.Corrupt) }
+        }
+        publish("$root/seg-1.th", a.view_of(), true)?
+        publish("$root/seg-2.th", b.view_of(), true)?
+        try_projection(root, [])?
+    }
+}

@@ -1,0 +1,76 @@
+namespace tallyho
+
+priv struct DecodedPart {
+    decoded: SegmentParts
+    digest: [u8; 32]
+}
+
+// Tasks borrow bytes from distinct pinned maps. Decode newest first like
+// snapshot_suffix, but keep ownership of every map on the calling thread.
+// Stop at a failed batch; never publish partial columns or partial hashes.
+priv fn parallel_parts(pinned: Mapped, selected: Option<Vec<str>>, hashes: bool, mut digests: Vec<[u8; 32]>)
+    -> Vec<SegmentParts> needs { std.tasks.Tasks } fails { Error } {
+    let n = pinned.maps.len()
+    let parts: Vec<SegmentParts> = []
+    if n < 2 || n > 1024 { return move parts }
+    if selected.is_some() {
+        // A small inline tail may follow much larger base segments.
+        // Look for enough work across at least two separate maps.
+        let large: u64 = 0
+        for i in 0..n {
+            if pinned.maps[i].len() >= 262144 { large += 1 }
+            if large == 2 { break }
+        }
+        if large < 2 { return move parts }
+    } else if n < 4 || pinned.maps[n - 1].len() + pinned.maps[n - 2].len() < 1048576 {
+        return move parts
+    }
+    // Asking for the width can start a native pool even on a cached read.
+    let width = std.num.min(ANN_WORKERS, std.tasks.Tasks.width())
+    if width < 2 { return move parts }
+    let repeated = repeated_fields(pinned.list.schema)
+    let end = n
+    while end != 0 {
+        let take = std.num.min(width, end)
+        let batch = std.tasks.run_workers(take) { i =>
+            let slot = end - 1 - i
+            let bytes = pinned.maps[slot].view_of()
+            let result = try decode_segment(bytes, pinned.list.segments[slot], pinned.list.analyzer,
+                                            repeated, selected, pinned.list.guards)
+            match move result {
+                .Err(e) => Result<DecodedPart, Error>.Err(e),
+                .Ok(value) => {
+                    let digest = if hashes { std.hash.blake3(bytes) } else { [0u8; 32] }
+                    if selected.is_none() { release_directory(pinned.maps[slot]) }
+                    Result<DecodedPart, Error>.Ok(DecodedPart { decoded: move value, digest })
+                },
+            }
+        }
+        for item in move batch {
+            let part = match move item { .Ok(value) => move value, .Err(e) => fail e }
+            if hashes { digests.push(part.digest) }
+            parts.push(move part.decoded)
+        }
+        end -= take
+    }
+    // Digests are already in reader order. Metadata is popped with the
+    // maps from the end of the manifest.
+    parts.reverse()
+    move parts
+}
+
+/// Open the same snapshot as open_projected. Decode independent segment
+/// directories on the caller's task pool when there is enough work.
+pub fn open_projected_parallel(root: str, tags: Vec<str>) -> Index
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    check_tag_names(tags)?
+    let pinned = pin(root)?
+    let selected = Option.Some(tags.clone())
+    let parts = {
+        errdefer close_maps(move pinned)
+        if pinned.list.schema.is_some() { fail .Invalid }
+        let digests: Vec<[u8; 32]> = []
+        parallel_parts(pinned, selected, false, mut digests)?
+    }
+    finish_index(snapshot_suffix(move pinned, selected, 0, move parts)?)?
+}
