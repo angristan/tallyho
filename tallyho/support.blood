@@ -6,9 +6,12 @@ namespace tallyho
 priv fn subject_word(word: str) -> bool {
     if !topic_word(word) || number_word(word) || !(measure_unit(word) is .Any) { return false }
     if !(measured_attribute(word) is .Any) { return false }
+    let n = numeric_prefix(word)
+    if n > 0 && n < word.len() && !(measure_unit(word[n..]) is .Any) { return false }
     match word {
         "color" | "colour" | "couleur" | "quantity" | "quantité" | "count" | "speed" | "vitesse" |
-        "name" | "names" | "nom" | "noms" | "brand" | "marque" | "size" | "taille" |
+        "name" | "names" | "nom" | "noms" | "brand" | "marque" | "manufacturer" | "fabricant" |
+        "size" | "taille" |
         "time" | "date" | "when" | "number" | "nombre" | "format" | "pointure" | "dimensions" |
         "code" | "reference" | "référence" | "identifier" | "identifiant" | "serial" | "numéro" | "série" |
         "far" | "wide" | "deep" | "high" | "tall" | "thick" | "heavy" | "long" | "fast" | "envergure" |
@@ -44,7 +47,12 @@ priv fn support_attribute(words: Vec<str>) -> ValueKind {
             _ => {}
         }
     }
-    if !asks_identifier(words) && (words.contains("téléphone") || words.contains("phone")) { return .Number }
+    for i in 1..words.len() {
+        if words[i] == "number" && words[i - 1] == "phone" { return .Number }
+        if words[i] == "téléphone" && i >= 2 && words[i - 1] == "de" && words[i - 2] == "numéro" {
+            return .Number
+        }
+    }
     kind
 }
 
@@ -53,14 +61,19 @@ priv fn support_attribute(words: Vec<str>) -> ValueKind {
 // complete, case-sensitive identifier counts, even next to punctuation.
 priv fn read_support(text: str, plan: EvidencePlan, mut signals: EvidenceSignals) {
     let start: u64 = 0
-    for end in 0..=text.len() {
-        if end != text.len() {
-            let b = text.byte(end)
-            if b != '\n' && b != '\r' && b != '!' && b != '?' &&
-               !(b == '.' && (end + 1 == text.len() || text.byte(end + 1) <= 32)) { continue }
+    let at: u64 = 0
+    while start < text.len() {
+        let end = at
+        if at < text.len() {
+            let next = std.text.decode_char(text, at)
+            at += next.len
+            let c = next.c
+            let line = c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029
+            let period = c == '.' && (at == text.len() || std.text.is_whitespace(std.text.decode_char(text, at).c))
+            if !line && !period && c != '!' && c != '?' { continue }
         }
         let part = text[start..end]
-        start = end + 1
+        start = at
         if part.is_empty() || (!plan.code.is_empty() && !mentions_code(part, plan.code)) { continue }
         if plan.identifier && !contains_identifier(part) { continue }
         let clean = without_codes(part)

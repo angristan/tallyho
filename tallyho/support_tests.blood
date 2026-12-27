@@ -148,3 +148,38 @@ test "a serial number can identify the subject of an explicit value request" {
     assert support_note(q, ["Téléphone, numéro de série AB-123."])? is .MissingValue
     assert support_note(q, ["Téléphone bleu, numéro de série AB-123."])? is .Show
 }
+
+test "support separates sentences at Unicode spaces and line breaks" {
+    let q = "What time does GX-21 depart?"
+    for gap in [". ", ".\u{00a0}", ".\u{202f}", "\u{0085}", "\u{2028}", "\u{2029}"] {
+        assert support_note(q, ["GX-21 on hold${gap}Train departs at 09:00."])? is .MissingValue
+    }
+    assert support_note(q, ["GX-21 departs at\u{00a0}09:00."])? is .Show
+    assert support_note("What time does GX.21 depart?", ["GX.21 departs at 09:00."])? is .Show
+}
+
+test "support needs a subject beyond a requested attribute or a quantity" {
+    let q = "What is the confirmed manufacturer of the bicycle?"
+    assert !(support_note(q, ["Confirmed manufacturer of the curtain: Alpine."])? is .Show)
+    assert support_note(q, ["Confirmed bicycle manufacturer: Alpine."])? is .Show
+    let fr = "Quel est le fabricant confirmé du vélo ?"
+    assert !(support_note(fr, ["Fabricant confirmé du rideau : Alpine."])? is .Show)
+    assert support_note(fr, ["Fabricant confirmé du vélo : Alpine."])? is .Show
+    for amount in ["150g", "150 g"] {
+        let color = "What is the confirmed color of the $amount parcel?"
+        assert !(support_note(color, ["Confirmed: $amount bag is blue."])? is .Show)
+        assert support_note(color, ["Confirmed: $amount parcel is blue."])? is .Show
+    }
+}
+
+test "support distinguishes a device from a request for a phone number" {
+    for question in ["Where is my phone?", "Où est mon téléphone ?"] {
+        assert support_value(value_words(question)) is .Any
+    }
+    assert !(support_note("Where is my phone?", ["Confirmed: phone is in the cupboard."])? is .MissingValue)
+    for question in ["What is the phone number?", "Quel est le numéro de téléphone ?"] {
+        assert support_value(value_words(question)) is .Number
+    }
+    assert support_note("What is the confirmed phone number?", ["Confirmed phone in cupboard."])? is .MissingValue
+    assert support_note("What is the confirmed phone number?", ["Confirmed phone number: 1234567."])? is .Show
+}
