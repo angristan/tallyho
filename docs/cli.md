@@ -11,6 +11,12 @@ Use hyphens or underscores in command names. For example, `field_stats`
 and `field-stats` are equivalent. Each index read opens a fresh snapshot,
 so results from separate commands may reflect different commits.
 
+For [short questions](hybrid.md#search-short-notes-without-a-vector),
+`th question-clauses` reads a question and returns weighted lexical
+clauses. Pass the clauses, any filters and the original question to
+`th search-notes INDEX`. Check `answer` before showing the first hit
+as an answer. The ranked list remains available after abstention.
+
 For semantic search, use [external vectors](hybrid.md) with
 `commit-vectors`, `knn` and `hybrid`, or [train a local encoder](lsa.md)
 with `train-model`, `model-info`, `encode-text`, `commit-text` and

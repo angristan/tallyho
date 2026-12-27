@@ -4,7 +4,9 @@
 it, runs the queries and writes one JSON report. Search, fusion and
 metrics run in Blood. Start with lexical search and a locally trained
 encoder. Pretrained runs also need document and query vectors.
-See [0.12 answer assessment, FiQA and SciDocs](benchmarks/retrieval-012.md),
+See [0.14 answer coverage](benchmarks/retrieval-014.md),
+[0.14 public retrieval results](benchmarks/public-014.md),
+[0.12 answer assessment, FiQA and SciDocs](benchmarks/retrieval-012.md),
 the [0.10 ranking comparisons](benchmarks/retrieval-010.md),
 [earlier measurements](benchmarks/recall.md) and
 [coordinate formats](hybrid.md#coordinate-precision).
@@ -233,17 +235,22 @@ Normal indexing, query and LSA training limits still apply. Exit code
   A blank application question or an inspected field above 65,536 bytes
   keeps the `rrf6` order and records `evidence_skipped`. The verifier
   counts these cases and excludes them from evidence timing.
-- In 0.12, `assess_answers: true` marks runs with a vector space.
-  A projected query whose preference ran carries the native
-  [answer decision](hybrid.md#decide-whether-to-show-an-answer).
-  For each assessed vector run, `runs[i].answers` in the verifier
-  output compares five rules for showing the same `evidence` winner:
+- `assess_answers: true` marks vector runs and, since 0.14,
+  `questions lexical`. The native report includes an
+  [answer decision](hybrid.md#decide-whether-to-show-an-answer)
+  for projected queries and for lexical checks under `questions`,
+  unless the evidence check was skipped.
+  `runs[i].answers` in the verifier output compares five rules for
+  showing the same `evidence` winner:
   always, first in both branches,
   each of the two [transferred cutoffs](#replay-the-transferred-cutoffs)
-  separately, and the native decision. The last rule counts skipped or
-  unprojectable queries as abstentions. Precision is `null` when the
-  rule shows nothing. Runs follow command-line order, so the first
-  run in the examples above is lexical and has no `answers` field.
+  separately, and the native decision. The native rule abstains when a
+  check was skipped or an original-clause query lacked a projection.
+  For a missing projection under `questions`, it assesses the lexical
+  fallback with `search_notes`. The `always` rule shows any available
+  winner, including a fallback.
+  Precision is `null` when the rule shows nothing. Runs follow command-line
+  order. Plain `lexical` has no `answers` field; `questions lexical` does.
   Evaluate false returns on a set with negatives.
 - Native means cover all positive topics. The verifier rechecks those
   means and reports `quality` for the test split when present. A
@@ -268,8 +275,9 @@ Normal indexing, query and LSA training limits still apply. Exit code
   `vectors_sha256` includes the model, dimensions and vectors, excluding
   run-specific encoder timings. `input_sha256` includes those timings
   and the exact input whitespace. `ranking_sha256` covers ordered query
-  rows with timing fields omitted. Each report can use the current
-  method set or the complete original 0.9 set.
+  rows excluding timings and `answer`. Compare the decisions separately.
+  Each report can use the current method set or the complete original
+  0.9 set.
 - `--check-cosine` independently reconstructs stored values from the
   supplied binary32 inputs. It uses `math.hypot` and `math.sumprod` to
   compute every eligible cosine for exact search and each returned

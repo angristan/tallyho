@@ -3,11 +3,28 @@
 **Coming from 0.11 or earlier? Upgrade all readers and writers before
 the first write or compaction.**
 
-Tallyho 0.13 keeps the 0.12 formats. Both versions can exchange
-indexes, including compressed inline runs. Recompile embedded callers
-with the matching compiler and standard library.
+Tallyho 0.12, 0.13 and 0.14 use the same index formats, including
+compressed inline runs. Recompile embedded callers with the matching
+compiler and standard library. When moving to 0.14:
 
-Both versions read 0.11 indexes unchanged. A write that saves space
+- The default BM25 arithmetic and fusion settings are unchanged.
+  With `tantivy_f32`, [IDF rounding](scoring.md#tantivy-comparisons)
+  can change scores and ordering. Use the same version on every executor.
+- Pretrained `Auto` keeps the 0.13 evidence rules. To try the additional
+  cues, send `intent: "Expanded"`. Update exhaustive matches on
+  `EvidenceIntent`. Passage hits can report `preference_rank` when
+  the chosen citation came from rank three or four.
+- [Answer assessment](hybrid.md#decide-whether-to-show-an-answer) now
+  defaults to term support for built-in LSA and sketch model IDs when
+  the vector branch is enabled and a query vector is present. Use
+  `basis: "Terms"` to assess a lexical fallback or `basis: "Cosine"`
+  for cosine assessment on a built-in model. Older CLIs
+  can ignore `basis`. Upgrade before depending on it.
+- `open_ann` remains serial. The [parallel API](ann.md#open-large-sidecars-with-a-scheduler)
+  needs a task pool. Both read THA v1 and THG v1. The CLI uses the
+  parallel opener for large files when workers are available.
+
+All three versions read 0.11 indexes unchanged. A write that saves space
 by [compressing the inline frames](format-v3.md#inline-frames-and-packs)
 sets `0x80000` alongside `0x40000` on `CURRENT`. A 0.11 binary refuses
 that manifest. The guard can disappear on a spill or full compaction.
@@ -223,7 +240,8 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.13 platform checks](benchmarks/performance-013.md#compatibility-and-recovery)
+See the [0.14 platform checks](benchmarks/validation-014.md),
+[0.13 checks](benchmarks/performance-013.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/57c3a3ced87622d27cf8a864cbf43902edcd36b0#platforms).

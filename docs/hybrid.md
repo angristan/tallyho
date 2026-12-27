@@ -9,7 +9,8 @@ To learn a projection from local examples, see [Train a local text encoder](lsa.
 For approximate retrieval on the same typed index, see
 [HNSW with optional exact reranking](ann.md) and the
 [recall and memory comparison](ann-benchmark.md).
-See [answer selection and confidence](benchmarks/retrieval-012.md),
+See [two studies of when to show answers](benchmarks/retrieval-014.md),
+[earlier answer selection and confidence](benchmarks/retrieval-012.md),
 [earlier ranking comparisons](benchmarks/retrieval-010.md) and
 [pretrained retrieval and storage costs](benchmarks/recall.md).
 For [conversation search](conversations.md), Tallyho can index one
@@ -305,7 +306,8 @@ the original question as `EvidenceQuery`, `k` and `window`. It applies
 the same preferences as hybrid search, then checks lexical support
 before trimming. The returned `HybridPage` contains only lexical votes.
 The single branch uses RRF with constant 1. Read `hit.lexical` for the
-original BM25 rank and score.
+original BM25 rank and score. In the example, `allowed` is a `Vec<str>`
+of document IDs the caller may read.
 
 ```blood
 let words = tallyho.analyze(text, tallyho.Analyzer {})?
@@ -320,7 +322,10 @@ and common question cues less weight, then adds simple English stems
 or plural variants. It accepts 1–256 analyzed tokens of up to 1,024
 bytes each, including duplicates. Expansion stops at 256 clauses. Use
 your normal query builder for phrase syntax or a different language.
-An empty token list is invalid.
+An empty token list is invalid. The clause builder does not set the
+evidence policy. In the [confirmation study](benchmarks/retrieval-014.md),
+the `questions` option also selected `intent: .Expanded`. The example
+above uses `.Auto`.
 
 The CLI accepts the same inputs. For example, on a fresh index:
 
@@ -378,25 +383,29 @@ An ANN miss, a small `window` or a vector cutoff can hide a competitor.
 | `NoVector` | The winner has no vote from the vector branch |
 | `Weak` | Its cosine falls below the floor or it lacks lexical support |
 | `MissingText`, `TooLong` | No nonblank evidence, or its assessment exceeds the read limit |
-| `MissingCode`, `MissingValue` | A requested code or recognized kind of value is absent |
+| `MissingCode` | The requested code is absent |
+| `MissingValue` | A requested value is absent, or the exact code lacks topical support under the stricter checks |
 | `ConflictingStatus` | The text indicates the opposite of the requested status |
 | `Ambiguous` | Several distinct codes in the question, or insufficient support for this winner |
 | `Show` | The winner passed the checks below |
 
 `answer.basis` selects the test:
 
-- `Auto` uses `Terms` for built-in vector spaces and `Cosine` otherwise.
-  Built-in IDs start with `lsa-v1:` or `sketch-v1:` followed by exactly
-  64 lowercase hexadecimal digits. Use `Cosine` explicitly for an
-  external model with that naming scheme. On a missing `search_text`
-  projection, `Auto` returns `NoVector` for a lexical winner. Choose
-  `Terms` to assess the lexical fallback.
+- `Auto` uses `Terms` for an enabled vector branch with a built-in model
+  ID and `Cosine` otherwise. Built-in IDs start with `lsa-v1:` or
+  `sketch-v1:` followed by exactly 64 lowercase hexadecimal digits. Use
+  `Cosine` explicitly for an external model with that naming scheme.
+  With `vector_weight: 0` or a missing `search_text` projection, an
+  otherwise eligible lexical winner gets `NoVector` under `Auto`.
+  Choose `Terms` to assess the lexical fallback.
 - `Terms` requires a positive lexical score and supporting words in the
   stored text. Normally at least two distinct stems and half the topical
   query stems must match. The lexical winner must lead another eligible
   hit by a factor of at least 1.4. A matching code or clear status allows
   one shared topical stem and can waive the lead. A code plus a requested
-  value can also qualify. Status words alone cannot supply that stem.
+  value can also qualify. Status and question intent words alone cannot
+  supply that stem. For “What is currently confirmed about the bridge?”,
+  the reply “Currently confirmed” lacks a topic and gets `Weak`.
   A promoted result still needs at least half the best competing lexical
   score. `search_notes` always uses this basis. The choice of basis
   affects the assessment after ranking and never changes hit order.
@@ -423,11 +432,17 @@ value beyond the question's own words. With `Terms` or `Expanded`,
 it also checks units for recognized measurements, checks the noun
 for some counts and distinguishes calendar dates from times of day.
 For example, `GX-21 at 07:30` supplies a time but gives no seat
-count. If the question mentions `7:30`,
-`07:30` and `7 h 30` repeat the same time. A capitalized place can look
-like a person, and an unrelated quantity can pass. Tune thresholds on
-held-out examples for your encoder and workload. See the [0.12 results
-and false returns](benchmarks/retrieval-012.md#when-to-show-a-note-as-an-answer).
+count. Both `5 hrs` and `5hrs` can supply a duration; `5h30` is a
+clock reading. If the question mentions `7:30`, `07:30` and `7 h 30`
+repeat the same time. A capitalized place can look
+like a person, and an unrelated quantity can pass. With `Terms` or
+`Expanded`, an exact code alone can also yield `MissingValue` on
+a confirmation question or one with at least three topical stems if
+the reply supplies neither a value nor a shared topical stem.
+Tune thresholds on held-out examples for your encoder and workload.
+See the [0.14 answer
+checks](benchmarks/retrieval-014.md#notes-rank-and-answer-separately)
+and [earlier false returns](benchmarks/retrieval-012.md#when-to-show-a-note-as-an-answer).
 `Show` is a heuristic: verify the cited text before relying on it. If
 ranking itself needs an oversized field, the existing `Limit` error
 still applies.

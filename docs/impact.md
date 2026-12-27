@@ -94,6 +94,7 @@ summary answers the query. If the cutoff fails, opening the primary
 cursor checks its CRC. Damage to unused primary bytes can go undetected
 until primary access or `verify`.
 
-See the [two-million-document comparison](benchmarks/scale.md) for
-warm timings with both collectors, and the [regression tests](../tallyho/impact_tests.blood)
-for cross-segment cutoffs, norm collisions, overflow and damaged lists.
+See [timings after edits](benchmarks/parity-014.md#final-comparison)
+and the [earlier two-million-document comparison](benchmarks/scale.md).
+The [regression tests](../tallyho/impact_tests.blood) cover cross-segment
+cutoffs, norm collisions, overflow and damaged lists.

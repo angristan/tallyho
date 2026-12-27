@@ -176,7 +176,9 @@ To use local vectors without training an LSA projection, fit a
 [`SketchModel`](../tallyho/sketch.blood) on a sample of documents.
 Use the same model for documents and queries. It needs no external
 encoder. It measures shared stems and prefixes; unrelated words can
-collide and translations may share no features.
+collide and translations may share no features. Pass the training texts
+as `examples: Vec<str>`. Declare `dense` as a stored, single-valued
+[`Bytes` field](hybrid.md#try-the-cli) in `schema`.
 
 ```blood
 let model = tallyho.fit_sketch(examples, tallyho.SketchOptions {})?
@@ -200,4 +202,7 @@ Snowball stemmer. Tokens longer than 128 bytes are skipped. The most
 frequent stems get at most three quarters of the coordinates; two
 signed hashes place other stems and four-byte prefixes in the remainder.
 An encoded text is also limited to 256 KiB. See [answer assessment](hybrid.md#decide-whether-to-show-an-answer)
-for why lexical support matters with this model.
+for why lexical support matters with this model. Compare
+[fictional notes and conversations](benchmarks/retrieval-014.md) and
+[public document retrieval](benchmarks/public-014.md) before choosing
+between lexical queries, sketches and LSA.

@@ -6,7 +6,9 @@ messages that supplied the text and optional context on either side.
 A long thread gets one place in the results. Use
 [`best_passage`](passages.md) for a lexical excerpt from a document you
 already found.
-See [first and second answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
+
+Start with [a text-only question](#ask-a-question-without-vectors) or
+[the vector example](#try-it-with-the-cli). See [first and second answer coverage](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange),
 [measured costs](benchmarks/passages.md) and the
 [replay instructions](passage-benchmark.md).
 
@@ -60,6 +62,47 @@ For lexical search, omit `embedding` and supply, for example,
 `"lexical":{"clauses":[{"field":"body","text":"ranger"}]}`.
 Supply both to fuse their rankings. To index only text, omit `model`,
 `dimensions` and `vectors`.
+
+## Ask a question without vectors
+
+For a text-only index, `question-clauses` turns a plain English or
+French question into weighted terms. Pass the original question as
+`evidence` to let the engine compare the replies. These are separate
+choices. This example uses both, as in the
+[lexical question comparison](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange).
+It runs with `th` and `jq` on a fresh index.
+
+```sh
+(
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+idx="$tmp/index"
+th commit-passages "$idx" <<'JSON'
+{"expected_generation":0,"batch":{"scope":"relay",
+ "sources":[{"id":"race","messages":[
+   {"id":"q1","role":"user","text":"What time was proposed for the relay?"},
+   {"id":"a1","role":"assistant","text":"We proposed midnight."},
+   {"id":"q2","role":"user","text":"Did the ranger reply?"},
+   {"id":"a2","role":"assistant","text":"The approved time is 04:40."}
+ ]}]}}
+JSON
+
+question='What time was approved for the relay?'
+terms=$(jq -nc --arg text "$question" '{text:$text}' | th question-clauses)
+jq -nc --arg question "$question" --argjson terms "$terms" \
+  '{scope:"relay",lexical:{clauses:$terms},k:5,window:12,
+    evidence:{text:$question,intent:"Expanded"},second_match:true,context:1}' |
+  th search-passages "$idx"
+)
+```
+
+Read `hits[0].passage.parts` to locate the messages. Without `evidence`
+the proposed time ranks first. With it, `promoted` is `Current` and
+the first match contains `a2` (04:40). The proposal in `a1` appears in
+both `second_match` and `before`. Display it just once. In a long
+conversation two relevant exchanges can be far apart, so a second
+match can be more useful than extra surrounding text.
 
 ## Split at message boundaries
 
@@ -219,27 +262,31 @@ and unlabelled text can identify an exchange. Only assistant or
 unlabelled text supplies decision cues. Other roles still participate
 in ordinary search.
 
-An exact code can promote one source to the front. Within a source the
-engine checks the leading passage, its eligible runner-up and, for codes,
-the other branch's best passage. For a time preference it compares close
-matches in the first eight sources. With `Auto` or `Expanded`, only the reply or
-unlabelled text can supply a requested value or status. A bare
-confirmation cannot displace a supplied value on wording alone.
-Both keep the leading citation when these signals tie. The runner-up
-must be within 0.15 cosine or at least half the original lexical score.
+An exact code can promote one source to the front. The engine checks
+the first eight sources in each branch. Within an eligible source it
+looks at the leading passage, its eligible runner-up and the other
+branch's best passage. An exact code can win regardless of the score
+gap. The other branch can supply it outside the leading pair.
+
+For a time preference the engine compares close matches in the first
+eight sources of the combined ranking. To win on status, the runner-up
+must be within 0.15 cosine or have at least half the original lexical
+score. With `Auto` or `Expanded`, only the reply or unlabelled text
+can supply a requested value or status. A bare confirmation cannot
+displace a supplied value on wording alone. Both intents keep the
+leading citation when these signals tie.
 
 If `Expanded` infers a time preference without a single distinct code,
-it can also inspect
-eligible passages at ranks three and four of the winning branch. Each
-must be within 0.08 cosine or at least half the original lexical score.
-Selecting one sets `preference_rank` to 3 or 4. The
-extra passages have no effect on branch scores or the source rank.
-The check stops once a favorable, unambiguous reply supplies the
-requested kind of value. The default `Auto`, explicit time preferences
-and exact code selection keep the original two-citation comparison.
+it can also inspect eligible passages at ranks three and four of the
+winning branch. Each must be within 0.08 cosine or have at least half
+the original lexical score. Selecting one sets `preference_rank` to
+3 or 4. The extra passages have no effect on branch scores or the
+source rank. The check stops once a favorable, unambiguous reply
+supplies the requested kind of value. `Auto`, explicit time preferences
+and questions with a single code compare status only within the leading
+pair.
 
-With explicit
-`Earlier` or `Current`, chronology can break a tie in status within
+With explicit `Earlier` or `Current`, chronology can break a tie in status within
 0.08 cosine or at least 80% of the best lexical score. Earlier ordinals
 win for `Earlier`, later ones for `Current`. Passage queries support
 citation selection only; [answer assessment](hybrid.md#decide-whether-to-show-an-answer)
@@ -247,7 +294,8 @@ applies to document queries. A selection change sets `promoted`. The source keep
 its score and branch maxima. If the primary citation changes, requesting
 `second_match` also returns the original winner. Context follows the new
 primary. The engine considers the alternative even if `second_match` is
-false. See [the 0.12 comparison](benchmarks/retrieval-012.md#which-exchange-answers-the-question)
+false. See [the 0.14 confirmation](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange)
+and [the 0.12 comparison](benchmarks/retrieval-012.md#which-exchange-answers-the-question)
 for how often a second match or adjacent context supplied the answer.
 
 New passage indexes use catalog version 2. A message part with

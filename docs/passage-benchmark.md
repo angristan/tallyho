@@ -4,7 +4,8 @@ The [passage search API](conversations.md) returns a conversation and
 the exchange that matched. The first benchmark asks how often each is
 correct. The second measures the cost and recall of grouped search as
 the index grows. Both use a native Blood executable and disposable
-indexes. See [0.12 reply selection](benchmarks/retrieval-012.md#which-exchange-answers-the-question),
+indexes. See [0.14 citation selection at two lengths](benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange),
+[0.12 reply selection](benchmarks/retrieval-012.md#which-exchange-answers-the-question),
 [0.10 answer coverage](benchmarks/retrieval-010.md#conversation-rank-and-the-answering-message),
 the [earlier passage study](benchmarks/passages.md) and
 [retained graph measurements](benchmarks/portable.md#refreshing-one-exchange).
@@ -66,7 +67,8 @@ with your own trusted runtime, model and dispatch directory. Set
 itself has no model or inference runtime dependency.
 
 ```bash
-for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long}; do
+for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long} \
+            {conversations-014,conversations-014-confirm}{,-long}; do
   encoded="$work/$name-encoded.json"
   "$python" -BsP tests/recall/encode.py "$model" "$dispatch" \
     < "$work/$name.json" > "$encoded"
@@ -99,8 +101,9 @@ prefix uses the original clauses and `Auto`. To reproduce the earlier
 [0.14 comparison](benchmarks/retrieval-014-candidate.md), use its
 frozen revision: it expanded evidence even without the prefix.
 
-Use `--passages questions sketch 2048` for the lexical sketch. The local encoders fit on passages
-alone and use that one space for both layouts. The verifier counts absent
+Use `--passages questions sketch 2048` for the lexical sketch.
+The local encoders fit on passages alone and use that one space for
+both layouts. The verifier counts absent
 query projections as `missing_projections` once per question. It checks
 that the vector page is empty and that every other affected method
 returns the corresponding lexical page, including any preference.
@@ -207,11 +210,15 @@ exhaustive F32 runs against a separate `th` built from 0.11 (`57146fa`).
 The [0.10 study](benchmarks/retrieval-010.md) used 0.9 (`b7e2892`).
 Set `reference` to the path of that trusted executable. Use Python
 3.12+ in the same shell as the pretrained replay. Run the command
-from the checkout containing the checker (`d69581f` or later).
+from the checkout containing the checker. For [0.14](benchmarks/retrieval-014.md),
+use the 0.14 checker and set `reference` to each measured revision's
+own CLI. For `questions` and `expanded`, use the corresponding report
+filename in place of `768-F32.json` and a separate output file.
 The benchmark revisions `4cc5c0c` and `77fd193` predate `--reference-th`.
 
 ```bash
-for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long}; do
+for name in {passages,passages-heldout,conversations-blind,conversations-012}{,-long} \
+            {conversations-014,conversations-014-confirm}{,-long}; do
   python3 -ISB tests/recall/passages.py --reference-th "$reference" \
     "$work/$name-encoded.json" "$work/$name-768-F32.json" \
     > "$work/$name-checked.json"
@@ -219,12 +226,14 @@ done
 ```
 
 The [optional checker](../tests/recall/passage_scores.py) builds two
-temporary lexical indexes with the reference CLI. It asks for the first
-12 sources using one `raw_term` clause per analyzed question token.
-It computes all cosines from the exported binary32 coordinates, keeps
-each source's best two exchanges and ranks sources by their maximum.
-It then combines the two windows using the fixed rules. Equal votes
-select the vector branch for citations.
+temporary lexical indexes with the reference CLI. It uses
+`question-clauses` for `questions` runs and one `raw_term` clause per
+analyzed token otherwise. It fetches every matching lexical hit and
+groups the hits by source. Independently, it computes all cosines from
+the exported binary32 coordinates. Each branch retains up to four
+exchanges per source and ranks sources by their best score. The checker
+combines the first 12 sources from each branch using the fixed rules.
+Equal votes select the vector branch for citations.
 
 `runs[0].oracle` counts source hits checked across both layouts and
 all five ranks. The six base methods must agree on source order,

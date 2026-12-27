@@ -1,6 +1,7 @@
 # Persistent search benchmark
 
-See [0.13 single terms and write latency](benchmarks/performance-013.md),
+See [0.14 BM25 rankings, cached impacts and deeper pages](benchmarks/parity-014.md),
+[0.13 single terms and write latency](benchmarks/performance-013.md),
 [0.12 search, reopening and single-precision BM25](benchmarks/performance-012.md),
 [0.11 compaction, durable writes and ranking checks](benchmarks/performance-011.md),
 [0.10 filtered search, updates and score checks](benchmarks/performance-010.md),
@@ -213,6 +214,13 @@ compare both first calls, start a separate process for each order with
 one query. This gives each collector a fresh reader; cached file pages
 can still affect both. Both collectors must agree on every hit ID and
 score bit in rank order.
+
+Set `"cached_impacts":true` at the top level to benchmark
+[`top_k_cached_impacts`](impact.md#reusing-a-validated-summary) on
+immutable files. It changes only the `top_k` calls. Counted search can
+populate the cache, so use `"top_first":true` and a single query to
+measure the first top-only call. This option can defer detection of
+damage to previously checked postings.
 
 To time a stored document read before searching, include a top-level
 `"get_id":"d00000000"` with an existing ID. `get_ns` measures `get` on

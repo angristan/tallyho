@@ -30,7 +30,7 @@ The nearest hit is `b`; fusion ranks `a` first. The last command reports
 two unchanged vectors. `build-ann` and `sync-ann` replace the cache.
 Query commands map, verify and sync the cache without saving.
 Each invocation pays those costs. Use the library for repeated queries.
-See [opening a million-vector index](benchmarks/performance-012.md#opening-a-million-vector-index)
+See [serial and parallel opening at one million vectors](benchmarks/ann-014.md)
 for measurements with and without a trusted receipt.
 
 ## Reuse a reader in Blood
@@ -306,16 +306,25 @@ published replacement. Either needs sync on load.
 
 `open_ann_parallel(root, cache_path, checkpoint)` accepts the same optional
 receipt and returns the same `Ann` as `open_ann`. It also needs
-`std.tasks.Tasks`. For example, inside a function that can fail with
-`tallyho.Error`:
+`std.tasks.Tasks`. Provide the pool in `main` or reuse the caller's
+scheduler. This program opens the files from the [CLI example](#try-the-cli):
 
 ```blood
-provide { std.sys.Host, std.tasks.PoolTasks } {
-    let reader = tallyho.open_ann_parallel(root, cache_path)?
-    defer tallyho.close_ann(move reader)
-    // Reuse reader across requests.
+namespace example
+
+pub fn main() fails { tallyho.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let reader = tallyho.open_ann_parallel("demo", "demo.ann")?
+        defer tallyho.close_ann(move reader)
+        let count = tallyho.ann_count(reader)
+        std.sys.Stdio.eprintln("$count vectors")
+    }
 }
 ```
+
+The example prints `2 vectors`. In a helper, declare
+`needs { std.sys.Fs, std.tasks.Tasks }` and leave the providers in
+`main`. Keep the reader across requests.
 
 The CLI uses this opener for saved graphs. A scheduler width of one
 (`BLOOD_THREADS=1` with native `PoolTasks`) or a sidecar under 16 MiB

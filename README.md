@@ -9,12 +9,46 @@ Keep the original data so you can rebuild. Tallyho uses its own
 [formats 1–11](docs/format-v3.md) and cannot read Tantivy indexes.
 [Conformance tests](docs/conformance.md) compare selected behaviors.
 
+[Try the CLI](#try-it) · [Embed in Blood](#embed-the-library) ·
+[Choose a feature](#choose-a-feature) · [Upgrade an index](docs/compatibility.md)
+
+Three local 0.14 studies cover:
+
+- [Retrieval](docs/benchmarks/retrieval-014.md). On 112 fictional
+  questions, lexical search with question clauses and `Expanded`
+  evidence found the right reply first 57 times, up from 46. On longer
+  conversations that rose from 40 to 53. For pretrained vectors, keep
+  the original clauses and `Auto`: `Expanded` lost five first replies
+  on the longer set. On [five public collections](docs/benchmarks/public-014.md),
+  question clauses improved recall at 100 on four but improved nDCG at
+  10 only on NFCorpus.
+- [Opening an ANN reader](docs/benchmarks/ann-014.md). On the Linux
+  host with Blood 0.0.23, eight workers opened a million vectors on
+  warm files in 1.98 s, down from 5.44 s. A matching trusted save
+  receipt brought that to 1.46 s. The [Blood 0.0.24 VM replay](docs/benchmarks/ann-014.md#replay-with-blood-0024)
+  missed the two-second receipt target even with the files in RAM.
+  A smaller graph used more peak memory with the parallel opener.
+- [BM25 and Tantivy](docs/benchmarks/parity-014.md). With single-precision
+  scoring and matched settings, strict rank reversals fell from 44,594
+  to zero on the ten-million-document corpus. Different token totals
+  still changed rankings on compacted tickets. Default Tallyho had
+  lower medians in 25 of 30 [top-only timing comparisons](docs/benchmarks/parity-014.md#the-full-workload-against-native-tantivy)
+  on the host. Tantivy was faster at returning deeper pages for a
+  frequent term. For immutable snapshots, see the trade-off in
+  [reusing impact summaries](docs/impact.md#reusing-a-validated-summary).
+
+See [0.14 validation](docs/benchmarks/validation-014.md) for cross-platform
+checks, compatibility with existing files and remaining limitations.
+
+<details>
+<summary>Earlier measurements and remaining write latency</summary>
+
 The [0.13 study](docs/benchmarks/performance-013.md) compares search
 and writes with 0.12. After 100 small commits on ten million documents,
 repeated top-20 searches took 3.510 → 0.245 ms for a rare term and
 12.089 → 5.545 ms for a common one. First calls cost more. Reusing a
 buffered writer saved work, but durable commits still stalled in
-filesystem syncs. Version 0.13 keeps the 0.12 index formats.
+filesystem syncs. Versions 0.13 and 0.14 keep the 0.12 index formats.
 
 Two studies compare 0.12 with 0.11:
 
@@ -39,6 +73,8 @@ Earlier studies cover [0.11 graph updates](docs/benchmarks/ann-011.md),
 [cold reads](docs/benchmarks/cold-09.md), [million-vector search](docs/benchmarks/ann-09.md),
 [static lexical workloads](docs/benchmarks/performance-08.md) and
 [full and quantized graphs](docs/benchmarks/ann-08.md).
+
+</details>
 
 **Upgrading an existing index?** Read
 [compatibility and upgrades](docs/compatibility.md) before writing.
@@ -141,7 +177,9 @@ format 11 even if you disable indexing on the field.
 Use the [workspace](workspace.blood) and [CLI package](cli/package.blood)
 as templates. Include `tallyho` and its `regex` dependency, and declare
 `Dep { name: "tallyho", caps: [.Fs, .Scheduler] }` in the application.
-A transient search needs no filesystem service:
+For `blood test`, also include `pkg/verify` in the workspace: `regex`
+declares it as a test dependency. A transient search needs no filesystem
+service:
 
 ```blood
 priv fn example() -> tallyho.Page fails { tallyho.Error } {
@@ -192,6 +230,9 @@ for a persistent example, failure handling and limits.
   Cranfield and SciFact. Enable
   [Tantivy Boolean parsing and wildcard scores](docs/boolean-compatibility.md)
   independently of scoring and phrase options.
+- **Short questions:** [build lexical clauses and check an answer](docs/hybrid.md#search-short-notes-without-a-vector)
+  or [fit a lexical sketch](docs/lsa.md#try-a-lexical-sketch). Both work
+  offline. Keep the list available when the engine abstains.
 - **Semantic search:** [train a local text encoder](docs/lsa.md) on your
   corpus or supply your own [dense embeddings](docs/hybrid.md). Search
   by exact cosine similarity, use a [full or quantized HNSW graph](docs/ann.md)
@@ -204,7 +245,7 @@ for a persistent example, failure handling and limits.
   [ANN recall, latency and reader memory](docs/ann-benchmark.md).
 - **Long conversations:** [index and search individual exchanges](docs/conversations.md).
   Return one hit per conversation with original message IDs, byte ranges
-  and nearby context. [Compare whole conversations with passages](docs/benchmarks/retrieval-012.md#which-exchange-answers-the-question)
+  and nearby context. [Compare whole conversations with passages](docs/benchmarks/retrieval-014.md#conversations-the-right-source-can-cite-the-wrong-exchange)
   on synthetic bilingual histories.
 - **Results:** [collectors](docs/collectors.md), [sorting](docs/sorted.md),
   [passages](docs/passages.md), [highlighted pages](docs/highlighted.md)
