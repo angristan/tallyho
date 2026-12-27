@@ -1,5 +1,8 @@
 # Tallyho 0.16 validation
 
+> Consumer checks used a separate, unpublished fast-resume branch.
+> The Tallyho builds and tests run independently of that application.
+
 **A 0.15 index needs no rebuild.** Both versions read and updated
 each other's indexes on Linux. Embedded callers need to recompile.
 Check the [new enum case and scheduler requirements](../compatibility.md)
@@ -203,7 +206,7 @@ and compatibility checks. We have no physical ARM measurements.
   build and the ARM64 build running under QEMU in the VM. On clean
   and edited copies of all three workloads, each returned 272
   collector pages over 544 timed calls. All pages matched the
-  [0.15 page hashes](parity-015.json). Both builds also reproduced
+  [0.15 page hashes](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json). Both builds also reproduced
   12 lexical reports: `Auto` and `Support` on all six fictional inputs.
 - We alternated x86-64 and ARM64 fast-resume writers on 512 synthetic
   sessions, once starting on each architecture. Four edits and a
@@ -294,7 +297,7 @@ For the ARM64 benchmark use the [parity requests](parity-016.md#reproduce)
 and one repeat per collector. Use `wide` for tickets and 2M, `first33`
 for 10M. Run serial with one worker, parallel with four, then top-first
 parallel with eight and top-first cached with four. Compare compact
-sorted-key JSON for both hit arrays with `checks` in `parity-015.json`.
+sorted-key JSON for both hit arrays with `checks` in [parity-015.json](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json).
 For the [lexical inputs](retrieval-016.md#reproduce) use four workers.
 Remove the fields described under `method.legend.canonical` in
 [retrieval-016.json](retrieval-016.json) before comparing reports.

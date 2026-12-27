@@ -42,6 +42,46 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## Snowball algorithms
+
+The [analyzers](docs/analyzer-compatibility.md) implement the classic
+English, French, German, Italian and Spanish Snowball algorithms in Blood.
+For the algorithm sources and license, see
+[Snowball](https://github.com/snowballstem/snowball/tree/3cc18577c85ae6aedc5e7d2d5671974aaba5dc61/algorithms)
+and its [copyright notice](https://github.com/snowballstem/snowball/blob/3cc18577c85ae6aedc5e7d2d5671974aaba5dc61/COPYING).
+
+```text
+Copyright (c) 2001, Dr Martin Porter
+Copyright (c) 2004,2005, Richard Boulton
+Copyright (c) 2013, Yoshiki Shibukawa
+Copyright (c) 2006-2025, Olly Betts
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the name of the Snowball project nor the names of its contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## Tantivy
 
 [License](https://github.com/quickwit-oss/tantivy/blob/0.26.2/LICENSE)
@@ -92,3 +132,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Blood
+
+The CLI uses Blood’s standard library and regular expression package.
+The Nix build includes Blood’s [MIT license](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/LICENSE),
+[third-party notices](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/THIRD-PARTY-NOTICES.md)
+and [Unicode license](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/UNICODE-LICENSE.txt)
+under `share/doc/tallyho/blood/`.
+
+## Static Linux builds
+
+The Nix builds of `th` and the benchmark binaries include notices for
+[musl 1.2.6](licenses/musl.txt) and
+[LLVM compiler-rt 21.1.8](licenses/compiler-rt.txt) under
+`share/doc/tallyho/licenses/`. See the [musl release](https://musl.libc.org/releases/musl-1.2.6.tar.gz)
+and [compiler-rt license](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/compiler-rt/LICENSE.TXT).

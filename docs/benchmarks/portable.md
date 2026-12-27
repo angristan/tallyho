@@ -7,7 +7,7 @@ loaded for that step. Keep the pair open when updates are frequent.
 
 The [Linux CLI](../compatibility.md#build-targets) runs as a single
 executable. The compiler runs on the build host only. All measurements
-below used synthetic data on Linux x86-64. [Trial data](portable.json)
+below used synthetic data on Linux x86-64. [Trial data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/portable.json)
 include host glibc and static musl builds. Unless marked static,
 timings below use the host build.
 
@@ -241,7 +241,7 @@ The page tables report medians of three trials' warm percentiles
 Passage retrieval uses the median of three per-trial query medians.
 Maintenance times are medians of the single operations in those three
 trials. The static page and passage columns each use one additional run.
-The [trial data](portable.json) give nanoseconds, counts, sizes and
+The [trial data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/portable.json) give nanoseconds, counts, sizes and
 executable SHA-256 digests. Under `rankings`, each row lists ten
 `source:passage` identifiers for one query in rank order. The orders
 were identical across trials for each size and search method, so the

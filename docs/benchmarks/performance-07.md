@@ -11,7 +11,7 @@ On a separate two-million-document index, the broad fuzzy prefix took
 That index stayed byte-for-byte identical. The two workloads exercise
 different storage layouts.
 
-[Trial data](performance-07.json) include executable hashes, resource
+[Trial data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-07.json) include executable hashes, resource
 measurements, queries, totals and ordered results. All inputs were
 synthetic. The [earlier comparison with native Tantivy](scale.md) used
 different builds and host conditions.
@@ -255,7 +255,7 @@ Before a cold launch, we synced each file and requested eviction with
 pages. We checked residency with `mincore` immediately before launch.
 This leaves the machine's other files alone. Executable pages, filesystem
 metadata and device caches could stay warm. See `page_cache` in the
-[trial data](performance-07.json).
+[trial data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-07.json).
 
 ## Retrieval checks
 

@@ -601,7 +601,7 @@ went first. Serial results above come from uninstrumented engine code.
 
 ## Complete rankings
 
-Tallyho reproduced the [0.15 score streams](ranking-015.json) exactly:
+Tallyho reproduced the [0.15 score streams](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-015.json) exactly:
 **72 streams, 552 query lists and 782,258,218 matches** per replay.
 These counts include repeated documents under different queries and
 scoring options. We used five snapshots of each corpus: clean, one
@@ -783,7 +783,7 @@ Run `exact` and `top_k` separately.
 ### Recheck the scores
 
 Use the `queries`, `snapshots` and `rankings` under `fixtures` in
-[ranking-015.json](ranking-015.json) and six workers. Start with
+[ranking-015.json](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-015.json) and six workers. Start with
 the listed queries. Turn off `tantivy_norms` if the mode contains
 `raw`. Set `tantivy_stats` if it contains `physical` or is exactly
 `f32` or `reverse`. Set `tantivy_f32` for modes starting with `f32`
@@ -799,7 +799,7 @@ native side. Include only `body` for ordered indexes and `body` and
 
 For offset and weighted controls, reuse the [offset pages](parity-015.md#checking-offsets)
 and [weighted fixtures](parity-015.md#weighted-queries) under `after_crc`
-in [validation-015.json](validation-015.json). Use one repeat on the
+in [validation-015.json](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-015.json). Use one repeat on the
 0.16 benchmark, checking both collectors in each of three configurations:
 ordinary; `parallel_open`, `parallel_exact` and `parallel_top`; and
 `cached_exact`, `cached_impacts` and `top_first`. Sort nonnegative scores

@@ -15,7 +15,7 @@ under the same delay. A real 3.434-second interval in an earlier build
 allowed 109 rounds, including broad queries. The caller still joins
 the commit and must check its result before reporting success.
 
-[Measurements, inputs and per-step timings](foreground-015.json) ·
+[Measurements, inputs and per-step timings](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/foreground-015.json) ·
 [Reader behavior](../live-readers.md#skip-a-contended-reload) ·
 [Validation](validation-015.md)
 
@@ -42,7 +42,7 @@ visible generation and checkpoint before retrying.
 
 Each series starts with 200 segments on Btrfs. A fresh copy receives
 100 small commits, each replacing eight documents and deleting two.
-The host measurements use the builds listed in the [data](foreground-015.json).
+The host measurements use the builds listed in the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/foreground-015.json).
 There, `revisions.final` refers to `f358a30`, used for the paired
 blocking comparison and the first foreground measurements. `after_crc`
 covers a second foreground comparison on `e70b5b5`, after the
@@ -105,16 +105,17 @@ readers and requires the expected generation. All 100-commit replays
 reached generation 300 with matching manifest and packs. No step reached the
 8,192-round cap. Every observed completion followed the final sync.
 
-The [data](foreground-015.json) include all 36,524 pending round
+The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/foreground-015.json) include all 36,524 pending round
 durations from 32 host runs in `pending_round_ns`. Each array uses
 observation order. Split it by the `pending` count in each `step`
 row to recover individual commits. For example, from the repository
 root, recompute the final host p99s in ms:
 
 ```sh
+git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/foreground-015.json |
 jq '.pending_round_ns.after_crc | map_values(
   sort | .[((length * 0.99 | ceil) - 1)] / 1000000
-)' docs/benchmarks/foreground-015.json
+)'
 ```
 
 ### Real syncs
@@ -232,7 +233,7 @@ test persistence across power loss or predict disk latency.
 Use the [10M fixture recipe](performance-013.md#reproduce) with the
 0.14 benchmark to build the clean snapshot. Keep the `mixed` and
 `cheap` requests and point `clean` to the clean index. Check hashes
-against the [data](foreground-015.json). On Linux, set `scratch` to
+against the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/foreground-015.json). On Linux, set `scratch` to
 the absolute path of a private directory on the same reflink-capable
 filesystem as `clean`. Run the following in Bash with room for copies.
 The example uses the current toolchain. The measured builds used

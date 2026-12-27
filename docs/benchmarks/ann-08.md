@@ -71,7 +71,7 @@ phases and both filter settings.
 
 All 2,400 adaptive searches returned ten hits. None performed an exact
 fallback. With other filters a short page can trigger a full scan.
-The [trial data](ann-08.json) also cover search without reranking,
+The [trial data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ann-08.json) also cover search without reranking,
 fixed reranking, p95 and p99. All 204 shared control measurements matched 0.7
 on recall and number returned, including 12 exact controls.
 The four final graph sidecars matched 0.7 byte for byte.
@@ -162,7 +162,7 @@ in 0.8 in this single run; synchronization after that edit took 417 and
 ## Reproduce
 
 Use the [same toolchain and host settings](performance-08.md#reproduce).
-The [JSON](ann-08.json) records revisions, executable hashes and
+The [JSON](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ann-08.json) records revisions, executable hashes and
 measurements. The 0.8 timings use `22b48e4dd8ca7e6001a81a058aeb49196dfe3b9b`,
 before the final changes to rectangular lexical scoring. The 0.7
 baseline is `5941c50e62c11a654d7ed8784cc47e24a078e61c`. We ran the

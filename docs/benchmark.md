@@ -80,8 +80,10 @@ checks the IDs and score bits on every repeat, plus the total in
 `exact` mode. It uses serial APIs because each worker has separate
 counters. Mapped files and peak resident memory need separate measurements.
 
-The Nix package installs `th` and builds `bench-th` as a check. To keep
-both binaries, start in a clean disposable copy of the source tree. These
+The default Nix package builds `th`. The optional [integration checks](../checks.nix)
+also compile and test the benchmark. Use [bench.nix](../bench.nix) to keep the
+benchmark binaries on Linux. For a manual build of both programs, start in
+a clean disposable copy of the source tree. These
 commands use the compiler and library sources from [pkgs.nix](../pkgs.nix):
 
 ```sh

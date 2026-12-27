@@ -1,6 +1,6 @@
 # Tallyho 0.1.0 release candidate
 
-**25 December 2026 · Experimental · Local build**
+**25 December 2026 · Historical build notes**
 
 Tallyho embeds full-text search in a Blood application. You can also use
 the `th` JSON CLI from another language. Both run without a server. Start
@@ -9,9 +9,9 @@ with the [working examples](../README.md#try-it) or the
 `5f14bb2825560a93493347d646047bfd771c9abf`.
 
 Use this candidate for evaluation with data you can reindex. The API and
-file format can change. There is no published package or tag. The
-[third-party notices](../THIRD_PARTY_NOTICES.md) cover the included
-materials; a license for Tallyho itself remains to be chosen.
+file format can change. This candidate had no package or tag. The current source uses the
+[MIT license](../LICENSE). See the [third-party notices](../THIRD_PARTY_NOTICES.md)
+for included materials.
 
 ## What you can do
 
@@ -96,10 +96,11 @@ index was smaller and took longer to build.
 
 ## Reproduce the checks
 
-Run `nix-build --no-out-link` and `nix-build checks.nix --no-out-link` from
-the repository root. The [first build](../default.nix) runs Blood tests
-and builds both entry points. The [second](../checks.nix) runs the Python
-oracle, expression, recovery and CLI suites. Neither requires Tantivy.
+In the current checkout, run `nix-build --no-out-link` from the repository
+root to test the engine and build [the CLI](../default.nix). Run
+`nix-build checks.nix --no-out-link` to [include the benchmark](../checks.nix)
+and run the Python oracle, expression, recovery and CLI suites. Neither
+command requires Tantivy.
 
 For the independent native tests and optional comparisons, prepare a
 disposable [benchmark workspace](benchmark.md#prepare-the-workspace) and
@@ -120,24 +121,6 @@ done
 
 ### Legacy migration
 
-In the local repository with both archive branches, run the following
-from the root. The [migration test](../tests/migration.py) builds synthetic
-indexes with the original writers, then checks mixed generations, rejection
-of incompatible writes and compaction into format 3.
-
-```sh
-(
-set -eu
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
-for version in 1 2; do
-  mkdir "$tmp/v$version"
-  git archive "archive/format-$version" -o "$tmp/source.tar"
-  tar -xf "$tmp/source.tar" -C "$tmp/v$version"
-done
-v1=$(nix-build --no-out-link "$tmp/v1/default.nix")
-v2=$(nix-build --no-out-link "$tmp/v2/default.nix")
-current=$(nix-build --no-out-link)
-python3 -ISB tests/migration.py "$v1/bin/th" "$v2/bin/th" "$current/bin/th"
-)
-```
+The original migration test used two pre-repository writers, available
+only in local archives. The [current instructions](compatibility.md#reproduce-the-migration-checks)
+cover the published revisions and explain how to supply the earlier writers.

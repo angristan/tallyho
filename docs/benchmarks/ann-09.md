@@ -272,7 +272,7 @@ with `bench_bin` set to the absolute path of `bin/bench-static` from
 [bench.nix](../../bench.nix). Run the uniform sequence again with
 131,072 rows for the smaller control. Use `52f56f8`
 for the 0.8 engine with the scale driver and `41f07ed` for the main
-0.9 reader and construction study. The [data](ann-09.json) record
+0.9 reader and construction study. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ann-09.json) record
 full commits, SHA-256 hashes, options, raw process costs, query summaries
 and ordered page digests. Growth, edits and another 3,600-page
 confirmation used `26232d7`. Replays with `4e8f032`, `380add5` and

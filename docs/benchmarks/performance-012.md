@@ -26,8 +26,8 @@ See the [retrieval study](retrieval-012.md) for answer accuracy and
 public collections, and [reproduction steps](#reproduce) for the
 builds, machine and inputs.
 
-[Search and write data](performance-012.json) · [ANN data](ann-012.json) ·
-[Ranking data](ranking-012.json)
+[Search and write data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-012.json) · [ANN data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ann-012.json) ·
+[Ranking data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-012.json)
 
 ## Search on a fixed snapshot
 
@@ -481,7 +481,7 @@ directions. A tie in either engine does not count.
 Across 72 controls, **all 552 canonical ID lists agreed** at a limit
 of 20. The controls counted 782,258,218 matches, including repeated
 queries and snapshots. All 27 double-precision score streams reproduced
-the [0.11 digests](performance-011.json) over 293,345,947 matches.
+the [0.11 digests](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-011.json) over 293,345,947 matches.
 They use bucketed lengths and either live or physical statistics.
 The unbucketed controls on the updated snapshots are separate.
 
@@ -660,7 +660,7 @@ an unfamiliar query field, including `tantivy_f32` and `answer`. See
    For the 0.11 update and ranking controls build the drivers from
    **that checkout** too. Use fresh copies for [isolated edits](performance-09.md#repeat-a-single-change),
    the 100-commit replay and compaction. The stream and mutation hashes
-   match [the earlier input](performance-011.json). For the fixed read
+   match [the earlier input](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-011.json). For the fixed read
    and isolated edit request hashes use `jq -cj` to suppress the final
    newline. Physical row counts depend on which segments have survivors.
 3. For each snapshot, pass the request and one membership mask per
@@ -713,7 +713,7 @@ an unfamiliar query field, including `tantivy_f32` and `answer`. See
    on a fresh copy. Use the [0.11 tracing command](performance-011.md#reproduce)
    on the same inputs. For cheap-query traces run 0.12 then 0.11,
    then reverse the order. For untraced cheap queries run 0.11, 0.12,
-   0.12, 0.11 five times. The [data](performance-012.json) list the
+   0.12, 0.11 five times. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-012.json) list the
    order of each series of mixed runs. Use nearest ranks on pooled
    commit times and within each run for the paired comparison.
 6. For vectors follow the [million-vector example](../ann-benchmark.md#reuse-a-million-vector-fixture).
@@ -736,7 +736,7 @@ the differences between engines.
 
 ### Which builds the measurements use
 
-The [performance data](performance-012.json) give the revisions, source
+The [performance data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-012.json) give the revisions, source
 differences for intermediate builds, binary hashes and timing samples.
 The 0.11 baseline is `57146fa`. Its engine files stayed unchanged
 when we added the timer for the public ANN call. We used three later
@@ -750,6 +750,6 @@ The last change left the standalone ranking and update drivers
 byte-identical. We repeated searches with the final benchmark, which
 includes the answer code. The [retrieval study](retrieval-012.md#changes-after-the-freeze)
 checks all three builds against the frozen quality comparison.
-The [ranking data](ranking-012.json) include the complete-stream
-fingerprints and collector differences. The [ANN data](ann-012.json)
+The [ranking data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-012.json) include the complete-stream
+fingerprints and collector differences. The [ANN data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ann-012.json)
 include each paired open, first search, memory use and recall.

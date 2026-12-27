@@ -370,7 +370,7 @@ retrieval or determine which documents the engine should have returned.
 
 ### Measured quality
 
-These [release-build results](benchmarks/scale/relevance.json) use both
+These [release-build results](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/scale/relevance.json) use both
 pinned collections above, the [measured benchmark binary](benchmarks/scale.md#reproduce)
 and the default settings. Each cell gives **clean / typo**. Every topic had an
 eligible swap. The verifier checked all 4,200 rankings.

@@ -39,7 +39,7 @@ combined query matches the same 2,620 tickets in all three snapshots.
 Each engine opens each snapshot in a fresh process, with index files
 read through first. Each query and collector has a separate first call
 followed by 101 timed repeats for tickets, 11 at 2M and five at 10M.
-The [data](performance-09.json) include the first calls and top-only
+The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-09.json) include the first calls and top-only
 times. At five repeats p95 and p99 both equal the maximum.
 
 The effect depends on the query. The 10M four-term OR stayed close to
@@ -249,7 +249,7 @@ same order on 109. The two native collectors chose different sets on
 In each of these 11 cases the counted page included `d09108336` and
 the top-only page included `d07180252`. They shared the other 19 IDs.
 Each differing hit scored exactly at its own collector's cutoff. Six
-cutoffs were equal and five were one `f32` step apart. The [data](performance-09.json)
+cutoffs were equal and five were one `f32` step apart. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-09.json)
 record the commit numbers and both scores under
 `dense_or_collector_differences`.
 
@@ -291,7 +291,7 @@ All 500,656 came from queries containing `body:timeout`.
 For example, consider the body term alone. Tallyho ranked `d00000007`
 (2.684128) ahead of `d00000314` (2.682227). Tantivy gave them 2.669169
 and 2.673550 respectively, reversing their order. Both were below the
-top 20. The [data](performance-09.json) include the shared top IDs
+top 20. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-09.json) include the shared top IDs
 in `canonical_ids` and a `witness` pair for every query with reversals.
 
 The compacted native index recorded **5,468,034** body tokens for
@@ -377,7 +377,7 @@ input hashes, execution order, per-commit latencies and audit results.
 In the [native comparison block](../../tests/native-tantivy/README.md#check-every-matching-score),
 set `replay=1` and insert this example just after the clean audit,
 before the first update. Point `data` at an absolute path to the
-[0.9 measurements](performance-09.json). `jq` selects the identical
+[0.9 measurements](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-09.json). `jq` selects the identical
 batch and queries from that file. GNU `cp` leaves the clean indexes
 available for the rest of the block.
 

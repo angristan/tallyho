@@ -97,11 +97,11 @@ Keep all documents, including FiQA's 38 blank
 texts. One has a positive judgment. FiQA reuses numbers in separate
 query and document ID spaces, so leave self exclusion off.
 
-The two session collections come from fast-resume's separate `blood`
-branch. Its `blood/docs/hybrid-study.md` explains how to export the
-synthetic `FR_RECALL_JSON=1` and `FR_RECALL_JSON=challenge` fixtures.
-They include application query plans, timestamps, tags and ID masks.
-The engine repository has no fast-resume build dependency.
+Two historical session comparisons used synthetic fixtures with application
+query plans, timestamps, tags and ID masks. Their exporter is on an unpublished
+fast-resume branch. Skip these two comparisons when reproducing the study
+from this repository. The public collections and fictional fixtures work
+independently of fast-resume.
 
 ## Use pretrained vectors
 
@@ -336,7 +336,7 @@ Normal indexing, query and LSA training limits still apply. Exit code
 
 ## Compare inputs across runs
 
-The [0.10 data](benchmarks/retrieval-010.json) identify the exact replay
+The [0.10 data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-010.json) identify the exact replay
 bytes with `input_sha256`. A fresh run of the encoder changes that
 digest because the JSON includes timings. For a comparison independent
 of those times, hash the **unencoded** fixture and the **ordered vectors**

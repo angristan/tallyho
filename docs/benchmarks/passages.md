@@ -13,7 +13,7 @@ contradicted the final decision. These tests give no basis for treating
 a retrieved passage as a confirmed fact.
 
 [Replay the benchmarks](../passage-benchmark.md) or inspect the
-[measurements and input hashes](passages.json).
+[measurements and input hashes](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/passages.json).
 
 ## Conversation rank and answer coverage
 
@@ -221,7 +221,7 @@ one changed. Keep graph maintenance off the interactive query path.
 Edit times varied more than search times on this shared host. At
 80,000 passages the three fresh edits took 148–219 ms. Restoring the
 exchange with a retained reader took 6–44 ms, before the next reload.
-The [per-trial values](passages.json) include both measurements.
+The [per-trial values](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/passages.json) include both measurements.
 
 ## Reproduction and limits
 
@@ -233,7 +233,7 @@ x86-64 host with an Intel Core Ultra 7 356H, Blood 0.0.19 (`f147a5ac`)
 and `--release --opt 3`. The [offline bridge](../../tests/recall/encode.py)
 used the [same NPU model, prompts and runtime](recall.md#cost-and-reproducibility)
 with empty titles and `CHUNK_AND_AVERAGE` for overflow. The
-[JSON summary](passages.json) records the model revision, hashes, per-run
+[JSON summary](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/passages.json) records the model revision, hashes, per-run
 counts and times. The vector digest covers the concatenated hexadecimal
 strings, documents first and then questions, without separators.
 

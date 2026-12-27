@@ -14,8 +14,8 @@ with Blood 0.0.25 the counts were **27/30** and **28/30**.
 Opening a reader and answering its [first query](#first-use) can
 reverse a warm result.
 
-[Times and requests](parity-015.json) · [Complete rankings](#complete-rankings) ·
-[Score fingerprints](ranking-015.json) · [Reproduce](#reproduce)
+[Times and requests](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json) · [Complete rankings](#complete-rankings) ·
+[Score fingerprints](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-015.json) · [Reproduce](#reproduce)
 
 ## What the timers cover
 
@@ -26,7 +26,7 @@ times Tantivy 0.26.2's collectors. It prepares the query outside the
 timer and resolves stored IDs after timing each collector. This
 lookup can warm the reader for the next measurement. The timing
 comparison uses ordinary `f64` Tallyho scoring, live statistics and
-the lengths in the [requests](parity-015.json). First-page ties and
+the lengths in the [requests](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json). First-page ties and
 score rounding can differ from Tantivy. The [complete ranking check](#complete-rankings)
 uses separate settings.
 
@@ -69,7 +69,7 @@ and pool blocks, in order, on 16 logical CPUs.
 
 Major faults and input blocks cover measured processes, including
 open and output. A collector row is one query with one API, including
-the warm-up processes. The [data](parity-015.json) keep the process
+the warm-up processes. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json) keep the process
 medians, summarized tails, first calls, CPU and fault counters.
 They also record reader open time in the later series. Whole-process
 CPU includes validation and output, so a call to `search_parallel`
@@ -239,7 +239,7 @@ six processes. Each process ran 101 warm calls per collector for
 100K tickets, 11 for 2M and five for 10M. The count ran first.
 The ordered corpora also included the five deeper limits after
 the four ordinary queries; see [deep pages](#deep-pages) for the
-separate eight-process comparison. The [requests](parity-015.json)
+separate eight-process comparison. The [requests](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json)
 give the exact fields, clauses and filters.
 
 | Snapshot | Query | 0.14 | 0.15 | Tantivy |
@@ -429,7 +429,7 @@ bit agreed with the slice.
 
 We used the updated ticket, 2M and 10M snapshots and also clean and
 compacted 2M. For each query listed under `after_crc.offsets` in the
-[validation data](validation-015.json), take the nonnegative values
+[validation data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-015.json), take the nonnegative values
 from the [score stream](../../tests/ranked.blood) in original document
 order. Sort by descending score and ascending ID, then take each
 `[offset, limit]` slice. Compare both collectors in `--json` with
@@ -449,7 +449,7 @@ exhaustive traversal. The host and 0.0.25 VM produced identical
 score streams. These are separate from the 0.14 and native comparisons.
 
 To repeat the check, use `after_crc.weighted.fixtures` in the
-[validation data](validation-015.json). Run the [ranked driver](../../tests/ranked.blood)
+[validation data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-015.json). Run the [ranked driver](../../tests/ranked.blood)
 from `e70b5b5` with six workers, the supplied `queries` and `repeats: 1`.
 Use `mask_indices` to select the original membership file for each
 query in order. The extra clauses repeat an existing term or add an
@@ -484,7 +484,7 @@ windows with four independent term scorers, and compared the two
 sums with the actual scores. The four contributions matched the
 individual seeks in the native audit. Rounding after each addition
 in the two orders reproduces all four numbers. See `last_window` in
-the [ranking data](ranking-015.json) for the inputs. The earlier
+the [ranking data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-015.json) for the inputs. The earlier
 [0.14 audit](parity-014.md#complete-rankings) found zero reversals
 on this corpus. Its Tallyho scores are identical. We did not retain
 the earlier native segment layout, so we cannot identify the precise
@@ -531,12 +531,12 @@ the Linux VM used Blood 0.0.25. We left OS caches in place.
    `stream` (ordered documents). Copy the clean indexes before
    [applying the updates](../../tests/native-tantivy/README.md#replay-replacements-and-deletes).
    For the single replacement and deletion, use the isolated batches
-   from `fixtures` in [the earlier data](performance-09.json) on
+   from `fixtures` in [the earlier data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-09.json) on
    separate clean copies. Compact copies of the fully updated indexes.
    Check Tallyho's `CURRENT` hashes. Native segment IDs and grouping
    can vary between builds. We recorded the sizes and delete counts
-   in [the ranking data](ranking-015.json).
-2. Pick the query list and repeat count from [the timing data](parity-015.json).
+   in [the ranking data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-015.json).
+2. Pick the query list and repeat count from [the timing data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json).
    In the example below, `index` is the updated 10M Tallyho directory,
    `tv` is its Tantivy counterpart and `old` and `new` name the two
    static Blood benchmarks. Run from the repository root in Bash,
@@ -546,11 +546,12 @@ the Linux VM used Blood 0.0.25. We left OS caches in place.
 set -euo pipefail
 export BLOOD_THREADS=1
 request() {
-  jq -cj '
+  git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/parity-015.json |
+    jq -cj '
     .fixtures.large as $q |
     .series.repeat15.blocks.deep.results["large-up"] |
     {queries: [.queries[] as $name | $q[$name]], repeats}
-  ' docs/benchmarks/parity-015.json
+  '
 }
 request | taskset -c 1 "$old" --json "$index"
 request | taskset -c 1 "$new" --json "$index"
@@ -594,7 +595,7 @@ request | taskset -c 1 native-tantivy read "$tv"
 ```python
 import json
 import struct
-from pathlib import Path
+import subprocess
 
 def f32(bits):
     return struct.unpack("<f", struct.pack("<I", bits))[0]
@@ -602,7 +603,9 @@ def f32(bits):
 def bits(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
-data = json.loads(Path("docs/benchmarks/ranking-015.json").read_bytes())
+data = json.loads(subprocess.check_output([
+    "git", "show", "507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/ranking-015.json"
+]))
 for row in data["last_window"]["pair"]:
     for order, expected in [(range(4), "request_bits"), (row["order"], "traversal_bits")]:
         score = 0.0

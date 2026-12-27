@@ -17,7 +17,7 @@ The median time for the full step, including reload and searches, fell
 in all 16 pairs. File and directory syncs still accounted for nearly
 all the longest instrumented waits.
 
-[Timings, fingerprints and build IDs](performance-013.json) ·
+[Timings, fingerprints and build IDs](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-013.json) ·
 [How to repeat the measurements](#reproduce) ·
 [Compatibility and recovery](#compatibility-and-recovery)
 
@@ -181,7 +181,7 @@ The [ranking driver](../../tests/ranked.blood) checks each ID against
 an independent membership mask and each returned page against the
 full score vector. It compares IDs, order and score bits across
 collectors. On **each** compiler, the 72 score streams reproduced
-the [0.12 SHA-256 values](ranking-012.json) across 552 query lists
+the [0.12 SHA-256 values](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-012.json) across 552 query lists
 and 782,258,218 matches. Those totals include repeated queries with
 different scoring settings. The five snapshots per fixture were clean,
 one replacement, one deletion, 100 commits and full compaction.
@@ -442,7 +442,7 @@ and the matching standard library. The following checks ran offline.
 
 ## Reproduce
 
-The [data](performance-013.json) identify the local revisions, driver and
+The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-013.json) identify the local revisions, driver and
 executable hashes, inputs, run order and units. Arrays use the column
 order in `format`. The main comparisons use the `fixed-*`, `cold-large`,
 `tantivy-*`, `singles-large`, `final-direct`, `matched-*-{ordered,large}`,

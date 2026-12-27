@@ -19,7 +19,7 @@ first citations, but even their best result was 16 of 112. These small
 differences are descriptive. Questions share sources, and finding a
 designated answer does not verify its truth.
 
-[Group counts and paired query IDs](retrieval-015.json) ·
+[Group counts and paired query IDs](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-015.json) ·
 [Frozen settings and input hashes](retrieval-015-candidate.md)
 
 ## Notes
@@ -222,7 +222,7 @@ on each input's documents or passages alone. Use exhaustive vectors,
 100 hits per branch on notes and 12 sources per branch on conversations.
 Return five sources. Score `evidence` for notes and vector passage runs,
 `lexical_evidence` for lexical passages. Pair by question ID. The
-[JSON](retrieval-015.json) stores first and top-five counts under
+[JSON](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-015.json) stores first and top-five counts under
 `runs` and changed IDs under `paired` for `notes`, `conv` and `long`.
 
 Check [note reports](../../tests/recall/report.py) and

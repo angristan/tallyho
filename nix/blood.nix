@@ -1,9 +1,9 @@
 { pkgs }:
 let
-  # grisetio/blood-nix 1184c384. Use the project's nixpkgs for native tools.
+  # grisetio/blood-nix v0.6.0. Use the project's nixpkgs for native tools.
   bloodNix = builtins.fetchTarball {
-    url = "https://codeload.github.com/grisetio/blood-nix/tar.gz/1184c3845963ff726629aad6be5c1450281bcdb1";
-    sha256 = "sha256-U0SY7S+vusGvlsFKnB8NnCu0dQIa5NtPj1oMFs5IuFg=";
+    url = "https://codeload.github.com/grisetio/blood-nix/tar.gz/ce933903670d402ed4b2dcd1040fa4c2501c8c09";
+    sha256 = "sha256-t3n9tYW7bHJ3ZwA9OkbWI+EG/zG1sIAizRPB30V/Keo=";
   };
   inherit (import bloodNix { inherit pkgs; }) blood;
 in

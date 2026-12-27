@@ -18,7 +18,7 @@ Tallyho and the rare OR favored Tantivy. Query timing boundaries
 See [100,000 tickets](#multi-field-tickets) for the cross-field and
 filter results, [cold reads](#cold-reads) for first-query costs and
 [vector search](ann-08.md) for graph loading, recall and latency.
-[Trial data](performance-08.json) include source revisions, executable
+[Trial data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-08.json) include source revisions, executable
 hashes, workload digests, queries, returned pages and resource measurements.
 
 ## Two million documents
@@ -420,7 +420,7 @@ done
 For the tables we kept the files between runs. Generate each input
 once as in the [full score check](../../tests/native-tantivy/README.md#check-every-matching-score).
 Use the same `stream` and `queries` files for all builds. For each
-workload, follow `trials[].order` in the [data](performance-08.json).
+workload, follow `trials[].order` in the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-08.json).
 Use the [driver's `child` function](../../tests/tantivy.py) to time
 each command with the input file opened on stdin. Give each writer
 a fresh index directory and run its reader immediately afterward.

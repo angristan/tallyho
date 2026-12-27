@@ -1,4 +1,4 @@
-"""Compare migrations with v1 and optionally check a pre-extension reader."""
+"""Compare index migrations with earlier writers and pre-extension readers."""
 
 import argparse
 import json
@@ -272,19 +272,23 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("checks require Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("v1")
+    parser.add_argument("v1", nargs="?", help="optional format 1 writer")
     parser.add_argument("v2", nargs="?")
     parser.add_argument("current")
     parser.add_argument("--previous", help="0.1.0 CLI without the flat, mapped IP or JSON option guards")
     parser.add_argument("--ordered", help="CLI with flat directories before the scale extensions")
     args = parser.parse_args()
-    v1, th = [Path(arg).resolve(strict=True) for arg in (args.v1, args.current)]
+    if not (args.v1 or args.previous or args.ordered):
+        parser.error("supply a format 1 writer, --previous or --ordered")
+    th = Path(args.current).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="tallyho-migration-") as directory:
-        exercise(v1, th, Path(directory) / "direct")
-        if args.v2:
-            exercise(v1, th, Path(directory) / "mixed", Path(args.v2).resolve(strict=True))
+        if args.v1:
+            v1 = Path(args.v1).resolve(strict=True)
+            exercise(v1, th, Path(directory) / "direct")
+            if args.v2:
+                exercise(v1, th, Path(directory) / "mixed", Path(args.v2).resolve(strict=True))
+            print("Migration: legacy reads, analyzer rejection and v3 compaction passed")
         if args.previous:
             guard_checks(Path(args.previous).resolve(strict=True), th, Path(directory))
         if args.ordered:
             scale_guards(Path(args.ordered).resolve(strict=True), th, Path(directory))
-    print("Migration: legacy reads, mixed segments, analyzer rejection and v3 compaction passed")

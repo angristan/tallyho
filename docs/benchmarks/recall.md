@@ -8,7 +8,7 @@ questions. Every correct decision was within the first two results.
 Showing both sources would let a reader check what happened.
 
 The [replay instructions](../recall-benchmark.md) cover all inputs and
-metrics. The [recorded runs](recall.json) contain aggregate scores,
+metrics. The [recorded runs](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/recall.json) contain aggregate scores,
 input fingerprints, timing summaries and storage measurements. No
 private conversations or notes were used.
 The [conversation study](passages.md) measures whether the winning
@@ -228,7 +228,7 @@ to 500 removed complete misses in this run. At 10,000 documents the
 same generator already gave perfect overlap with exact I8 at `ef=100`.
 Check both the tail and the mean on the intended dataset. The
 [48-dimensional benchmark](ann.md) uses a different workload. In the
-[recorded summaries](recall.json), `overlap_counts[i]` counts probes
+[recorded summaries](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/recall.json), `overlap_counts[i]` counts probes
 that recovered exactly `i` of the ten neighbors. `zero_overlap_samples`
 lists their sample IDs for the special case `i = 0`.
 
@@ -236,7 +236,8 @@ lists their sample IDs for the special case `i = 0`.
 
 The replay code is at Tallyho `13a56f9a7ba0cc4d9b1063d6d5ba111d9af458f0`.
 The session exporter is at fast-resume `0b1f330abb56c6e110d7b75ecf14eea69a3099fe`
-on the `blood` branch. Both are local revisions. The benchmark used
+on the unpublished `blood` branch. The two session collections require that
+exporter. The benchmark used
 Blood 0.0.19 (`f147a5ac`), `--release --opt 3`, Linux x86-64 and an Intel
 Core Ultra 7 356H. The host was shared. The encoder ran separately on
 the local NPU, in an offline sandbox. It used the
@@ -263,6 +264,6 @@ exhaustive neural top-100 lists agreed, including short filtered lists.
 All 677,172 reported vector scores across exhaustive and graph runs
 agreed within `5e-15`. Run the [report verifier](../../tests/recall/report.py)
 with `--check-cosine` to repeat the independent calculation. The
-[recorded summaries](recall.json) also include paired gains and losses
+[recorded summaries](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/recall.json) also include paired gains and losses
 against the lexical baseline. `source_sha256` identifies the original
 fixture bytes before encoding.

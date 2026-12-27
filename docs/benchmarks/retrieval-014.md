@@ -13,7 +13,7 @@ presenting a direct answer. On confirmation, `questions lexical` showed
 nine notes and only three were correct. Abstention still leaves the
 ranked list available.
 
-[Counts, decisions and paired comparisons](retrieval-014.json) ·
+[Counts, decisions and paired comparisons](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-014.json) ·
 [Public document retrieval](public-014.md) ·
 [Reproduce](#reproduce-the-comparisons)
 
@@ -266,18 +266,20 @@ command gives lexical first-reply hits before and after the change,
 out of 112 at each length.
 
 ```sh
+git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/retrieval-014.json |
 jq '
   .studies.confirmation.notes as $n |
   ["old-dense","new-dense"][] as $run |
   $n.runs[$run].shown |
   {run:$run, correct, precision:(.correct / (.correct + .wrong + .near + .scope)),
    coverage:(.correct / $n.positive)}
-' docs/benchmarks/retrieval-014.json
+'
 
+git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/retrieval-014.json |
 jq '
   .studies.confirmation.conversations | to_entries[] |
   {fixture:.key, first_replies:[
     .value.runs["13-lexical","new-lexical"].hit1_hit5["passage.lexical_evidence.answer"][0]
   ]}
-' docs/benchmarks/retrieval-014.json
+'
 ```

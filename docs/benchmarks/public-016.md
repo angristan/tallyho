@@ -155,7 +155,7 @@ The host ran both builds with Blood 0.0.23 on Linux x86-64.
 `public-016.json` includes hashes of all eight exports, both binaries
 and the per-query results. We checked 120 reports covering 78,000
 query records. All 36 ranking fingerprints shared with the
-[0.15 comparison](public-015.json) matched. The `Auto` and `Questions`
+[0.15 comparison](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-015.json) matched. The `Auto` and `Questions`
 controls agreed across builds in all 48 comparisons. For three exports
 we resumed the missing runs after a FiQA sketch timeout, keeping the
 same inputs, flags and executables.

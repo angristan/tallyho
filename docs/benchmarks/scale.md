@@ -33,8 +33,8 @@ Other openings can exceed 2 ms, especially after edits or with a cold cache.
 
 ## Indexing and opening
 
-Medians of [five trials](scale/native.json) on 100k short and 2k long
-documents, and [three trials](scale/scale.json) on 2M short documents.
+Medians of [five trials](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/scale/native.json) on 100k short and 2k long
+documents, and [three trials](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/scale/scale.json) on 2M short documents.
 The first two profiles committed once. The 2M writers committed every
 50,000 documents. The inputs contained 2,464,585, 2,068,529 and 49,230,888
 tokens respectively. The long bodies use the general layout.
@@ -166,7 +166,7 @@ reduced 40 segments to 23, lowered logical bytes from 245,616,592 to
 236,819,013 and reopened in 0.903 ms. Each trial verified the index before
 and after compaction and compared all pages, scores and exact totals.
 
-In a [separate check](scale/filesystems.json) on logical CPU 2, the
+In a [separate check](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/scale/filesystems.json) on logical CPU 2, the
 writer built another 2M index on disk and copied it to tmpfs. Each
 filesystem had five open-only processes and five main reader processes.
 All 16 query pages from each main run matched the previous ordered

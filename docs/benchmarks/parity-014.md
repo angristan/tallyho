@@ -1,6 +1,6 @@
 # Tallyho 0.14 and Tantivy: search time and ranking agreement
 
-[Times, score fingerprints and audit counts](parity-014.json) ·
+[Times, score fingerprints and audit counts](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-014.json) ·
 [Complete rankings](#complete-rankings) · [Reproduce](#reproduce)
 
 Changing how Tallyho rounds single-precision IDF removed
@@ -71,7 +71,7 @@ On updated 10M, for example, the engines chose disjoint groups of
 Every `w0` page at 2M had to choose one of four tied IDs for its last
 slot. We checked each timed page against its engine's scores and
 verified that Tallyho selected tied IDs in ascending order. See
-`cutoff_checks` in the [data](parity-014.json) for group fingerprints.
+`cutoff_checks` in the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-014.json) for group fingerprints.
 
 ### First use and deeper pages
 
@@ -258,7 +258,7 @@ columns distinguish moving just the data from also moving the binaries.
 | Tickets updated, `title:deploy` | 0.0946 → 0.1008 | 0.0949 → 0.0990 | 0.0946 → 0.1254 | 0.0939 → 0.1012 |
 
 In each extra run all 672 page checks, including warm-ups, matched
-the host counts, ordered IDs and score bits. The [data](parity-014.json)
+the host counts, ordered IDs and score bits. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-014.json)
 include the repeats under `guest_home`, `guest_rootfs` and `guest_ram`.
 Their queries follow the order in `final_guest`.
 
@@ -324,7 +324,7 @@ Use one thread, one fresh process per engine and counted first.
 Before each block warm up once in reverse column order. Then run the
 six permutations in lexicographic order by column. The 108 measured
 processes recorded no major page faults and 0 input blocks.
-See `native_wide` in the [data](parity-014.json) for all timings,
+See `native_wide` in the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-014.json) for all timings,
 segment counts, overlap and page hashes.
 
 ## Complete rankings
@@ -374,7 +374,7 @@ to the widened native score. Arrows show 0.13 → 0.14.
   physical statistics but disabling length bucketing gave 1,371,239.
   The timing results above do not measure the cost of `tantivy_f32`.
 
-Across the [72 historical controls](ranking-012.json), 0.14 reproduced
+Across the [72 historical controls](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ranking-012.json), 0.14 reproduced
 66 binary score digests over a suite of 552 query lists and 782,258,218
 matches. Only clean, replaced and deleted 10M changed, in both `f32`
 orders. All 30 matched 0.13 streams reproduced the historical digests.
@@ -390,7 +390,7 @@ These hashes cover Tallyho scores; native traversal can vary independently.
    generic CPU, `-O3`, LTO off. For the VM use the
    [pinned 0.0.24 recipe](validation-014.md#repeating-the-checks).
    Build the [Rust comparator](../../tests/native-tantivy/README.md)
-   in release mode with `--locked` (Tantivy 0.26.2). The [data](parity-014.json)
+   in release mode with `--locked` (Tantivy 0.26.2). The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-014.json)
    also identify the initial scoring change `2ed180a`, the collector
    `23036d2` and each executable by SHA-256. The early timing and
    diagnostic runs used development binaries.
@@ -431,10 +431,11 @@ From the repository root, recompute the four warm `w0` top-only
 medians in milliseconds for the updated 10M index:
 
 ```sh
+git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/parity-014.json |
 jq '
   def ms: .top_k | sort | (.[3] + .[4]) / 2000000;
   .warm_repeat.samples["large.updated"].focus[1] |
   {baseline: (.baseline | ms), default: (.default | ms),
    cached: (.cached | ms), tantivy: (.tv | ms)}
-' docs/benchmarks/parity-014.json
+'
 ```

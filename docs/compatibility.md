@@ -288,9 +288,9 @@ See the [0.16 platform checks](benchmarks/validation-016.md#linux-and-macos),
 [0.13 checks](benchmarks/performance-013.md#compatibility-and-recovery)
 and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
 
-The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/1184c3845963ff726629aad6be5c1450281bcdb1#platforms).
+The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/ce933903670d402ed4b2dcd1040fa4c2501c8c09#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
-uses [blood-nix at 1184c384](https://github.com/grisetio/blood-nix/commit/1184c3845963ff726629aad6be5c1450281bcdb1)
+uses [blood-nix v0.6.0](https://github.com/grisetio/blood-nix/commit/ce933903670d402ed4b2dcd1040fa4c2501c8c09)
 and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 Keep the compiler, sealed standard library and `pkgs.blood.source`
 packages together. Nix may need network access to populate its store.
@@ -386,7 +386,12 @@ extension rejection without file changes and a rewrite back to a
 compatible layout. `--ordered` checks an index created with the earlier
 flat writer before and after a full rewrite, including posting and column
 guards, checkpoint retention and safe refusal of old writes. The following
-commands use local Git history and leave the source checkout untouched.
+commands require a full clone. They use revisions on `main` and leave the
+source checkout untouched. The [migration build](../tests/migration.nix)
+compiles each older CLI with the current Blood pin. It adapts nested map
+mutations to the compiler's borrow checks in the temporary source copy.
+It leaves the file formats, readers and writers unchanged. Use these debug
+binaries for compatibility checks only.
 
 ```sh
 (
@@ -395,21 +400,23 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 build_old() {
   mkdir "$tmp/$1"
-  git archive "$2" -o "$tmp/source.tar"
+  git archive "$2" -o "$tmp/source.tar" -- tallyho cli
   tar -xf "$tmp/source.tar" -C "$tmp/$1"
-  nix-build --no-out-link "$tmp/$1/default.nix"
+  nix-build tests/migration.nix --no-out-link --arg src "$tmp/$1"
 }
-v1=$(build_old v1 archive/format-1)
-v2=$(build_old v2 archive/format-2)
 previous=$(build_old previous 7124eac16ca268ffd680fa86da44e7d3b03d2310)
 ordered=$(build_old ordered 419480d716037253065133b2c2348d3d4c06f6f2)
 v07=$(build_old v07 5941c50e62c11a654d7ed8784cc47e24a078e61c)
 v09=$(build_old v09 b7e2892890eaa3eea6bd3f674647a31c454d1408)
 v010=$(build_old v010 24b1dac0b150db1a98844a642a8bd817570979b2)
 current=$(nix-build --no-out-link)
-python3 -ISB tests/migration.py "$v1/bin/th" "$v2/bin/th" "$current/bin/th" \
+python3 -ISB tests/migration.py "$current/bin/th" \
   --previous "$previous/bin/th" --ordered "$ordered/bin/th"
 python3 -ISB tests/cross_platform.py "$current/bin/th" "$current/bin/th" \
   --previous-07 "$v07/bin/th" --previous-09 "$v09/bin/th" --previous-010 "$v010/bin/th"
 )
 ```
+
+The format 1 and 2 writers predate the published history. If you have those
+executables, run `python3 -ISB tests/migration.py /path/to/v1 /path/to/v2 /path/to/th`
+to check legacy reads, mixed generations and compaction into format 3.

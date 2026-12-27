@@ -25,7 +25,7 @@ IDs recovered across those queries, with each ID counted only for its
 own query. The numbers below use exact reranking unless stated otherwise.
 
 Each combination of size and distribution ran once. Times include
-the first request and exclude query construction. The [JSON reports](scale/ann.json)
+the first request and exclude query construction. The [JSON reports](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/scale/ann.json)
 retain all 408 groups, including p50, p95, p99, number of hits returned,
 reranking on and off, and results after replacements and deletions.
 These synthetic vectors test retrieval against an exact reference. They

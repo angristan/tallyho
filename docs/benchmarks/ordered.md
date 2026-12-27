@@ -17,7 +17,7 @@ The long workload and multi-field session indexes use the general layout.
 
 Results are medians of five independent trials at 100k short and 2k long,
 and three at 2M short. Every trial starts with fresh index directories.
-The [main runs](ordered/native.json) commit once. The [large runs](ordered/scale.json)
+The [main runs](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/native.json) commit once. The [large runs](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/scale.json)
 commit every 50,000 documents and also include a separate streaming 2k
 control. The 2k columns below use only the five main runs. The 256-row
 membership controls are excluded from all timings.
@@ -155,7 +155,7 @@ scores, order and totals where applicable. Compaction is measured
 separately. Adding this rewrite to the writer time changes the comparison
 with Tantivy's default merge policy.
 
-A separate [interleaved experiment](ordered/sparse.json) opened the same
+A separate [interleaved experiment](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/sparse.json) opened the same
 files with two Tallyho readers, alternating which ran first. Each cell
 is the median of 15 fresh processes. `bench-base` is `fbd7c52`, after
 the compact layout landed; `bench-latest` is `7c3708f`, which keeps the
@@ -180,8 +180,8 @@ part of the three-trial compaction comparison.
 The [lifecycle workload](../lifecycle.md) uses variable-width IDs,
 two fields and a different vocabulary. It replaces 1% of documents and
 checks that the pinned reader sees the original contents until reload.
-Medians of five [short](ordered/lifecycle-short.json) and five
-[long](ordered/lifecycle-long.json) trials, with 101 warm searches per phase:
+Medians of five [short](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/lifecycle-short.json) and five
+[long](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/lifecycle-long.json) trials, with 101 warm searches per phase:
 
 | Metric | 100k short | 2k long |
 | --- | ---: | ---: |
@@ -197,8 +197,8 @@ Medians of five [short](ordered/lifecycle-short.json) and five
 ## Change since the 0.1.0 candidate
 
 These five-trial runs used the same driver with the Python binding.
-They compare the [frozen candidate](ordered/previous.json) and
-[current engine](ordered/binding.json) on the same host. The last column
+They compare the [frozen candidate](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/previous.json) and
+[current engine](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/ordered/binding.json) on the same host. The last column
 comes from the current runs. Python binding overhead and different
 toolchains make these Tantivy numbers distinct from the native results.
 

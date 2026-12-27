@@ -14,7 +14,7 @@ over 100 commits, but wrote 9.5 times as many bytes at 10M. A single
 All 293,345,947 matching ID and score pairs reproduced the [0.10
 results](performance-010.md). The [ranking checks](#ranking-and-score-checks)
 distinguish canonical top-20 agreement from differences in ordinary
-collector output and deeper rankings. See the [data](performance-011.json)
+collector output and deeper rankings. See the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-011.json)
 for both run orders, per-commit times, checksums and limits, and the
 [vector study](ann-011.md) for graph updates and memory.
 
@@ -224,7 +224,7 @@ and 111. Segment layout and tied cutoffs influence these comparisons.
 Tantivy's own counted and top-only collectors differed in membership
 11 times in each direction, all on the 10M four-term OR. In the first
 run, six cutoffs were equal and five differed by one binary32 step.
-The [data](performance-011.json) give both cutoffs, differing hits and
+The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-011.json) give both cutoffs, differing hits and
 commit numbers.
 
 The separate [score audit](../../tests/native-tantivy/README.md#check-every-matching-score)
@@ -303,7 +303,7 @@ can still prevent a downgrade. See [compatibility](../compatibility.md).
    with `size=2000000` and `size=10000000`. The data call these `multi`,
    `ordered` and `large`. Use local 0.10 `24b1dac` and 0.11 `f3e0a94`
    (engine `210fb1b` plus the independent scanner and optional tests).
-   The [data](performance-011.json) contain the full hashes. Build the
+   The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-011.json) contain the full hashes. Build the
    comparator with the locked release profile, Rust 1.97.1 and Tantivy
    0.26.2. Tallyho used [static musl](../../bench.nix), generic CPU,
    Blood 0.0.23 from blood-nix v0.4.1, release optimization 3, LTO off.

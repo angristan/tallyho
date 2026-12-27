@@ -1,14 +1,17 @@
 # Tallyho 0.15 validation
 
+> Consumer checks used a separate, unpublished fast-resume branch.
+> The Tallyho builds and tests run independently of that application.
+
 A 0.14 index needs no rebuild. We exchanged indexes between both
 versions on Linux and between the x86-64 and ARM64 builds of 0.15.
 Embedded callers need to recompile. Check the [upgrade notes](../compatibility.md)
 before using the new APIs, especially when matching on `EvidenceIntent`
 or [reusing impact summaries](../impact.md#reusing-a-validated-summary).
 
-[Revisions, build fingerprints and checks](validation-015.json) ·
+[Revisions, build fingerprints and checks](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-015.json) ·
 [Search and Tantivy](parity-015.md) · [Durable writes](foreground-015.md) ·
-[Answer selection](retrieval-015.md) · [Public results](public-015.json)
+[Answer selection](retrieval-015.md) · [Public results](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-015.json)
 
 ## Which code ran
 
@@ -108,7 +111,7 @@ environment; the host and guest have different compilers and I/O.
   prompts. We repeated all nine application integration checks on
   each compiler.
 
-The [data](validation-015.json) separate the first integrated build
+The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-015.json) separate the first integrated build
 from the later `after_crc` checks. The OS stress run, optional drivers
 and native ranking comparison used `f358a30`. We repeated the graph
 replay and [foreground workload](foreground-015.md#mixed-queries-on-the-final-engine)
@@ -144,7 +147,7 @@ These were development fixtures.
 
 ## Public retrieval
 
-The [public replay](public-015.json) covers all 3,995 exported queries
+The [public replay](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-015.json) covers all 3,995 exported queries
 on five BEIR collections, including a separate NFCorpus development
 split. These judgments measure **document ranking**. They give no
 answer labels or abstention targets.
@@ -168,7 +171,7 @@ answer labels or abstention targets.
 Each cell gives **nDCG@10 / MRR@5 / recall@100**. Lexical is the
 original BM25 page. The two other columns are the `evidence` pages
 with the indicated local model. Both `auto` and `types` gave these
-values. See the [data](public-015.json) for the other fusion rules.
+values. See the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-015.json) for the other fusion rules.
 
 | Collection | Queries | BM25 | LSA evidence | Sketch evidence |
 | --- | ---: | ---: | ---: | ---: |
@@ -208,7 +211,7 @@ The [migration tests](../../tests/migration.py) and
 [cross-platform exchange](../../tests/cross_platform.py) exercised nine
 historical readers, guarded formats, edits and compaction. We rebuilt
 v1 and v2 with 0.0.24 and the other seven with 0.0.23. All nine binaries
-matched the [historical hashes](validation-014.json). We also exchanged
+matched the [historical hashes](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-014.json). We also exchanged
 indexes in both directions with 0.14 on both VM compilers and with
 0.15 on 0.0.24. The exchange covers ordinary queries, model reuse,
 cosines, passage catalogs and graph synchronization. It uses a tolerance
@@ -218,7 +221,7 @@ Additional checks compared native and emulated ARM64 outputs exactly:
 
 - On clean and updated 100K tickets and 2M ordered documents, parallel
   and cached queries agreed with serial x86-64 after removing timing
-  fields. The [Tallyho page hashes](parity-015.json) matched the host.
+  fields. The [Tallyho page hashes](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/parity-015.json) matched the host.
 - The four note scopes and original-length conversations matched for
   `types lexical` and `types 768 F32` after dropping timings. The
   separate encoder supplied the same frozen inputs on both platforms.

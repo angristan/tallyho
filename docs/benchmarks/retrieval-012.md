@@ -12,7 +12,7 @@ an answer in the permitted collection. The rule worked poorly with
 local LSA. Leave it off until you have tested your own question mix
 and embedding model.
 
-[Results and fingerprints](retrieval-012.json) ·
+[Results and fingerprints](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-012.json) ·
 [Protocol](retrieval-012-plan.md) · [Frozen candidate](retrieval-012-candidate.md) ·
 [Engine measurements](performance-012.md)
 
@@ -278,7 +278,7 @@ returned scores was below `4e-15`.
 We also compared each pair of raw reports directly. For every question,
 the lexical and vector lists (IDs and scores) and the other fusion
 orders outside `Auto` matched exactly. The `without_preference_sha256`
-fields in the [data](retrieval-012.json) cover these comparisons.
+fields in the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-012.json) cover these comparisons.
 The ordinary ranking fingerprints include the preference. All LSA and
 pretrained runs projected every question and skipped no preferences.
 
@@ -387,7 +387,7 @@ unions (`837bb6e`) and the final clock correction (`9930fc1`).
 All 45 reports matched the frozen candidate after dropping timing
 fields. That includes all scores, rankings, answer decisions and
 citations. The new clock test changed the result on its own example;
-none of the study's results changed. The [data](retrieval-012.json)
+none of the study's results changed. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-012.json)
 give a fingerprint and separate timings for each comparison.
 
 Applications using `Auto` should also check their [evidence size

@@ -13,7 +13,7 @@ even after adding 1,280 unrelated exchanges. The optional preference for
 codes and decisions corrected two first answers and spoiled three.
 
 The [evaluation plan](retrieval-010-plan.md) fixed the comparisons and
-weights before scoring. The [data](retrieval-010.json) include paired
+weights before scoring. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/retrieval-010.json) include paired
 outcomes, per-group results, graph controls and input and ranking hashes.
 All notes, conversations and session histories were fictional.
 

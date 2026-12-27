@@ -17,7 +17,7 @@ These are familiar BEIR collections. We used NFCorpus development during
 design. The five test splits measure retrieval against existing relevance
 judgments. For false returns, abstentions, translations and citation
 selection, see [the separate fictional studies](retrieval-014.md).
-The [full results](public-014.json) include input and ranking hashes,
+The [full results](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-014.json) include input and ranking hashes,
 index sizes, promotion counts and additional fusion settings.
 See [final validation](validation-014.md#what-changed-after-the-retrieval-freezes)
 for the replay after the two frozen comparisons.
@@ -45,7 +45,7 @@ selection. The last two columns include lexical evidence selection.
 Each cell uses the same three measures. **Default** is reciprocal rank
 fusion with equal weights and constant 60. The two **evidence** columns
 use a 1:6 lexical-to-vector ratio and constant 1, then apply evidence
-selection. The [data](public-014.json) also give the 1:6 result before
+selection. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-014.json) also give the 1:6 result before
 that selection, weighted 1:2 RRF and 1:4 relative fusion. Each branch
 contributes up to 100 hits. All vector searches are exhaustive.
 
@@ -116,7 +116,7 @@ We kept every question in each mean, including missing projections.
    Keep each revision's own `bench/` driver. Use only the toolchain
    and flags from the [historical build recipe](performance-013.md#reproduce):
    Blood 0.0.23, generic x86-64 Linux, static musl,
-   `--release --opt 3 --lto off`. The [data](public-014.json) give full
+   `--release --opt 3 --lto off`. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/public-014.json) give full
    revisions and binary hashes.
 2. Follow the [archive and export instructions](../recall-benchmark.md#run-a-fixture)
    for each input. ArguAna excludes each query's own ID, truncates
@@ -158,11 +158,12 @@ question clauses minus original clauses, before evidence selection.
 ArguAna uses the 1,401 reachable questions here.
 
 ```sh
+git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/public-014.json |
 jq '
   .datasets | to_entries[] | select(.key != "nfcorpus-dev") |
   .value.follow_up as $runs |
   $runs["plain-lexical"].metrics.lexical as $original |
   $runs["questions-lexical"].metrics.lexical as $q |
   {collection:.key, ndcg10:($q[0] - $original[0]), recall100:($q[2] - $original[2])}
-' docs/benchmarks/public-014.json
+'
 ```

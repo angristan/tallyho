@@ -136,7 +136,7 @@ With `3a56897`, a paged manifest gets up to 512 requests totaling
 at most 25 MiB. On this index the first 96 KiB covers even the largest
 header (96,120 bytes). The last 4 KiB covers the FST (at most
 2,215 bytes) and checksum. Actual reads depend on file sizes and
-the filesystem. The [full sample set](cold-09.json) includes the
+the filesystem. The [full sample set](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/cold-09.json) includes the
 intermediate revision `380add5`, which budgeted two requests per
 file for the newest 256 segments.
 
@@ -186,7 +186,7 @@ We repeated both 2M batches after the shared cgroup recorded memory
 stalls. The replacement compacted run had none. For the edited index
 we repeated the batch a second time with counters around each process.
 All 18 timed processes had zero swap activity and zero full memory
-stalls. The cgroup recorded some activity between them. The [data](cold-09.json)
+stalls. The cgroup recorded some activity between them. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/cold-09.json)
 include the medians of the three excluded batches under `excluded_trials`.
 
 ## Warm files
@@ -262,7 +262,7 @@ suggestion and spelling checks.
    `POSIX_FADV_DONTNEED` on those files only. For a warm trial read
    each file through. Require two `mincore` passes showing every page
    absent or every page resident, respectively. Leave the system cache
-   alone. Pin to CPU 6. The [1,340 samples](cold-09.json) include the
+   alone. Pin to CPU 6. The [1,340 samples](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/cold-09.json) include the
    trial order, raw rows, requests, executable hashes and page digests.
    This count excludes six residency probes, the 44 shell checks above
    and 110 runs from the five excluded batches.
@@ -298,8 +298,8 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp -a --reflink=auto "$index" "$work/index"
-jq -ce --arg k "${case_name:-index-rare_term-cold}" '.samples[$k].request' \
-  docs/benchmarks/cold-09.json > "$work/query"
+git show 507d6cab2cb7bb8f5229b0fedd99ddae9749f470:docs/benchmarks/cold-09.json |
+  jq -ce --arg k "${case_name:-index-rare_term-cold}" '.samples[$k].request' > "$work/query"
 for f in "$work/index"/*; do
   sync "$f"
   dd if="$f" of=/dev/null iflag=nocache count=0 status=none

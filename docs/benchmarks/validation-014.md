@@ -1,5 +1,8 @@
 # Tallyho 0.14 validation
 
+> Consumer checks used a separate, unpublished fast-resume branch.
+> The Tallyho builds and tests run independently of that application.
+
 The updated engine reads the same files as 0.13. We exchanged indexes
 in both directions with 0.13 on Linux, and between x86-64 and ARM64
 builds of 0.14. Recompile embedded callers and check the
@@ -7,7 +10,7 @@ builds of 0.14. Recompile embedded callers and check the
 depending on a new option. The tests used local synthetic data and
 public retrieval collections.
 
-[Builds and checks](validation-014.json) ·
+[Builds and checks](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-014.json) ·
 [Answer selection](retrieval-014.md) · [Public results](public-014.md) ·
 [ANN opening](ann-014.md) · [Tantivy comparison](parity-014.md)
 
@@ -102,7 +105,7 @@ NFCorpus development. Each run used every document in its collection.
   the sketch, use eight groups for FiQA, six for SciDocs and four for
   ArguAna. For each of the two LSA runs, use two groups for ArguAna
   and one for the other collections. Refit on the same documents in
-  every group. The [data](validation-014.json) give the input hashes
+  every group. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-014.json) give the input hashes
   in `public_complement`.
 
 We joined the two disjoint runs by query ID and restored export order.
@@ -150,7 +153,7 @@ The matched 0.13 exchange used the common CLI operations only, including
 compressed commits and packed cosines. We built the format 1 and 2
 readers with 0.0.24. Its ownership checks rejected seven intermediate
 readers, from the pre-extension build through 0.11. We used unmodified
-0.0.23 builds for those checks. The [data](validation-014.json) identify
+0.0.23 builds for those checks. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-014.json) identify
 the revisions and binaries.
 
 For both commands, we [evaluated the target recipe](../../nix/target.nix)
@@ -228,7 +231,7 @@ python3 -ISB tests/stress.py "$th" --rounds 500
 
 The [general migration recipe](../compatibility.md#reproduce-the-migration-checks)
 uses each revision's own Nix dependencies. To repeat **this** comparison,
-use `historical_readers` in the [data](validation-014.json) for the nine
+use `historical_readers` in the [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-014.json) for the nine
 source revisions, compiler versions and executable hashes. For each
 reader, unpack `workspace.blood`, `tallyho/`, `cli/` and `bench/` from
 that revision into a new directory. Copy `pkg/regex` and `pkg/verify`
@@ -266,4 +269,4 @@ and other math libraries untested.
 The same probe fit a default [sketch](../lsa.md#try-a-lexical-sketch)
 on eight strings and compared the model ID and five concatenated I8
 fields. The inputs and fingerprints are in `arithmetic` in the
-[check results](validation-014.json).
+[check results](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-014.json).

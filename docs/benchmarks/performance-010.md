@@ -84,7 +84,7 @@ Tallyho processes alternated which version ran first. Each repeated
 `quasar` and `w0` 31 times. At 2M, counted `w0` after a deletion went
 from 0.715 to 0.747 ms in that check, a smaller difference than in
 the table. At 10M, clean `quasar` took 0.675 ms versus 0.506 ms for
-0.9, reversing the initial comparison. The [data](performance-010.json)
+0.9, reversing the initial comparison. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-010.json)
 include both series. These measurements do not establish a general
 speedup for single terms.
 
@@ -204,7 +204,7 @@ the clean snapshot, then live and physical statistics after replacement,
 deletion, 100 commits and compaction. Physical statistics include
 superseded rows in segments with survivors.
 
-- All 27 Tallyho streams matched the [0.9 hashes](performance-09.json)
+- All 27 Tallyho streams matched the [0.9 hashes](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-09.json)
   byte for byte. Compaction preserved the live score stream.
 - Membership agreed with Tantivy. With both engines breaking ties by
   ascending ID, **all 207 top-20 lists** agreed, including empty lists.
@@ -294,7 +294,7 @@ the original Tallyho pages for both collectors. The combined ticket
 query retained a 21–23% gain against 0.9. The 10M four-term OR changed
 by −0.7% to +1.3%. The shared cgroup recorded 41 pages swapped in and
 419 out over this repeat; the largest full memory stall fraction was
-7.74%. The [data](performance-010.json) keep these runs in `final_check`.
+7.74%. The [data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-010.json) keep these runs in `final_check`.
 
 ## Compatibility and recovery
 
@@ -353,7 +353,7 @@ remain unverified.
    generic CPU, release optimization 3 and LTO off.
 2. Use the [single-change instructions](performance-09.md#repeat-a-single-change)
    with separate fresh copies. Check the stream, mixed and compact
-   request hashes against [the data](performance-010.json). Pre-read
+   request hashes against [the data](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/performance-010.json). Pre-read
    every index file before each timed process. Use the listed process
    orders and repetitions for `--json` and native `read` or `multi-read`.
    Time the first four ordered probes and all seven ticket probes.
