@@ -1,0 +1,162 @@
+namespace tallyho
+
+test "scoped commits preserve the foreground result and join even after an early return" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let (old, first) = with_commit(root, tail_edit("new"), .Some("next")) { _ => try get(index, "base1") }
+        assert old is .Ok(doc) && doc.id == "base1"
+        assert first is .Ok(9)
+        assert get(index, "base1")?.id == "base1"
+        assert try_reload_if_changed(root, mut index)? == .Reloaded
+        assert payload(index) == "next" && get(index, "hit")?.stored == "new"
+        let bad = Batch { deletes: [""] }
+        let (ready, attempted) = with_commit(root, bad, .None) { progress =>
+            commit_finished(progress, 5_000_000_000) && commit_finished(progress)
+        }
+        assert ready && attempted is .Err(.Invalid)
+        assert try_reload_if_changed(root, mut index)? == .Unchanged
+    }
+}
+
+test "scoped buffered commits return a clean writer on success and a dirty one on conflict" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-writer-concurrent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "x", stored: "first" })?
+        let (next, answer, first) = with_writer_commit(move writer, .Some("saved")) { _ => 42u64 }
+        assert answer == 42 && first is .Ok(.Some(1))
+        assert !writer_stats(next).dirty && writer_payload(next) == "saved"
+        upsert(mut next, Document { id: "x", stored: "second" })?
+        let _ = commit(root, Batch { deletes: ["x"] })?
+        let (stale, _, missed) = with_writer_commit(move next, .None) { _ => () }
+        assert missed is .Ok(.None)
+        assert writer_stats(stale).pending_documents == 1 && writer_stats(stale).base_generation == 1
+        assert writer_payload(stale) == "saved" && committed_generation(root)? == 2
+    }
+}
+
+test "scoped inline errors distinguish failed staging from an uncertain publication" {
+    for step in [54u64, 55] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+            let root = "/writer"
+            tail_seed(root)?
+            let writer = open_writer(root, Analyzer {})?
+            upsert(mut writer, Document { id: "x", stored: "new" })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: step, space: 0 })
+            let (after, _, result) = with_writer_commit(move writer, .Some("new")) { _ => () }
+            assert writer_stats(after).pending_documents == 1 && writer_stats(after).base_generation == 8
+            if step == 54 {
+                assert result is .Err(.Io) && committed_generation(root)? == 8
+            } else {
+                assert result is .Err(.Uncertain) && committed_generation(root)? == 9
+                assert commit_if_dirty(mut after)? is .Stale
+                assert rollback_and_reload(mut after)? == 9 && writer_payload(after) == "new"
+            }
+        }
+    }
+}
+
+priv struct BarrierProbe {
+    directory: bool
+    reached: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    resume: std.sync.WaitFlag = std.sync.WaitFlag.new()
+}
+
+priv fn hold_publication(probe: Shared<BarrierProbe>, directory: bool) fails { std.sys.IoError } {
+    let ready = probe.with { state =>
+        if directory != state.directory { return true }
+        state.reached.notify_all()
+        state.resume.wait_timeout(5_000_000_000)
+    }
+    if !ready { fail std.sys.io(.Denied, "timed out at sync") }
+}
+
+priv layer GatedFs(move probe: Shared<BarrierProbe>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        hold_publication(probe, false)?
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        hold_publication(probe, true)?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn while_sync(probe: Shared<BarrierProbe>, progress: CommitProgress, root: str, mut reader: Index)
+    needs { std.sys.Fs } fails { Error } {
+    defer probe.with { state => state.resume.notify_all() }
+    assert probe.with { state => state.reached.wait_timeout(5_000_000_000) }
+    assert !commit_finished(progress) && !commit_finished(progress, 1000)
+    assert try_reload_if_changed(root, mut reader)? == .Busy
+    assert reader.generation == 8 && get(reader, "base1")?.id == "base1"
+    assert (try get(reader, "hit")) is .Err(.Missing)
+    assert !commit_finished(progress)
+}
+
+test "foreground reads and nonblocking refresh continue through both durability barriers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let temp = std.r#test.TempDir.with_prefix("tallyho-gated")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for directory in [true, false] {
+            for buffered in [true, false] {
+                let root = std.r#test.TempDir.join(temp, "idx-$directory-$buffered")?
+                tail_seed(root)?
+                let reader = open_index(root)?
+                defer close(move reader)
+                let probe = Shared.new(BarrierProbe { directory })
+                defer Shared.release(move probe)
+                let gate = probe.share()
+                provide { GatedFs(move gate) } {
+                    if buffered {
+                        let w = open_writer(root, Analyzer {})?
+                        upsert(mut w, Document { id: "hit", stored: "changed" })?
+                        delete_id(mut w, "base1")?
+                        let (after, foreground, result) = with_writer_commit(move w, .Some("new")) { progress =>
+                            try while_sync(probe, progress, root, mut reader)
+                        }
+                        assert foreground is .Ok(_) && result is .Ok(.Some(9)) && !writer_stats(after).dirty
+                    } else {
+                        let (foreground, result) = with_commit(root, tail_edit("changed"), .Some("new")) { progress =>
+                            try while_sync(probe, progress, root, mut reader)
+                        }
+                        assert foreground is .Ok(_) && result is .Ok(9)
+                    }
+                }
+                assert reader.generation == 8 && try_reload_if_changed(root, mut reader)? == .Reloaded
+                assert reader.generation == 9 && payload(reader) == "new"
+                assert get(reader, "hit")?.stored == "changed" && (try get(reader, "base1")) is .Err(.Missing)
+                verify(reader)?
+            }
+        }
+    }
+}
+
+test "nested foreground callbacks join both commits even with a single worker" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-nested")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let a = Batch { documents: [Document { id: "a" }] }
+        let b = Batch { documents: [Document { id: "b" }] }
+        let ((ready, second), first) = with_commit(root, a, .None) { outer =>
+            with_commit(root, b, .None) { inner =>
+                commit_finished(inner, 5_000_000_000) && commit_finished(outer, 5_000_000_000)
+            }
+        }
+        assert ready
+        assert (first is .Ok(1) && second is .Ok(2)) || (first is .Ok(2) && second is .Ok(1))
+        let index = open_index(root)?
+        defer close(move index)
+        assert index.generation == 2 && get(index, "a")?.id == "a" && get(index, "b")?.id == "b"
+        verify(index)?
+    }
+}

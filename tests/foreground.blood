@@ -1,0 +1,299 @@
+namespace measure
+
+// Stage like tests/updates.blood: only bench/main.blood and bench/package.blood.
+// Build measure.main. Use fresh disposable copies and a live ID in every old view:
+// BLOOD_THREADS=4 foreground ROOT GET_ID FILE_US DIR_US [--writer] < cheap
+// Input: updates JSON without compaction. 0 0 measures real syncs; 5000 0
+// or 0 5000 adds 5 ms before EACH corresponding sync. One JSON line per
+// successful joined batch. Only a successful exit validates the whole replay.
+// The first round starts immediately. Between rounds wait up to one
+// millisecond for completion. Sample at most 8192 rounds per batch.
+// start_ns counts from the beginning of the step. Delays are capped at
+// five seconds per sync, including extra syncs at pack boundaries.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Request {
+    queries: Vec<tallyho.Query>
+    batches: Vec<tallyho.Batch>
+    compact: bool = false
+}
+
+@derive(Copy, std.Json)
+priv struct Delay { file_us: u64, directory_us: u64 }
+
+@derive(Copy, std.Json)
+priv struct Syncs {
+    last_sync_end_ns: u64 = 0
+    files: u64 = 0
+    directories: u64 = 0
+    file_ns: u64 = 0
+    directory_ns: u64 = 0
+}
+
+priv fn pause(us: u64) {
+    if us > 0 { let _ = std.sync.WaitFlag.new().wait_timeout(us * 1000) }
+}
+
+priv layer DelayedFs(move state: Shared<std.sync.Mutex<Syncs>>, delay: Delay, origin: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        pause(delay.file_us)
+        std.sys.Fs.sync(fd, how)?
+        let end = std.perf.now_ns()
+        state.with_mutex { mut io =>
+            io.last_sync_end_ns = end - origin
+            io.files += 1
+            io.file_ns += end - start
+        }
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let start = std.perf.now_ns()
+        pause(delay.directory_us)
+        std.sys.Fs.sync_dir_os(dir)?
+        let end = std.perf.now_ns()
+        state.with_mutex { mut io =>
+            io.last_sync_end_ns = end - origin
+            io.directories += 1
+            io.directory_ns += end - start
+        }
+    }
+    ..
+}
+
+@derive(std.Json)
+priv struct Sample {
+    query: u64
+    start_ns: u64
+    status: str
+    reload_ns: u64
+    search_ns: u64
+    get_ns: u64
+    // False if completion was observed immediately after GET.
+    still_pending: bool
+}
+
+@derive(std.Json)
+priv struct Report {
+    buffered: bool
+    width: u64
+    delay: Delay
+    syncs: Syncs = Syncs {}
+    old_generation: u64
+    buffer_ns: u64 = 0
+    joined_ns: u64 = 0
+    joined_generation: u64 = 0
+    // True when the first callback poll already saw completion, including scheduler races.
+    completed_inline: bool = false
+    // Relative to the same start as joined_ns and last_sync_end_ns. Absent at the cap.
+    observed_done_ns: Option<u64> = .None
+    busy: u64 = 0
+    unchanged: u64 = 0
+    reloaded: u64 = 0
+    samples: Vec<Sample> = []
+    final_reload_ns: u64 = 0
+    final_generation: u64 = 0
+}
+
+priv struct Baseline {
+    pages: Vec<tallyho.Page> = []
+    document: str
+}
+
+priv fn check_page(actual: tallyho.Page, expected: tallyho.Page) fails { tallyho.Error } {
+    if actual.generation != expected.generation || actual.total != expected.total ||
+       actual.hits.len() != expected.hits.len() { fail .Corrupt }
+    for i in 0..actual.hits.len() {
+        if actual.hits[i].id != expected.hits[i].id ||
+           actual.hits[i].score.to_bits() != expected.hits[i].score.to_bits() { fail .Corrupt }
+    }
+}
+
+// A separate refresh target keeps the old view pinned even if refresh
+// wins the race. Bound sampling; scope still joins after the last round.
+priv fn serve(progress: tallyho.CommitProgress, root: str, id: str, queries: Vec<tallyho.Query>,
+              first: u64, origin: u64, old: tallyho.Index, mut observer: tallyho.Index, baseline: Baseline, mut report: Report)
+    needs { std.sys.Fs } fails { tallyho.Error } {
+    report.completed_inline = tallyho.commit_finished(progress)
+    if report.completed_inline {
+        report.observed_done_ns = .Some(std.perf.now_ns() - origin)
+        return
+    }
+    for i in 0..8192u64 {
+        let query = (first + i) % queries.len()
+        let start = std.perf.now_ns()
+        let refresh = tallyho.try_reload_if_changed(root, mut observer)?
+        let searched = std.perf.now_ns()
+        let page = tallyho.search(old, queries[query])?
+        let fetched = std.perf.now_ns()
+        let doc = tallyho.get(old, id)?
+        let end = std.perf.now_ns()
+        let still_pending = !tallyho.commit_finished(progress)
+        if !still_pending { report.observed_done_ns = .Some(std.perf.now_ns() - origin) }
+        check_page(page, baseline.pages[query])?
+        if std.json.encode(doc) != baseline.document { fail .Corrupt }
+        let status = match refresh {
+            .Busy => { report.busy += 1; "busy" },
+            .Unchanged => { report.unchanged += 1; "unchanged" },
+            .Reloaded => { report.reloaded += 1; "reloaded" },
+        }
+        report.samples.push(Sample { query, start_ns: start - origin, status, reload_ns: searched - start,
+            search_ns: fetched - searched, get_ns: end - fetched, still_pending })
+        if !still_pending { break }
+        if tallyho.commit_finished(progress, 1_000_000) {
+            report.observed_done_ns = .Some(std.perf.now_ns() - origin)
+            break
+        }
+    }
+}
+
+priv fn stage_batch(mut writer: tallyho.Writer, batch: tallyho.Batch) fails { tallyho.Error } {
+    for doc in batch.documents { tallyho.upsert(mut writer, doc)? }
+    for id in batch.deletes { tallyho.delete_id(mut writer, id)? }
+}
+
+// Check the same schedule for both modes before the first publication.
+// The buffered API otherwise inherits the analyzer and coalesces duplicate IDs.
+priv fn validate(old: tallyho.Index, mut writer: tallyho.Writer, request: Request) fails { tallyho.Error } {
+    let analyzer = std.json.encode(tallyho.index_analyzer(old))
+    for batch in request.batches {
+        if std.json.encode(batch.analyzer) != analyzer ||
+           (batch.documents.is_empty() && batch.deletes.is_empty()) { fail .Invalid }
+        let scratch = tallyho.in_memory(batch)?
+        tallyho.close(move scratch)
+        defer tallyho.rollback(mut writer)
+        stage_batch(mut writer, batch)?
+    }
+}
+
+priv fn step(root: str, id: str, request: Request, i: u64, delay: Delay,
+             mut old: tallyho.Index, mut observer: tallyho.Index, mut writer: Option<tallyho.Writer>)
+    -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    let report = Report { buffered: writer.is_some(), width: std.tasks.Tasks.width(), delay,
+                          old_generation: tallyho.stats(old).generation }
+    let baseline = Baseline { document: std.json.encode(tallyho.get(old, id)?) }
+    for query in request.queries { baseline.pages.push(tallyho.search(old, query)?) }
+    let state = Shared.new_mutex(Syncs {})
+    defer Shared.release_mutex(move state)
+    let counters = state.share()
+    let start = std.perf.now_ns()
+    provide { DelayedFs(move counters, delay, start) } {
+        if move writer.take() is .Some(w) {
+            stage_batch(mut w, request.batches[i])?
+            report.buffer_ns = std.perf.now_ns() - start
+            let (after, reads, outcome) = tallyho.with_writer_commit(move w, .None) { progress =>
+                try serve(progress, root, id, request.queries, i, start, old, mut observer, baseline, mut report)
+            }
+            reads?
+            let .Some(generation) = outcome? else { fail .Corrupt }
+            if tallyho.writer_stats(after).dirty || tallyho.writer_stats(after).base_generation != generation { fail .Corrupt }
+            writer = .Some(move after)
+            report.joined_generation = generation
+        } else {
+            let (reads, outcome) = tallyho.with_commit(root, request.batches[i], .None) { progress =>
+                try serve(progress, root, id, request.queries, i, start, old, mut observer, baseline, mut report)
+            }
+            reads?
+            report.joined_generation = outcome?
+        }
+    }
+    // Includes buffering and any foreground overrun. A progress poll
+    // or an observer reload never acknowledges a write.
+    report.joined_ns = std.perf.now_ns() - start
+    report.syncs = state.with_mutex { mut io => io }
+    let observed = report.observed_done_ns ?? report.joined_ns
+    if observed < report.syncs.last_sync_end_ns || report.joined_ns < observed { fail .Corrupt }
+    if report.syncs.files == 0 || report.syncs.directories == 0 ||
+       report.joined_generation != report.old_generation + 1 ||
+       tallyho.stats(old).generation != report.old_generation ||
+       std.json.encode(tallyho.get(old, id)?) != baseline.document { fail .Corrupt }
+    for j in 0..request.queries.len() { check_page(tallyho.search(old, request.queries[j])?, baseline.pages[j])? }
+    let before = std.perf.now_ns()
+    if tallyho.try_reload_if_changed(root, mut old)? != .Reloaded { fail .Corrupt }
+    report.final_reload_ns = std.perf.now_ns() - before
+    report.final_generation = tallyho.stats(old).generation
+    let caught_up = tallyho.try_reload_if_changed(root, mut observer)?
+    if report.final_generation != report.joined_generation || tallyho.stats(observer).generation != report.final_generation ||
+       caught_up == .Busy || (caught_up == .Reloaded) != (report.reloaded == 0) { fail .Corrupt }
+    move report
+}
+
+priv fn run(root: str, id: str, buffered: bool, delay: Delay)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { tallyho.Error } {
+    let bytes = std.sys.Stdio.read_all_bytes(32 * 1024 * 1024) catch { _ => fail .Io }
+    let request = std.json.decode_bytes<Request>(bytes.view_of()) catch { _ => fail .Invalid }
+    if request.compact || request.queries.is_empty() || request.queries.len() > 16 ||
+       request.batches.is_empty() || request.batches.len() > 1000 { fail .Invalid }
+    for query in request.queries { if query.limit == 0 || query.limit > 100 { fail .Invalid } }
+    let old = tallyho.open_index(root)?
+    defer tallyho.close(move old)
+    let observer = tallyho.open_index(root)?
+    defer tallyho.close(move observer)
+    let writer: Option<tallyho.Writer> = .None
+    let buffer = tallyho.open_writer(root, tallyho.index_analyzer(old))?
+    validate(old, mut buffer, request)?
+    if buffered { writer = .Some(move buffer) }
+    for i in 0..request.batches.len() {
+        let report = step(root, id, request, i, delay, mut old, mut observer, mut writer)?
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") catch { _ => fail .Io }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 4 || args.len() > 5 || (args.len() == 5 && args[4] != "--writer") { return 2 }
+        let file_us = std.num.parse_u64(args[2]) ?? std.u64.MAX
+        let directory_us = std.num.parse_u64(args[3]) ?? std.u64.MAX
+        if file_us > 5_000_000 || directory_us > 5_000_000 { return 2 }
+        run(args[0], args[1], args.len() == 5, Delay { file_us, directory_us }) catch {
+            e => {
+                let reason = match e {
+                    .Invalid => "invalid fixture",
+                    .Missing => "missing index or GET document",
+                    .Corrupt => "corrupt index, publication or reader mismatch",
+                    .Uncertain => "publication uncertain",
+                    .Limit => "over budget",
+                    _ => "index or file error",
+                }
+                std.sys.Stdio.eprintln("foreground: $reason")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+test "joined durable batches preserve old pages and documents through both sync delays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("foreground")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let request = Request { queries: [tallyho.Query { limit: 1 }], batches: [
+            tallyho.Batch { documents: [tallyho.Document { id: "x", stored: "changed" }] },
+            tallyho.Batch { deletes: ["x"] }
+        ] }
+        for buffered in [true, false] {
+            let root = std.r#test.TempDir.join(temp, "idx-$buffered")?
+            let seed = tallyho.Batch { documents: [tallyho.Document { id: "x", stored: "old" }] }
+            assert tallyho.commit(root, seed)? == 1
+            let old = tallyho.open_index(root)?
+            defer tallyho.close(move old)
+            let observer = tallyho.open_index(root)?
+            defer tallyho.close(move observer)
+            let writer: Option<tallyho.Writer> = .None
+            if buffered { writer = .Some(tallyho.open_writer(root, seed.analyzer)?) }
+            for i in 0..2u64 {
+                let delay = Delay { file_us: (1 - i) * 1000, directory_us: i * 1000 }
+                let report = step(root, "x", request, i, delay, mut old, mut observer, mut writer)?
+                assert report.buffered == buffered && report.final_generation == i + 2
+                assert report.completed_inline == report.samples.is_empty()
+                assert report.busy + report.unchanged + report.reloaded == report.samples.len()
+                assert report.syncs.file_ns >= delay.file_us * 1000
+                assert report.syncs.directory_ns >= delay.directory_us * 1000
+                assert report.joined_ns >= report.syncs.file_ns + report.syncs.directory_ns
+                if i == 0 { assert tallyho.get(old, "x")?.stored == "changed" }
+                else { assert (try tallyho.get(old, "x")) is .Err(.Missing) }
+            }
+        }
+    }
+}

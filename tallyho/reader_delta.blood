@@ -66,12 +66,33 @@ priv fn same_segment_file(current: std.sys.Stat, pinned: std.sys.Stat) -> bool {
     current.file_id().is_some() && current.changed.ns != 0 && current == pinned
 }
 
+@derive(Copy, std.Eq)
+pub enum ReloadStatus { Busy, Unchanged, Reloaded }
+
+/// Return Busy if the shared lease would block. Once acquired, validation
+/// and loading perform the same I/O as reload_if_changed.
+pub fn try_reload_if_changed(root: str, mut index: Index) -> ReloadStatus needs { std.sys.Fs } fails { Error } {
+    let mode = std.os.FlockMode.SharedNonBlocking
+    let lock = open_lease(root, mode)?
+    std.sys.Fs.lock(lock, mode) catch {
+        e => {
+            std.sys.Fs.close_quiet(move lock)
+            if e.kind is .WouldBlock { return .Busy }
+            fail .Io
+        }
+    }
+    if reload_locked(root, mut index, move lock)? is .Some(_) { .Reloaded } else { .Unchanged }
+}
+
 // None: unchanged. Some(0): reopened. Some(n): the first n segments are
 // new, and all prior segment addresses shifted by n (rows stay in place).
 priv fn reload_segments(root: str, mut index: Index) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    reload_locked(root, mut index, lease(root, .Shared)?)?
+}
+
+priv fn reload_locked(root: str, mut index: Index, move lock: std.os.Fd) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     let prefix: u64 = 0
     let pinned = {
-        let lock = lease(root, .Shared)?
         defer std.sys.Fs.close_quiet(move lock)
         let list = manifest(root)?
         let current = snapshot_current(index, list)?

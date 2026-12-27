@@ -98,8 +98,15 @@ priv fn check_frame(raw: [u8], magic: u32) -> u64 fails { Error } {
 // The descriptor is the lease. Closing it releases the advisory lock on
 // every exit, including a failed map, decode or publication.
 priv fn lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let fd = open_lease(root, mode)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, mode) catch { _ => fail .Io }
+    move fd
+}
+
+priv fn open_lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
     if root.is_empty() { fail .Invalid }
-    let how = if mode is .Shared { std.sys.OpenHow.ReadNonBlockNoFollow }
+    let how = if mode is .Shared | .SharedNonBlocking { std.sys.OpenHow.ReadNonBlockNoFollow }
         else { std.sys.OpenHow.ReadWriteCreateNoFollow }
     let fd = std.sys.Fs.open("$root/LOCK", how) catch {
         e => {
@@ -110,7 +117,6 @@ priv fn lease(root: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs
     errdefer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
     if !(st.kind is .File) || st.file_id().is_none() { fail .Io }
-    std.sys.Fs.lock(fd, mode) catch { e => fail .Io }
     move fd
 }
 

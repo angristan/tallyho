@@ -1,0 +1,92 @@
+namespace tallyho
+
+test "try reload keeps the old view under an exclusive lease and catches up on retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-try-reload")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [Document { id: "x", stored: "old" }] })?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let _ = commit(root, Batch { documents: [Document { id: "x", stored: "new" }] })?
+        {
+            let writer = lease(root, .Exclusive)?
+            defer std.sys.Fs.close_quiet(move writer)
+            assert try_reload_if_changed(root, mut reader)? == .Busy
+            assert reader.generation == 1 && get(reader, "x")?.stored == "old"
+        }
+        {
+            let other = lease(root, .Shared)?
+            defer std.sys.Fs.close_quiet(move other)
+            assert try_reload_if_changed(root, mut reader)? == .Reloaded
+            assert reader.generation == 2 && get(reader, "x")?.stored == "new"
+            assert try_reload_if_changed(root, mut reader)? == .Unchanged
+        }
+        let writer = lease(root, .ExclusiveNonBlocking)?
+        defer std.sys.Fs.close_quiet(move writer)
+    }
+}
+
+test "try reload validates the manifest and retained files at the same generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-try-validate")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [Document { id: "x", stored: "old" }] })?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let saved = manifest(root)?
+        let altered = saved.clone()
+        altered.payload = "unexpected"
+        save_manifest(root, altered)?
+        assert (try try_reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+        save_manifest(root, saved)?
+        assert try_reload_if_changed(root, mut reader)? == .Unchanged
+        std.sys.Fs.rename("$root/seg-1.th", "$root/old")?
+        std.sys.Fs.write("$root/seg-1.th", [0u8])?
+        assert (try try_reload_if_changed(root, mut reader)) is .Err(.Corrupt)
+        assert get(reader, "x")?.stored == "old"
+    }
+}
+
+test "try reload never creates a missing lock or treats a directory as contention" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-try-lock")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let reader = in_memory(Batch { documents: [Document { id: "x" }] })?
+        defer close(move reader)
+        std.sys.Fs.make_dir_all(root)?
+        assert (try try_reload_if_changed("", mut reader)) is .Err(.Invalid)
+        assert (try try_reload_if_changed(root, mut reader)) is .Err(.Missing)
+        assert !std.sys.Fs.exists("$root/LOCK")?
+        std.sys.Fs.make_dir_all("$root/LOCK")?
+        assert (try try_reload_if_changed(root, mut reader)) is .Err(.Io)
+    }
+}
+
+priv layer LockFailure: std.sim.Disk needs { std.sim.Disk } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if op is .Lock { fd: _, how: .SharedNonBlocking } { fail std.sys.io(.Denied, "/idx/LOCK") }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+test "try reload propagates lock failures other than contention" {
+    provide { std.sim.SimDisk, LockFailure, std.sys.SimFs } {
+        let root = "/idx"
+        let _ = commit(root, Batch { documents: [Document { id: "x" }] })?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert (try try_reload_if_changed(root, mut reader)) is .Err(.Io)
+        assert get(reader, "x")?.id == "x"
+        let _ = reload_if_changed(root, mut reader)?
+        assert reader.generation == 1 && get(reader, "x")?.id == "x"
+    }
+}

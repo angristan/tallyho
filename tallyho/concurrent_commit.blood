@@ -1,0 +1,54 @@
+namespace tallyho
+
+/// Borrowed only for the lifetime of the foreground callback. Completion
+/// covers failures too. Inspect the joined result before acknowledging.
+pub struct CommitProgress {
+    priv done: std.sync.WaitFlag
+}
+
+/// Wait for at most timeout_ns. Zero polls without waiting. A timeout
+/// leaves the operation running; it never withdraws a publication.
+pub fn commit_finished(progress: CommitProgress, timeout_ns: u64 = 0) -> bool {
+    progress.done.wait_timeout(timeout_ns)
+}
+
+/// Run one durable batch alongside a foreground callback. The callback
+/// can serve an already pinned reader. The scope always joins both jobs.
+pub fn with_commit<T>(root: str, batch: Batch, checkpoint: Option<str>, work: CommitProgress -> T from { work })
+    -> (T, Result<u64, Error>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let progress = CommitProgress { done: std.sync.WaitFlag.new() }
+    scope {
+        let task = fork {
+            let outcome = if checkpoint is .Some(value) { try commit_with_payload(root, batch, value) }
+                          else { try commit(root, batch) }
+            progress.done.notify_all()
+            move outcome
+        }
+        let result = work(progress)
+        let outcome = task.join_ok()
+        (move result, move outcome)
+    }
+}
+
+/// Transfer the writer to the worker and return it even on a conflict or
+/// error. Only a successful publication clears the pending changes.
+pub fn with_writer_commit<T>(move writer: Writer, checkpoint: Option<str>, work: CommitProgress -> T from { work })
+    -> (Writer, T, Result<Option<u64>, Error>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let progress = CommitProgress { done: std.sync.WaitFlag.new() }
+    // The worker is the sole borrower. Keep the buffer in place until
+    // the join, including the pending changes on a failed publication.
+    let pending = std.sync.Mutex.new(move writer)
+    let (result, outcome) = scope {
+        let task = fork {
+            let attempt = pending.with { mut w =>
+                if checkpoint is .Some(value) { try commit_checkpoint(mut w, value) }
+                else { try commit_writer(mut w) }
+            }
+            progress.done.notify_all()
+            move attempt
+        }
+        let value = work(progress)
+        (move value, task.join_ok())
+    }
+    (std.sync.Mutex.into_inner(move pending), move result, move outcome)
+}

@@ -8,7 +8,7 @@ let
   name = if driver == null then "bench" else driver;
 in
 assert pkgs.stdenv.hostPlatform.isLinux;
-assert builtins.elem driver [ null "ranked" "changes" "updates" "ann_exact" ];
+assert builtins.elem driver [ null "ranked" "changes" "updates" "foreground" "ann_exact" ];
 pkgs.runCommand "tallyho-${name}" (pkgs.bloodBuild // { BLOOD_LTO = "off"; }) ''
   export HOME=$TMPDIR/home BLOOD_CACHE_DIR=$TMPDIR/cache BLOOD_JOBS=$NIX_BUILD_CORES
   mkdir -p "$HOME" "$out/bin" src/pkg
@@ -29,7 +29,7 @@ pkgs.runCommand "tallyho-${name}" (pkgs.bloodBuild // { BLOOD_LTO = "off"; }) ''
     blood check bench
     blood lint bench
   ''}
-  ${pkgs.lib.optionalString (driver == "updates") ''
+  ${pkgs.lib.optionalString (builtins.elem driver [ "updates" "foreground" ]) ''
     blood test --release bench/main.blood
   ''}
   blood build --release --opt 3 measure.main -o "$out/bin/${if driver == null then "bench-th" else name}"
