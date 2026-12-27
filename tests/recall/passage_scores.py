@@ -1,4 +1,4 @@
-"""Optional independent score check for the exact F32 passage study (Python 3.12+)."""
+"""Optional independent check for lexical-only and exact F32 passage studies (Python 3.12+)."""
 
 import collections
 import json
@@ -124,6 +124,8 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
             counts["literal"] += 1
         elif h.get("promoted") == "AnswerType":
             counts["answer_type"] += 1
+        elif h.get("promoted") == "Support":
+            counts["support"] += 1
         elif "promoted" in h:
             counts["temporal"] += 1
         # A source promotion can mask a simultaneous change of citation.
@@ -131,7 +133,8 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
             rank = h.get("preference_rank", 2)
             # The first 0.14 study had no marker and used the original
             # 0.15 band at all four ranks. Preserve that replay separately.
-            band = 0.08 if expanded and rank > 2 else 0.15
+            support = h.get("promoted") == "Support"
+            band = 0.08 if support or (expanded and rank > 2) else 0.15
             floor = pair[0][0] * 0.5 if kind == "lexical" else pair[0][0] - band
             typed = h.get("promoted") == "AnswerType"
             if typed:
@@ -142,7 +145,7 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
                     and pos == pair[rank - 1][1] and pair[rank - 1][0] >= floor - 1e-12,
                     context + ": preferred match")
             if not typed:
-                counts["temporal_rank_" + str(rank)] += 1
+                counts[("support_rank_" if support else "temporal_rank_") + str(rank)] += 1
         other = pair[1:2] if pos == pair[0][1] else pair[:1]
         require(bool(other) == ("second" in h), context + ": runner-up presence")
         if other:
@@ -156,9 +159,10 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
 
 def audit(data, report, th, codes):
     """Use a separate CLI only for lexical windows. Rebuild dense rankings and fusion here."""
-    width = data["dimensions"]
-    require(0 < width <= 4096 and report["dimensions"] == width and report["storage"] == "F32"
-            and not report["ef"] and not report["fitted"], "expected exact full-width pretrained F32")
+    width = report["dimensions"]
+    require(not report["ef"] and not report["fitted"] and
+            (width == 0 or (0 < width <= 4096 and width == data["dimensions"] and report["storage"] == "F32")),
+            "expected lexical-only or exact full-width pretrained F32")
     counts = collections.Counter()
     sources, docs = data["sources"], data["documents"]
     n = len(sources)
@@ -167,7 +171,8 @@ def audit(data, report, th, codes):
         return json.loads(subprocess.check_output([th, *command], input=json.dumps(request).encode()))
 
     if report.get("questions"):
-        clauses = [cli("question-clauses", text=q["text"]) for q in data["queries"]]
+        operation = "support-clauses" if report.get("support") else "question-clauses"
+        clauses = [cli(operation, text=q["text"]) for q in data["queries"]]
     else:
         clauses = [[dict(field="body", kind="raw_term", text=t["text"])
                     for t in cli("analyze-tokens", text=q["text"])] for q in data["queries"]]
@@ -181,17 +186,19 @@ def audit(data, report, th, codes):
                 batch["sources"] = [dict(id=s["id"], messages=[dict(id="whole", text=docs[i]["body"])])
                                     for i, s in enumerate(sources)]
             cli("commit-passages", index, batch=batch)
-            vectors = collections.defaultdict(list)
-            for doc in docs[:n] if whole else docs[n:]:
-                source = sources[int(doc["id"].split(":")[1])]["id"]
-                vectors[source].append(decode(doc, width))
             methods = {m["method"]: m["queries"] for m in report[layout]["methods"]}
-            require("evidence" in methods, "expected 0.10 methods")
+            require(("evidence" if width else "lexical_evidence") in methods, "expected evidence methods")
             # Regroup ordinary scored hits independently, including ranks
             # three and four. Rebuild IDs using UTF-8 byte lengths.
             scope = data["scope"]
-            ids = {f"p1:{len(scope.encode())}:{scope}:{len(key.encode())}:{key}:{100000+i}": (key, i)
-                   for key, items in vectors.items() for i in range(len(items))}
+            ids, vectors = {}, collections.defaultdict(list)
+            for doc in docs[:n] if whole else docs[n:]:
+                parts = doc["id"].split(":")
+                key = sources[int(parts[1])]["id"]
+                pos = 0 if whole else int(parts[2])
+                ids[f"p1:{len(scope.encode())}:{scope}:{len(key.encode())}:{key}:{100000+pos}"] = key, pos
+                if width:
+                    vectors[key].append(decode(doc, width))
             for i, q in enumerate(data["queries"]):
                 page = cli("search", index, clauses=clauses[i], limit=len(ids),
                            tags=[dict(name="scope", value=scope)])
@@ -202,10 +209,13 @@ def audit(data, report, th, codes):
                     grouped[key].append((hit["score"], pos))
                 order = sorted(grouped, key=lambda key: (-grouped[key][0][0], key))
                 lexical = {key: sorted(grouped[key], key=lambda v: (-v[0], v[1]))[:4] for key in order[:12]}
-                vector = neighbors(decode(q, width), vectors)
-                counts["cosines"] += report[layout]["documents"]
+                vector = neighbors(decode(q, width), vectors) if width else {}
+                if width:
+                    counts["cosines"] += report[layout]["documents"]
                 for name, constant, weight in (("lexical", None, 0), ("vector", None, 1), ("hybrid", 60, 1),
                                                ("weighted", 1, 2), ("relative", 0, 4), ("rrf6", 1, 6)):
+                    if not width and name != "lexical":
+                        break
                     words = {} if name == "vector" else lexical
                     dense = vector if weight else {}
                     scores, pairs = fuse(words, dense, constant, weight)

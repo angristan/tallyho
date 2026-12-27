@@ -33,7 +33,17 @@ priv fn passage_signals(chunk: PassageChunk, policy: EvidencePlan, codes: bool, 
             let text = complete_words(chunk.text[at..end], part.start > 0, cut)
             if codes && mentions_code(text, policy.code) { signals.literal = true }
             if reply && status && !text.trim().is_empty() {
-                read_reply(mut signals, text, policy)
+                if policy.support {
+                    // The user can name a code and the assistant supply
+                    // the value. Only assistant text supports a decision.
+                    if part.role == "assistant" {
+                        let clean = without_codes(text)
+                        let words = reply_words(clean, policy)
+                        signals.reply = true
+                        read_status(mut signals, words, true)
+                        if assistant_value(text, clean, words, policy) { signals.supplied = true }
+                    }
+                } else { read_reply(mut signals, text, policy) }
             }
         }
         at = end + 1
@@ -141,10 +151,15 @@ priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan
         let eligible = i < 8 && (codes || i < request.k) && hits[i].second.is_some()
         let pair = eligible && !(policy.intent is .Literal)
         let typed = eligible && !(kind.need is .Any)
-        if !codes && !pair && !typed { continue }
+        let support = policy.support && eligible && policy.code.is_empty() && !policy.multiple
+        if !codes && !pair && !typed && !support { continue }
         let source = hits[i].source.clone()
         let .Some(primary) = passage_at(index, request, source, hits[i].selected.ordinal, filter, plan)?
             else { fail .Corrupt }
+        if support {
+            support_citation(index, request, filter, plan, policy, legacy, primary, mut hits[i])?
+            continue
+        }
         let first = passage_signals(primary, policy, codes, pair, legacy)
         let found = first.literal
         let chosen = first

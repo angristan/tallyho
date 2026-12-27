@@ -1,0 +1,160 @@
+namespace tallyho
+
+// Some questions ask for the value of an attribute that need not
+// appear in a topically similar note. A known unit, count or repeated
+// attribute name cannot identify the subject on its own.
+priv fn subject_word(word: str) -> bool {
+    if !topic_word(word) || number_word(word) || !(measure_unit(word) is .Any) { return false }
+    if !(measured_attribute(word) is .Any) { return false }
+    match word {
+        "color" | "colour" | "couleur" | "quantity" | "quantité" | "count" | "speed" | "vitesse" |
+        "name" | "names" | "nom" | "noms" | "brand" | "marque" | "size" | "taille" |
+        "time" | "date" | "when" | "number" | "nombre" | "format" | "pointure" | "dimensions" |
+        "code" | "reference" | "référence" | "identifier" | "identifiant" | "serial" | "numéro" | "série" |
+        "far" | "wide" | "deep" | "high" | "tall" | "thick" | "heavy" | "long" | "fast" | "envergure" |
+        "cash" | "pay" | "charge" => false,
+        _ => true,
+    }
+}
+
+priv fn support_value(words: Vec<str>) -> ValueKind {
+    // “Serial number of” does not ask for a count. Keep independent
+    // requests such as the colour of an item identified by its serial.
+    for i in 1..words.len() {
+        if words[i] == "number" && identifier_word(words[i - 1]) {
+            let attributes: Vec<str> = []
+            for j in 0..words.len() {
+                if j == 0 || words[j] != "number" || !identifier_word(words[j - 1]) {
+                    attributes.push(words[j].clone())
+                }
+            }
+            return support_attribute(attributes)
+        }
+    }
+    support_attribute(words)
+}
+
+priv fn support_attribute(words: Vec<str>) -> ValueKind {
+    let kind = note_value(words)
+    if !(kind is .Any) { return kind }
+    for word in words {
+        match word {
+            "brand" | "marque" | "manufacturer" | "fabricant" => return .Name,
+            "size" | "taille" | "pointure" | "dimensions" => return .Number,
+            _ => {}
+        }
+    }
+    if !asks_identifier(words) && (words.contains("téléphone") || words.contains("phone")) { return .Number }
+    kind
+}
+
+// Require supporting text within the same stored value and sentence.
+// Ignore a status in a separate note or an unrelated sentence. Only a
+// complete, case-sensitive identifier counts, even next to punctuation.
+priv fn read_support(text: str, plan: EvidencePlan, mut signals: EvidenceSignals) {
+    let start: u64 = 0
+    for end in 0..=text.len() {
+        if end != text.len() {
+            let b = text.byte(end)
+            if b != '\n' && b != '\r' && b != '!' && b != '?' &&
+               !(b == '.' && (end + 1 == text.len() || text.byte(end + 1) <= 32)) { continue }
+        }
+        let part = text[start..end]
+        start = end + 1
+        if part.is_empty() || (!plan.code.is_empty() && !mentions_code(part, plan.code)) { continue }
+        if plan.identifier && !contains_identifier(part) { continue }
+        let clean = without_codes(part)
+        let words = reply_words(clean, plan)
+        if !(plan.need is .Any) && !supplies_value(clean, words, plan) { continue }
+        if !plan.subject.is_empty() {
+            let found = for word in words { if english_stem(word) == plan.subject { break true } } else { false }
+            if !found { continue }
+        }
+        let local = local_topics(words, plan)
+        if local == 0 && plan.code.is_empty() { continue }
+        // Keep the status of the strongest sentence. Do not let a
+        // passing mention in a different value confirm a better match.
+        if local < signals.matched { continue }
+        if local > signals.matched {
+            signals.confirmed = false
+            signals.tentative = false
+            signals.matched = local
+        }
+        if plan.identifier || !(plan.need is .Any) { signals.supplied = true }
+        if !(plan.intent is .Literal) { read_status(mut signals, words, true) }
+    }
+}
+
+// Count distinct topical stems in a short span. A request for a number,
+// date, clock or colour also needs a new, compatible value in that span.
+// Repeated words, codes and units alone cannot establish local support.
+priv fn local_topics(words: Vec<str>, plan: EvidencePlan) -> u64 {
+    let count: u64 = 0
+    let best: u64 = 0
+    let last = Map.new<str, u64>()
+    let value: u64 = 0
+    let untyped = plan.need is .Any || plan.need is .Name
+    let stems = Vec.filled<str>(16, "")
+    for i in 0..words.len() {
+        let slot = i % 16
+        if i >= 16 && !stems[slot].is_empty() {
+            if last.lookup(stems[slot]) == .Some(i - 16) {
+                let _ = last.remove(stems[slot])
+                count -= 1
+            }
+            stems[slot] = ""
+        }
+        let word = words[i]
+        if !untyped && supplies_token(words, i, plan) { value = i + 16 }
+        if subject_word(word) {
+            let stem = english_stem(word)
+            if plan.anchors.contains(stem) {
+                if !last.contains(stem) { count += 1 }
+                last.insert_str_view(stem, i)
+                stems[slot] = move stem
+            }
+        }
+        if untyped || value > i { best = std.num.max(best, count) }
+    }
+    best
+}
+
+priv fn identifier_word(word: str) -> bool {
+    match word {
+        "reference" | "référence" | "identifier" | "identifiant" | "code" | "serial" => true,
+        _ => false,
+    }
+}
+
+priv fn asks_identifier(words: Vec<str>) -> bool {
+    for i in 0..words.len() {
+        if identifier_word(words[i]) { return true }
+        if words[i] == "série" && i >= 2 && words[i - 1] == "de" && words[i - 2] == "numéro" { return true }
+    }
+    false
+}
+
+priv fn contains_identifier(text: str) -> bool {
+    let at: u64 = 0
+    !next_code(text, mut at).is_empty()
+}
+
+// Keep the ordinary ranked list on failure. An explicit measurement
+// and its topic together can be stronger than a second shared noun.
+priv fn support_decision(plan: EvidencePlan, signals: EvidenceSignals, quality: u64,
+                         first: RankEvidence, rival: f64, promoted: bool) -> AnswerDecision {
+    let n = plan.anchors.len()
+    let found = signals.matched
+    let typed = !(plan.need is .Any) || plan.identifier
+    let direct = signals.literal || quality == 2
+    if first.rank != 1 && !(direct && promoted && first.score >= rival * 0.5) { return .Ambiguous }
+    if signals.literal && (found > 0 || (typed && signals.supplied && n < 3)) { return .Show }
+    if found == 0 || (plan.confirmation && quality != 2) { return .Weak }
+    if plan.need is .Name && found < 2 && n > 2 { return .Weak }
+    let covered = found >= 2 && found * 2 >= n
+    if !covered && !(typed && signals.supplied && (found >= 2 || n <= 4)) &&
+       !(quality == 2 && (found >= 2 || n <= 3)) { return .Weak }
+    if quality == 2 && !plan.confirmation { return .Show }
+    if rival <= 0.0 || first.score < rival * 1.4 { return .Ambiguous }
+    .Show
+}

@@ -43,23 +43,28 @@ priv fn measurement_subject(words: Vec<str>) -> str {
     }
 }
 
+priv fn measured_attribute(w: str) -> Measure {
+    match w {
+        "cost" | "price" | "prix" | "coût" | "coûte" | "coûtent" | "paid" | "fee" | "tarif" |
+        "budget" | "salaire" | "salary" | "montant" | "expensive" | "insured" | "assurée" => .Money,
+        "distance" | "width" | "largeur" | "hauteur" | "height" | "profondeur" | "depth" |
+        "longueur" | "length" | "diameter" | "diamètre" | "épaisseur" | "thickness" => .Length,
+        "age" | "âge" | "duration" | "durée" => .Duration,
+        "poids" | "weight" | "mass" | "masse" | "pèse" | "weigh" | "weighs" => .Mass,
+        "température" | "temperature" => .Temperature,
+        "pourcentage" | "percentage" | "percent" => .Percent,
+        "volume" => .Volume,
+        _ => .Any
+    }
+}
+
 priv fn requested_measure(words: Vec<str>, mut counted: str, contextual: bool = false) -> Measure {
     let kind = Measure.Any
     for i in 0..words.len() {
         if contextual && descriptive_attribute(words, i) { continue }
         let w = words[i]
-        match w {
-            "cost" | "price" | "prix" | "coût" | "coûte" | "coûtent" | "paid" | "fee" | "tarif" |
-            "budget" | "salaire" | "salary" | "montant" | "expensive" | "insured" | "assurée" => return .Money,
-            "distance" | "width" | "largeur" | "hauteur" | "height" | "profondeur" | "depth" |
-            "longueur" | "length" | "diameter" | "diamètre" | "épaisseur" | "thickness" => return .Length,
-            "age" | "âge" | "duration" | "durée" => return .Duration,
-            "poids" | "weight" | "mass" | "masse" | "pèse" | "weigh" | "weighs" => return .Mass,
-            "température" | "temperature" => return .Temperature,
-            "pourcentage" | "percentage" | "percent" => return .Percent,
-            "volume" => return .Volume,
-            _ => {}
-        }
+        let attribute = measured_attribute(w)
+        if !(attribute is .Any) { return attribute }
         if i > 0 && words[i - 1] == "how" {
             match w {
                 "long" => kind = .Span,

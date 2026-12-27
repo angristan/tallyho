@@ -161,3 +161,26 @@ test "types replay swaps the lexical citation and retains the original match" {
         assert study.methods[1].answer is .Some(counts) && counts.hit1 == 1
     }
 }
+
+test "support replay marks question clauses and selects the assistant answer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = passage_sample()
+        data.sources[0].messages[0].text = "trains"
+        data.sources[0].messages[1].text = "daily"
+        data.sources[0].messages[2].text = "trains"
+        data.sources[0].messages[3].text = "seven"
+        data.queries[0].text = "How many trains?"
+        let docs = passage_documents(data)?
+        data.documents = move docs
+        let options = passage_options(["support", "lexical"])?
+        assert options.support && options.questions && options.expanded && !options.answer_type
+        let space = passage_space(data, options)?
+        let requests = passage_requests(data, space, options.questions, options.support)?
+        let study = passage_study(data, space, options, requests, false)?
+        assert study.methods[0].queries[0].hits[0].ordinal == 0
+        let hit = study.methods[1].queries[0].hits[0]
+        assert hit.ordinal == 1 && hit.promoted is .Some(.Support)
+        assert hit.second is .Some(other) && other.ordinal == 0
+        assert study.methods[1].answer is .Some(counts) && counts.hit1 == 1
+    }
+}

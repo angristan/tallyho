@@ -6,8 +6,10 @@ namespace tallyho
 /// passages. It can trade coverage for fewer unsupported answers.
 /// AnswerType keeps Auto intent and uses the requested kind of value
 /// to assess notes or choose between close assistant replies.
+/// Support checks nearby topic words and values in notes and compares
+/// up to four exchanges for assistant replies that supply the answer.
 @derive(Copy, std.Json)
-pub enum EvidenceIntent { Auto, Literal, Current, Earlier, Expanded, AnswerType }
+pub enum EvidenceIntent { Auto, Literal, Current, Earlier, Expanded, AnswerType, Support }
 
 @derive(std.Json)
 pub struct EvidenceQuery {
@@ -23,6 +25,8 @@ priv struct EvidencePlan {
     automatic: bool = false
     expanded: bool = false
     answer_type: bool = false
+    support: bool = false
+    identifier: bool = false
     need: ValueKind = .Any
     asked: Set<str> = Set.new()
     multiple: bool = false
@@ -35,7 +39,7 @@ priv struct EvidencePlan {
 }
 
 priv fn use_evidence(plan: EvidencePlan) -> bool {
-    !plan.code.is_empty() || !(plan.intent is .Literal)
+    plan.support || !plan.code.is_empty() || !(plan.intent is .Literal)
 }
 
 priv fn code_separator(b: u8) -> bool {
@@ -144,16 +148,18 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
         if field.name != q.field { continue }
         if !(field.kind is .Text) || !stored_enabled(schema, field) { fail .Invalid }
         let words = value_words(without_codes(q.text))
-        let expanded = q.intent is .Expanded
+        let support = q.intent is .Support
+        let expanded = q.intent is .Expanded || support
         let answer_type = q.intent is .AnswerType
         let automatic = q.intent is .Auto || expanded || answer_type
         let intent = if automatic { question_intent(words, expanded) } else { q.intent }
         let strict = expanded || terms
-        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic, expanded, answer_type, strict }
-        if assess || (plan.automatic && !(intent is .Literal)) {
-            plan.need = if answer_type && strict { note_value(words) } else { requested_value(words, strict) }
+        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic, expanded, answer_type, strict, support }
+        if assess || support || (plan.automatic && !(intent is .Literal)) {
+            plan.need = if support { support_value(words) } else if answer_type && strict { note_value(words) }
+                        else { requested_value(words, strict) }
             if strict && plan.need is .Number {
-                plan.measure = if answer_type { note_measure(words, mut plan.counted) }
+                plan.measure = if answer_type || support { note_measure(words, mut plan.counted) }
                                else { requested_measure(words, mut plan.counted) }
                 plan.subject = measurement_subject(words)
             }
@@ -170,9 +176,9 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
                 }
             }
             // An optional answer check must never change a preference.
-            if (assess && strict) || !plan.subject.is_empty() {
+            if support || (assess && strict) || !plan.subject.is_empty() {
                 for word in words {
-                    if answer_anchor(word) {
+                    if (support && subject_word(word)) || (!support && answer_anchor(word)) {
                         let _ = plan.anchors.insert(english_stem(word))
                     }
                 }
@@ -184,9 +190,10 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
                     _ => false
                 }
             }
-            if assess && plan.code.is_empty() {
+            if (assess || support) && plan.code.is_empty() {
                 let at: u64 = 0
                 plan.multiple = !next_code(q.text, mut at).is_empty()
+                plan.identifier = support && !plan.multiple && plan.need is .Any && asks_identifier(words)
             }
         }
         return move plan

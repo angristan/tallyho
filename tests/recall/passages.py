@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ir import require
-from recall.report import identifiers
+from recall.report import identifiers, support_plan
 
 MODES = ("lexical", "lexical_evidence", "vector", "hybrid", "weighted", "relative", "rrf6", "evidence")
 BASE = {"lexical_evidence": "lexical", "evidence": "rrf6"}
@@ -60,7 +60,7 @@ def citations(data):
     return chunks, codes
 
 
-def check_hits(hits, chunks, mode, context, types=False):
+def check_hits(hits, chunks, mode, context, types=False, support=False):
     sources = [h["source"] for h in hits]
     require(len(set(sources)) == len(hits) <= 5, context + ": duplicate or excess hits")
     for h in hits:
@@ -81,31 +81,46 @@ def check_hits(hits, chunks, mode, context, types=False):
         neighbors = (parts[pos - 1] if pos else []) + (parts[pos + 1] if pos + 1 < len(parts) else [])
         require(h.get("neighbors", []) == neighbors, context + ": neighbors")
         if "preference_rank" in h:
-            require(h.get("promoted") in ("Earlier", "Current") and type(h["preference_rank"]) is int
+            require(h.get("promoted") in ("Earlier", "Current", "Support") and type(h["preference_rank"]) is int
                     and h["preference_rank"] in (3, 4)
                     and h["preference_rank"] <= len(parts), context + ": additional citation")
         if "promoted" in h:
             require(mode in BASE and (h["promoted"] in ("Literal", "Earlier", "Current")
-                                      or (types and h["promoted"] == "AnswerType")), context + ": promotion")
+                                      or (types and h["promoted"] == "AnswerType")
+                                      or (support and h["promoted"] == "Support")), context + ": promotion")
     tail = hits[1:] if hits and hits[0].get("promoted") == "Literal" else hits
     require(tail == sorted(tail, key=lambda h: (-h["score"], h["source"])), context + ": order")
 
 
-def preference(hits, base, context, query, codes, whole, assistants):
-    """A literal may enter from beyond the visible five. Other sources keep their order."""
+def preference(hits, base, context, query, codes, whole, assistants, support=False, lexical=False):
+    """A literal may enter from beyond the visible five. Other sources keep their order.
+
+    >>> base = [dict(source="desk", ordinal=0)]
+    >>> fake = dict(source="desk", promoted="Current", messages=["user"])
+    >>> preference([fake], base, "test", {"text": "Latest GX-21?"}, {}, False, set(), True)
+    Traceback (most recent call last):
+    ...
+    ValueError: test: expected assistant reply
+    """
     original = {h["source"]: h for h in base}
+    wanted = identifiers(query["text"])
     order = list(original)
     if hits and hits[0].get("promoted") == "Literal":
         key = hits[0]["source"]
         order = [key] + [k for k in order if k != key]
     require([h["source"] for h in hits] == order[:5], context + ": promotion order")
     for h in hits:
-        if h.get("promoted") == "AnswerType":
-            require(not whole and not identifiers(query["text"]) and "preference_rank" not in h
+        reason = h.get("promoted")
+        if support and not wanted:
+            require(reason in (None, "Support"), context + ": unexpected support reason")
+        if support and reason in ("Earlier", "Current"):
+            require(not whole and any((h["source"], msg) in assistants for msg in h["messages"]),
+                    context + ": expected assistant reply")
+        if reason in ("AnswerType", "Support"):
+            require(not whole and not wanted and (reason == "Support" or "preference_rank" not in h)
                     and any((h["source"], msg) in assistants for msg in h["messages"]),
-                    context + ": unexpected answer type preference")
+                    context + ": unexpected reply preference")
         if h.get("promoted") == "Literal":
-            wanted = identifiers(query["text"])
             found = codes[h["source"], "whole" if whole else h["ordinal"]]
             require(len(wanted) == 1 and wanted <= found, context + ": missing code in citation")
         old = original.get(h["source"])
@@ -120,11 +135,15 @@ def preference(hits, base, context, query, codes, whole, assistants):
                     context + ": spurious promotion")
         else:
             deeper = "preference_rank" in h
-            require(not deeper or len(identifiers(query["text"])) != 1, context + ": code restricts preference")
+            require(not deeper or len(wanted) != 1, context + ": code restricts preference")
             require("promoted" in h and h.get("second", {}).get("ordinal") == old["ordinal"]
                     and (h["promoted"] == "Literal" or
                          (old.get("second") and ((h["ordinal"] != old["second"]["ordinal"]) == deeper))),
                     context + ": citation swap")
+            if lexical and reason == "Support":
+                # The runner-up bounds any unreported third or fourth score.
+                require(h["second"]["score"] == old["score"] and old["second"]["score"] >= old["score"] * 0.5,
+                        context + ": support score")
 
 
 def quality(samples, whole):
@@ -148,6 +167,7 @@ def quality(samples, whole):
 def verify(data, chunks, codes, report):
     run = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted")}
     run["questions"] = report.get("questions", False)
+    run["support"] = support_plan(report, passages=True)
     require(type(run["questions"]) is bool, "bad question plan")
     if "expanded" in report:
         run["expanded"] = report["expanded"]
@@ -159,7 +179,7 @@ def verify(data, chunks, codes, report):
     if "answer_type" in report:
         run["answer_type"] = types
     assistants = {(s["id"], m["id"]) for s in data["sources"] for m in s["messages"]
-                  if m.get("role") == "assistant"} if types else set()
+                  if m.get("role") == "assistant"} if types or run["support"] else set()
     dim = run["dimensions"]
     if dim and not run["fitted"]:
         require(run["model"] == f"{data['model']}/d{dim}" and dim <= data["dimensions"], "model mismatch")
@@ -168,7 +188,7 @@ def verify(data, chunks, codes, report):
     names = tuple(m["method"] for m in report["whole"]["methods"])
     modes = MODES if dim else MODES[:2]
     legacy = ("lexical", "vector", "hybrid", "weighted") if dim else ("lexical",)
-    require(names in (modes, legacy), "method order")
+    require(names == modes or (not run["support"] and names == legacy), "method order")
     for layout in ("whole", "passage"):
         whole = layout == "whole"
         parts = {k: [["whole"]] for k in chunks} if whole else chunks
@@ -194,13 +214,14 @@ def verify(data, chunks, codes, report):
                     else:
                         fallback = "lexical_evidence" if mode == "evidence" else "lexical"
                         require(hits == methods[fallback]["queries"][i]["hits"], context + ": lexical fallback")
-                check_hits(hits, parts, mode, context, types)
+                check_hits(hits, parts, mode, context, types, run["support"])
                 if report.get("expanded") is False:
                     require(all("preference_rank" not in h for h in hits), context + ": unexpected deep preference")
                 if mode in BASE:
                     base = methods[BASE[mode]]["queries"][i]
                     require(row["exact_fallback"] == base["exact_fallback"], context + ": changed fallback")
-                    preference(hits, base["hits"], context, q, codes, whole, assistants)
+                    preference(hits, base["hits"], context, q, codes, whole, assistants,
+                               run["support"], mode == "lexical_evidence" or skipped)
                 samples.append((q, hits))
                 groups[q["group"]].append((q, hits))
                 fingerprint.update(json.dumps([layout, mode, q["id"], hits], sort_keys=True,
@@ -221,7 +242,7 @@ def summarize(path, reports, reference_th=None):
     for path in reports:
         report = json.loads(path.read_bytes())
         current = any(m["method"] in BASE for m in report["whole"]["methods"])
-        if current or "input_sha256" in report:
+        if current or report.get("support") or "input_sha256" in report:
             require(report.get("input_sha256") == digest, f"{path}: mismatched input bytes")
         run = verify(data, chunks, codes, report)
         if reference_th is not None:
@@ -233,7 +254,7 @@ def summarize(path, reports, reference_th=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference-th", type=Path, help="check full-width F32 scores with a trusted reference CLI")
+    parser.add_argument("--reference-th", type=Path, help="check lexical-only or full-width F32 scores with a trusted CLI")
     parser.add_argument("fixture", type=Path)
     parser.add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()

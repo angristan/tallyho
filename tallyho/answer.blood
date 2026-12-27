@@ -271,38 +271,37 @@ priv fn clock_word(word: str) -> bool {
         suffix.byte(1) >= '0' && suffix.byte(1) <= '5' && std.text.is_ascii_digit(suffix.byte(2))
 }
 
+priv fn supplies_token(words: Vec<str>, i: u64, plan: EvidencePlan) -> bool {
+    let word = words[i]
+    if plan.asked.contains(word) { return false }
+    match plan.need {
+        .Number => {
+            if !plan.strict { return number_word(word) }
+            if (plan.answer_type || plan.support) && (plan.measure is .Count || plan.measure is .Any) &&
+               numeric_fragment(words, i) { return false }
+            if quantity_support(words, i, plan) { return true }
+            plan.answer_type && plan.measure is .Count && plan.code.is_empty() && standalone_count(words, i)
+        },
+        .Color => color_word(word),
+        .Clock => clock_word(word),
+        .Date => calendar_support(words, i),
+        .Time => {
+            if clock_word(word) { return true }
+            if plan.strict { calendar_support(words, i) || (time_word(word, true) && !calendar_word(word)) }
+            else { time_word(word, false) || number_word(word) }
+        },
+        .Name | .Any => false,
+    }
+}
+
 priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool {
     if plan.need is .Name { return supplies_name(clean, plan.asked, plan.strict) }
-    for i in 0..words.len() {
-        let word = words[i]
-        if plan.asked.contains(word) { continue }
-        match plan.need {
-            .Number => {
-                if plan.strict {
-                    if plan.answer_type && (plan.measure is .Count || plan.measure is .Any) &&
-                       numeric_fragment(words, i) { continue }
-                    if quantity_support(words, i, plan) { return true }
-                    if plan.answer_type && plan.measure is .Count && plan.code.is_empty() &&
-                       standalone_count(words, i) { return true }
-                } else if number_word(word) { return true }
-            },
-            .Color => { if color_word(word) { return true } },
-            .Clock => { if clock_word(word) { return true } },
-            .Date => { if calendar_support(words, i) { return true } },
-            .Time => {
-                if clock_word(word) { return true }
-                if plan.strict {
-                    if calendar_support(words, i) || (time_word(word, true) && !calendar_word(word)) { return true }
-                } else if time_word(word, false) || number_word(word) { return true }
-            },
-            .Name | .Any => return false,
-        }
-    }
+    for i in 0..words.len() { if supplies_token(words, i, plan) { return true } }
     false
 }
 
 priv fn reply_words(clean: str, plan: EvidencePlan) -> Vec<str> {
-    if plan.answer_type && plan.measure is .Count {
+    if (plan.answer_type || plan.support) && plan.measure is .Count {
         return value_words(clean.replace("€", " eur ").replace("$$", " usd ").replace("£", " gbp ").replace("%", " percent "))
     }
     if plan.measure is .Money {
@@ -315,6 +314,7 @@ priv fn reply_words(clean: str, plan: EvidencePlan) -> Vec<str> {
 priv fn read_reply(mut signals: EvidenceSignals, text: str, plan: EvidencePlan) {
     if text.trim().is_empty() { return }
     signals.reply = true
+    if plan.support { read_support(text, plan, mut signals); return }
     if plan.anchors.len() == 0 && plan.intent is .Literal && (plan.need is .Any || signals.supplied) { return }
     let clean = without_codes(text)
     let words = reply_words(clean, plan)
@@ -355,7 +355,8 @@ priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
     }
     if !signals.reply { return .MissingText }
     if !plan.code.is_empty() && !signals.literal { return .MissingCode }
-    if !(plan.need is .Any) && !signals.supplied { return .MissingValue }
+    if (!(plan.need is .Any) || plan.identifier) && !signals.supplied { return .MissingValue }
+    if plan.support && !signals.literal && signals.matched == 0 { return .Weak }
     // The same code may refer to a different object in the eligible scope.
     // For longer descriptions look for support beyond the code itself.
     if plan.strict && signals.literal && (plan.answer_type || !signals.supplied) && signals.matched == 0 &&
@@ -395,6 +396,7 @@ priv fn assess_terms(hits: Vec<HybridHit>, plan: EvidencePlan, signals: Evidence
     for i in 1..hits.len() {
         if hits[i].lexical is .Some(other) { rival = std.num.max(rival, other.score) }
     }
+    if plan.support { return support_decision(plan, signals, quality, top, rival, hits[0].promoted.is_some()) }
     let direct = signals.literal || quality == 2
     let covered = signals.matched >= 2 && signals.matched * 2 >= plan.anchors.len()
     if !covered && !(direct && signals.matched > 0) && !(signals.literal && signals.supplied) { return .Weak }

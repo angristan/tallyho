@@ -1,0 +1,95 @@
+namespace tallyho
+
+priv fn support_turn(question: str, reply: str) -> PassageChunk fails { Error } {
+    let chunks = split_passages([PassageMessage { id: "q", role: "user", text: question.clone() },
+                                 PassageMessage { id: "a", role: "assistant", text: reply.clone() }], PassageOptions {})?
+    if chunks.len() != 1 { fail .Invalid }
+    chunks[0].clone()
+}
+
+test "support accepts a code in the question but only a reply supplies its value" {
+    let plan = EvidencePlan { intent: .Current, code: "GX-21", automatic: true, expanded: true, support: true,
+                              need: .Number, measure: .Count, counted: "seat", strict: true }
+    let choice = support_turn("How many seats for GX-21?", "Four seats.")?
+    let short = support_turn("How many seats for GX-21?", "Four.")?
+    let empty = support_turn("GX-21, six seats?", "Confirmed.")?
+    let first = passage_signals(choice, plan, true, true, false)
+    let other = passage_signals(empty, plan, true, true, false)
+    assert first.literal && other.literal && first.supplied && !other.supplied
+    let bare = passage_signals(short, plan, true, true, false)
+    assert bare.literal && bare.supplied && !prefer_status(bare, other, plan)
+    assert !first.confirmed && other.confirmed && !prefer_status(first, other, plan)
+    assert !reply_support(empty, plan, false).value
+    for role in ["analysis", "system", "tool", "user", ""] {
+        let chunks = split_passages([PassageMessage { id: "m", role: role.clone(), text: "Confirmed four seats." }],
+                                    PassageOptions {})?
+        let ignored = reply_support(chunks[0], plan, false)
+        assert !ignored.reply && !ignored.value && ignored.quality == 1
+        assert !passage_signals(chunks[0], plan, true, true, false).supplied
+    }
+    let ask = EvidencePlan { support: true, identifier: true }
+    let split = split_passages([PassageMessage { id: "m", role: "assistant", text: "AB-23.X" }],
+                               PassageOptions { max_bytes: 5 })?
+    assert split.len() == 2
+    for part in split { assert !reply_support(part, ask, false).value }
+    assert reply_support(support_turn("Which code?", "AB-23.")?, ask, false).value
+}
+
+test "support keeps the winning branch and chooses only topical eligible replies within its score band" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-citation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = example_passages()
+        let questions = ["Bicycle color?", "Curtain color?", "Bicycle color?", "Bicycle color?"]
+        let replies = ["Unknown.", "Blue.", "Indeterminate.", "Red."]
+        let source = PassageSource { id: "a", messages: [] }
+        for i in 0..questions.len() {
+            source.messages.push(PassageMessage { id: "q$i", role: "user", text: questions[i].clone() })
+            source.messages.push(PassageMessage { id: "a$i", role: "assistant", text: replies[i].clone() })
+        }
+        let second = passage_source("b", ["Color."])
+        batch.sources = [move source, move second]
+        let _ = example_publish(example_update(root, batch)?, [
+            [1.0, 0.0], [1.0, 0.1], [1.0, 0.2], [1.0, 0.5], [0.0, 1.0]
+        ])?
+        let graph = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move graph)
+        let index = ann_index(graph)
+        let q = example_question()
+        let ids = Vec.new<str>()
+        for i in 0..4 { ids.push(passage_id("shop", "a", i)) }
+        q.lexical.allowed_ids = .Some(ids.clone())
+        q.lexical.clauses = [Clause { field: "body", text: "color" }]
+        q.second_match = true
+        for lexical in [true, false] {
+            q.lexical_weight = if lexical { 2.0 } else { 0.5 }
+            q.evidence = .None
+            let original = search_passages(index, q)?
+            assert original.candidates == 1 && original.hits[0].id == ids[0]
+            q.evidence = .Some(EvidenceQuery { text: "What color is the bicycle?", intent: .Support })
+            let page = search_passages(index, q)?
+            assert std.json.encode(page) == std.json.encode(ann_passages(graph, q, AnnSearch {})?)
+            let hit = page.hits[0]
+            assert hit.score.to_bits() == original.hits[0].score.to_bits()
+            assert std.json.encode(hit.lexical) == std.json.encode(original.hits[0].lexical)
+            assert std.json.encode(hit.vector) == std.json.encode(original.hits[0].vector)
+            if lexical {
+                assert hit.id == ids[3] && hit.promoted is .Some(.Support) && hit.preference_rank == .Some(4)
+                assert hit.passage.parts[1].message_id == "a3" && hit.before.len() == 1 && hit.before[0].ordinal == 2
+                assert hit.second_match is .Some(other) && other.id == ids[0] && other.passage.parts[1].message_id == "a0"
+            } else {
+                // Cosine 0.894 is more than 0.08 below the winner.
+                assert hit.id == ids[0] && hit.promoted.is_none()
+            }
+        }
+        q.lexical_weight = 2.0
+        q.lexical.allowed_ids = .Some([ids[0].clone(), ids[1].clone()])
+        let filtered = search_passages(index, q)?
+        assert filtered.hits[0].id == ids[0] && filtered.hits[0].promoted.is_none()
+        q.evidence = .Some(EvidenceQuery { text: "What color is my TV?", intent: .Support })
+        let vague = search_passages(index, q)?
+        assert vague.hits[0].id == ids[0] && vague.hits[0].promoted.is_none()
+        assert filtered.hits[0].after.len() == 1 && filtered.hits[0].after[0].ordinal == 1
+    }
+}

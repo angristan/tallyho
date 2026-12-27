@@ -43,6 +43,7 @@ priv struct RecallOptions {
     lsa: bool = false
     sketch: bool = false
     questions: bool = false
+    support: bool = false
     expanded: bool = false
     answer_type: bool = false
     lexical_fallback: bool = false
@@ -57,9 +58,10 @@ priv struct RecallSpace {
 }
 
 priv fn recall_options(args: Vec<str>) -> RecallOptions fails { tallyho.Error } {
-    if args.len() >= 2 && args.len() <= 4 && args[0] == "questions" {
+    if args.len() >= 2 && args.len() <= 4 && (args[0] == "questions" || args[0] == "support") {
         let options = recall_base(args.slice(1, args.len()))?
         options.questions = true
+        options.support = args[0] == "support"
         options.expanded = true
         return options
     }
@@ -171,9 +173,10 @@ priv fn recall_batch(data: RecallData, space: RecallSpace, storage: tallyho.Embe
     move batch
 }
 
-priv fn recall_query(data: RecallData, topic: RecallTopic, questions: bool = false) -> tallyho.Query fails { tallyho.Error } {
+priv fn recall_query(data: RecallData, topic: RecallTopic, questions: bool = false, support: bool = false)
+    -> tallyho.Query fails { tallyho.Error } {
     if topic.lexical is .Some(lexical) {
-        if questions || data.batch.documents.is_empty() || !topic.scope.is_empty() || topic.exclude_self ||
+        if questions || support || data.batch.documents.is_empty() || !topic.scope.is_empty() || topic.exclude_self ||
            topic.term_limit != 0 { fail .Invalid }
         let q = lexical.clone()
         q.limit = 100
@@ -184,7 +187,8 @@ priv fn recall_query(data: RecallData, topic: RecallTopic, questions: bool = fal
     let terms = tallyho.analyze(topic.text, data.batch.analyzer)?
     if topic.term_limit > 0 && terms.len() > topic.term_limit { terms.truncate(topic.term_limit) }
     if terms.is_empty() || terms.len() > 256 { fail .Invalid }
-    if questions { q.clauses = tallyho.question_clauses("body", terms.view_of())? }
+    if support { q.clauses = tallyho.support_clauses("body", terms.view_of())? }
+    else if questions { q.clauses = tallyho.question_clauses("body", terms.view_of())? }
     else {
         for term in terms { q.clauses.push(tallyho.Clause { field: "body", kind: "raw_term", text: term.clone() }) }
     }

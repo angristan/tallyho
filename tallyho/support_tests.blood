@@ -1,0 +1,150 @@
+namespace tallyho
+
+priv fn support_query(text: str) -> Query fails { Error } {
+    let words = analyze(text, Analyzer {})?
+    Query { clauses: support_clauses("body", words.view_of())? }
+}
+
+test "support retains originals and bounds distinct pairs and inflections" {
+    let words: Vec<str> = ["canvas", "and", "bags", "canvas", "and", "bags", "chevaux", "tableau", "café", "XY-12"]
+    let clauses = support_clauses("title", words.view_of())?
+    assert clauses[0].text == "canvas" && clauses[1].boost == 0.04 && clauses[2].text == "bags"
+    let phrases: u64 = 0
+    let terms = Set.new<str>()
+    for clause in clauses {
+        assert clause.field == "title"
+        if clause.kind == "raw_term" {
+            assert terms.insert_str_view(clause.text)
+        } else {
+            assert clause.kind == "raw_phrase" && clause.slop == 2 && clause.boost == 0.25
+            assert clause.terms.len() == 2
+            if clause.terms[0] == "canvas" && clause.terms[1] == "bags" { phrases += 1 }
+        }
+    }
+    assert phrases == 1 && terms.contains("cheval") && terms.contains("tableaux") && !terms.contains("XY-12s")
+    let many: Vec<str> = []
+    for i in 0..256 { many.push("subject$i") }
+    assert support_clauses("body", many.view_of())?[255].text == "subject255"
+    many.push("overflow")
+    assert (try support_clauses("body", many.view_of())) is .Err(.Limit)
+    assert (try support_clauses("bad field", ["word"])) is .Err(.Invalid)
+    assert (try support_clauses("body", [])) is .Err(.Invalid)
+    let short = support_clauses("body", many.view_of()[0..20])?
+    assert short.len() == 28
+    let expanded = support_query("bottle route date light gate crane child cover review rush ferry drive bridge bicycle")?
+    let extra: u64 = 0
+    for c in expanded.clauses { if c.boost == 0.35 { extra += 1 } }
+    assert extra == 16
+}
+
+test "support counts distinct stems in a sixteen token window with a compatible new value" {
+    let plan = EvidencePlan { need: .Number, measure: .Mass, strict: true, support: true }
+    let _ = plan.anchors.insert("motor")
+    let _ = plan.anchors.insert("boat")
+    let _ = plan.asked.insert("12")
+    for size in [13u64, 14] {
+        let middle = std.text.repeat("one ", size)
+        let distinct = if size == 13 { 2u64 } else { 1u64 }
+        assert local_topics(value_words("boat motors ${middle}17 kg"), plan) == distinct
+        assert local_topics(value_words("17 kg ${middle}boat motors"), plan) == distinct - 1
+    }
+    for text in ["motor boat 12 kg", "boat motor 17 cm", "17 kg"] {
+        assert local_topics(value_words(text), plan) == 0
+    }
+    assert local_topics(value_words("boats boat boat 17 kg"), plan) == 1
+}
+
+priv fn support_note(text: str, parts: Vec<str>) -> AnswerDecision fails { Error } {
+    let schema = vector_schema(true, false)
+    schema.fields[0].multiple = true
+    let doc = TypedDocument { id: "note" }
+    for part in parts { doc.fields.push(TypedField { name: "body", value: .Text(part.clone()) }) }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [move doc] })?
+    defer close(move index)
+    let q = support_query(text)?
+    let page = search_notes(index, q, EvidenceQuery { text: text.clone(), intent: .Support })?
+    let .Some(answer) = page.answer else { fail .Invalid }
+    answer
+}
+
+test "support never joins names codes values and confirmations across stored fields" {
+    let bike = "What is the final color of the bike?"
+    let cases: Vec<Vec<str>> = [["Bike color: red.", "Lunch reservation confirmed."],
+                  ["Bike color: red. Lunch reservation confirmed."], ["Bike confirmed.", "Red cart."]]
+    for parts in cases {
+        assert !(support_note(bike, parts)? is .Show)
+    }
+    assert !(support_note("What is the final temperature of the oven?",
+                          ["Confirmed refrigerator temperature: 4 degrees."])? is .Show)
+    assert support_note("What time does GX-21 depart?", ["GX-21 on hold.", "Train departs at 09:00."])? is .MissingValue
+    assert support_note("What time does GX-21 depart?", ["GX-21+ departs at 09:00."])? is .MissingCode
+    assert support_note("What time does GX-21 depart?", ["GX-21 or GX-21+?"])? is .MissingValue
+    assert !(support_note("Who confirmed the departure?", ["Departure confirmed.", "Ask Sam."])? is .Show)
+}
+
+test "support clauses and assessment respect eligibility score gaps and exact identifiers" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Confirmed phone reference: AB-123.", 0.0, 0.0)?,
+        vector_doc("b", "Phone reference pending.", 0.0, 0.0)?,
+        vector_doc("c", "Confirmed phone reference: CD-456.", 0.0, 0.0)?,
+        vector_doc("d", "AB-123 departs at 09:00.", 0.0, 0.0)?,
+        vector_doc("e", "Proposal: phone reference XY-321.", 0.0, 0.0)?
+    ] })?
+    defer close(move index)
+    let text = "What is the confirmed reference code for the phone?"
+    let q = support_query(text)?
+    let evidence = EvidenceQuery { text: text.clone(), intent: .Support }
+    for (id, expected) in [("a", "Show"), ("b", "MissingValue"), ("e", "ConflictingStatus")] {
+        q.allowed_ids = .Some([id.clone()])
+        let page = search_notes(index, q, evidence, 1, 3)?
+        assert page.candidates == 1 && page.hits[0].id == id
+        assert std.json.encode(page.answer) == "\"$expected\""
+    }
+    let departure = "What time does AB-123 depart?"
+    let page = search_notes(index, support_query(departure)?, EvidenceQuery { text: departure, intent: .Support })?
+    assert page.hits[0].id == "d" && page.answer is .Some(.Show)
+    let two = "AB-123 or CD-456?"
+    assert search_notes(index, support_query(two)?, EvidenceQuery { text: two, intent: .Support })?.answer is .Some(.Ambiguous)
+}
+
+test "support checks the local topic even for a clear cosine winner" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "The curtain is blue.", 1.0, 0.0)?,
+        vector_doc("b", "The bicycle is green.", 0.8, 0.6)?
+    ] })?, ann_example())?
+    defer close_ann(move reader)
+    let q = answer_query("What color is the bicycle?")
+    for (topic, valid) in [("bicycle", false), ("curtain", true)] {
+        q.evidence = .Some(EvidenceQuery { text: "What color is the $topic?", intent: .Support })
+        let page = hybrid_search(ann_index(reader), q)?
+        assert page.hits[0].id == "a" && (page.answer is .Some(.Show)) == valid
+        assert std.json.encode(page) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
+    }
+}
+
+test "support ignores weaker confirmation and distinguishes an identifier from a count" {
+    let text = "What is the final color of the oak kitchen pantry cabinet door?"
+    let door = "Oak kitchen pantry cabinet door: red."
+    let walls = "Confirmed kitchen walls: blue."
+    assert !(support_note(text, [door.clone(), walls.clone()])? is .Show)
+    assert !(support_note(text, [walls, door])? is .Show)
+    assert support_note(text, ["Confirmed: oak kitchen pantry cabinet door is red."])? is .Show
+    assert !(support_note("How wide is the oven now?", ["Confirmed: refrigerator is 80 cm wide."])? is .Show)
+    assert support_note("How wide is the oven now?", ["Confirmed: oven is 80 cm wide."])? is .Show
+    let serial = "What is the confirmed serial number of the phone?"
+    assert support_note(serial, ["Confirmed phone serial number: AB-123."])? is .Show
+    assert support_note(serial, ["Confirmed phone has 2 cameras."])? is .MissingValue
+    assert support_note("What is the confirmed number of phones?", ["Confirmed: four phones."])? is .Show
+}
+
+test "a serial number can identify the subject of an explicit value request" {
+    let subject = "phone with serial number AB-123"
+    for (attribute, value) in [("color", "blue"), ("weight", "170 g"), ("brand", "Alpine")] {
+        let question = "What $attribute is the $subject?"
+        assert support_note(question, ["Phone serial number AB-123."])? is .MissingValue
+        assert support_note(question, ["Phone serial number AB-123: $value."])? is .Show
+    }
+    let q = "Quelle est la couleur du téléphone avec le numéro de série AB-123 ?"
+    assert support_note(q, ["Téléphone, numéro de série AB-123."])? is .MissingValue
+    assert support_note(q, ["Téléphone bleu, numéro de série AB-123."])? is .Show
+}

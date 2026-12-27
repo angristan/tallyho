@@ -48,3 +48,18 @@ test "type checks respect the custom text field and skip blank filter-only queri
         assert report.queries[1].answer is .Some(.MissingText)
     }
 }
+
+test "support replay combines question clauses with lexical answer assessment" {
+    assert (try note_options(["auto", "support", "lexical"])) is .Err(.Invalid)
+    assert (try note_options(["support", "types", "lexical"])) is .Err(.Invalid)
+    let options = note_options(["support", "lexical"])?
+    assert options.questions && options.support && !options.answer_type
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let study = recall_study(recall_sample(), options)?
+        assert study.questions && study.support && !study.answer_type
+        assert study.assess_answers && study.term_answers && study.dimensions == 0
+        for row in study.queries { assert row.answer.is_some() && !row.projected }
+        let plain = recall_study(recall_sample(), note_options(["questions", "lexical"])?)?
+        assert !plain.support && plain.assess_answers && plain.questions
+    }
+}

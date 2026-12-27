@@ -23,6 +23,10 @@ def report_modes(report):
 
     >>> report_modes({"queries": [{}]}) == LEGACY
     True
+    >>> report_modes({"queries": [{}], "support": True})
+    Traceback (most recent call last):
+    ...
+    ValueError: incomplete fusion report
     >>> report_modes({"queries": [{"rrf6_ns": 10}]})
     Traceback (most recent call last):
     ...
@@ -32,7 +36,7 @@ def report_modes(report):
     fields = new | {m + "_ns" for m in new}
     markers = fields | {"promoted", "evidence_skipped", "answer"}
     rows = report["queries"]
-    if markers.isdisjoint(report) and all(markers.isdisjoint(r) for r in rows):
+    if not report.get("support") and markers.isdisjoint(report) and all(markers.isdisjoint(r) for r in rows):
         return LEGACY
     require(new <= report.keys() and all(fields <= r.keys() for r in rows), "incomplete fusion report")
     return MODES
@@ -156,7 +160,7 @@ def eligible(q, doc, app):
     return True
 
 
-def check_row(row, query, docs, app, modes, fallback=False, terms=False, types=False):
+def check_row(row, query, docs, app, modes, fallback=False, terms=False, types=False, support=False):
     context = f"query {query['id']}"
     require(row["id"] == query["id"], context + ": missing or reordered topic")
     labels = query["judgments"]
@@ -203,7 +207,7 @@ def check_row(row, query, docs, app, modes, fallback=False, terms=False, types=F
                 scores[key] += w / (constant + rank)
         require(orders[mode] == sorted(scores, key=lambda k: (-scores[k], k))[:100], context + ": " + mode)
     if "relative" in modes:
-        check_fusion(row, orders, query, docs, app, context, fallback, terms, types)
+        check_fusion(row, orders, query, docs, app, context, fallback, terms, types, support)
     require(orders["first"] == list(dict.fromkeys(lexical[:1] + v + lexical))[:100], context + ": first keyword")
     if query.get("lexical") is not None:
         code = re.fullmatch(r"(?=.*[0-9])(?=.*[a-zA-Z])[a-zA-Z0-9]+", query["text"])
@@ -230,7 +234,7 @@ def identifiers(text, cut_left=False, cut_right=False):
             and s[0].isalpha() and any(c.isdigit() for c in s)}
 
 
-def check_fusion(row, orders, query, docs, app, context, fallback=False, terms=False, types=False):
+def check_fusion(row, orders, query, docs, app, context, fallback=False, terms=False, types=False, support=False):
     scores = collections.Counter()
     for hits, weight in ((row.get("by_id", row["lexical"]), 1), (row["vector"], 4)):
         if hits:
@@ -266,10 +270,10 @@ def check_fusion(row, orders, query, docs, app, context, fallback=False, terms=F
         base = [key] + [k for k in base if k != key]
     require(orders["evidence"] == base[:100], context + ": promotion order")
     if "answer" in row:
-        check_answer(row, query["text"], field(base[0]) if base else "", context, terms or not row["projected"], types)
+        check_answer(row, query["text"], field(base[0]) if base else "", context, terms or not row["projected"], types, support)
 
 
-def check_answer(row, question, text, context, terms=False, types=False):
+def check_answer(row, question, text, context, terms=False, types=False, support=False):
     """Check observable constraints in native decision order. Status and value
     recognition stay native: a matching status can waive the rank-one gap.
 
@@ -280,6 +284,12 @@ def check_answer(row, question, text, context, terms=False, types=False):
     ...
     ValueError: example: inconsistent answer
     >>> check_answer(dict(row, promoted="Literal"), "AB2", "AB2", "example")
+    >>> clear = dict(row, evidence=["a", "b"], answer="Weak")
+    >>> check_answer(clear, "Bicycle color?", "Blue curtain.", "example", support=True)
+    >>> check_answer(clear, "Bicycle color?", "Blue curtain.", "example")
+    Traceback (most recent call last):
+    ...
+    ValueError: example: inconsistent answer
     >>> check_answer(dict(row, evidence=["a", "b"], answer="Ambiguous"), "123", "456", "example")
     Traceback (most recent call last):
     ...
@@ -318,6 +328,10 @@ def check_answer(row, question, text, context, terms=False, types=False):
         else:
             require(decision in ("Weak", "Ambiguous"), error)
         return
+    # A clear cosine winner can still lack a local subject match.
+    # Token matching stays native; exact codes take the other path.
+    if decision == "Weak" and support and not codes:
+        return
     gap = 0.015 if types and score >= 0.75 else 0.03
     separated = rank == 1 and len(hits) >= 2 and score - hits[1]["score"] >= gap
     supported = rank == 1 or ("promoted" in row and score >= hits[0]["score"] - 0.08)
@@ -347,12 +361,16 @@ def answer_controls(orders, hits, decision):
                 native=decision == "Show")
 
 
-def answer_metrics(samples, rows):
+def answer_metrics(samples, rows, vectors=True):
     """Report each rule overall and by group, retaining skipped rows as native abstentions.
 
     >>> sample = ({}, {}, dict(evidence=["a"], by_id=[], vector=["a"]), [{"score": .9}])
     >>> answer_metrics([sample], [{"evidence_skipped": "limit"}])["native"]["abstained"]
     1
+    >>> lexical = ({}, {}, dict(evidence=["a"], by_id=["a"], vector=[]), [])
+    >>> stats = answer_metrics([lexical], [{"answer": "Weak"}], vectors=False)
+    >>> sorted(stats), sorted(stats["groups"]["ungrouped"])
+    (['always', 'groups', 'native'], ['always', 'native'])
     """
     totals = collections.defaultdict(collections.Counter)
     groups = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
@@ -360,6 +378,8 @@ def answer_metrics(samples, rows):
         controls = answer_controls(orders, hits, row.get("answer"))
         group = query.get("group", "ungrouped")
         for rule, show in controls.items():
+            if not vectors and rule not in ("always", "native"):
+                continue
             outcome = "abstained"
             if show:
                 if truth:
@@ -389,6 +409,28 @@ def percentiles(values):
                                          for p in (50, 95) if ordered})
 
 
+def support_plan(report, passages=False):
+    """Require the combined question-and-evidence plan only for Support.
+
+    >>> support_plan({}), support_plan(dict(support=True, questions=True, answer_type=False))
+    (False, True)
+    >>> support_plan(dict(support=True, questions=True, answer_type=True))
+    Traceback (most recent call last):
+    ...
+    ValueError: bad support plan
+    >>> support_plan(dict(support=True, questions=True), passages=True)
+    Traceback (most recent call last):
+    ...
+    ValueError: bad support plan
+    """
+    support = report.get("support", False)
+    require(type(support) is bool, "bad support marker")
+    if support:
+        require(report.get("questions") is True and report.get("answer_type", False) is False
+                and (not passages or report.get("expanded") is True), "bad support plan")
+    return support
+
+
 def verify(data, report):
     docs = {d["id"]: d for d in data["documents"]}
     app = {d["id"]: d for d in data.get("batch", {}).get("documents", [])}
@@ -400,6 +442,9 @@ def verify(data, report):
     rows = report["queries"]
     methods = report_modes(report)
     questions = report.get("questions", False)
+    support = support_plan(report)
+    if support:
+        require(report.get("assess_answers") is True and "term_answers" in report, "missing support answer policy")
     require(type(questions) is bool and not (questions and app), "bad question plan")
     types = report.get("answer_type", False)
     lexical = report.get("lexical_fallback", False)
@@ -420,7 +465,8 @@ def verify(data, report):
             require(type(r["projected"]) is bool and
                     ("answer" in r) == ((r["projected"] or fallback) and "evidence_skipped" not in r),
                     f"query {r['id']}: inconsistent answer presence")
-    samples = [check_row(r, q, docs, app, methods, fallback, terms, types) for r, q in zip(rows, data["queries"], strict=True)]
+    samples = [check_row(r, q, docs, app, methods, fallback, terms, types, support)
+               for r, q in zip(rows, data["queries"], strict=True)]
     for r in rows:
         if not report["fitted"]:
             require(r["projected"] == bool(report["dimensions"]), "wrong projection status")
@@ -433,6 +479,7 @@ def verify(data, report):
         check_scores(report[mode], quality(samples, mode), mode)
     result = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted", "index_bytes", "graph_bytes")}
     result["questions"] = questions
+    result["support"] = support
     if "answer_type" in report:
         result.update(answer_type=types, lexical_fallback=lexical)
     result["term_answers"] = terms
@@ -453,7 +500,7 @@ def verify(data, report):
     test = [s for s in samples if s[0].get("split", "test") == split]
     if answers:
         selected = [r for s, r in zip(samples, rows) if s[0].get("split", "test") == split]
-        result["answers"] = answer_metrics(test, selected)
+        result["answers"] = answer_metrics(test, selected, vectors=bool(report["dimensions"]))
     result["quality"] = {m: quality(test, m) for m in modes}
     result["negative_returns"] = {m: sum(not truth and bool(orders[m]) for _, truth, orders, _ in test)
                                   for m in modes}
@@ -578,7 +625,8 @@ def summarize(path, reports, check_cosine=False):
         require(report["input_sha256"] == summary["input_sha256"], f"{report_path}: mismatched input bytes")
         run = verify(data, report)
         lexical = [r["lexical"] for r in report["queries"]]
-        require(baselines.setdefault(report.get("questions", False), lexical) == lexical, "lexical scores changed")
+        plan = run["questions"], run["support"]
+        require(baselines.setdefault(plan, lexical) == lexical, "lexical scores changed")
         if check_cosine and report["dimensions"] and not report["fitted"]:
             audit_cosine(data, report, summary["audit"])
         summary["runs"].append(run)

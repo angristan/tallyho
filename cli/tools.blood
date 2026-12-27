@@ -42,10 +42,11 @@ priv fn inspect_text(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Err
         let item = request<TokenRequest>()?
         return std.json.encode(tallyho.tokenize(item.text, item.tokenizer)?)
     }
-    if op == "question-clauses" {
+    if op == "question-clauses" || op == "support-clauses" {
         let item = request<AnalysisRequest>()?
         if item.text.len() > 8192 { fail .Limit }
         let words = tallyho.analyze(item.text, item.analyzer)?
+        if op == "support-clauses" { return std.json.encode(tallyho.support_clauses(item.field, words.view_of())?) }
         return std.json.encode(tallyho.question_clauses(item.field, words.view_of())?)
     }
     if op == "analyze-tokens" {
@@ -348,6 +349,7 @@ priv fn help() -> str {
       with-stopwords                     {preset, tokenizer?} -> Tokenizer
       analyze-tokens                     {text, analyzer?}
       question-clauses                   {text, analyzer?, field?}
+      support-clauses                    {text, analyzer?, field?}
       split-compounds                    {text, dictionary, tokens?, preserve_original?}
       shingles                           {tokens, width, preserve_original?}
       parse, parse-lenient               {text, options?}

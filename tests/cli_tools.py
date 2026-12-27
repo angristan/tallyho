@@ -615,6 +615,24 @@ def check_notes(index):
                        evidence=dict(text=text), k=1, window=2)
         assert result["answer"] == decision and result["candidates"] == 1
         assert result["hits"][0]["id"] == key and result["hits"][0]["vector"] is None
+    extra = value("support-clauses", text="What color are canvas bags?")
+    pairs = [c for c in extra if c["kind"] == "raw_phrase"]
+    assert any(p["terms"] == ["canvas", "bags"] and p["slop"] == 2 for p in pairs)
+    for key, decision in (("a", "Show"), ("b", "MissingValue")):
+        result = value("search-notes", index,
+                       lexical=dict(clauses=value("support-clauses", text=text), allowed_ids=[key]),
+                       evidence=dict(text=text, intent="Support"), k=1, window=2)
+        assert result["answer"] == decision and result["hits"][0]["id"] == key
+    serial = "What is the confirmed serial number of the phone?"
+    extra = dict(id="c", fields=[dict(name="body", value=dict(Text=dict(value="Confirmed phone has 2 cameras.")))])
+    value("commit-typed", index, schema=schema, documents=[extra])
+    for intent, decision in (("Auto", "Show"), ("Support", "MissingValue")):
+        result = value("search-notes", index,
+                       lexical=dict(clauses=value("support-clauses", text=serial), allowed_ids=["c"]),
+                       evidence=dict(text=serial, intent=intent), k=1, window=2)
+        assert result["answer"] == decision and result["hits"][0]["id"] == "c", result
+    invoke("support-clauses", data=dict(text=""), reject=True)
+    invoke("support-clauses", data=dict(text="word " * 257), reject=True)
     invoke("search-notes", index, data=dict(lexical={}, evidence=dict(text=text), k=2, window=1), reject=True)
     invoke("question-clauses", data=dict(text=" "), reject=True)
     invoke("question-clauses", data=dict(text="word " * 257), reject=True)

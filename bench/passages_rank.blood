@@ -63,6 +63,7 @@ priv struct PassageStudy {
 @derive(std.Json)
 priv struct PassageReport {
     questions: bool = false
+    support: bool = false
     expanded: bool = false
     answer_type: bool = false
     input_sha256: str
@@ -77,7 +78,7 @@ priv struct PassageReport {
 
 // Build the same probes for both indexes. Only the text and its embedding
 // participate in ranking; judgments are consumed after search.
-priv fn passage_requests(data: PassageData, space: RecallSpace, questions: bool = false)
+priv fn passage_requests(data: PassageData, space: RecallSpace, questions: bool = false, support: bool = false)
     -> Vec<tallyho.PassageQuery> fails { tallyho.Error } {
     let requests: Vec<tallyho.PassageQuery> = []
     let plain = RecallData { documents: [], queries: [] }
@@ -85,7 +86,7 @@ priv fn passage_requests(data: PassageData, space: RecallSpace, questions: bool 
         let topic = RecallTopic { id: q.id.clone(), text: q.text.clone(), judgments: [] }
         requests.push(tallyho.PassageQuery {
             scope: data.scope.clone(), k: 5, window: 12, context: 1,
-            lexical: recall_query(plain, topic, questions)?,
+            lexical: recall_query(plain, topic, questions, support)?,
             embedding: recall_embedding(space, data.dimensions, q.text, q.vector)?
         })
     }
@@ -225,7 +226,7 @@ priv fn passage_study(data: PassageData, space: RecallSpace, options: RecallOpti
     let temp = std.r#test.TempDir.with_prefix("tallyho-passages") catch { _ => fail .Io }
     defer std.r#test.TempDir.close_quiet(move temp)
     let root = std.r#test.TempDir.join(temp, "index") catch { _ => fail .Io }
-    let intent: tallyho.EvidenceIntent = if options.answer_type { .AnswerType }
+    let intent: tallyho.EvidenceIntent = if options.support { .Support } else if options.answer_type { .AnswerType }
         else if options.expanded { .Expanded } else { .Auto }
     let batch = passage_batch(data, space, options.storage, whole)
     let offset = if whole { 0u64 } else { data.sources.len() }

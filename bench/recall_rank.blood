@@ -41,6 +41,7 @@ priv struct RecallReport {
     // Distinguish an all-skipped run from a report predating the policy.
     assess_answers: bool
     questions: bool = false
+    support: bool = false
     answer_type: bool = false
     lexical_fallback: bool = false
     term_answers: bool = false
@@ -118,7 +119,7 @@ priv struct RecallProbe {
 priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace, topic: RecallTopic,
                      options: RecallOptions)
     -> RecallProbe fails { tallyho.Error } {
-    let query = recall_query(data, topic, options.questions)?
+    let query = recall_query(data, topic, options.questions, options.support)?
     let start = std.perf.now_ns()
     let hits = tallyho.top_k(index, query)?
     let row = RecallRanking { id: topic.id.clone(), lexical: move hits, lexical_ns: std.perf.now_ns() - start }
@@ -128,7 +129,7 @@ priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace,
     }
     let vector = recall_embedding(space, data.dimensions, topic.text, topic.vector)?
     row.projected = vector.is_some()
-    let intent: tallyho.EvidenceIntent = if options.answer_type { .AnswerType }
+    let intent: tallyho.EvidenceIntent = if options.support { .Support } else if options.answer_type { .AnswerType }
                                          else if options.questions { .Expanded } else { .Auto }
     let field = if data.batch.documents.is_empty() { "body" } else { data.batch.documents[0].text[1].name.clone() }
     let evidence = tallyho.EvidenceQuery { text: topic.text.clone(), field: move field, intent }
@@ -313,7 +314,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     let batch = recall_batch(data, space, options.storage, mut ids)?
     let report = RecallReport { model: space.model.clone(), dimensions: space.dimensions, storage: options.storage,
                                 assess_answers: space.dimensions > 0 || options.questions || options.lexical_fallback,
-                                questions: options.questions, answer_type: options.answer_type,
+                                questions: options.questions, support: options.support, answer_type: options.answer_type,
                                 lexical_fallback: options.lexical_fallback,
                                 term_answers: space.fitted != 0 || ((options.questions || options.lexical_fallback) && space.dimensions == 0),
                                 fitted: space.fitted, ef: options.ef, documents: ids.len() }

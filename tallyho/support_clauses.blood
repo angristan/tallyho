@@ -1,0 +1,80 @@
+namespace tallyho
+
+// A question can repeat a polite request, a turn of phrase or a decision
+// cue from an unrelated discussion. Retain all original terms, but give
+// the subject more influence than the wording of the request.
+priv fn topic_word(word: str) -> bool {
+    if !answer_anchor(word) { return false }
+    match word {
+        "about" | "after" | "also" | "any" | "back" | "because" | "between" | "both" |
+        "during" | "each" | "else" | "get" | "got" | "just" | "keep" | "know" |
+        "make" | "made" | "need" | "needed" | "new" | "old" | "once" | "only" |
+        "out" | "over" | "please" | "really" | "said" | "say" | "still" | "take" |
+        "tell" | "then" | "through" | "use" | "using" | "very" | "want" | "without" |
+        "alors" | "aussi" | "autre" | "avait" | "bien" | "chez" | "comme" | "depuis" |
+        "devait" | "dois" | "encore" | "faire" | "fait" | "faut" | "fois" | "même" |
+        "pas" | "pendant" | "peut" | "plus" | "puis" | "sans" | "tout" | "tous" |
+        "toujours" | "très" | "vraiment" => false,
+        _ => true,
+    }
+}
+
+priv fn related_forms(word: str) -> Vec<str> {
+    let n = word.len()
+    if n < 4 || n > 48 || !topic_word(word) { return [] }
+    for c in word.chars() { if !std.text.is_alphabetic(c) { return [] } }
+    if word.ends_with("aux") && n >= 6 && !word.ends_with("eaux") { return [french_stem(word)] }
+    if word.ends_with("al") && n >= 5 { return ["${word[0..n - 2]}aux"] }
+    if word.ends_with("eau") { return ["${word}x"] }
+    if word.ends_with("eaux") { return [word[0..n - 1].clone()] }
+    if n >= 6 && (word.ends_with("ée") || word.ends_with("er") || word.ends_with("é")) {
+        let root = french_stem(word)
+        return ["${root}er", "${root}é", "${root}ée"]
+    }
+    if word.ends_with("y") { return ["${word[0..n - 1]}ies"] }
+    if n >= 6 && word.ends_with("ed") { return [word[0..n - 1].clone()] }
+    if n >= 7 && word.ends_with("ing") { return ["${word[0..n - 3]}e"] }
+    if word.ends_with("s") { return [] }
+    if word.ends_with("e") { return ["${word}d", "${word[0..n - 1]}ing"] }
+    ["${word}ed", "${word}ing"]
+}
+
+/// Like question_clauses, with up to eight optional ordered pairs and
+/// sixteen extra inflections. Requires a field with positions. Pair boosts
+/// never require a phrase match or parse the text as query syntax.
+pub fn support_clauses(field: str, words: [str]) -> Vec<Clause> fails { Error } {
+    let clauses = question_clauses(field, words)?
+    let seen = Set.new<str>()
+    for clause in mut clauses {
+        let _ = seen.insert_str_view(clause.text)
+        if clause.boost == 1.0 && !topic_word(clause.text) && clause.text.len() > 2 {
+            clause.boost = 0.2
+        }
+    }
+    let previous = words.len
+    let pairs = clauses.len()
+    for i in 0..words.len {
+        if clauses.len() >= 256 || clauses.len() == pairs + 8 { break }
+        if !topic_word(words[i]) { continue }
+        if previous < i && i - previous <= 3 && words[previous] != words[i] {
+            let duplicate = for j in pairs..clauses.len() {
+                if clauses[j].terms[0] == words[previous] && clauses[j].terms[1] == words[i] { break true }
+            } else { false }
+            if !duplicate {
+                clauses.push(Clause { field: field.clone(), kind: "raw_phrase",
+                    terms: [words[previous].clone(), words[i].clone()], slop: 2, boost: 0.25 })
+            }
+        }
+        previous = i
+    }
+    let limit = std.num.min(256, clauses.len() + 16)
+    for word in words {
+        if clauses.len() == limit { break }
+        for form in related_forms(word) {
+            if clauses.len() == limit { break }
+            if !seen.insert_str_view(form) { continue }
+            clauses.push(Clause { field: field.clone(), kind: "raw_term", text: form.clone(), boost: 0.35 })
+        }
+    }
+    move clauses
+}
