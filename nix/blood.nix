@@ -1,13 +1,13 @@
 { pkgs }:
 let
-  # grisetio/blood-nix v0.5.0. Use the project's nixpkgs for native tools.
+  # grisetio/blood-nix 1184c384. Use the project's nixpkgs for native tools.
   bloodNix = builtins.fetchTarball {
-    url = "https://codeload.github.com/grisetio/blood-nix/tar.gz/57c3a3ced87622d27cf8a864cbf43902edcd36b0";
-    sha256 = "sha256-yKGHwfAtg4+3jA3icQUKK/0+Y4U72A2MZr6OiSrmquc=";
+    url = "https://codeload.github.com/grisetio/blood-nix/tar.gz/1184c3845963ff726629aad6be5c1450281bcdb1";
+    sha256 = "sha256-U0SY7S+vusGvlsFKnB8NnCu0dQIa5NtPj1oMFs5IuFg=";
   };
   inherit (import bloodNix { inherit pkgs; }) blood;
 in
-assert blood.version == "0.0.24";
+assert blood.version == "0.0.25";
 # Linux reseals the standard library with the packaged compiler at build
 # time. Keep that invocation offline, just like the application build.
 blood.override {
