@@ -12,7 +12,9 @@ pub struct AnswerPolicy {
     pub min_cosine: f64 = 0.72
     /// Required lead over the next cosine when no exact code or
     /// unambiguous status cue supports the candidate. Expanded also
-    /// allows a supplied value with a clear lexical lead.
+    /// allows a supplied value with a clear lexical lead. AnswerType
+    /// allows half this gap when the winner clears the cosine floor
+    /// by at least the full gap.
     pub min_gap: f64 = 0.03
 }
 
@@ -28,7 +30,7 @@ priv enum ValueKind { Any, Number, Time, Date, Clock, Color, Name }
 
 // Recognize a few requests whose answer should contain an observable
 // value. A topic match can be strong even when that value is missing.
-priv fn requested_value(words: Vec<str>, expanded: bool) -> ValueKind {
+priv fn requested_value(words: Vec<str>, expanded: bool, contextual: bool = false) -> ValueKind {
     let need = ValueKind.Any
     // A noun later in the question ("the comment") is not a request for a method.
     let manner = expanded && !words.is_empty() && (words[0] == "comment" || words[0] == "how")
@@ -41,6 +43,7 @@ priv fn requested_value(words: Vec<str>, expanded: bool) -> ValueKind {
         }
     }
     for i in 0..words.len() {
+        if contextual && descriptive_attribute(words, i) { continue }
         let w = words[i]
         if i > 0 && words[i - 1] == "how" {
             match w {
@@ -276,7 +279,11 @@ priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool 
         match plan.need {
             .Number => {
                 if plan.strict {
+                    if plan.answer_type && (plan.measure is .Count || plan.measure is .Any) &&
+                       numeric_fragment(words, i) { continue }
                     if quantity_support(words, i, plan) { return true }
+                    if plan.answer_type && plan.measure is .Count && plan.code.is_empty() &&
+                       standalone_count(words, i) { return true }
                 } else if number_word(word) { return true }
             },
             .Color => { if color_word(word) { return true } },
@@ -294,15 +301,23 @@ priv fn supplies_value(clean: str, words: Vec<str>, plan: EvidencePlan) -> bool 
     false
 }
 
+priv fn reply_words(clean: str, plan: EvidencePlan) -> Vec<str> {
+    if plan.answer_type && plan.measure is .Count {
+        return value_words(clean.replace("€", " eur ").replace("$$", " usd ").replace("£", " gbp ").replace("%", " percent "))
+    }
+    if plan.measure is .Money {
+        return value_words(clean.replace("€", " eur ").replace("$$", " usd ").replace("£", " gbp "))
+    }
+    if plan.measure is .Percent { return value_words(clean.replace("%", " percent ")) }
+    value_words(clean)
+}
+
 priv fn read_reply(mut signals: EvidenceSignals, text: str, plan: EvidencePlan) {
     if text.trim().is_empty() { return }
     signals.reply = true
     if plan.anchors.len() == 0 && plan.intent is .Literal && (plan.need is .Any || signals.supplied) { return }
     let clean = without_codes(text)
-    let words = if plan.measure is .Money {
-        value_words(clean.replace("€", " eur ").replace("$$", " usd ").replace("£", " gbp "))
-    } else if plan.measure is .Percent { value_words(clean.replace("%", " percent ")) }
-    else { value_words(clean) }
+    let words = reply_words(clean, plan)
     if !(plan.intent is .Literal) { read_status(mut signals, words, plan.expanded) }
     if plan.anchors.len() != 0 {
         let found = Set.new<str>()
@@ -343,7 +358,7 @@ priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
     if !(plan.need is .Any) && !signals.supplied { return .MissingValue }
     // The same code may refer to a different object in the eligible scope.
     // For longer descriptions look for support beyond the code itself.
-    if plan.strict && signals.literal && !signals.supplied && signals.matched == 0 &&
+    if plan.strict && signals.literal && (plan.answer_type || !signals.supplied) && signals.matched == 0 &&
        (plan.confirmation || plan.anchors.len() >= 3) { return .MissingValue }
     let quality = signal_quality(signals, plan.intent)
     if quality == 0 { return .ConflictingStatus }
@@ -363,7 +378,9 @@ priv fn assess_answer(index: Index, hits: Vec<HybridHit>, plan: EvidencePlan,
        assess_terms(hits, plan, signals, quality) is .Show { return .Show }
     let .Some(rival) = second else { return .Ambiguous }
     if direct && top.promoted.is_some() && v.score >= rival - 0.08 { return .Show }
-    if v.rank != 1 || v.score - rival < policy.min_gap { return .Ambiguous }
+    let narrow = plan.answer_type && v.score >= policy.min_cosine + policy.min_gap
+    let gap = if narrow { policy.min_gap * 0.5 } else { policy.min_gap }
+    if v.rank != 1 || v.score - rival < gap { return .Ambiguous }
     .Show
 }
 

@@ -85,6 +85,8 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
         require((h.get("promoted") == "Literal") == literal, context + ": literal precedence")
         if literal:
             counts["literal"] += 1
+        elif h.get("promoted") == "AnswerType":
+            counts["answer_type"] += 1
         elif "promoted" in h:
             counts["temporal"] += 1
         # A source promotion can mask a simultaneous change of citation.
@@ -94,11 +96,16 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
             # 0.15 band at all four ranks. Preserve that replay separately.
             band = 0.08 if expanded and rank > 2 else 0.15
             floor = pair[0][0] * 0.5 if kind == "lexical" else pair[0][0] - band
+            typed = h.get("promoted") == "AnswerType"
+            if typed:
+                require(rank == 2 and not single_code, context + ": answer type preference")
+                floor = pair[0][0] * 0.8 if kind == "lexical" else pair[0][0] - 0.08
             require(choices is not None and "promoted" in h and order.index(key) < 8 and 2 <= rank <= len(pair)
                     and (rank == 2 or (not single_code and expanded is not False))
                     and pos == pair[rank - 1][1] and pair[rank - 1][0] >= floor - 1e-12,
-                    context + ": temporal match")
-            counts["temporal_rank_" + str(rank)] += 1
+                    context + ": preferred match")
+            if not typed:
+                counts["temporal_rank_" + str(rank)] += 1
         other = pair[1:2] if pos == pair[0][1] else pair[:1]
         require(bool(other) == ("second" in h), context + ": runner-up presence")
         if other:

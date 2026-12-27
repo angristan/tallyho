@@ -156,7 +156,7 @@ def eligible(q, doc, app):
     return True
 
 
-def check_row(row, query, docs, app, modes, questions=False, terms=False):
+def check_row(row, query, docs, app, modes, fallback=False, terms=False, types=False):
     context = f"query {query['id']}"
     require(row["id"] == query["id"], context + ": missing or reordered topic")
     labels = query["judgments"]
@@ -203,7 +203,7 @@ def check_row(row, query, docs, app, modes, questions=False, terms=False):
                 scores[key] += w / (constant + rank)
         require(orders[mode] == sorted(scores, key=lambda k: (-scores[k], k))[:100], context + ": " + mode)
     if "relative" in modes:
-        check_fusion(row, orders, query, docs, app, context, questions, terms)
+        check_fusion(row, orders, query, docs, app, context, fallback, terms, types)
     require(orders["first"] == list(dict.fromkeys(lexical[:1] + v + lexical))[:100], context + ": first keyword")
     if query.get("lexical") is not None:
         code = re.fullmatch(r"(?=.*[0-9])(?=.*[a-zA-Z])[a-zA-Z0-9]+", query["text"])
@@ -230,7 +230,7 @@ def identifiers(text, cut_left=False, cut_right=False):
             and s[0].isalpha() and any(c.isdigit() for c in s)}
 
 
-def check_fusion(row, orders, query, docs, app, context, questions=False, terms=False):
+def check_fusion(row, orders, query, docs, app, context, fallback=False, terms=False, types=False):
     scores = collections.Counter()
     for hits, weight in ((row.get("by_id", row["lexical"]), 1), (row["vector"], 4)):
         if hits:
@@ -249,11 +249,11 @@ def check_fusion(row, orders, query, docs, app, context, questions=False, terms=
 
     if "evidence_skipped" in row:
         blank = not query["text"].strip()
-        require((row["projected"] or questions) and "promoted" not in row and row["evidence_ns"] == 0
+        require((row["projected"] or fallback) and "promoted" not in row and row["evidence_ns"] == 0
                 and row["evidence_skipped"] == ("blank" if blank else "limit")
                 and (blank or any(len(field(k).encode()) > 65536 for k in pool + base[:2])), context + ": skip")
     if "promoted" in row:
-        require((row["projected"] or questions) and row["promoted"] in ("Literal", "Earlier", "Current")
+        require((row["projected"] or fallback) and row["promoted"] in ("Literal", "Earlier", "Current")
                 and orders["evidence"] and base, context + ": reason")
         key = orders["evidence"][0]
         if row["promoted"] == "Literal":
@@ -266,10 +266,10 @@ def check_fusion(row, orders, query, docs, app, context, questions=False, terms=
         base = [key] + [k for k in base if k != key]
     require(orders["evidence"] == base[:100], context + ": promotion order")
     if "answer" in row:
-        check_answer(row, query["text"], field(base[0]) if base else "", context, terms or not row["projected"])
+        check_answer(row, query["text"], field(base[0]) if base else "", context, terms or not row["projected"], types)
 
 
-def check_answer(row, question, text, context, terms=False):
+def check_answer(row, question, text, context, terms=False, types=False):
     """Check observable constraints in native decision order. Status and value
     recognition stay native: a matching status can waive the rank-one gap.
 
@@ -318,7 +318,8 @@ def check_answer(row, question, text, context, terms=False):
         else:
             require(decision in ("Weak", "Ambiguous"), error)
         return
-    separated = rank == 1 and len(hits) >= 2 and score - hits[1]["score"] >= 0.03
+    gap = 0.015 if types and score >= 0.75 else 0.03
+    separated = rank == 1 and len(hits) >= 2 and score - hits[1]["score"] >= gap
     supported = rank == 1 or ("promoted" in row and score >= hits[0]["score"] - 0.08)
     if decision == "Show":
         require(separated or (supported and (bool(codes) or possible_status)), error)
@@ -400,37 +401,44 @@ def verify(data, report):
     methods = report_modes(report)
     questions = report.get("questions", False)
     require(type(questions) is bool and not (questions and app), "bad question plan")
+    types = report.get("answer_type", False)
+    lexical = report.get("lexical_fallback", False)
+    require(type(types) is bool and type(lexical) is bool and not (questions and lexical)
+            and (not types or lexical), "bad evidence plan")
+    fallback = questions or lexical
     terms = bool(report.get("term_answers", False))
     if "term_answers" in report:
-        require(report["term_answers"] is bool(report["fitted"] or (questions and not report["dimensions"])),
+        require(report["term_answers"] is bool(report["fitted"] or (fallback and not report["dimensions"])),
                 "bad local answer policy")
     answers = report.get("assess_answers", any("answer" in r for r in rows))
     if "assess_answers" in report:
-        require(answers is bool(report["dimensions"] or questions) and "evidence" in methods, "bad answer policy marker")
+        require(answers is bool(report["dimensions"] or fallback) and "evidence" in methods, "bad answer policy marker")
     if not answers:
         require(all("answer" not in r for r in rows), "unexpected answer decision")
     if answers:
         for r in rows:
             require(type(r["projected"]) is bool and
-                    ("answer" in r) == ((r["projected"] or questions) and "evidence_skipped" not in r),
+                    ("answer" in r) == ((r["projected"] or fallback) and "evidence_skipped" not in r),
                     f"query {r['id']}: inconsistent answer presence")
-    samples = [check_row(r, q, docs, app, methods, questions, terms) for r, q in zip(rows, data["queries"], strict=True)]
+    samples = [check_row(r, q, docs, app, methods, fallback, terms, types) for r, q in zip(rows, data["queries"], strict=True)]
     for r in rows:
         if not report["fitted"]:
             require(r["projected"] == bool(report["dimensions"]), "wrong projection status")
         if not r["projected"]:
             require(not r["vector"] and all(r[m + "_ns"] == 0 for m in methods[1:-1]
-                                           if not (questions and m == "evidence")), "unexpected vector work")
+                                           if not (fallback and m == "evidence")), "unexpected vector work")
     require(report["positives"] == sum(bool(s[1]) for s in samples), "positive count")
     modes = methods + ("routed",) if app else methods
     for mode in modes:
         check_scores(report[mode], quality(samples, mode), mode)
     result = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted", "index_bytes", "graph_bytes")}
     result["questions"] = questions
+    if "answer_type" in report:
+        result.update(answer_type=types, lexical_fallback=lexical)
     result["term_answers"] = terms
     result["unprojectable"] = sum(not r["projected"] for r in rows) if report["dimensions"] else None
     result["timings"] = {k: percentiles(r[k + "_ns"] for r in rows if k == "lexical" or
-                         (r["projected"] or (questions and k == "evidence")) and
+                         (r["projected"] or (fallback and k == "evidence")) and
                          not (k == "evidence" and "evidence_skipped" in r)) for k in methods[:-1]}
     if "evidence" in methods:
         result["skipped"] = dict(collections.Counter(r["evidence_skipped"] for r in rows if "evidence_skipped" in r))

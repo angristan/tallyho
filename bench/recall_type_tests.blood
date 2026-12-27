@@ -1,0 +1,50 @@
+namespace measure
+
+test "answer type accepts original clauses only and reports lexical fallback for missing projections" {
+    assert (try note_options(["auto", "types", "lexical"])) is .Err(.Invalid)
+    assert (try note_options(["types", "questions", "lexical"])) is .Err(.Invalid)
+    assert (try note_options(["questions", "types", "lexical"])) is .Err(.Invalid)
+    let modes: Vec<Vec<str>> = [["types", "lexical"], ["types", "lsa"], ["types", "sketch", "512"], ["types", "2", "F32"]]
+    for args in modes {
+        let options = note_options(args)?
+        assert options.answer_type && !options.questions && !options.expanded
+        provide { std.sys.SystemEnv, std.sys.SystemFs } {
+            let study = recall_study(recall_sample(), options)?
+            let control = args.clone()
+            control[0] = "auto"
+            let plain = recall_study(recall_sample(), note_options(control)?)?
+            assert !plain.answer_type && plain.lexical_fallback && plain.assess_answers
+            for i in 0..study.queries.len() {
+                assert study.queries[i].evidence == plain.queries[i].evidence
+                assert study.queries[i].answer.is_some() && plain.queries[i].answer.is_some()
+            }
+            assert study.answer_type && study.assess_answers && !study.questions
+            assert study.queries[0].answer.is_some() && study.queries[1].answer.is_some()
+            if !study.queries[1].projected { assert study.queries[1].answer is .Some(.NoMatch) }
+        }
+    }
+}
+
+test "type checks respect the custom text field and skip blank filter-only queries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = recall_sample()
+        data.documents.truncate(2)
+        for doc in mut data.documents {
+            doc.scope = ""
+            data.batch.documents.push(tallyho.Document { id: doc.id.clone(), text: [
+                tallyho.Field { name: "title", value: doc.title.clone() },
+                tallyho.Field { name: "content", value: doc.body.clone() }
+            ] })
+        }
+        for q in mut data.queries {
+            q.scope = ""
+            q.lexical = .Some(tallyho.Query { clauses: [tallyho.Clause { field: "title", text: "train" }] })
+        }
+        data.queries[0].text = "   "
+        data.queries[1].text = "train"
+        let report = recall_study(data, note_options(["types", "lexical"])?)?
+        assert report.queries[0].evidence_skipped == "blank" && report.queries[0].answer.is_none()
+        assert report.queries[0].evidence == ["lexical"] && report.queries[0].evidence == report.queries[0].rrf6
+        assert report.queries[1].answer is .Some(.MissingText)
+    }
+}

@@ -41,6 +41,65 @@ priv fn passage_signals(chunk: PassageChunk, policy: EvidencePlan, codes: bool, 
     signals
 }
 
+// A request for a code differs from a query that already contains one.
+// Keep these signals separate from the status plan and document evidence.
+@derive(Copy)
+priv enum PassageNeed { Any, Quantity, Identifier }
+
+priv struct PassageType {
+    need: PassageNeed = .Any
+    quantity: EvidencePlan = EvidencePlan {}
+}
+
+priv fn passage_type(input: Option<EvidenceQuery>, policy: EvidencePlan) -> PassageType {
+    if !policy.answer_type { return PassageType {} }
+    let .Some(q) = input else { return PassageType {} }
+    let at: u64 = 0
+    if !next_code(q.text, mut at).is_empty() { return PassageType {} }
+    let words = value_words(q.text)
+    let quantity = false
+    let identifier = false
+    for i in 0..words.len() {
+        match words[i] {
+            "combien" => quantity = true,
+            "many" | "much" if i > 0 && words[i - 1] == "how" => quantity = true,
+            "reference" | "référence" | "identifier" | "identifiant" | "code" => identifier = true,
+            _ => {}
+        }
+    }
+    if quantity == identifier { return PassageType {} }
+    if identifier { return PassageType { need: .Identifier } }
+    let plan = EvidencePlan { need: .Number, strict: true, answer_type: true }
+    plan.measure = note_measure(words, mut plan.counted)
+    for word in words { let _ = plan.asked.insert_str_view(word) }
+    PassageType { need: .Quantity, quantity: move plan }
+}
+
+priv fn supplies_passage_type(chunk: PassageChunk, kind: PassageType, legacy: bool) -> bool {
+    let at: u64 = 0
+    for part in chunk.parts {
+        let end = at + (part.end - part.start)
+        if part.role == "assistant" {
+            let cut = part.continues.is_some() || (legacy && chunk.parts.len() == 1)
+            let text = complete_words(chunk.text[at..end], part.start > 0, cut)
+            if kind.need is .Identifier {
+                let pos: u64 = 0
+                if !next_code(text, mut pos).is_empty() { return true }
+            } else if kind.need is .Quantity {
+                let clean = without_codes(text)
+                if supplies_value(clean, reply_words(clean, kind.quantity), kind.quantity) { return true }
+            }
+        }
+        at = end + 1
+    }
+    false
+}
+
+priv fn close_passage_pair(candidate: PassageCandidate, second: PassageScore) -> bool {
+    if candidate.from_lexical { return second.score >= candidate.selected.score * 0.8 }
+    second.score >= candidate.selected.score - 0.08
+}
+
 priv fn prefer_runner_up(candidate: PassageCandidate, first: EvidenceSignals, next: EvidenceSignals,
                         intent: EvidenceIntent, automatic: bool = false) -> bool {
     let .Some(second) = candidate.second else { return false }
@@ -55,9 +114,7 @@ priv fn prefer_runner_up(candidate: PassageCandidate, first: EvidenceSignals, ne
     let b = signal_quality(next, intent)
     if a != b { return b > a }
     // With no distinguishing cue require a closer pair to use chronology.
-    if candidate.from_lexical {
-        if second.score < best.score * 0.8 { return false }
-    } else if second.score < best.score - 0.08 { return false }
+    if !close_passage_pair(candidate, second) { return false }
     if intent is .Earlier { second.ordinal < best.ordinal } else { second.ordinal > best.ordinal }
 }
 
@@ -76,12 +133,15 @@ priv fn select_passage(mut candidate: PassageCandidate, match_score: PassageScor
 // Grouped scores and branch maxima remain auditable. A preference can
 // change the citation without misrepresenting the underlying branch vote.
 priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan: SearchPlan,
-                        policy: EvidencePlan, legacy: bool, mut hits: Vec<PassageCandidate>) fails { Error } {
+                        policy: EvidencePlan, kind: PassageType, legacy: bool,
+                        mut hits: Vec<PassageCandidate>) fails { Error } {
     let literal: Option<u64> = .None
     for i in 0..hits.len() {
         let codes = !policy.code.is_empty() && code_source(hits[i])
-        let pair = i < 8 && (codes || i < request.k) && !(policy.intent is .Literal) && hits[i].second.is_some()
-        if !codes && !pair { continue }
+        let eligible = i < 8 && (codes || i < request.k) && hits[i].second.is_some()
+        let pair = eligible && !(policy.intent is .Literal)
+        let typed = eligible && !(kind.need is .Any)
+        if !codes && !pair && !typed { continue }
         let source = hits[i].source.clone()
         let .Some(primary) = passage_at(index, request, source, hits[i].selected.ordinal, filter, plan)?
             else { fail .Corrupt }
@@ -101,6 +161,13 @@ priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan
             } else if pair && prefer_runner_up(hits[i], first, other, policy.intent, policy.automatic) {
                 choice = .Some(second)
                 chosen = other
+            } else if typed && close_passage_pair(hits[i], second) &&
+                      signal_quality(first, policy.intent) == signal_quality(other, policy.intent) &&
+                      first.supplied == other.supplied &&
+                      !supplies_passage_type(primary, kind, legacy) && supplies_passage_type(chunk, kind, legacy) {
+                // A tie breaker only: preserve a status preference in either direction.
+                choice = .Some(second)
+                reason = .AnswerType
             }
         }
         // An inferred decision or correction may be outside the leading

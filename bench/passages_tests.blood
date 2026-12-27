@@ -118,3 +118,46 @@ test "passage replay isolates citation expansion from the question plan" {
     assert (try passage_options(["expanded", "questions", "lexical"])).is_err()
     assert (try recall_options(["expanded", "lexical"])).is_err()
 }
+
+test "types replay uses original clauses and changes only evidence requests" {
+    let dense = passage_options(["types", "768", "F32"])?
+    assert dense.answer_type && !dense.questions && !dense.expanded
+    assert dense.dimensions == 768 && dense.storage is .F32
+    assert passage_options(["types", "lexical"])?.answer_type
+    assert passage_options(["types", "lsa"])?.lsa
+    let sketch = passage_options(["types", "sketch", "2048"])?
+    assert sketch.answer_type && sketch.sketch && sketch.dimensions == 2048
+    assert !passage_options(["expanded", "lexical"])?.answer_type
+    assert !passage_options(["questions", "lexical"])?.answer_type
+    assert (try passage_options(["types"])).is_err()
+    assert (try passage_options(["types", "questions", "lexical"])).is_err()
+    assert (try passage_options(["types", "expanded", "lexical"])).is_err()
+    let base = tallyho.PassageQuery { scope: "sample" }
+    for method in ["lexical_evidence", "evidence"] {
+        let q = passage_request(base, "How many?", method, false, .AnswerType)
+        assert q.evidence is .Some(e) && e.intent is .AnswerType
+    }
+    assert passage_request(base, "How many?", "rrf6", false, .AnswerType).evidence.is_none()
+}
+
+test "types replay swaps the lexical citation and retains the original match" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = passage_sample()
+        data.sources[0].messages[0].text = "trains"
+        data.sources[0].messages[1].text = "daily"
+        data.sources[0].messages[2].text = "trains"
+        data.sources[0].messages[3].text = "seven"
+        data.queries[0].text = "How many trains?"
+        let docs = passage_documents(data)?
+        data.documents = move docs
+        let options = passage_options(["types", "lexical"])?
+        let space = passage_space(data, options)?
+        let requests = passage_requests(data, space, options.questions)?
+        let study = passage_study(data, space, options, requests, false)?
+        assert study.methods[0].queries[0].hits[0].ordinal == 0
+        let hit = study.methods[1].queries[0].hits[0]
+        assert hit.ordinal == 1 && hit.promoted is .Some(.AnswerType)
+        assert hit.second is .Some(other) && other.ordinal == 0
+        assert study.methods[1].answer is .Some(counts) && counts.hit1 == 1
+    }
+}

@@ -166,9 +166,10 @@ priv fn longer_conversations(mut data: PassageData, path: str) needs { std.sys.F
 }
 
 priv fn passage_options(args: Vec<str>) -> RecallOptions fails { tallyho.Error } {
-    if args.len() >= 2 && args[0] == "expanded" {
+    if args.len() >= 2 && (args[0] == "expanded" || args[0] == "types") {
         let plain = recall_base(args.slice(1, args.len()))?
-        plain.expanded = true
+        plain.expanded = args[0] == "expanded"
+        plain.answer_type = args[0] == "types"
         return plain
     }
     recall_options(args)?
@@ -193,7 +194,7 @@ priv fn passage_run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.
     let whole = passage_study(data, space, options, queries, true)?
     let passage = passage_study(data, space, options, queries, false)?
     std.json.encode(PassageReport { questions: options.questions, expanded: options.expanded,
-        input_sha256: move digest, model: space.model.clone(), dimensions: space.dimensions,
+        answer_type: options.answer_type, input_sha256: move digest, model: space.model.clone(), dimensions: space.dimensions,
         storage: options.storage, fitted: space.fitted, ef: options.ef, whole: move whole, passage: move passage })
 }
 

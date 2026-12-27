@@ -4,8 +4,10 @@ namespace tallyho
 /// checks codes. Auto recognizes English and French time/decision cues.
 /// Expanded infers more cues, checks units and considers up to four
 /// passages. It can trade coverage for fewer unsupported answers.
+/// AnswerType keeps Auto intent and uses the requested kind of value
+/// to assess notes or choose between close assistant replies.
 @derive(Copy, std.Json)
-pub enum EvidenceIntent { Auto, Literal, Current, Earlier, Expanded }
+pub enum EvidenceIntent { Auto, Literal, Current, Earlier, Expanded, AnswerType }
 
 @derive(std.Json)
 pub struct EvidenceQuery {
@@ -20,6 +22,7 @@ priv struct EvidencePlan {
     intent: EvidenceIntent = .Literal
     automatic: bool = false
     expanded: bool = false
+    answer_type: bool = false
     need: ValueKind = .Any
     asked: Set<str> = Set.new()
     multiple: bool = false
@@ -142,14 +145,16 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
         if !(field.kind is .Text) || !stored_enabled(schema, field) { fail .Invalid }
         let words = value_words(without_codes(q.text))
         let expanded = q.intent is .Expanded
-        let automatic = q.intent is .Auto || expanded
+        let answer_type = q.intent is .AnswerType
+        let automatic = q.intent is .Auto || expanded || answer_type
         let intent = if automatic { question_intent(words, expanded) } else { q.intent }
         let strict = expanded || terms
-        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic, expanded, strict }
+        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic, expanded, answer_type, strict }
         if assess || (plan.automatic && !(intent is .Literal)) {
-            plan.need = requested_value(words, strict)
+            plan.need = if answer_type && strict { note_value(words) } else { requested_value(words, strict) }
             if strict && plan.need is .Number {
-                plan.measure = requested_measure(words, mut plan.counted)
+                plan.measure = if answer_type { note_measure(words, mut plan.counted) }
+                               else { requested_measure(words, mut plan.counted) }
                 plan.subject = measurement_subject(words)
             }
             if !(plan.need is .Any) {

@@ -41,6 +41,8 @@ priv struct RecallReport {
     // Distinguish an all-skipped run from a report predating the policy.
     assess_answers: bool
     questions: bool = false
+    answer_type: bool = false
+    lexical_fallback: bool = false
     term_answers: bool = false
     model: str
     dimensions: u64
@@ -113,9 +115,10 @@ priv struct RecallProbe {
     evidence: tallyho.EvidenceQuery
 }
 
-priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace, topic: RecallTopic, questions: bool = false)
+priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace, topic: RecallTopic,
+                     options: RecallOptions)
     -> RecallProbe fails { tallyho.Error } {
-    let query = recall_query(data, topic, questions)?
+    let query = recall_query(data, topic, options.questions)?
     let start = std.perf.now_ns()
     let hits = tallyho.top_k(index, query)?
     let row = RecallRanking { id: topic.id.clone(), lexical: move hits, lexical_ns: std.perf.now_ns() - start }
@@ -125,15 +128,20 @@ priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace,
     }
     let vector = recall_embedding(space, data.dimensions, topic.text, topic.vector)?
     row.projected = vector.is_some()
+    let intent: tallyho.EvidenceIntent = if options.answer_type { .AnswerType }
+                                         else if options.questions { .Expanded } else { .Auto }
+    let field = if data.batch.documents.is_empty() { "body" } else { data.batch.documents[0].text[1].name.clone() }
+    let evidence = tallyho.EvidenceQuery { text: topic.text.clone(), field: move field, intent }
     if !row.projected {
         row.hybrid = if row.by_id.is_empty() { recall_ids(row.lexical) } else { recall_ids(row.by_id) }
         row.weighted = row.hybrid.clone()
         row.relative = row.hybrid.clone()
         row.rrf6 = row.hybrid.clone()
         row.evidence = row.hybrid.clone()
-        if questions {
+        let assess = options.questions || options.lexical_fallback
+        if assess && evidence.text.trim().is_empty() { row.evidence_skipped = "blank" }
+        else if assess {
             let begin = std.perf.now_ns()
-            let evidence = tallyho.EvidenceQuery { text: topic.text.clone(), intent: .Expanded }
             let attempt = try tallyho.search_notes(index, query, evidence, 100, 100)
             match move attempt {
                 .Ok(page) => recall_fused(mut row, page, "evidence", std.perf.now_ns() - begin),
@@ -142,10 +150,7 @@ priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace,
             }
         }
     }
-    let field = if data.batch.documents.is_empty() { "body" } else { data.batch.documents[0].text[1].name.clone() }
-    RecallProbe { row: move row, query: move query, vector: move vector,
-                  evidence: tallyho.EvidenceQuery { text: topic.text.clone(), field: move field,
-                                                     intent: if questions { .Expanded } else { .Auto } } }
+    RecallProbe { row: move row, query: move query, vector: move vector, evidence: move evidence }
 }
 
 priv fn recall_knn(q: tallyho.Query, embedding: tallyho.Embedding) -> tallyho.KnnQuery {
@@ -307,8 +312,10 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     let ids = Set.new<str>()
     let batch = recall_batch(data, space, options.storage, mut ids)?
     let report = RecallReport { model: space.model.clone(), dimensions: space.dimensions, storage: options.storage,
-                                assess_answers: space.dimensions > 0 || options.questions, questions: options.questions,
-                                term_answers: space.fitted != 0 || (options.questions && space.dimensions == 0),
+                                assess_answers: space.dimensions > 0 || options.questions || options.lexical_fallback,
+                                questions: options.questions, answer_type: options.answer_type,
+                                lexical_fallback: options.lexical_fallback,
+                                term_answers: space.fitted != 0 || ((options.questions || options.lexical_fallback) && space.dimensions == 0),
                                 fitted: space.fitted, ef: options.ef, documents: ids.len() }
     if !data.batch.documents.is_empty() { report.routed = .Some(RecallQuality {}) }
     let before = std.perf.now_ns()
@@ -322,7 +329,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
         tallyho.verify(index)?
         report.index_bytes = segment_size(root, index)? + file_size("$root/CURRENT")?
         for topic in data.queries {
-            let probe = recall_probe(index, data, space, topic, options.questions)?
+            let probe = recall_probe(index, data, space, topic, options)?
             measure_recall(index, .None, 0, mut probe)?
             recall_record(mut report, topic, move probe.row, ids)?
         }
@@ -339,7 +346,7 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
         tallyho.save_ann(path, reader)?
         report.graph_bytes = file_size(path)?
         for topic in data.queries {
-            let probe = recall_probe(tallyho.ann_index(reader), data, space, topic, options.questions)?
+            let probe = recall_probe(tallyho.ann_index(reader), data, space, topic, options)?
             measure_recall(tallyho.ann_index(reader), .Some(reader), options.ef, mut probe)?
             recall_record(mut report, topic, move probe.row, ids)?
         }
@@ -361,8 +368,18 @@ priv fn recall_study(data: RecallData, options: RecallOptions)
     move report
 }
 
+priv fn note_options(args: Vec<str>) -> RecallOptions fails { tallyho.Error } {
+    if args.len() >= 2 && args.len() <= 4 && (args[0] == "types" || args[0] == "auto") {
+        let options = recall_base(args.slice(1, args.len()))?
+        options.answer_type = args[0] == "types"
+        options.lexical_fallback = true
+        return options
+    }
+    recall_options(args)?
+}
+
 priv fn recall(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let options = recall_options(args) catch {
+    let options = note_options(args) catch {
         e => { std.sys.Stdio.eprintln("recall options: ${benchmark_error(e)}"); return 2 }
     }
     let (data, digest) = recall_input() catch {

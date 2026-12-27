@@ -187,9 +187,9 @@ priv fn finish_fusion(index: Index, request: Fusion, evidence: Option<EvidenceQu
     if use_evidence(plan) { prefer_document(index, plan, mut hits)? }
     let answer: Option<AnswerDecision> = if request.answer is .Some(policy) {
         let terms = policy.basis is .Terms || (policy.basis is .Auto && local)
-        // Term confidence always requires the more specific value checks.
+        // Term confidence and AnswerType use the more specific value checks.
         // Prepare them after ranking so the basis cannot change hit order.
-        if terms && !plan.strict { plan = evidence_plan(index, evidence, true, true)? }
+        if (terms || plan.answer_type) && !plan.strict { plan = evidence_plan(index, evidence, true, true)? }
         .Some(assess_answer(index, hits, plan, policy, terms)?)
     } else { .None }
     if candidates > request.k { hits.truncate(request.k) }

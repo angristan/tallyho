@@ -1,0 +1,108 @@
+namespace tallyho
+
+test "answer type reads complete assistant values only and ignores echoed numbers and clocks" {
+    let policy = EvidencePlan { answer_type: true, automatic: true }
+    let quantity = passage_type(.Some(EvidenceQuery { text: "Combien sur 24 ?" }), policy)
+    let identifier = passage_type(.Some(EvidenceQuery { text: "Which reference?" }), policy)
+    assert quantity.need is .Quantity && identifier.need is .Identifier
+    for text in ["How many for AB-17?", "Which code: AB-17 or AB-18?", "How many items per code?", "Where?"] {
+        assert passage_type(.Some(EvidenceQuery { text: text.clone() }), policy).need is .Any
+    }
+    for role in ["", "system", "analysis", "tool", "user"] {
+        let chunks = split_passages([PassageMessage { id: "p", role: role.clone(), text: "six AB-17" }], PassageOptions {})?
+        assert !supplies_passage_type(chunks[0], quantity, false)
+        assert !supplies_passage_type(chunks[0], identifier, false)
+    }
+    for text in ["AB-17256", "12345678", "xxxtwenty"] {
+        let chunks = split_passages([PassageMessage { id: "p", role: "assistant", text: text.clone() }],
+                                     PassageOptions { max_bytes: 5 })?
+        for chunk in chunks {
+            assert !supplies_passage_type(chunk, quantity, false)
+            assert !supplies_passage_type(chunk, identifier, false)
+        }
+    }
+    let codes = split_passages([PassageMessage { id: "p", role: "assistant", text: "24 at 12:45 AB-17 or XY-92" }],
+                               PassageOptions {})?
+    assert !supplies_passage_type(codes[0], quantity, false)
+    assert supplies_passage_type(codes[0], identifier, false)
+    let long = std.text.repeat("text ", 1000)
+    let reply = split_passages([PassageMessage { id: "p", role: "assistant", text: "${long}vingt" }],
+                               PassageOptions { max_bytes: 8192 })?
+    assert supplies_passage_type(reply[0], quantity, false)
+    assert !supplies_passage_type(reply[0], quantity, true)
+}
+
+test "answer type keeps branch votes and the eligible pair with or without a visible alternative" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-types")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = example_passages()
+        batch.sources[0].messages = [
+            PassageMessage { id: "q", role: "user", text: "six crates AB-23" },
+            PassageMessage { id: "a", role: "assistant", text: "Approved for shipment." },
+            PassageMessage { id: "q2", role: "user", text: "more crates today" },
+            PassageMessage { id: "a2", role: "assistant", text: "Maybe seven CD-48." }
+        ]
+        let update = example_update(root, batch)?
+        let _ = example_publish(move update, [[1.0, 0.0], [0.96, 0.28], [0.8, 0.6]])?
+        let graph = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move graph)
+        let q = example_question()
+        q.context = 0
+        let prefix = std.text.repeat("detail ", 1000)
+        q.evidence = .Some(EvidenceQuery { text: "$prefix How many crates?", intent: .AnswerType })
+        let page = search_passages(ann_index(graph), q)?
+        assert page.hits[0].source == "a" && page.hits[0].passage.ordinal == 1
+        assert page.hits[0].promoted is .Some(.AnswerType) && page.hits[0].second_match.is_none()
+        assert page.hits[0].score == 1.0 && page.hits[0].vector is .Some(v) && v.ordinal == 0
+        assert page.hits[1].source == "b"
+        q.evidence = .Some(EvidenceQuery { text: "Quelle référence ?", intent: .AnswerType })
+        q.second_match = true
+        let ann = ann_passages(graph, q, AnnSearch {})?
+        assert ann.hits[0].passage.ordinal == 1 && ann.hits[0].promoted is .Some(.AnswerType)
+        assert ann.hits[0].second_match is .Some(s) && s.passage.ordinal == 0 && s.score == 1.0
+        q.min_cosine = .Some(0.99)
+        assert search_passages(ann_index(graph), q)?.hits[0].passage.ordinal == 0
+        q.min_cosine = .None
+        q.lexical.allowed_ids = .Some([passage_id("shop", "a", 0)])
+        assert ann_passages(graph, q, AnnSearch {})?.hits[0].passage.ordinal == 0
+        q.lexical.allowed_ids = .None
+        for intent in [EvidenceIntent.Auto, .Literal, .Expanded] {
+            q.evidence = .Some(EvidenceQuery { text: "How many crates?", intent })
+            assert search_passages(ann_index(graph), q)?.hits[0].passage.ordinal == 0
+        }
+        for text in ["Which code for AB-23?", "Which code is approved?", "How many crates were approved?"] {
+            q.evidence = .Some(EvidenceQuery { text: text.clone(), intent: .AnswerType })
+            assert search_passages(ann_index(graph), q)?.hits[0].passage.ordinal == 0
+        }
+        q.evidence = .Some(EvidenceQuery { text: "Which code for CD-48?", intent: .AnswerType })
+        assert search_passages(ann_index(graph), q)?.hits[0].promoted is .Some(.Literal)
+        q.evidence = .Some(EvidenceQuery { text: "Which code was proposed?", intent: .AnswerType })
+        assert search_passages(ann_index(graph), q)?.hits[0].promoted is .Some(.Earlier)
+        q.evidence = .Some(EvidenceQuery { text: "How much?", intent: .AnswerType })
+        q.embedding = .None
+        q.lexical.clauses = [Clause { field: "body", text: "crates" }]
+        let lexical = search_passages(ann_index(graph), q)?
+        assert lexical.hits[0].passage.ordinal == 1 && lexical.hits[0].promoted is .Some(.AnswerType)
+        assert lexical.hits[0].lexical is .Some(l) && l.ordinal == 0
+    }
+}
+
+test "answer type uses the close band of the winning branch" {
+    let candidate = PassageCandidate { source: "s", selected: PassageScore { ordinal: 0, score: 1.0 } }
+    assert close_passage_pair(candidate, PassageScore { ordinal: 1, score: 0.92 })
+    assert !close_passage_pair(candidate, PassageScore { ordinal: 1, score: 0.919 })
+    candidate.from_lexical = true
+    assert close_passage_pair(candidate, PassageScore { ordinal: 1, score: 0.8 })
+    assert !close_passage_pair(candidate, PassageScore { ordinal: 1, score: 0.799 })
+}
+
+test "dates and prices cannot promote an assistant reply for a count" {
+    let policy = EvidencePlan { answer_type: true, automatic: true }
+    let quantity = passage_type(.Some(EvidenceQuery { text: "How many crates?" }), policy)
+    for text in ["Delivery by 2026.", "Twenty five kilograms.", "Delivery on 14 May.", "Delivery on 2026-03-16.", "Delivery on 16/03/2026.", "Total: €42."] {
+        let chunks = split_passages([PassageMessage { id: "p", role: "assistant", text: text.clone() }], PassageOptions {})?
+        assert !supplies_passage_type(chunks[0], quantity, false)
+    }
+}

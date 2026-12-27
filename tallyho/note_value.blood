@@ -1,0 +1,70 @@
+namespace tallyho
+
+// Infer the requested value after ranking. Distinguish an explicit
+// request for a name from a reference to names in a different question.
+priv fn descriptive_attribute(words: Vec<str>, i: u64) -> bool {
+    if i == 0 { return false }
+    match words[i] {
+        "age" => words[i - 1] == "to",
+        "height" => words[i - 1] == "at",
+        "hauteur" => words[i - 1] == "en",
+        _ => false,
+    }
+}
+
+priv fn note_value(words: Vec<str>) -> ValueKind {
+    let need = requested_value(words, true, true)
+    if words.is_empty() { return need }
+    for i in 0..words.len() {
+        let w = words[i]
+        match w {
+            "deadline" | "échéance" if need is .Date && !words.contains("date") &&
+                !words.contains("day") && !words.contains("jour") && !words.contains("year") &&
+                !words.contains("année") => return .Time,
+            "speed" | "vitesse" | "envergure" if need is .Any => return .Number,
+            "pay" | "charge" if need is .Any && words[0] == "what" => return .Number,
+            "name" | "names" | "nom" | "noms" if need is .Name && i > 0 => {
+                match words[0] {
+                    "how" | "where" | "why" | "comment" | "où" | "pourquoi" => return .Any,
+                    "which" | "quel" | "quelle" | "quels" | "quelles" if i > 1 &&
+                        (w == "names" || w == "noms") && words[1] != "sont" && words[1] != "are" => return .Any,
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    need
+}
+
+priv fn note_measure(words: Vec<str>, mut counted: str) -> Measure {
+    let kind = requested_measure(words, mut counted, true)
+    if !(kind is .Any) { return kind }
+    if words.contains("envergure") { return .Length }
+    if words.contains("cash") || words.contains("pay") || words.contains("charge") { return .Money }
+    kind
+}
+
+// A number embedded in a numeric date or decimal can survive tokenizing
+// as several integers. A lone year can also name a date. Neither is
+// independent support for a count.
+priv fn numeric_fragment(words: Vec<str>, i: u64) -> bool {
+    if !digit_word(words[i]) { return false }
+    (i > 0 && digit_word(words[i - 1])) || (i + 1 < words.len() && digit_word(words[i + 1])) ||
+        (year_digits(words[i]) && i > 1 && calendar_word(words[i - 2]) && date_part(words[i - 1], 31))
+}
+
+// "Four passengers" can answer "how many people?". Do not relax
+// the noun check for codes, physical measurements or per-item rates.
+priv fn standalone_count(words: Vec<str>, i: u64) -> bool {
+    if !number_word(words[i]) || year_digits(words[i]) || calendar_support(words, i) { return false }
+    // Only the last component can be followed by the unit of a compound number.
+    if i + 1 < words.len() && number_word(words[i + 1]) { return false }
+    if i > 0 && measure_unit(words[i - 1]) is .Money { return false }
+    if i + 1 == words.len() { return true }
+    if !(measure_unit(words[i + 1]) is .Any) { return false }
+    for j in i + 1..std.num.min(i + 4, words.len()) {
+        if words[j] == "per" || words[j] == "par" { return false }
+    }
+    true
+}

@@ -60,7 +60,7 @@ def citations(data):
     return chunks, codes
 
 
-def check_hits(hits, chunks, mode, context):
+def check_hits(hits, chunks, mode, context, types=False):
     sources = [h["source"] for h in hits]
     require(len(set(sources)) == len(hits) <= 5, context + ": duplicate or excess hits")
     for h in hits:
@@ -85,12 +85,13 @@ def check_hits(hits, chunks, mode, context):
                     and h["preference_rank"] in (3, 4)
                     and h["preference_rank"] <= len(parts), context + ": additional citation")
         if "promoted" in h:
-            require(mode in BASE and h["promoted"] in ("Literal", "Earlier", "Current"), context + ": promotion")
+            require(mode in BASE and (h["promoted"] in ("Literal", "Earlier", "Current")
+                                      or (types and h["promoted"] == "AnswerType")), context + ": promotion")
     tail = hits[1:] if hits and hits[0].get("promoted") == "Literal" else hits
     require(tail == sorted(tail, key=lambda h: (-h["score"], h["source"])), context + ": order")
 
 
-def preference(hits, base, context, query, codes, whole):
+def preference(hits, base, context, query, codes, whole, assistants):
     """A literal may enter from beyond the visible five. Other sources keep their order."""
     original = {h["source"]: h for h in base}
     order = list(original)
@@ -99,6 +100,10 @@ def preference(hits, base, context, query, codes, whole):
         order = [key] + [k for k in order if k != key]
     require([h["source"] for h in hits] == order[:5], context + ": promotion order")
     for h in hits:
+        if h.get("promoted") == "AnswerType":
+            require(not whole and not identifiers(query["text"]) and "preference_rank" not in h
+                    and any((h["source"], msg) in assistants for msg in h["messages"]),
+                    context + ": unexpected answer type preference")
         if h.get("promoted") == "Literal":
             wanted = identifiers(query["text"])
             found = codes[h["source"], "whole" if whole else h["ordinal"]]
@@ -148,6 +153,13 @@ def verify(data, chunks, codes, report):
         run["expanded"] = report["expanded"]
         require(type(run["expanded"]) is bool and (run["expanded"] or not run["questions"]),
                 "bad evidence plan")
+    types = report.get("answer_type", False)
+    require(type(types) is bool and not (types and (run["questions"] or run.get("expanded"))),
+            "bad answer type preference")
+    if "answer_type" in report:
+        run["answer_type"] = types
+    assistants = {(s["id"], m["id"]) for s in data["sources"] for m in s["messages"]
+                  if m.get("role") == "assistant"} if types else set()
     dim = run["dimensions"]
     if dim and not run["fitted"]:
         require(run["model"] == f"{data['model']}/d{dim}" and dim <= data["dimensions"], "model mismatch")
@@ -182,13 +194,13 @@ def verify(data, chunks, codes, report):
                     else:
                         fallback = "lexical_evidence" if mode == "evidence" else "lexical"
                         require(hits == methods[fallback]["queries"][i]["hits"], context + ": lexical fallback")
-                check_hits(hits, parts, mode, context)
+                check_hits(hits, parts, mode, context, types)
                 if report.get("expanded") is False:
                     require(all("preference_rank" not in h for h in hits), context + ": unexpected deep preference")
                 if mode in BASE:
                     base = methods[BASE[mode]]["queries"][i]
                     require(row["exact_fallback"] == base["exact_fallback"], context + ": changed fallback")
-                    preference(hits, base["hits"], context, q, codes, whole)
+                    preference(hits, base["hits"], context, q, codes, whole, assistants)
                 samples.append((q, hits))
                 groups[q["group"]].append((q, hits))
                 fingerprint.update(json.dumps([layout, mode, q["id"], hits], sort_keys=True,

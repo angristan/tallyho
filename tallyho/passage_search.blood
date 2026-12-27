@@ -113,12 +113,12 @@ priv fn append_passage_hit(mut page: PassagePage, move hit: PassageHit, mut budg
 
 priv fn passage_hits(index: Index, request: PassageQuery, filter: Query, plan: SearchPlan,
                      move candidates: Vec<PassageCandidate>, fallback: bool,
-                     preference: EvidencePlan, legacy: bool) -> PassagePage fails { Error } {
+                     preference: EvidencePlan, kind: PassageType, legacy: bool) -> PassagePage fails { Error } {
     candidates.sort_by { a, b =>
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.source.cmp(b.source) }
     }
-    if use_evidence(preference) {
-        prefer_passages(index, request, filter, plan, preference, legacy, mut candidates)?
+    if use_evidence(preference) || !(kind.need is .Any) {
+        prefer_passages(index, request, filter, plan, preference, kind, legacy, mut candidates)?
     }
     let page = PassagePage { generation: index.generation, scope: request.scope.clone(),
                              candidates: candidates.len(), exact_fallback: fallback }
@@ -164,7 +164,8 @@ priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: Passage
                         search: AnnSearch) -> PassagePage fails { Error } {
     let (fusion, legacy) = passage_fusion(index, request)?
     let preference = evidence_plan(index, request.evidence)?
-    let second = request.second_match || use_evidence(preference)
+    let kind = passage_type(request.evidence, preference)
+    let second = request.second_match || use_evidence(preference) || !(kind.need is .Any)
     let deeper = preference.expanded && preference.code.is_empty() && !(preference.intent is .Literal)
     // One scoped query and one ID membership set for both branches, any
     // secondary scoring pass, the fallback scan and context lookups.
@@ -189,7 +190,7 @@ priv fn ranked_passages(index: Index, reader: Option<view Ann>, request: Passage
         let winners = lexical_passages(index, lexical, plan, request.window, second, deeper)?
         merge_passages(mut hits, mut slots, winners, true, fusion)?
     }
-    passage_hits(index, request, lexical, plan, move hits, fallback, preference, legacy)?
+    passage_hits(index, request, lexical, plan, move hits, fallback, preference, kind, legacy)?
 }
 
 /// Exact ranking, followed by context lookup on the same immutable snapshot.
