@@ -63,6 +63,7 @@ priv struct PassageStudy {
 @derive(std.Json)
 priv struct PassageReport {
     questions: bool = false
+    expanded: bool = false
     input_sha256: str
     model: str
     dimensions: u64
@@ -90,7 +91,8 @@ priv fn passage_requests(data: PassageData, space: RecallSpace, questions: bool 
     move requests
 }
 
-priv fn passage_request(base: tallyho.PassageQuery, text: str, method: str, whole: bool) -> tallyho.PassageQuery {
+priv fn passage_request(base: tallyho.PassageQuery, text: str, method: str, whole: bool,
+                         expanded: bool) -> tallyho.PassageQuery {
     let request = base.clone()
     if whole { request.context = 0 } else { request.second_match = true }
     if method == "lexical" || method == "lexical_evidence" { request.embedding = .None }
@@ -100,7 +102,8 @@ priv fn passage_request(base: tallyho.PassageQuery, text: str, method: str, whol
     request.rank_constant = constant
     request.vector_weight = weight
     if method == "evidence" || method == "lexical_evidence" {
-        request.evidence = .Some(tallyho.EvidenceQuery { text: text.clone() })
+        request.evidence = .Some(tallyho.EvidenceQuery { text: text.clone(),
+                                                        intent: if expanded { .Expanded } else { .Auto } })
     }
     move request
 }
@@ -188,7 +191,7 @@ priv fn timed_pair(index: tallyho.Index, reader: Option<view tallyho.Ann>, reque
 
 priv fn passage_measure(mut study: PassageStudy, topics: Vec<PassageTopic>, requests: Vec<tallyho.PassageQuery>,
                         whole: bool, index: tallyho.Index, reader: Option<view tallyho.Ann>, ef: u64,
-                        dense: bool) fails { tallyho.Error } {
+                        dense: bool, expanded: bool) fails { tallyho.Error } {
     let search = tallyho.AnnSearch { ef, rerank: true, adaptive: false }
     for name in ["lexical", "lexical_evidence", "vector", "hybrid", "weighted", "relative", "rrf6", "evidence"] {
         let sparse = name == "lexical" || name == "lexical_evidence"
@@ -200,7 +203,7 @@ priv fn passage_measure(mut study: PassageStudy, topics: Vec<PassageTopic>, requ
             method.with_second = .Some(PassageCounts {})
         }
         for i in 0..topics.len() {
-            let request = passage_request(requests[i], topics[i].text, name, whole)
+            let request = passage_request(requests[i], topics[i].text, name, whole, expanded)
             let missing = !sparse && !request.embedding.is_some()
             // LSA can have no projection for an out-of-vocabulary question.
             // Count a vector miss and let hybrids run the lexical branch alone.
@@ -244,7 +247,7 @@ priv fn passage_study(data: PassageData, space: RecallSpace, options: RecallOpti
         defer tallyho.close(move index)
         tallyho.verify(index)?
         study.index_bytes = segment_size(root, index)? + file_size("$root/CURRENT")?
-        passage_measure(mut study, data.queries, requests, whole, index, .None, 0, space.dimensions > 0)?
+        passage_measure(mut study, data.queries, requests, whole, index, .None, 0, space.dimensions > 0, options.expanded)?
     } else {
         let begin = std.perf.now_ns()
         let reader = tallyho.build_ann(move index, tallyho.HnswOptions {
@@ -258,7 +261,7 @@ priv fn passage_study(data: PassageData, space: RecallSpace, options: RecallOpti
         tallyho.save_ann(path, reader)?
         study.graph_bytes = file_size(path)?
         passage_measure(mut study, data.queries, requests, whole, tallyho.ann_index(reader),
-                        .Some(reader), options.ef, true)?
+                        .Some(reader), options.ef, true, options.expanded)?
         // Replay the deterministic graph walk outside the timers. Every
         // document in this study has the same scope and a matching vector.
         study.graph_vectors = tallyho.ann_count(reader)

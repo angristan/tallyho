@@ -107,10 +107,13 @@ priv fn prefer_passages(index: Index, request: PassageQuery, filter: Query, plan
         // pair. Stay inside the winning branch, its original score band
         // and the same scope and filters. Never infer status from a user
         // message, chronological position or the other branch's score.
-        if pair && policy.automatic && policy.code.is_empty() {
+        if pair && policy.expanded && policy.code.is_empty() {
             for j in 0..2 {
                 let .Some(score) = hits[i].extra[j] else { break }
                 if !comparable_evidence(hits[i].selected.score, score.score, hits[i].from_lexical) { break }
+                // Outside the pair, use the same tighter cosine band as
+                // for a supported document answer.
+                if !hits[i].from_lexical && score.score < hits[i].selected.score - 0.08 { break }
                 if signal_quality(chosen, policy.intent) == 2 && (policy.need is .Any || chosen.supplied) { break }
                 let .Some(chunk) = passage_at(index, request, source, score.ordinal, filter, plan)?
                     else { fail .Corrupt }

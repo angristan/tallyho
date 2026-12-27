@@ -72,13 +72,14 @@ pub fn search_notes(index: Index, lexical: Query, evidence: EvidenceQuery,
     let request = Fusion { k, window, method: .Rrf, rank_constant: 1, lexical_weight: 1.0,
                            vector_weight: 0.0, min_cosine: .None, answer: .Some(AnswerPolicy { basis: .Terms }) }
     check_fusion(lexical, request)?
-    let plan = evidence_plan(index, .Some(evidence.clone()), true)?
+    let input: Option<EvidenceQuery> = .Some(evidence.clone())
+    let plan = evidence_plan(index, input, true)?
     let budget = HitBudget {}
     let ranked = fusion_lexical(index, lexical, window, std.u64.MAX, mut budget)?
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     fuse_hits(mut hits, mut slots, ranked, true, request)?
-    finish_fusion(index, request, plan, move hits)?
+    finish_fusion(index, request, input, move plan, move hits, false)?
 }
 
 priv fn local_space(model: str) -> bool {

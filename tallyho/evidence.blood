@@ -1,9 +1,11 @@
 namespace tallyho
 
 /// Optional preference for short notes and conversations. Literal only
-/// checks codes. Auto also recognizes English and French time/decision cues.
+/// checks codes. Auto recognizes English and French time/decision cues.
+/// Expanded infers more cues, checks units and considers up to four
+/// passages. It can trade coverage for fewer unsupported answers.
 @derive(Copy, std.Json)
-pub enum EvidenceIntent { Auto, Literal, Current, Earlier }
+pub enum EvidenceIntent { Auto, Literal, Current, Earlier, Expanded }
 
 @derive(std.Json)
 pub struct EvidenceQuery {
@@ -17,10 +19,11 @@ priv struct EvidencePlan {
     code: str = ""
     intent: EvidenceIntent = .Literal
     automatic: bool = false
+    expanded: bool = false
     need: ValueKind = .Any
     asked: Set<str> = Set.new()
     multiple: bool = false
-    local: bool = false
+    strict: bool = false
     anchors: Set<str> = Set.new()
     measure: Measure = .Any
     counted: str = ""
@@ -84,12 +87,15 @@ priv fn mentions_code(text: str, code: str) -> bool {
     false
 }
 
-priv fn question_intent(words: Vec<str>) -> EvidenceIntent {
+priv fn question_intent(words: Vec<str>, expanded: bool) -> EvidenceIntent {
     let earlier = false
     let current = false
-    for word in words {
+    for i in 0..words.len() {
+        let word = words[i]
         match word {
-            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" | "before" | "avant" |
+            "before" if expanded => earlier = true,
+            "avant" if expanded && (i + 1 == words.len() || words[i + 1] != "de") => earlier = true,
+            "original" | "originally" | "initial" | "initially" | "earlier" | "previous" | "previously" | "formerly" |
             "rejected" | "abandoned" | "discarded" | "proposal" | "proposed" | "suggested" | "draft" |
             "ancienne" | "ancien" | "origine" | "initiale" | "initialement" | "auparavant" | "départ" |
             "abandonné" | "abandonnée" | "écarté" | "écartée" | "proposé" | "proposée" | "proposition" |
@@ -98,19 +104,22 @@ priv fn question_intent(words: Vec<str>) -> EvidenceIntent {
             "decide" | "decided" | "decision" | "pick" | "picked" | "choose" | "chosen" | "settle" |
             "settled" | "current" | "currently" | "now" | "latest" | "revised" | "updated" | "actual" |
             "correct" | "corrected" | "correction" | "instead" | "replaced" | "replacement" |
-            "actually" | "amended" | "agree" | "chose" | "adopted" | "choosing" | "vote" | "won" |
+            "actually" | "amended" | "agree" | "chose" | "adopted" |
             "finale" | "finalement" | "retenu" | "retenue" | "décidé" | "décision" | "choisi" | "choisie" |
             "validé" | "validée" | "confirmé" | "confirmée" | "définitif" | "définitive" | "désormais" |
             "actuel" | "actuelle" | "maintenant" | "corrigé" | "corrigée" | "rectifié" | "rectifiée" |
             "remplace" | "remplacé" | "remplacée" | "réellement" | "vrai" | "vraie" | "rectification" |
-            "approuvé" | "approuvée" | "adopté" | "adoptée" | "réservé" | "réservée" | "retenir" | "vérification" => current = true,
+            "approuvé" | "approuvée" | "adopté" | "adoptée" => current = true,
+            "choosing" | "vote" | "won" | "réservé" | "réservée" | "retenir" | "vérification"
+                if expanded => current = true,
             _ => {}
         }
     }
     if earlier && !current { .Earlier } else if current && !earlier { .Current } else { .Literal }
 }
 
-priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool = false) -> EvidencePlan fails { Error } {
+priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool = false,
+                       terms: bool = false) -> EvidencePlan fails { Error } {
     let .Some(q) = input else {
         if assess { fail .Invalid }
         return EvidencePlan {}
@@ -122,11 +131,14 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
         if field.name != q.field { continue }
         if !(field.kind is .Text) || !stored_enabled(schema, field) { fail .Invalid }
         let words = value_words(without_codes(q.text))
-        let intent = if q.intent is .Auto { question_intent(words) } else { q.intent }
-        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic: q.intent is .Auto }
+        let expanded = q.intent is .Expanded
+        let automatic = q.intent is .Auto || expanded
+        let intent = if automatic { question_intent(words, expanded) } else { q.intent }
+        let strict = expanded || terms
+        let plan = EvidencePlan { field: q.field.clone(), code: single_code(q.text), intent, automatic, expanded, strict }
         if assess || (plan.automatic && !(intent is .Literal)) {
-            plan.need = requested_value(words)
-            if plan.need is .Number {
+            plan.need = requested_value(words, strict)
+            if strict && plan.need is .Number {
                 plan.measure = requested_measure(words, mut plan.counted)
                 plan.subject = measurement_subject(words)
             }
@@ -134,7 +146,7 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
                 for word in words {
                     let _ = plan.asked.insert_str_view(word)
                     // Also recognize "150 g" when the question used "150g".
-                    if plan.need is .Number {
+                    if strict && plan.need is .Number {
                         let n = numeric_prefix(word)
                         if n != 0 && n < word.len() && !(measure_unit(word[n..]) is .Any) {
                             let _ = plan.asked.insert_str_view(word[0..n])
@@ -143,14 +155,14 @@ priv fn evidence_plan(index: Index, input: Option<EvidenceQuery>, assess: bool =
                 }
             }
             // An optional answer check must never change a preference.
-            if assess || !plan.subject.is_empty() {
+            if (assess && strict) || !plan.subject.is_empty() {
                 for word in words {
-                    if word.len() > 2 && question_weight(word) == 1.0 && status_word(word) is .Literal {
+                    if answer_anchor(word) {
                         let _ = plan.anchors.insert(english_stem(word))
                     }
                 }
             }
-            if assess && !words.is_empty() {
+            if strict && assess && !words.is_empty() {
                 plan.confirmation = match words[0] {
                     "do" | "does" | "did" | "is" | "are" | "can" | "was" | "were" | "has" | "have" |
                     "est" | "peut" | "a" | "ont" | "sont" => true,
@@ -179,11 +191,19 @@ priv struct EvidenceSignals {
     matched: u64 = 0
 }
 
-priv fn status_word(word: str) -> EvidenceIntent {
+// Keep status cues and common question words out of topical support,
+// including context-dependent ones that may be neutral in this text.
+priv fn answer_anchor(word: str) -> bool {
+    word.len() > 2 && word != "first" && word != "used" && question_weight(word) == 1.0 &&
+        status_word(word, true) is .Literal
+}
+
+priv fn status_word(word: str, expanded: bool) -> EvidenceIntent {
     match word {
+        "previous" | "previously" | "formerly" | "anciennement" | "avant" | "auparavant" |
+        "prévoyait" | "prévoyaient" if expanded => .Earlier,
         "proposal" | "proposed" | "suggest" | "suggested" | "idea" | "tentative" | "draft" |
         "initial" | "original" | "originally" | "initially" | "provisional" |
-        "previous" | "previously" | "formerly" | "first" | "anciennement" | "avant" | "auparavant" |
         "pending" | "pencilled" | "penciled" | "maybe" | "perhaps" |
         "could" | "might" | "superseded" | "obsolete" | "rejected" |
         "proposerais" | "propose" | "proposé" | "proposition" | "idée" | "projet" | "brouillon" |
@@ -191,21 +211,44 @@ priv fn status_word(word: str) -> EvidenceIntent {
         "ancienne" | "ancien" | "écarté" | "écartée" | "abandonné" | "abandonnée" => .Earlier,
         "final" | "agreed" | "approved" | "confirmed" | "decided" | "chosen" | "signed" | "fixed" |
         "correction" | "corrected" | "actually" | "instead" | "update" | "updated" | "now" | "revised" |
-        "amended" | "amend" | "fix" | "typo" | "voted" | "settled" | "adopted" | "mistake" | "chose" |
-        "correct" | "booked" | "ratified" | "replaced" |
-        "decision" | "décision" | "signé" | "signée" | "trompé" | "trompée" | "remplacer" |
+        "amended" | "amend" | "fix" | "typo" | "voted" | "settled" | "adopted" |
         "finale" | "validé" | "validée" | "confirmé" | "confirmée" | "décidé" | "retenu" | "retenue" |
         "tranché" | "définitif" | "définitive" | "corrigé" | "corrigée" | "rectificatif" |
         "désormais" | "finalement" | "remplace" | "rectification" | "rectifié" | "rectifiée" |
         "corriger" | "coquille" | "adopté" | "adoptée" | "acté" | "voté" | "choisi" | "choisie" |
-        "approuvé" | "approuvée" | "réservé" | "réservée" | "remplacé" | "remplacée" => .Current,
+        "approuvé" | "approuvée" => .Current,
+        "mistake" | "chose" | "correct" | "booked" | "ratified" | "replaced" |
+        "decision" | "décision" | "signé" | "signée" | "trompé" | "trompée" |
+        "réservé" | "réservée" | "remplacé" | "remplacée" if expanded => .Current,
         _ => .Literal
     }
 }
 
-priv fn read_status(mut signals: EvidenceSignals, words: Vec<str>) {
-    for word in words {
-        match status_word(word) {
+// "It used to open the gate" describes a past use. "It is used to
+// open the gate" can describe a current one, even with an adverb.
+priv fn former_use(words: Vec<str>, i: u64) -> bool {
+    if i == 0 || words[i + 1] != "to" { return false }
+    let before = i
+    while before > 0 {
+        before -= 1
+        match words[before] {
+            "am" | "is" | "are" | "was" | "were" | "be" | "been" | "being" |
+            "get" | "gets" | "got" | "getting" => return false,
+            "still" | "also" | "often" | "now" | "not" => {},
+            word if word.ends_with("ly") => {},
+            _ => return true,
+        }
+    }
+    false
+}
+
+priv fn read_status(mut signals: EvidenceSignals, words: Vec<str>, expanded: bool) {
+    for i in 0..words.len() {
+        let word = words[i]
+        // A trailing "first" can be an instruction, e.g. "try this first".
+        if expanded && i + 1 < words.len() &&
+           (word == "first" || (word == "used" && former_use(words, i))) { signals.tentative = true }
+        match status_word(word, expanded) {
             .Earlier => signals.tentative = true,
             .Current => signals.confirmed = true,
             _ => {}

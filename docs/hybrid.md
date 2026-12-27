@@ -281,6 +281,11 @@ An application that sorts the page again by score loses this preference.
   confirmation cannot displace a value on wording alone. Parts of
   identifiers never supply values or status. These rules can misread
   negation or a quoted decision.
+- `Expanded` infers additional English and French cues and applies
+  stricter [value checks](#decide-whether-to-show-an-answer) when
+  comparing replies. It can also inspect more citations in a
+  [passage search](conversations.md#read-the-evidence). Try it on
+  examples with known answers before changing an application's policy.
 
 `text` must be nonblank and at most 8,192 UTF-8 bytes. `field` defaults
 to `body` and must name a stored `Text` field (name up to 1,024 bytes).
@@ -393,7 +398,8 @@ An ANN miss, a small `window` or a vector cutoff can hide a competitor.
   one shared topical stem and can waive the lead. A code plus a requested
   value can also qualify. Status words alone cannot supply that stem.
   A promoted result still needs at least half the best competing lexical
-  score. `search_notes` always uses this basis.
+  score. `search_notes` always uses this basis. The choice of basis
+  affects the assessment after ranking and never changes hit order.
 - `Cosine` uses the floor and gap below. This is the default for a
   pretrained encoder with its own model ID.
 
@@ -406,12 +412,18 @@ matching status can waive the gap for a cosine winner, including a
 singleton. The same support can qualify a promoted hit within 0.08
 of the best competing cosine. The cosine floor still applies.
 
+With `evidence.intent: "Expanded"`, a supplied value and a strong
+lexical lead can also qualify a close cosine winner. It must pass
+the `Terms` test above and have a competitor in each window. This
+exception cannot qualify a lower-ranked vector.
+
 The check recognizes a limited set of English and French requests for
 counts, measurements, dates, times, colors and names. It looks for a
-value beyond the question's own words. For recognized measurements
-it checks the unit, and for some counts it checks the counted noun.
-A calendar date and a time of day are distinct. For example, `GX-21 at 07:30` supplies a
-time but gives no seat count. If the question mentions `7:30`,
+value beyond the question's own words. With `Terms` or `Expanded`,
+it also checks units for recognized measurements, checks the noun
+for some counts and distinguishes calendar dates from times of day.
+For example, `GX-21 at 07:30` supplies a time but gives no seat
+count. If the question mentions `7:30`,
 `07:30` and `7 h 30` repeat the same time. A capitalized place can look
 like a person, and an unrelated quantity can pass. Tune thresholds on
 held-out examples for your encoder and workload. See the [0.12 results

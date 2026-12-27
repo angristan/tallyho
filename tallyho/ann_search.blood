@@ -195,7 +195,7 @@ pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> Hybri
     }
     check_fusion(request.lexical, fusion)?
     let plan = evidence_plan(reader.index, request.evidence, request.answer.is_some())?
-    plan.local = request.vector_weight > 0.0 && local_space(request.embedding.model)
+    let local = request.vector_weight > 0.0 && local_space(request.embedding.model)
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 {
@@ -207,5 +207,5 @@ pub fn ann_hybrid(reader: Ann, request: HybridQuery, search: AnnSearch) -> Hybri
         let ranked = fusion_lexical(reader.index, request.lexical, request.window, reader.longest_id, mut budget)?
         fuse_hits(mut hits, mut slots, ranked, true, fusion)?
     } else { let _ = plan_index(reader.index, request.lexical, 0)? }
-    finish_fusion(reader.index, fusion, plan, move hits)?
+    finish_fusion(reader.index, fusion, request.evidence, move plan, move hits, local)?
 }

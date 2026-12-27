@@ -13,7 +13,7 @@ the [earlier passage study](benchmarks/passages.md) and
 
 Build `bench-th` as in [Prepare the workspace](benchmark.md#prepare-the-workspace).
 Run the examples from the root of that disposable checkout, with a
-private temporary directory. All four fixtures are fictional:
+private temporary directory. All six fixtures are fictional:
 
 | Input | Conversations | Exchanges | Questions |
 | --- | ---: | ---: | ---: |
@@ -21,6 +21,8 @@ private temporary directory. All four fixtures are fictional:
 | [Earlier evaluation](../tests/recall/passages-heldout.json) | 8 | 64 | 16 |
 | [0.10 evaluation](../tests/recall/conversations-blind.json) | 20 | 122 | 60 |
 | [0.12 evaluation](../tests/recall/conversations-012.json) | 24 | 167 | 96 |
+| [0.14 evaluation](../tests/recall/conversations-014.json) | 28 | 171 | 112 |
+| [0.14 confirmation](../tests/recall/conversations-014-confirm.json) | 28 | 182 | 112 |
 
 Each question identifies one source and one complete assistant reply.
 The first two fixtures cover identifiers, paraphrases, French–English
@@ -29,7 +31,7 @@ and [0.12](benchmarks/retrieval-012-plan.md) studies each reserved a fresh
 fixture for evaluation. The long version interleaves
 64 extra exchanges per source. It preserves the original questions,
 replies and relative order. The extra exchanges come from the same
-[81 fictional notes](../tests/recall/memory.json) for all four fixtures.
+[81 fictional notes](../tests/recall/memory.json) for all six fixtures.
 They are distinct within each conversation and recur across sources.
 This isolates the effect of extra material. Count each question once
 when reporting the number of independent judgments.
@@ -43,7 +45,8 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work"
-for set in passages passages-heldout conversations-blind conversations-012; do
+for set in passages passages-heldout conversations-blind conversations-012 \
+           conversations-014 conversations-014-confirm; do
   input="tests/recall/$set.json"
   ./bench-th --passages export < "$input" > "$work/$set.json"
   ./bench-th --passages export-long tests/recall/memory.json \
@@ -87,9 +90,16 @@ stay unquantized. The LSA baseline fits one model on up to 2,048
 evenly spaced passage texts from the current corpus, then uses it for
 both layouts. It never trains on the questions.
 
-For the [0.14 comparison](benchmarks/retrieval-014-candidate.md), repeat
-the same runs with `questions` before the mode. Use `--passages questions
-sketch 2048` for the lexical sketch. The local encoders fit on passages
+For the [0.14 confirmation](benchmarks/retrieval-014-confirm.md),
+repeat the runs with `questions` before the mode. This enables question
+clauses and `Expanded` evidence. Use `--passages expanded 768 F32` or
+`--passages expanded lexical` to change only the evidence policy. The
+report records both choices as `questions` and `expanded`. Omitting the
+prefix uses the original clauses and `Auto`. To reproduce the earlier
+[0.14 comparison](benchmarks/retrieval-014-candidate.md), use its
+frozen revision: it expanded evidence even without the prefix.
+
+Use `--passages questions sketch 2048` for the lexical sketch. The local encoders fit on passages
 alone and use that one space for both layouts. The verifier counts absent
 query projections as `missing_projections` once per question. It checks
 that the vector page is empty and that every other affected method

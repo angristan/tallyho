@@ -1,7 +1,7 @@
 namespace tallyho
 
 priv fn supplies_example(index: Index, question: str, text: str) -> bool fails { Error } {
-    let plan = evidence_plan(index, .Some(EvidenceQuery { text: question.clone() }), true)?
+    let plan = evidence_plan(index, .Some(EvidenceQuery { text: question.clone(), intent: .Expanded }), true)?
     let signals = EvidenceSignals {}
     read_reply(mut signals, text, plan)
     signals.supplied
@@ -56,7 +56,9 @@ test "an unrelated attribute for an exact code abstains and leaves the match vis
     ] })?
     defer close(move index)
     for question in ["What fuel powers engine AB-82?", "Does AB-82 contain nickel?", "Quel est le prix de AB-82 ?"] {
-        let page = hybrid_search(index, answer_query(question))?
+        let q = answer_query(question)
+        q.evidence = .Some(EvidenceQuery { text: question.clone(), intent: .Expanded })
+        let page = hybrid_search(index, q)?
         assert page.hits[0].id == "a" && page.answer is .Some(.MissingValue)
     }
     assert hybrid_search(index, answer_query("Which spare wheel is AB-82?"))?.answer is .Some(.Show)

@@ -105,3 +105,16 @@ test "an unprojectable question counts as a vector miss and keeps both lexical p
         }
     }
 }
+
+test "passage replay isolates citation expansion from the question plan" {
+    let base = passage_options(["768", "F32"])?
+    let expanded = passage_options(["expanded", "768", "F32"])?
+    let questions = passage_options(["questions", "768", "F32"])?
+    assert !base.questions && !base.expanded
+    assert !expanded.questions && expanded.expanded
+    assert questions.questions && questions.expanded
+    assert expanded.dimensions == 768 && expanded.storage is .F32
+    assert (try passage_options(["expanded"])).is_err()
+    assert (try passage_options(["expanded", "questions", "lexical"])).is_err()
+    assert (try recall_options(["expanded", "lexical"])).is_err()
+}

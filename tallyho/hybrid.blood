@@ -126,7 +126,7 @@ priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Op
                     evidence: Option<EvidenceQuery>, request: Fusion) -> HybridPage fails { Error } {
     check_fusion(lexical, request)?
     let plan = evidence_plan(index, evidence, request.answer.is_some())?
-    if request.vector_weight > 0.0 && embedding is .Some(e) { plan.local = local_space(e.model) }
+    let local = request.vector_weight > 0.0 && embedding is .Some(e) && local_space(e.model)
     let hits: Vec<HybridHit> = []
     let slots = Map.new<str, u64>()
     if request.vector_weight > 0.0 && embedding.is_some() {
@@ -143,7 +143,7 @@ priv fn fuse_search(index: Index, lexical: Query, field: str, move embedding: Op
         let ranked = fusion_lexical(index, lexical, request.window, std.u64.MAX, mut budget)?
         fuse_hits(mut hits, mut slots, ranked, true, request)?
     } else { let _ = plan_index(index, lexical, 0)? }
-    finish_fusion(index, request, plan, move hits)?
+    finish_fusion(index, request, evidence, move plan, move hits, local)?
 }
 
 // A graph sync already visited all live IDs. When that bound proves the
@@ -178,15 +178,19 @@ priv fn check_fusion(lexical: Query, request: Fusion) fails { Error } {
     if lexical.offset != 0 || !lexical.sort.is_empty() || !lexical.tie_break.is_empty() { fail .Invalid }
 }
 
-priv fn finish_fusion(index: Index, request: Fusion, plan: EvidencePlan,
-                      move hits: Vec<HybridHit>) -> HybridPage fails { Error } {
+priv fn finish_fusion(index: Index, request: Fusion, evidence: Option<EvidenceQuery>, move plan: EvidencePlan,
+                      move hits: Vec<HybridHit>, local: bool) -> HybridPage fails { Error } {
     hits.sort_by { a, b =>
         if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) }
     }
     let candidates = hits.len()
     if use_evidence(plan) { prefer_document(index, plan, mut hits)? }
     let answer: Option<AnswerDecision> = if request.answer is .Some(policy) {
-        .Some(assess_answer(index, hits, plan, policy)?)
+        let terms = policy.basis is .Terms || (policy.basis is .Auto && local)
+        // Term confidence always requires the more specific value checks.
+        // Prepare them after ranking so the basis cannot change hit order.
+        if terms && !plan.strict { plan = evidence_plan(index, evidence, true, true)? }
+        .Some(assess_answer(index, hits, plan, policy, terms)?)
     } else { .None }
     if candidates > request.k { hits.truncate(request.k) }
     HybridPage { generation: index.generation, candidates, hits: move hits, answer }

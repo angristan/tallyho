@@ -133,7 +133,7 @@ priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace,
         row.evidence = row.hybrid.clone()
         if questions {
             let begin = std.perf.now_ns()
-            let evidence = tallyho.EvidenceQuery { text: topic.text.clone() }
+            let evidence = tallyho.EvidenceQuery { text: topic.text.clone(), intent: .Expanded }
             let attempt = try tallyho.search_notes(index, query, evidence, 100, 100)
             match move attempt {
                 .Ok(page) => recall_fused(mut row, page, "evidence", std.perf.now_ns() - begin),
@@ -144,7 +144,8 @@ priv fn recall_probe(index: tallyho.Index, data: RecallData, space: RecallSpace,
     }
     let field = if data.batch.documents.is_empty() { "body" } else { data.batch.documents[0].text[1].name.clone() }
     RecallProbe { row: move row, query: move query, vector: move vector,
-                  evidence: tallyho.EvidenceQuery { text: topic.text.clone(), field: move field } }
+                  evidence: tallyho.EvidenceQuery { text: topic.text.clone(), field: move field,
+                                                     intent: if questions { .Expanded } else { .Auto } } }
 }
 
 priv fn recall_knn(q: tallyho.Query, embedding: tallyho.Embedding) -> tallyho.KnnQuery {

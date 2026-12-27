@@ -81,7 +81,8 @@ def check_hits(hits, chunks, mode, context):
         neighbors = (parts[pos - 1] if pos else []) + (parts[pos + 1] if pos + 1 < len(parts) else [])
         require(h.get("neighbors", []) == neighbors, context + ": neighbors")
         if "preference_rank" in h:
-            require(h.get("promoted") in ("Earlier", "Current") and h["preference_rank"] in (3, 4)
+            require(h.get("promoted") in ("Earlier", "Current") and type(h["preference_rank"]) is int
+                    and h["preference_rank"] in (3, 4)
                     and h["preference_rank"] <= len(parts), context + ": additional citation")
         if "promoted" in h:
             require(mode in BASE and h["promoted"] in ("Literal", "Earlier", "Current"), context + ": promotion")
@@ -143,6 +144,10 @@ def verify(data, chunks, codes, report):
     run = {k: report[k] for k in ("model", "dimensions", "storage", "ef", "fitted")}
     run["questions"] = report.get("questions", False)
     require(type(run["questions"]) is bool, "bad question plan")
+    if "expanded" in report:
+        run["expanded"] = report["expanded"]
+        require(type(run["expanded"]) is bool and (run["expanded"] or not run["questions"]),
+                "bad evidence plan")
     dim = run["dimensions"]
     if dim and not run["fitted"]:
         require(run["model"] == f"{data['model']}/d{dim}" and dim <= data["dimensions"], "model mismatch")
@@ -178,6 +183,8 @@ def verify(data, chunks, codes, report):
                         fallback = "lexical_evidence" if mode == "evidence" else "lexical"
                         require(hits == methods[fallback]["queries"][i]["hits"], context + ": lexical fallback")
                 check_hits(hits, parts, mode, context)
+                if report.get("expanded") is False:
+                    require(all("preference_rank" not in h for h in hits), context + ": unexpected deep preference")
                 if mode in BASE:
                     base = methods[BASE[mode]]["queries"][i]
                     require(row["exact_fallback"] == base["exact_fallback"], context + ": changed fallback")

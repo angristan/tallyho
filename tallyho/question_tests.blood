@@ -113,8 +113,11 @@ test "an inferred measurement subject protects the same ranking with and without
         vector_doc("b", "The pause lasts five minutes.", 0.99, 0.01)?
     ] })?, ann_example())?
     defer close_ann(move reader)
-    let q = answer_query("How long is the pause in the concert now?")
+    let text = "How long is the pause in the concert now?"
+    let q = answer_query(text)
     q.k = 2
+    assert hybrid_search(ann_index(reader), q)?.hits[0].id == "a"
+    q.evidence = .Some(EvidenceQuery { text: text.clone(), intent: .Expanded })
     let page = hybrid_search(ann_index(reader), q)?
     assert page.hits[0].id == "b" && page.hits[0].promoted is .Some(.Current)
     assert std.json.encode(page) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
@@ -143,4 +146,90 @@ test "status vocabulary cannot be the only topic supporting a term answer" {
         if id == "c" { assert page.answer is .Some(.Show) }
         else { assert page.answer is .Some(.Weak) }
     }
+}
+
+test "term assessment checks the unit independently of preference and keeps the original order" {
+    let reader = build_ann(in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "XL-70: 6 kg.", 1.0, 0.0)?,
+        vector_doc("b", "XL-70: six boxes.", 0.95, 0.1)?
+    ] })?, ann_example())?
+    defer close_ann(move reader)
+    let text = "How many boxes were confirmed for XL-70?"
+    let q = answer_query(text)
+    q.k = 2
+    q.lexical_weight = 0.01
+    q.lexical = note_question(text)?
+    let page = hybrid_search(ann_index(reader), q)?
+    assert page.hits[0].id == "a" && page.answer is .Some(.Show)
+    q.answer = .Some(AnswerPolicy { basis: .Terms })
+    let checked = hybrid_search(ann_index(reader), q)?
+    assert checked.answer is .Some(.MissingValue)
+    assert std.json.encode(checked.hits) == std.json.encode(page.hits)
+    assert std.json.encode(checked) == std.json.encode(ann_hybrid(reader, q, AnnSearch {})?)
+    q.evidence = .Some(EvidenceQuery { text: text.clone(), intent: .Expanded })
+    let precise = hybrid_search(ann_index(reader), q)?
+    assert precise.hits[0].id == "b" && precise.hits[0].promoted is .Some(.Current)
+    assert precise.answer is .Some(.Show)
+    q.answer = .None
+    assert std.json.encode(precise.hits) == std.json.encode(hybrid_search(ann_index(reader), q)?.hits)
+}
+
+test "expanded confidence can corroborate a close vector pair with a value and a lexical lead" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "Cedar bridge width: 3 meters.", 1.0, 0.0)?,
+        vector_doc("b", "Bridge repairs on the hill.", 0.99, 0.1)?
+    ] })?
+    defer close(move index)
+    let text = "What is the width of the cedar bridge?"
+    let q = answer_query(text)
+    q.lexical_weight = 1.0
+    q.lexical = note_question(text)?
+    assert hybrid_search(index, q)?.answer is .Some(.Ambiguous)
+    q.evidence = .Some(EvidenceQuery { text: text.clone(), intent: .Expanded })
+    let page = hybrid_search(index, q)?
+    assert page.hits[0].id == "a" && page.answer is .Some(.Show)
+    q.lexical_weight = 0.0
+    assert hybrid_search(index, q)?.answer is .Some(.Ambiguous)
+    q.lexical_weight = 1.0
+    q.lexical = note_question("cedar")?
+    q.k = 2
+    let alone = hybrid_search(index, q)?
+    assert alone.hits[1].vector.is_some() && alone.hits[1].lexical.is_none()
+    assert alone.answer is .Some(.Ambiguous)
+    q.lexical = note_question(text)?
+    q.min_cosine = .Some(0.999)
+    let one_vector = hybrid_search(index, q)?
+    assert one_vector.hits[1].lexical.is_some() && one_vector.hits[1].vector.is_none()
+    assert one_vector.answer is .Some(.Ambiguous)
+    q.min_cosine = .None
+    q.k = 1
+    q.window = 1
+    assert hybrid_search(index, q)?.answer is .Some(.Ambiguous)
+}
+
+test "name questions can ask about a comment and passive use need not be historical" {
+    let index = in_memory_typed(TypedBatch { schema: vector_schema(true, false), documents: [
+        vector_doc("a", "AB-82: comment still pending.", 1.0, 0.0)?,
+        vector_doc("b", "The blue key is used to open the gate.", 0.0, 1.0)?
+    ] })?
+    defer close(move index)
+    let text = "What name did the comment give for AB-82?"
+    let q = answer_query(text)
+    q.evidence = .Some(EvidenceQuery { text: text.clone(), intent: .Expanded })
+    assert hybrid_search(index, q)?.answer is .Some(.MissingValue)
+    assert search_notes(index, note_question(text)?, EvidenceQuery { text })?.answer is .Some(.MissingValue)
+    assert requested_value(value_words("Comment changer le nom du compte ?"), true) is .Any
+    assert requested_value(value_words("How can I change the name?"), true) is .Any
+    for reply in ["The blue key is used to open the gate.", "It is often used to open the gate.",
+                  "These keys can be safely used to open the gate.", "We used to open the gate."] {
+        let signals = EvidenceSignals {}
+        read_status(mut signals, value_words(reply), true)
+        assert signals.tentative == reply.starts_with("We")
+    }
+    let ask = "How is the gate opened now?"
+    let current = answer_query(ask)
+    current.embedding = sample_embedding(0.0, 1.0)
+    current.evidence = .Some(EvidenceQuery { text: ask.clone(), intent: .Expanded })
+    let answer = hybrid_search(index, current)?
+    assert answer.hits[0].id == "b" && answer.answer is .Some(.Show)
 }

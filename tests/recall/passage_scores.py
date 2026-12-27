@@ -66,7 +66,7 @@ def literal_choices(text, codes, whole, lexical, vector, selected):
     return choices
 
 
-def check_page(hits, totals, selected, context, counts, choices=None, single_code=False):
+def check_page(hits, totals, selected, context, counts, choices=None, single_code=False, expanded=None):
     order = sorted(totals, key=lambda k: (-totals[k], k))
     front = next((k for k in order if choices and k in choices), None)
     moved = front is not None and front != order[0]
@@ -89,10 +89,13 @@ def check_page(hits, totals, selected, context, counts, choices=None, single_cod
             counts["temporal"] += 1
         # A source promotion can mask a simultaneous change of citation.
         if not forced and (pos != pair[0][1] or ("promoted" in h and not literal)):
-            floor = pair[0][0] * 0.5 if kind == "lexical" else pair[0][0] - 0.15
             rank = h.get("preference_rank", 2)
+            # The first 0.14 study had no marker and used the original
+            # 0.15 band at all four ranks. Preserve that replay separately.
+            band = 0.08 if expanded and rank > 2 else 0.15
+            floor = pair[0][0] * 0.5 if kind == "lexical" else pair[0][0] - band
             require(choices is not None and "promoted" in h and order.index(key) < 8 and 2 <= rank <= len(pair)
-                    and (rank == 2 or not single_code)
+                    and (rank == 2 or (not single_code and expanded is not False))
                     and pos == pair[rank - 1][1] and pair[rank - 1][0] >= floor - 1e-12,
                     context + ": temporal match")
             counts["temporal_rank_" + str(rank)] += 1
@@ -168,6 +171,6 @@ def audit(data, report, th, codes):
                         choices = literal_choices(q["text"], codes, whole, words, dense, pairs)
                         method = "lexical_evidence" if name == "lexical" else "evidence"
                         check_page(methods[method][i]["hits"], scores, pairs, where + " preference", counts,
-                                   choices, len(identifiers(q["text"])) == 1)
+                                   choices, len(identifiers(q["text"])) == 1, report.get("expanded"))
                         counts["pairs"] += 1
     return dict(counts)

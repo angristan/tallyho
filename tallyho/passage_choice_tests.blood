@@ -154,7 +154,7 @@ test "split identifiers stay ambiguous when the next piece is denied, including 
     }
 }
 
-priv fn ranked_replies(root: str) needs { std.sys.Fs } fails { Error } {
+priv fn ranked_replies(root: str, spread: f64 = 0.42) needs { std.sys.Fs } fails { Error } {
     let batch = example_passages()
     // Equal lengths and term frequencies give lexical order 0,1,2,3,4.
     // Vector order is 0,1,4,3,2. Only the user mentions approval at 1.
@@ -167,7 +167,7 @@ priv fn ranked_replies(root: str) needs { std.sys.Fs } fails { Error } {
     }
     batch.sources = [move source, passage_source("b", ["Gate access for deliveries."])]
     let _ = example_publish(example_update(root, batch)?, [
-        [1.0, 0.0], [1.0, 0.1], [1.0, 0.5], [1.0, 0.4], [1.0, 0.3], [1.0, 0.2]
+        [1.0, 0.0], [1.0, 0.1], [1.0, spread], [1.0, 0.4], [1.0, 0.3], [1.0, 0.2]
     ])?
     batch.scope = "other"
     batch.sources = [passage_source("outside", ["Gate"])]
@@ -191,6 +191,8 @@ test "inferred status follows the winning branch while source votes and ranks st
             let base = search_passages(index, q)?
             assert base.hits[0].id == passage_id("shop", "a", 0)
             q.evidence = .Some(EvidenceQuery { text: "What did we decide?" })
+            assert search_passages(index, q)?.hits[0].id == base.hits[0].id
+            q.evidence = .Some(EvidenceQuery { text: "What did we decide?", intent: .Expanded })
             let page = search_passages(index, q)?
             assert page.candidates == 2 && page.hits.len() == 2
             let hit = page.hits[0]
@@ -209,7 +211,7 @@ test "inferred status follows the winning branch while source votes and ranks st
             if lexical { assert hit.after.len() == 1 && hit.after[0].ordinal == 4 }
             else { assert hit.after.is_empty() }
 
-            q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?" })
+            q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?", intent: .Expanded })
             let earlier = search_passages(index, q)?
             let result = earlier.hits[0]
             if lexical {
@@ -229,33 +231,38 @@ test "deep preferences respect passage masks, context gaps and explicit or coded
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.join(temp, "index")?
         ranked_replies(root)?
-        let index = open_index(root)?
-        defer close(move index)
+        let graph = build_ann(open_index(root)?, HnswOptions { field: "dense", model: "test/v1", dimensions: 2 })?
+        defer close_ann(move graph)
+        let index = ann_index(graph)
         let q = example_question()
         q.context = 3
-        q.evidence = .Some(EvidenceQuery { text: "What was decided?" })
+        q.evidence = .Some(EvidenceQuery { text: "What was decided?", intent: .Expanded })
         let ids: Vec<str> = [passage_id("shop", "a", 0), passage_id("shop", "a", 1), passage_id("shop", "a", 2)]
         ids.push(passage_id("shop", "a", 4))
         q.lexical.allowed_ids = .Some(ids.clone())
         let page = search_passages(index, q)?
         assert page.candidates == 1 && page.hits[0].preference_rank == .Some(3)
+        assert std.json.encode(ann_passages(graph, q, AnnSearch {})?) == std.json.encode(page)
         assert page.hits[0].passage.ordinal == 4 && page.hits[0].before.is_empty()
         assert page.hits[0].second_match.is_none()
-        q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?" })
+        q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?", intent: .Expanded })
         let earlier = search_passages(index, q)?
         assert earlier.hits[0].passage.ordinal == 2 && earlier.hits[0].preference_rank == .Some(4)
         assert earlier.hits[0].promoted is .Some(.Earlier) && earlier.hits[0].after.is_empty()
-        q.evidence = .Some(EvidenceQuery { text: "What was decided?" })
+        assert std.json.encode(ann_passages(graph, q, AnnSearch {})?) == std.json.encode(earlier)
+        q.evidence = .Some(EvidenceQuery { text: "What was decided?", intent: .Expanded })
         ids.truncate(3)
         q.lexical.allowed_ids = .Some(move ids)
         let masked = search_passages(index, q)?
         assert masked.hits[0].passage.ordinal == 0 && masked.hits[0].after.len() == 2
         assert masked.hits[0].preference_rank.is_none() && masked.hits[0].promoted.is_none()
+        assert std.json.encode(ann_passages(graph, q, AnnSearch {})?) == std.json.encode(masked)
         q.lexical.allowed_ids = .None
         for evidence in [
             EvidenceQuery { text: "What was decided?", intent: .Current },
             EvidenceQuery { text: "What was decided?", intent: .Literal },
-            EvidenceQuery { text: "What was decided for XA-31?" }
+            EvidenceQuery { text: "What was decided?" },
+            EvidenceQuery { text: "What was decided for XA-31?", intent: .Expanded }
         ] {
             q.evidence = .Some(evidence.clone())
             let guarded = search_passages(index, q)?
@@ -266,5 +273,23 @@ test "deep preferences respect passage masks, context gaps and explicit or coded
                 assert guarded.hits[0].passage.ordinal == 0 && guarded.hits[0].promoted.is_none()
             }
         }
+    }
+}
+
+test "a fourth passage outside the tighter cosine band cannot displace the winner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-choice-distance")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        ranked_replies(root, 0.5)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = example_question()
+        q.evidence = .Some(EvidenceQuery { text: "What was the original proposal?", intent: .Expanded })
+        q.lexical.allowed_ids = .Some([passage_id("shop", "a", 0), passage_id("shop", "a", 1),
+                                       passage_id("shop", "a", 2), passage_id("shop", "a", 4)])
+        let page = search_passages(index, q)?
+        assert page.hits[0].passage.ordinal == 0 && page.hits[0].preference_rank.is_none()
+        assert page.hits[0].promoted.is_none()
     }
 }

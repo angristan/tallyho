@@ -103,7 +103,7 @@ blood test tallyho/semantic_tests.blood --engine native --release
   with no usable projection. Cosine search visits
   every eligible live document; `k` and `window` bound the retained hits.
   Set `fusion: "Relative"` for within-window normalization. Optional
-  `evidence: "Auto"` (or `"Literal"`, `"Current"`, `"Earlier"`) uses
+  `evidence: "Auto"` (or `"Literal"`, `"Current"`, `"Earlier"`, `"Expanded"`) uses
   `text` and the stored `source` field for the
   [identifier and decision checks](hybrid.md#prefer-a-code-or-decision).
 

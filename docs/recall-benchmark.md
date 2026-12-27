@@ -69,6 +69,10 @@ independently authored [bilingual notes](../tests/recall/notes-blind.json).
 For [the 0.12 evaluation](benchmarks/retrieval-012-plan.md), use
 [`notes-012.json`](../tests/recall/notes-012.json) with 80 positive
 questions and 48 negatives across four scopes.
+The [first 0.14 study](benchmarks/retrieval-014-plan.md) and its
+[confirmation](benchmarks/retrieval-014-confirm.md) use the same
+counts on separate fixtures. Use [isolated scopes](#compare-question-plans-and-isolated-scopes)
+for both.
 
 FiQA and SciDocs need `--recall` because both exceed the smaller
 `--relevance` limits. Keep all documents, including FiQA's 38 blank
@@ -131,8 +135,9 @@ the fused order then falls back to the lexical branch with ID ties.
 Use `--recall questions lexical` to measure
 [question clauses and lexical answer decisions](hybrid.md#search-short-notes-without-a-vector).
 The `questions` prefix also accepts `lsa`, `sketch 2048` or a vector
-configuration such as `768 F32`. Omit the prefix to retain the original
-BM25 clauses. The [sketch](lsa.md#try-a-lexical-sketch) takes a width
+configuration such as `768 F32`. It selects `Expanded` evidence. Omit
+the prefix for the original BM25 clauses and `Auto` evidence. The
+[sketch](lsa.md#try-a-lexical-sketch) takes a width
 from 64 through 4,096 and stores I8 vectors. Both local models fit the
 same document sample. The report flags `questions` and `term_answers`.
 With a missing projection the `questions` replay also runs lexical
