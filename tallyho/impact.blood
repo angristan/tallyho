@@ -154,15 +154,32 @@ priv fn check_impact_keys(seg: Segment, bytes: [u8], groups: u64) fails { Error 
     }
 }
 
-// On an immutable paged map, a nonzero capacity certifies the retained
-// keys and the minimum number of live rows in any truncated group.
-// Recheck the list CRC and both score boundaries on every request.
-priv fn impact_capacity(seg: Segment, slot: u64) -> u64 {
-    let .Some(bits) = seg.validated else { return 0 }
+// A nonzero capacity certifies the retained keys and the minimum
+// number of live rows in any truncated group. A nonzero DF additionally
+// certifies a complete primary validation. Both expire with the mask.
+@derive(Copy)
+priv struct ImpactHint {
+    capacity: u64 = 0
+    df: u64 = 0
+}
+
+priv fn impact_hint(seg: Segment, slot: u64) -> ImpactHint {
+    let .Some(bits) = seg.validated else { return ImpactHint {} }
     bits.with { checks =>
         let impacts = checks.impacts.view_of()
-        impacts[slot].load(.Relaxed)
+        let pair = impacts[slot].load(.Relaxed)
+        ImpactHint { capacity: pair & 255, df: pair >> 8 }
     }
+}
+
+priv fn cached_impact_df(seg: Segment, ordinal: u64, k: u64) -> u64 {
+    for slot in 0..seg.flat.impacts.len() {
+        if seg.flat.impacts[slot].term != ordinal { continue }
+        let hint = impact_hint(seg, slot)
+        if hint.capacity >= k { return hint.df }
+        break
+    }
+    0
 }
 
 // For fixed TF, BM25 is nonincreasing with length, including rounded
@@ -170,16 +187,17 @@ priv fn impact_capacity(seg: Segment, slot: u64) -> u64 {
 // row of the cutoff length can precede a shorter retained row by ID.
 // Prove both strict drops before touching the heap.
 priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f64, range: u64,
-                      k: u64, exact: bool, mut heap: std.BinaryHeap<OrderedHit>,
-                      mut run: Execution) -> bool fails { Error } {
+                      k: u64, exact: bool, impact_only: bool, mut heap: std.BinaryHeap<OrderedHit>,
+                      mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
     if k > IMPACT_K { return false }
     for slot in 0..seg.flat.impacts.len() {
         let list = seg.flat.impacts[slot]
         if list.term != term.ordinal { continue }
         let bytes = impact_bytes(seg, list)?
-        let checked = impact_capacity(seg, slot)
+        let hint = impact_hint(seg, slot)
+        let checked = hint.capacity
         if checked != 0 && checked < k { return false }
-        let capacity = IMPACT_K
+        let capacity = if checked == 0 { IMPACT_K } else { checked }
         let df = term.info.df
         let total: u64 = 0
         let prev: u64 = 0
@@ -217,15 +235,7 @@ priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f6
             }
         }
         if total != df { fail .Corrupt }
-        if checked == 0 {
-            check_impact_keys(seg, bytes, groups)?
-            if seg.validated is .Some(bits) {
-                bits.with { checks =>
-                    let impacts = checks.impacts.view_of()
-                    impacts[slot].store(capacity, .Relaxed)
-                }
-            }
-        }
+        if checked == 0 { check_impact_keys(seg, bytes, groups)? }
         at = 0
         let floor = ordered_floor(heap, k)
         while at < bytes.len {
@@ -259,6 +269,18 @@ priv fn impact_search(seg: Segment, term: OrderedTerm, weight: Weight, boost: f6
                 floor = ordered_floor(heap, k)
             }
             at = end
+        }
+        if !impact_only && !term.checked && !term.cached_impact {
+            let _ = ordered_frequency(seg, term.ordinal, term.info, stop)?
+        }
+        // Never publish a count from a cancelled or incomplete validation.
+        // On clean snapshots the primary may never have been opened.
+        let live = if impact_only { 0u64 } else { term.candidates }
+        if (checked == 0 || hint.df != live) && seg.validated is .Some(bits) && !stop.is_set() {
+            bits.with { checks =>
+                let impacts = checks.impacts.view_of()
+                impacts[slot].store((live << 8) | capacity, .Relaxed)
+            }
         }
         if exact { run.page.total += term.candidates }
         run.skipped_blocks += (df + 127) / 128

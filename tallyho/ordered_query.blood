@@ -9,6 +9,7 @@ priv struct OrderedTerm {
     info: TermInfo = TermInfo { offset: 0, length: 0, df: 0, crc: 0 }
     candidates: u64 = 0
     checked: bool = false
+    cached_impact: bool = false
 }
 
 // The frequency pass already checked the bounds and CRC of this slice
@@ -30,14 +31,23 @@ priv fn ordered_slot(index: Index, range: u64) -> u64 {
     if index.id_order.is_empty() { 0u64 } else { index.id_order[range] }
 }
 
-priv fn resolve_ordered(seg: Segment, clause: SearchClause, need_live: bool, stop: std.sync.WaitFlag)
-    -> OrderedTerm fails { Error } {
+priv fn resolve_ordered(seg: Segment, clause: SearchClause, need_live: bool, stop: std.sync.WaitFlag,
+                        impact_k: u64 = 0) -> OrderedTerm fails { Error } {
     let hits = lookup_terms(seg, clause.field, clause.words[0], "term")?
     if hits.is_empty() { return OrderedTerm {} }
     if hits.len() != 1 { fail .Corrupt }
     let ordinal = hits[0]
     let info = term_info(seg, ordinal)?
     if info.df == 0 || info.df > row_count(seg) { fail .Corrupt }
+    // A cached count does not certify the primary bytes for this query.
+    // Leave checked false so a cutoff failure rechecks them in ordered_bytes.
+    if impact_k != 0 && seg.has_live && seg.flat.norms != 0 {
+        let df = cached_impact_df(seg, ordinal, impact_k)
+        if df != 0 {
+            if df > info.df { fail .Corrupt }
+            return OrderedTerm { ordinal, info, candidates: df, cached_impact: true }
+        }
+    }
     let checked = need_live && seg.has_live && !seg.all_live
     let candidates = if !seg.has_live { 0u64 }
                      else if !checked { info.df }
@@ -102,7 +112,8 @@ priv fn edit_candidates(seg: Segment, mut cursors: Vec<ScoreCursor>, mut run: Ex
 // ranges first, then compare by ID when scoring overlapping or ordinary
 // lists. Both phases share one top-k budget.
 priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bool, exact: bool,
-                      mut run: Execution, stop: std.sync.WaitFlag) -> bool fails { Error } {
+                      mut run: Execution, stop: std.sync.WaitFlag,
+                      reuse_impacts: bool = false) -> bool fails { Error } {
     let ranges = ordered_size(index)
     let width = plan.clauses.len()
     if ranges == 0 || plan.k == 0 || width == 0 || width > 8 || index.schema.is_some() { return false }
@@ -118,8 +129,7 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
     let flat = false
     let table = false
     // Only the original disjoint, fully live flat path can rely on the
-    // secondary list alone. Mixed and edited snapshots also check primary
-    // postings, even when an impact summary can supply the entire page.
+    // summary without first validating the primary postings.
     let impact_only = index.direct_ids
     let extra = index.segments.len() - ranges
     for s in 0..index.segments.len() {
@@ -145,11 +155,14 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
     let df: [u64; 8] = [0; 8]
     let largest: u64 = 0
     let need_live = !plan.tantivy_stats || width == 1
+    let impact_k = if reuse_impacts && !exact && width == 1 && same_field && plan.k <= IMPACT_K {
+        plan.k
+    } else { 0u64 }
     for seg in index.segments {
         let first = terms.len()
         for j in 0..width {
             if stop.is_set() { return false }
-            let term = if source[j] == j { resolve_ordered(seg, plan.clauses[j], need_live, stop)? }
+            let term = if source[j] == j { resolve_ordered(seg, plan.clauses[j], need_live, stop, impact_k)? }
                        else { terms[first + source[j]] }
             if seg.has_live {
                 df[j] += if plan.tantivy_stats { term.info.df } else { term.candidates }
@@ -172,12 +185,13 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
         weights[j] = stats_weight(stats, clause.words.view_of())?
     }
     let factors = OrderedFactors {}
-    if flat && !skewed && largest > 0 {
+    // A single list served entirely by impacts never needs the TF table.
+    if width > 1 && flat && !skewed && largest > 0 {
         // The first leaf can be absent, even on a matching segment.
         let j: u64 = 0
         while df[j] == 0 { j += 1 }
         ordered_factors(weights[j], largest, mut factors)?
-        if width > 1 && largest >= 16384 && largest * 8 >= index.count {
+        if largest >= 16384 && largest * 8 >= index.count {
             ordered_dense_factors(weights[j], mut factors)?
         }
     }
@@ -218,14 +232,12 @@ priv fn ordered_query(index: Index, plan: SearchPlan, query: Query, filtered: bo
         }
         if width == 1 && lists[0].candidates != 0 &&
            impact_search(seg, lists[0], weights[0], plan.clauses[0].boost,
-                         range, plan.k, exact, mut heap, mut run)? {
-            if !impact_only && !lists[0].checked {
-                let _ = ordered_frequency(seg, lists[0].ordinal, lists[0].info, stop)?
-            }
+                         range, plan.k, exact, impact_only, mut heap, mut run, stop)? {
             continue
         }
         let cursors = ordered_cursors(seg, lists, plan, weights, stop)?
         if cursors.len() == 1 {
+            if width == 1 && factors.counts == 0 { ordered_factors(weights[0], largest, mut factors)? }
             ordered_single(seg, cursors[0], range, plan.k, exact, factors, mut heap, mut run, stop)?
         } else if !cursors.is_empty() {
             ordered_union(seg, mut cursors, range, plan.k, exact, factors, mut heap, mut run, stop)?

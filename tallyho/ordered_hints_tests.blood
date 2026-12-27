@@ -215,16 +215,16 @@ test "impact capacity expires with the mask and warm requests still check the su
         let index = open_index(root)?
         defer close(move index)
         let q = Query { limit: 32, clauses: [Clause { field: "body", text: "common" }] }
-        assert impact_capacity(index.segments[0], 0) == 0
+        assert impact_hint(index.segments[0], 0).capacity == 0
         assert check_competitive(index, q, true)?.decoded_blocks == 0
-        assert impact_capacity(index.segments[0], 0) == 32
+        assert impact_hint(index.segments[0], 0).capacity == 32
         let _ = commit(root, Batch { deletes: ["id10000", "id10001", "id10003", "id10005"] })?
         assert reload_segments(root, mut index)? is .Some(1)
-        assert impact_capacity(index.segments[1], 0) == 0
+        assert impact_hint(index.segments[1], 0).capacity == 0
         q.limit = 10
         assert check_competitive(index, q, false)?.decoded_blocks == 0
         // Two truncated groups retain 31 and 29 live rows respectively.
-        assert impact_capacity(index.segments[1], 0) == 29
+        assert impact_hint(index.segments[1], 0).capacity == 29
         q.limit = 29
         q.tantivy_norms = true
         assert check_competitive(index, q, true)?.decoded_blocks == 0
@@ -267,5 +267,223 @@ test "a tied impact in the same range can win by ID at a greater length" {
                 assert run.page.hits[0].id == (if norms { "id10000" } else { "id10001" })
             }
         }
+    }
+}
+
+priv fn check_cached_impacts(index: Index, q: Query) fails { Error } {
+    let expected = search_exhaustive(index, q)?
+    let hits = top_k_cached_impacts(index, q)?
+    assert hits.len() == expected.hits.len()
+    for i in 0..hits.len() {
+        assert hits[i].id == expected.hits[i].id
+        assert hits[i].score.to_bits() == expected.hits[i].score.to_bits()
+    }
+}
+
+priv fn commit_impact_ranges(root: str) needs { std.sys.Fs } fails { Error } {
+    for prefix in ["a", "z"] {
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let text = if i % 3 == 0 { "common" } else { "common common" }
+            batch.documents.push(competitive_doc("$prefix${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+    }
+}
+
+// Index is linear. Pin the same immutable generation for each worker and
+// share the validation state for both ranges, including the live masks' hints.
+priv fn impact_reader(root: str, index: Index) -> Index needs { std.sys.Fs } fails { Error } {
+    let reader = open_index(root)?
+    errdefer close(move reader)
+    assert reader.generation == index.generation
+    for s in 1..3u64 {
+        let .Some(bits) = index.segments[s].validated else { fail .Invalid }
+        let previous = std.mem.replace(mut reader.segments[s].validated, .Some(bits.share()))
+        if move previous is .Some(old) { Shared.release(move old) }
+    }
+    move reader
+}
+
+test "cold concurrent readers publish the live impact count and capacity together" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-race")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        commit_impact_ranges(root)?
+        let _ = commit(root, Batch { deletes: ["z10000", "z10001", "z16000"],
+                                       documents: [competitive_doc("z10002", "other")] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { offset: 2, limit: 10, clauses: [Clause { field: "body", text: "common" }] }
+        for s in 1..3u64 {
+            assert !checked_postings(index.segments[s], 0)
+            let cold = impact_hint(index.segments[s], 0)
+            assert cold.df == 0 && cold.capacity == 0
+        }
+        let first = std.sync.Mutex.new(impact_reader(root, index)?)
+        defer close(std.sync.Mutex.into_inner(move first))
+        let second = std.sync.Mutex.new(impact_reader(root, index)?)
+        defer close(std.sync.Mutex.into_inner(move second))
+        let (page, ranked, cached) = scope {
+            let counted = fork { first.with { mut reader => try search(reader, q) } }
+            let ordinary = fork { second.with { mut reader => try top_k(reader, q) } }
+            let reuse = try top_k_cached_impacts(index, q)
+            (counted.join_ok(), ordinary.join_ok(), move reuse)
+        }
+        // Two retained TF=2 rows were hidden. The deletion at z16000 falls outside the prefix.
+        let edited = impact_hint(index.segments[1], 0)
+        assert edited.df == 8188 && edited.capacity == 30
+        let intact = impact_hint(index.segments[2], 0)
+        assert intact.df == 8192 && intact.capacity == 32
+        let expected = search_exhaustive(index, q)?
+        assert std.json.encode(page?) == std.json.encode(expected)
+        assert std.json.encode(ranked?) == std.json.encode(expected.hits)
+        assert std.json.encode(cached?) == std.json.encode(expected.hits)
+    }
+}
+
+test "cancellation before primary validation leaves the scored impact summary unpublished" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-stop")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        commit_impact_ranges(root)?
+        let _ = commit(root, Batch { deletes: ["z10000"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        // The edit disables summary-only scoring even for the intact range.
+        let seg = index.segments[2]
+        let q = Query { limit: 10, clauses: [Clause { field: "body", text: "common" }] }
+        let plan = plan_index(index, q, index.count)?
+        let stop = std.sync.WaitFlag.new()
+        let term = resolve_ordered(seg, plan.clauses[0], true, stop)?
+        assert !term.checked && !term.cached_impact && term.candidates == 8192
+        let weight = Weight { idf: 1.0, average: 2.0 }
+        let heap: std.BinaryHeap<OrderedHit> = std.BinaryHeap.new()
+        let run = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
+        stop.notify_all()
+        assert impact_search(seg, term, weight, 1.0, 0, plan.k, false, false, mut heap, mut run, stop)?
+        assert heap.len() == plan.k && !checked_postings(seg, term.ordinal)
+        let cancelled = impact_hint(seg, 0)
+        assert cancelled.df == 0 && cancelled.capacity == 0
+        let _ = top_k_cached_impacts(index, q)?
+        assert checked_postings(seg, term.ordinal)
+        let complete = impact_hint(seg, 0)
+        assert complete.df == 8192 && complete.capacity == 32
+    }
+}
+
+test "cached impacts reuse only verified live frequencies and expire after edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cached-impact")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        commit_impact_ranges(root)?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { offset: 2, limit: 10, clauses: [Clause { field: "body", text: "common" }] }
+        check_cached_impacts(index, q)?
+        // Clean disjoint ranges need no primary validation.
+        assert cached_impact_df(index.segments[0], 0, 12) == 0
+        let _ = commit(root, Batch { deletes: ["z10000", "z10001", "z16000"],
+                                       documents: [competitive_doc("z10002", "other")] })?
+        assert reload_segments(root, mut index)? is .Some(1)
+        check_cached_impacts(index, q)?
+        assert cached_impact_df(index.segments[1], 0, 12) == 8188
+        assert cached_impact_df(index.segments[2], 0, 12) == 8192
+        for physical in [false, true] {
+            q.tantivy_stats = physical
+            q.tantivy_norms = physical
+            q.clauses[0].boost = 1.7
+            for k in [12u64, 30, 31, 33] {
+                q.limit = k - q.offset
+                check_cached_impacts(index, q)?
+            }
+        }
+        q.limit = 10
+        q.tantivy_stats = false
+        let _ = commit(root, Batch { deletes: ["z10003", "z10004"] })?
+        assert reload_segments(root, mut index)? is .Some(1)
+        assert cached_impact_df(index.segments[2], 0, 12) == 0
+        check_cached_impacts(index, q)?
+        assert cached_impact_df(index.segments[2], 0, 12) == 8186
+        check_cached_impacts(index, q)?
+        q.clauses.push(Clause { field: "body", text: "other" })
+        check_cached_impacts(index, q)?
+    }
+}
+
+test "cached impacts check primary CRC on first use and fallback, summary CRC on every use" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cached-impact-crc")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            batch.documents.push(competitive_doc("id${10000 + i}", "common"))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10001"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let q = Query { limit: 10, clauses: [Clause { field: "body", text: "common" }] }
+        let expected = top_k_cached_impacts(index, q)?
+        assert cached_impact_df(index.segments[1], 0, 10) == 8191
+        let path = "$root/seg-1.th"
+        let bytes = std.sys.Fs.read(path)?
+        bytes[index.segments[1].start + term_info(index.segments[1], 0)?.offset] ^= 1
+        publish(path, bytes.view_of(), false)?
+        let bad = open_index(root)?
+        defer close(move bad)
+        assert (try top_k_cached_impacts(bad, q)) is .Err(.Corrupt)
+        assert cached_impact_df(bad.segments[1], 0, 10) == 0
+        // Simulate post-validation damage without mutating a pinned map.
+        std.mem.swap(mut bad.segments[1].validated, mut index.segments[1].validated)
+        assert std.json.encode(top_k_cached_impacts(bad, q)?) == std.json.encode(expected)
+        assert (try top_k(bad, q)) is .Err(.Corrupt)
+        assert (try search(bad, q)) is .Err(.Corrupt)
+        // The cutoff ties after rounding, so scoring needs the primary.
+        q.clauses[0].boost = std.f64.from_bits(1)
+        assert (try top_k_cached_impacts(bad, q)) is .Err(.Corrupt)
+        q.clauses[0].boost = 1.0
+        q.limit = 32
+        assert (try top_k_cached_impacts(bad, q)) is .Err(.Corrupt)
+        q.limit = 10
+        std.mem.swap(mut bad.segments[1].validated, mut index.segments[1].validated)
+        index.segments[1].flat.impacts[0].crc ^= 1
+        assert (try top_k_cached_impacts(index, q)) is .Err(.Corrupt)
+    }
+}
+
+test "colliding common terms retain exact counts without displacing each other after impact scoring" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-impact-collision")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch {}
+        for i in 0..8192u64 {
+            let text = "alpha p${i % 63}"
+            if i % 4 != 0 { text.push(" zeta") }
+            batch.documents.push(competitive_doc("id${10000 + i}", text))
+        }
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { deletes: ["id10001", "id11000"] })?
+        let index = open_index(root)?
+        defer close(move index)
+        let seg = index.segments[1]
+        assert term_count(seg) == 65 && seg.flat.impacts.len() == 2
+        let q = Query { clauses: [Clause { field: "body", text: "alpha" }] }
+        assert search(index, q)?.total == 8190
+        q.clauses[0].text = "zeta"
+        assert search(index, q)?.total == 6143
+        assert live_hint(seg, 0).is_none()
+        assert live_hint(seg, 64) is .Some(hint) && hint.df == 6143
+        let info = term_info(seg, 0)?
+        let stop = std.sync.WaitFlag.new()
+        assert ordered_frequency(seg, 0, info, stop)? == 8190
+        assert live_hint(seg, 64).is_some()
+        info.crc ^= 1
+        assert (try ordered_frequency(seg, 0, info, stop)) is .Err(.Corrupt)
     }
 }

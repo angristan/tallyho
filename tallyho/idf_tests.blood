@@ -1,0 +1,77 @@
+namespace tallyho
+
+// Reconstruct the first clean 10M dense_or inversion from ranking-012.json.
+// The lengths and frequencies below reproduce all eight native clause scores.
+test "single precision IDF preserves the native order of a one-step BM25 pair" {
+    let a = std.text.repeat("w0 ", 9)
+    a.push(std.text.repeat("w1 ", 4))
+    a.push(std.text.repeat("w2 ", 6))
+    a.push("w3 ")
+    a.push(std.text.repeat("pad ", 16))
+    let b = std.text.repeat("w0 ", 6)
+    b.push("w1 w1 w2 w2 w3 w3 ")
+    b.push(std.text.repeat("pad ", 20))
+    let index = in_memory(Batch { documents: [competitive_doc("a", a), competitive_doc("b", b)] })?
+    defer close(move index)
+    let stats = FieldStats { documents: 10_000_000, length: 246_214_825, frequency: Map.new(),
+                             tantivy_norms: true, tantivy_f32: true }
+    let q = Query { tantivy_f32: .Some(true), tantivy_norms: true, tantivy_stats: true }
+    let df = [9_683_981u64, 8_117_756, 6_597_166, 5_454_147]
+    for i in 0..df.len() {
+        stats.frequency.insert("w$i", df[i])
+        q.clauses.push(Clause { field: "body", text: "w$i" })
+    }
+    let fields = Map.new<str, FieldStats>()
+    fields.insert("body", move stats)
+    let plan = plan_index(index, q, index.count)?
+    let seg = index.segments[0]
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    assert collect_precision(seg, plan, fields, mut heap, std.sync.WaitFlag.new())? == 2
+    let hits = page_hits(move heap, 0)
+    assert hits[0].id == "b" && hits[1].id == "a"
+    let work = std.u64.MAX
+    let rows = match_rows(seg, q, plan, fields, mut work)?
+    let leaves = [[1031098939u32, 1051151738, 1060671034, 1057129419],
+                  [1030254300u32, 1049060601, 1057425428, 1061473384]]
+    for i in 0..2u64 {
+        let expected = std.f32.from_bits(1070532338u32 + i.to_u32()).to_f64()
+        let why = explain_segment(seg, i, q, plan, fields, 1, mut work)?
+        assert why.matched && why.score == expected
+        assert rows[i].score == expected && hits[1 - i].score == expected
+        for j in 0..4u64 {
+            assert why.clauses[j].score == std.f32.from_bits(leaves[i][j]).to_f64()
+        }
+    }
+}
+
+test "single precision phrases use Linux logf rounding before summing IDFs" {
+    let batch = Batch {}
+    for i in 0..18u64 {
+        let text = if i < 6 { "red blue" } else { "gray blue" }
+        batch.documents.push(competitive_doc("$i", text))
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "body", kind: "phrase", text: "red blue" }],
+                    tantivy_f32: .Some(true), limit: 3 }
+    let page = search(index, q)?
+    assert page.total == 6 && page.hits.len() == 3
+    assert std.json.encode(page.hits) == std.json.encode(top_k(index, q)?)
+    for i in 0..3u64 {
+        assert page.hits[i].id == "$i"
+        assert page.hits[i].score == std.f32.from_bits(0x3f8cb606).to_f64()
+    }
+    assert !explain(index, q, "6")?.matched
+}
+
+// Linux glibc logf: zero IDF, interval edges near one, two inputs
+// sensitive to half-ulp center shifts, an exponent change and 2^65.
+test "single precision IDF range reduction matches Linux logf" {
+    let inputs = [0x3f800000u32, 0x3f800001, 0x3f82ffff, 0x3f830000, 0x3f842d53,
+                  0x3f9aba11, 0x3fa1a0a3, 0x3fb2ffff, 0x3fb30000, 0x60000000]
+    let outputs = [0u32, 0x33ffffff, 0x3cbdc89a, 0x3cbdc8d9, 0x3d0387e7,
+                   0x3e422e97, 0x3e6edcc0, 0x3eabb3b6, 0x3eabb3b9, 0x423437e0]
+    for i in 0..inputs.len() {
+        assert idf_log(std.f32.from_bits(inputs[i])).to_bits() == outputs[i]
+    }
+}

@@ -680,11 +680,24 @@ pub fn search(index: Index, query: Query) -> Page fails { Error } {
 
 /// Skip noncompetitive windows when the caller does not need an exact total.
 pub fn top_k(index: Index, query: Query) -> Vec<Hit> fails { Error } {
+    top_k_mode(index, query, false)?
+}
+
+/// Like top_k, but on edited snapshots a single term may reuse the exact
+/// live frequency of a previously checked paged impact list. Every use
+/// still checks the impact CRC and cutoff. When that summary suffices,
+/// damage to the primary postings after validation can go undetected.
+/// Use only with immutable files. Use top_k for the usual on-access checks.
+pub fn top_k_cached_impacts(index: Index, query: Query) -> Vec<Hit> fails { Error } {
+    top_k_mode(index, query, true)?
+}
+
+priv fn top_k_mode(index: Index, query: Query, reuse_impacts: bool) -> Vec<Hit> fails { Error } {
     if exact_intersection(index, query)? is .Some(page) {
         let Page { hits, .. } = move page
         return move hits
     }
-    if competitive(index, query, false)? is .Some(page) {
+    if competitive(index, query, false, std.sync.WaitFlag.new(), reuse_impacts)? is .Some(page) {
         let Page { hits, .. } = move page
         return move hits
     }

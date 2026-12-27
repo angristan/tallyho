@@ -7,6 +7,11 @@ exact terms, then [competitive execution](../tallyho/competitive.blood)
 for eligible disjunctions. Otherwise both use the general page scan;
 `top_k` discards its total. Planning and decoding errors propagate.
 
+Use `top_k_cached_impacts(index, query)` only with immutable segment
+files. It returns hits like `top_k`, but a repeated single-term query on
+an edited snapshot can skip the primary postings and miss damage since
+validation. Keep `top_k` for the usual on-access checks.
+
 One heap spans all segments. Its capacity `k` is the smaller of the live
 document count and `offset + limit` (saturating addition). A zero limit
 or an offset at or beyond the live count sets `k` to zero and disables
@@ -111,8 +116,9 @@ The reader also keeps up to 64 [live counts](../tallyho/ordered_visibility.blood
 per eligible segment. Each eight-byte atomic slot holds a term ordinal,
 a 24-bit count (including zero) and an optional minimum length. A collision
 evicts the old entry. Larger counts go uncached. A change to a segment's
-visibility clears its counts and [impact capacities](impact.md), leaving
-other segments alone. A fresh reader starts with empty tables.
+visibility clears its counts and the [capacity and live count](impact.md#reusing-a-validated-summary)
+stored together for each impact list. Other segments keep their entries.
+A fresh reader starts with empty tables.
 
 For a paged list where every frequency is one, a complete scan can record
 the shortest **visible** field length. When a later search reaches that
@@ -125,11 +131,13 @@ Scans that omit blocks cannot establish a minimum.
 
 Opening a posting cursor checks the entire mapped list CRC, even if all
 its blocks later lose. The live-frequency pass can supply that check
-within the same query. A successful [impact search](impact.md) can skip
-the primary list only when the index uses direct ID lookup and every
-segment is fully live with cached field lengths. Otherwise it checks the
-primary CRC and validates positions even in untouched segments, reusing
-the position checks described above.
+within the same query. For `search` and `top_k`, an [impact search](impact.md)
+can skip the primary list only with direct ID lookup and all segments
+fully live with cached field lengths. Otherwise both check the primary
+CRC and can reuse previous position checks. For an unfiltered single term,
+`top_k_cached_impacts` can also reuse a validated live count when the
+summary covers the page. It still checks the summary CRC and cutoff.
+If the cutoff fails, the primary cursor checks the primary CRC.
 
 When the ordered paths decline an unfiltered query, each segment first
 tries the [single-list or dense OR scan](dense.md).

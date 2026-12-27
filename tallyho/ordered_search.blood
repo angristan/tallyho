@@ -81,6 +81,26 @@ priv fn ordered_score(c: ScoreCursor, factors: OrderedFactors, length: u64, coun
     bm25_length(c.weight, length, count)? * c.boost
 }
 
+// A cutoff tie or a deep page can send a common term back to the
+// primary list. Score mixed frequencies as the gaps are unpacked. Only
+// ordered_unit can establish a length bound for later searches.
+@overflow(wrap)
+priv fn ordered_mixed(data: [u8], f: BlockFrame, norms: [u8], width: u64,
+                      c: ScoreCursor, factors: OrderedFactors, range: u64, k: u64,
+                      mut heap: std.BinaryHeap<OrderedHit>, mut floor: f64, live: [bool]) -> u64 fails { Error } {
+    let scored: u64 = 0
+    ordered_walk(data, f, width, 0) { _, row, count, last =>
+        if row >= norms.len { fail .Corrupt }
+        let length = norms[row].to_u64()
+        if last >= length { fail .Corrupt }
+        if live.len != 0 && !live[row] { return }
+        scored += 1
+        let score = ordered_score(c, factors, length, count)?
+        ordered_offer(mut heap, k, range, row, score, mut floor)?
+    }?
+    scored
+}
+
 priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: bool,
                        factors: OrderedFactors, mut heap: std.BinaryHeap<OrderedHit>, mut run: Execution,
                        stop: std.sync.WaitFlag) fails { Error } {
@@ -113,14 +133,19 @@ priv fn ordered_single(seg: Segment, c: ScoreCursor, range: u64, k: u64, exact: 
         if frame.bound.max_tf != 1 { shortest = 0 }
         // Preserve the decoder's error precedence if a boost can overflow
         // before the final gap check. BM25's TF factor is at most 2.2.
-        if seg.flat.norms != 0 && frame.bound.max_tf == 1 && (c.weight.idf * 3.0 * c.boost).is_finite() {
+        if seg.flat.norms != 0 && (c.weight.idf * 3.0 * c.boost).is_finite() {
             let width = ordered_width(data, frame)?
             if width <= 8 {
                 let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + row_count(seg)]
-                let (scored, minimum) = ordered_unit(data, frame, norms, width, c, factors, range, k,
+                if frame.bound.max_tf == 1 {
+                    let (scored, minimum) = ordered_unit(data, frame, norms, width, c, factors, range, k,
+                                                         mut heap, mut floor, seg.live.view_of())?
+                    run.scored_rows += scored
+                    shortest = std.num.min(shortest, minimum)
+                } else {
+                    run.scored_rows += ordered_mixed(data, frame, norms, width, c, factors, range, k,
                                                      mut heap, mut floor, seg.live.view_of())?
-                run.scored_rows += scored
-                shortest = std.num.min(shortest, minimum)
+                }
                 continue
             }
         }

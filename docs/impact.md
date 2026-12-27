@@ -55,28 +55,44 @@ unsupported cases use the ordinary collectors.
   populates `FlatDirectory.impacts` with absolute mapped offsets, and
   returns the prefix length for either [flat directory decoder](flat.md).
   Opening checks ordinals against the decoded word count.
-- A successful `impact_search` can read and checksum just the secondary
-  list when the index uses direct ID lookup and every segment is fully
-  live with cached field lengths. Ordinary single-field segments can also
-  cache lengths. Damage confined to the unused primary list is detected
-  on primary access or by `verify`.
-- Otherwise the reader checks the primary list's CRC on every access.
-  It validates positions against field lengths even on untouched segments,
-  reusing the [validation result](execution.md#competitive-eligibility)
-  where available.
 - A row can belong to only one frequency group. The reader tracks the
   first 65,536 row ordinals with a bitmap and larger ordinals with a set.
-  On an immutable paged map, it can reuse the checked keys and the
-  smallest surviving count among truncated groups, up to 32. This costs
-  eight bytes per summary, at most 256 bytes per segment. A visibility
-  change clears the counts. Each use still checks the summary CRC and
-  each qualifying request checks the score boundaries again.
 - Within a group the collector scores each distinct length once. It can
   stop when the score drops below the threshold or ties a hit from an
   earlier range. A tie within the current range still needs the ID check.
   `verify_impacts` rebuilds every stored list from the primary postings
   and lengths and requires byte equality, even if both checksums were
   recomputed.
+
+## Reusing a validated summary
+
+On an immutable paged map, the reader packs two values into one atomic
+eight-byte slot per summary (at most 256 bytes per segment):
+
+- The low eight bits hold the capacity: the smallest number of visible
+  retained rows across truncated groups, or 32 if no group is truncated.
+  A nonzero capacity also records that the reader checked the keys.
+- The upper bits hold the term's exact live document frequency after
+  successful primary validation. Zero means no reusable count. A search
+  that relies solely on the summary can record capacity alone.
+
+Changing a segment's visibility mask clears both values. If `k` exceeds
+the recorded capacity, the reader falls back to primary postings.
+Each use of the summary checks its CRC and each qualifying request
+tests the cutoff with the current weights and boost.
+
+With direct ID lookup and all segments fully live with cached lengths,
+`search` and `top_k` can answer from the summary alone. Otherwise they
+check the primary CRC even on a summary hit. They can reuse prior
+[position checks](execution.md#competitive-eligibility) and a validated
+live count even if another term displaced it from the live-count table.
+
+Use `top_k_cached_impacts` only if mapped files remain immutable. For an
+eligible unfiltered single term on an edited snapshot, a validated count
+and sufficient capacity let the reader skip the primary CRC when the
+summary answers the query. If the cutoff fails, opening the primary
+cursor checks its CRC. Damage to unused primary bytes can go undetected
+until primary access or `verify`.
 
 See the [two-million-document comparison](benchmarks/scale.md) for
 warm timings with both collectors, and the [regression tests](../tallyho/impact_tests.blood)

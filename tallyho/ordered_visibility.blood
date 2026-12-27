@@ -183,6 +183,13 @@ priv fn ordered_frequency(seg: Segment, ordinal: u64, info: TermInfo, stop: std.
     let t = open_blocks(data, row_count(seg))?
     if t.df != info.df { fail .Corrupt }
     if !seg.all_live && live_hint(seg, ordinal) is .Some(hint) { return hint.df }
+    // Another term may have displaced the live hint. A successful impact
+    // search also recorded the primary list's exact count for this mask.
+    // The CRC and block header above are still required on every access.
+    if checked && !seg.flat.impacts.is_empty() {
+        let df = cached_impact_df(seg, ordinal, 1)
+        if df != 0 { return df }
+    }
     if !checked && !seg.all_live && seg.flat.norms != 0 && t.df > 128 &&
        std.bytes.load_u32_le(data, t.payload - 4).to_u64() == t.df {
         let norms = seg.map.view_of()[seg.flat.norms..seg.flat.norms + t.rows]

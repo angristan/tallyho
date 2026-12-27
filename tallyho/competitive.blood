@@ -241,7 +241,8 @@ priv fn score_windows(seg: Segment, mut cursors: Vec<ScoreCursor>, query: Query,
 }
 
 priv fn competitive_execution(index: Index, query: Query, exact: bool,
-                              stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Execution> fails { Error } {
+                              stop: std.sync.WaitFlag = std.sync.WaitFlag.new(),
+                              reuse_impacts: bool = false) -> Option<Execution> fails { Error } {
     // These competitive bounds and precomputed impact tables use f64.
     if stop.is_set() || query.tantivy_f32 is .Some(true) || !same_analysis(index.analyzer, Analyzer {}) ||
        query.clauses.is_empty() || !query.nodes.is_empty() || !query.sort.is_empty() ||
@@ -260,7 +261,7 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool,
     let plan = plan_index(index, query, index.count)?
     let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
     let execution = Execution { page: Page { generation: index.generation, total: 0, hits: [] } }
-    let ordered = ordered_query(index, plan, query, filtered, exact, mut execution, stop)?
+    let ordered = ordered_query(index, plan, query, filtered, exact, mut execution, stop, reuse_impacts)?
     if stop.is_set() { return .None }
     if ordered { return .Some(move execution) }
     if filtered { return .None }
@@ -279,8 +280,9 @@ priv fn competitive_execution(index: Index, query: Query, exact: bool,
 }
 
 priv fn competitive(index: Index, query: Query, exact: bool,
-                    stop: std.sync.WaitFlag = std.sync.WaitFlag.new()) -> Option<Page> fails { Error } {
-    let .Some(execution) = competitive_execution(index, query, exact, stop)? else { return .None }
+                    stop: std.sync.WaitFlag = std.sync.WaitFlag.new(),
+                    reuse_impacts: bool = false) -> Option<Page> fails { Error } {
+    let .Some(execution) = competitive_execution(index, query, exact, stop, reuse_impacts)? else { return .None }
     let Execution { page, .. } = move execution
     .Some(move page)
 }

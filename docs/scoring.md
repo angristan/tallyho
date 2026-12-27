@@ -54,10 +54,20 @@ normalization and arithmetic. All are off by default:
 Single precision changes more than the final rounding. Tallyho converts
 token and document counts before division, sums `ln(1 + x)` values in
 phrase order, computes `(idf * 2.2) * (tf / (tf + norm))`, and rounds
-each addition in query order. `std.f32.ln` rounds a double-precision
-logarithm and can differ from a platform's `logf`. An IDF can round to
-zero on a very common term. Membership still includes that term's hits.
-Tantivy's buffered union can reorder terms as scorers finish. Its
+each addition in query order. An IDF can round to zero on a very common
+term. Membership still includes that term's hits.
+
+Only `tantivy_f32` uses [`idf_log`](../tallyho/scoring.blood) for IDF.
+It targets the rounding of the [Arm `logf` algorithm](../THIRD_PARTY_NOTICES.md#arm-optimized-routines)
+used on some Linux systems. It reduces the input to one of 16 intervals,
+evaluates a polynomial in double precision and rounds to `f32`. Earlier
+versions rounded a double-precision logarithm directly. Default `f64`
+scoring is unchanged.
+
+Last-bit differences can still break a tie or change which hits make
+the page. Tallyho computes interval centers and their logarithms at
+runtime, and platform `logf` implementations vary. Even with identical
+IDFs, Tantivy's buffered union can reorder terms as scorers finish. Its
 top-only collector can also accumulate in a different order from its
 counted collector. Tallyho keeps stable-ID tie breaking in every mode.
 

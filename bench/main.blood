@@ -52,6 +52,7 @@ priv struct Request {
     repeats: u64
     get_id: Option<str> = .None
     top_first: bool = false
+    cached_impacts: bool = false
 }
 
 @derive(std.Json)
@@ -76,7 +77,8 @@ priv struct Report {
 }
 
 priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exact: bool,
-                      first_cold: bool = false, exhaustive: bool = false) -> Timing fails { tallyho.Error } {
+                      first_cold: bool = false, exhaustive: bool = false,
+                      cached: bool = false) -> Timing fails { tallyho.Error } {
     let total: Option<u64> = .None
     let first_ns: u64 = 0
     let hits: Vec<tallyho.Hit> = if exact {
@@ -87,7 +89,7 @@ priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exac
         std.mem.take(mut page.hits)
     } else {
         let begin = std.perf.now_ns()
-        let found = tallyho.top_k(index, q)?
+        let found = if cached { tallyho.top_k_cached_impacts(index, q)? } else { tallyho.top_k(index, q)? }
         first_ns = std.perf.now_ns() - begin
         move found
     }
@@ -100,7 +102,7 @@ priv fn measure_query(index: tallyho.Index, q: tallyho.Query, repeats: u64, exac
             if total != .Some(page.total) || !same_ranking(page.hits, hits) { fail .Corrupt }
         } else {
             let begin = std.perf.now_ns()
-            let found = tallyho.top_k(index, q)?
+            let found = if cached { tallyho.top_k_cached_impacts(index, q)? } else { tallyho.top_k(index, q)? }
             samples.push(std.perf.now_ns() - begin)
             if !same_ranking(found, hits) { fail .Corrupt }
         }
@@ -127,12 +129,12 @@ priv fn measure_index(index: tallyho.Index, request: Request, elapsed: u64) -> R
     for q in request.queries {
         let cold = report.exact.is_empty() && report.get_ns.is_none()
         if request.top_first {
-            report.top_k.push(measure_query(index, q, request.repeats, false, cold)?)
+            report.top_k.push(measure_query(index, q, request.repeats, false, cold, false, request.cached_impacts)?)
         }
         let i = report.exact.len()
         report.exact.push(measure_query(index, q, request.repeats, true, cold && !request.top_first)?)
         if !request.top_first {
-            report.top_k.push(measure_query(index, q, request.repeats, false)?)
+            report.top_k.push(measure_query(index, q, request.repeats, false, false, false, request.cached_impacts)?)
         }
         if !same_ranking(report.exact[i].hits, report.top_k[i].hits) { fail .Corrupt }
     }
