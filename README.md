@@ -1,4 +1,4 @@
-# <img src="docs/brand/tallyho.svg" width="352" alt="Tallyho">
+# <img src="docs/brand/tallyho.svg" width="256" alt="Tallyho">
 
 Tallyho is an embedded search engine written in [Blood](https://github.com/anomalyco/blood).
 Use the library in your application or send JSON to the `th` command.
