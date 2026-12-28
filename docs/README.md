@@ -55,13 +55,14 @@ and builds `th`. Run `nix-build checks.nix --no-out-link` for the full suite.
 for pushes and pull requests. To repeat one job locally:
 
 - `nix-build checks.nix -A ci.tests --no-out-link` runs the library and benchmark
-  tests.
+  tests. On Linux x86-64, this job uses `BLOOD_QUERY_V2_COLD=1` so Blood 0.0.25
+  links one test binary per package in the fresh workspace.
 - `nix-build checks.nix -A ci.integration --no-out-link` builds the static CLI
-  in release mode and runs the CLI integration tests. It also builds the standalone
-  [quickstart](../examples/quickstart/default.nix) from a local Git mirror
-  of the proposed library and checks its output and cleanup.
+  in release mode and runs the CLI integration tests.
 - `nix-build checks.nix -A ci.checks --no-out-link` runs `blood check` and
-  `blood lint` on all three packages and builds the benchmark driver in release mode.
+  `blood lint` on all three packages and builds the benchmark driver in release
+  mode. It builds the [quickstart](../examples/quickstart/default.nix) from a
+  local Git mirror of the proposed library and checks its output and cleanup.
 
 The original `-A tests` and `-A integration` targets still work. The latter
 combines `ci.integration` and `ci.checks` in one build.
@@ -79,6 +80,9 @@ The [library](../tallyho/) is one Blood package. Keep tests beside the code
 they cover. For a change that spans directories, run `blood test tallyho/ bench/`
 and `blood check tallyho cli bench`. The [Nix workspace](../nix/workspace.nix)
 shows which sources each build includes.
+
+After an edit, run `BLOOD_NO_VERDICT_CACHE=1 blood test tallyho/ bench/` in
+the same workspace to reuse compiled code while rerunning every test.
 
 When changing the Blood pin, update [the workspace](../workspace.blood)
 and [Nix recipe](../nix/blood.nix) together and run `blood pkg update`.
