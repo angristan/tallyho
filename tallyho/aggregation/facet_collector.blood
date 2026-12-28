@@ -130,8 +130,7 @@ pub fn collect_facets(index: Index, query: Query, request: FacetRequest) -> Vec<
     let json_work = JSON_QUERY_WORK
     for seg in index.segments {
         let size = row_count(seg)
-        if size > budget.work { fail .Limit }
-        budget.work -= size
+        charge_budget(mut budget.work, size)?
         let .Some(col) = seg.columns.tags.get_view(request.field) else { continue }
         let rows = match_rows(seg, query, plan, fields, mut json_work)?
         let keys = col.dictionary.keys_view()

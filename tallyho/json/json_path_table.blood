@@ -108,7 +108,7 @@ priv fn read_json_path_table(bytes: [u8], mut r: bind.Reader) -> JsonPathReader 
 priv fn read_json_path(bytes: [u8], mut r: bind.Reader, mut table: JsonPathReader, mut room: u64)
     -> str fails { Error } {
     if table.paths.is_empty() { return json_row_text(bytes, mut r, JSON_PATH_BYTES)? }
-    let id = posting_uint(bytes, mut r, table.paths.len() - 1)?
+    let id = read_varint(bytes, mut r, table.paths.len() - 1)?
     if id > table.next { fail .Corrupt }
     if id == table.next { table.next += 1 }
     let .Some(path) = table.paths.get_view(id) else { fail .Corrupt }

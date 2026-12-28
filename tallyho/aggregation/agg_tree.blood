@@ -71,8 +71,7 @@ priv fn tree_request(level: Level, limit: u64, mut range_bytes: u64) -> Aggregat
         let _ = level_number(selector.kind, level)?
     }
     let bytes = term_options(level)?
-    if bytes > range_bytes { fail .Limit }
-    range_bytes -= bytes
+    charge_budget(mut range_bytes, bytes)?
     for r in level.ranges {
         if r.key.len() > 1024 || r.key.len() > range_bytes { fail .Limit }
         range_bytes -= r.key.len()
@@ -402,7 +401,7 @@ pub fn reduce_aggregation_trees(shards: Vec<ShardAggregationTree>, tree: Aggrega
                level.order != b.request.levels[0].order) { fail .Invalid }
         }
         charge_aggregation(mut state, AGG_WORK - shard.state.work, AGG_BYTES - shard.state.bytes)?
-        json_charge(mut state.json_work, JSON_QUERY_WORK - shard.state.json_work)?
+        charge_budget(mut state.json_work, JSON_QUERY_WORK - shard.state.json_work)?
         merge_dictionaries(mut state, shard.state)?
         merge_tree(mut state, plan, plan.roots, 0, shard.state, 0)?
     }

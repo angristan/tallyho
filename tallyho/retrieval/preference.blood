@@ -30,8 +30,7 @@ priv fn document_signals(index: Index, plan: EvidencePlan, hit: HybridHit, statu
     for field in doc.fields {
         if field.name != plan.field { continue }
         let .Text(value) = field.value else { fail .Corrupt }
-        if value.len() > remaining { fail .Limit }
-        remaining -= value.len()
+        charge_budget(mut remaining, value.len())?
         if codes && mentions_code(value, plan.code) { signals.literal = true }
         if status { read_reply(mut signals, value, plan) }
     }

@@ -244,8 +244,7 @@ priv fn emit_token(mut stream: TokenStream, text: str, plan: TokenPlan, start: u
     if (word.is_empty() && start != end) || plan.stops.contains(word) { return }
     if tokenizer.language != "simple" { word = stem_word(word, tokenizer.language) }
     if !plan.steps.is_empty() && !run_steps(plan.steps, mut word, mut stream.filter_work)? { return }
-    if word.len() > stream.output_bytes { fail .Limit }
-    stream.output_bytes -= word.len()
+    charge_budget(mut stream.output_bytes, word.len())?
     stream.output.push(Token { text: move word, start: start, end: end, position: position })
 }
 

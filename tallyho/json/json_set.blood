@@ -12,13 +12,13 @@ impl Ord for JsonHead {
 
 priv fn scan_json_set(lists: JsonPostings, name: str, plan: JsonPlan, only: Option<u64>,
                       mut work: u64, visit: (u64, u64) -> bool fails E) -> bool fails { Error, E } {
-    json_charge(mut work, 2 + name.len() + plan.path.len())?
+    charge_budget(mut work, 2 + name.len() + plan.path.len())?
     let .Some(field) = lists.fields.get_view(name) else { return true }
     let .Some(group) = field.paths.get_view(plan.path) else { return true }
     let values = group.terms.values_view()
     let heads: Vec<JsonHead> = []
     for word in plan.words {
-        json_charge(mut work, 1 + word.len())?
+        charge_budget(mut work, 1 + word.len())?
         let .Some(slot) = group.terms.index_of_str_opt(word) else { continue }
         let hits = values[slot].hits.view_of()
         if hits.len == 0 { continue }
@@ -26,7 +26,7 @@ priv fn scan_json_set(lists: JsonPostings, name: str, plan: JsonPlan, only: Opti
             // Explanations need one membership test, independent of TF.
             if json_seek(values[slot], target, mut work)?.is_some() { return visit(target, 1)? }
         } else {
-            json_charge(mut work, 1)?
+            charge_budget(mut work, 1)?
             heads.push(JsonHead { slot, offset: 0, row: hits[0].row })
         }
     }
@@ -34,7 +34,7 @@ priv fn scan_json_set(lists: JsonPostings, name: str, plan: JsonPlan, only: Opti
     let last = std.u64.MAX
     while heap.peek_view() is .Some(head) {
         // Charge before emitting or advancing, even for an overlapping row.
-        json_charge(mut work, 1 + (64 - heap.len().leading_zeros()))?
+        charge_budget(mut work, 1 + (64 - heap.len().leading_zeros()))?
         let row = head.row.to_u64()
         if row != last {
             if !visit(row, 1)? { return false }

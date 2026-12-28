@@ -24,12 +24,12 @@ priv fn json_input_fields(schema: Schema, doc: Document) -> Vec<TypedField> fail
 priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
                  doc: Document, size: u64, mut packed: Vec<u8>) -> Vec<TypedJsonProjection> fails { Error } {
     let budget = JsonBudget {}
-    json_charge(mut budget.bytes, size)?
-    json_charge(mut budget.occurrences, doc.text.len() + doc.numbers.len())?
+    charge_budget(mut budget.bytes, size)?
+    charge_budget(mut budget.occurrences, doc.text.len() + doc.numbers.len())?
     for tag in doc.tags {
         let i = names.get(tag.name) catch { _ => fail .Corrupt }
         if !(schema.fields[i].kind is .Text) || !schema.fields[i].indexed {
-            json_charge(mut budget.occurrences, 1)?
+            charge_budget(mut budget.occurrences, 1)?
         }
     }
     let groups = Map.new<u64, Vec<str>>()
@@ -38,11 +38,11 @@ priv fn json_row(schema: Schema, names: Map<str, u64>, plans: AnalysisPlans,
         let i = names.get(item.name) catch { _ => fail .Corrupt }
         let field = schema.fields[i]
         if !(field.kind is .Json) {
-            if !projected(field) { json_charge(mut budget.occurrences, 1)? }
+            if !projected(field) { charge_budget(mut budget.occurrences, 1)? }
             continue
         }
         let .Json(source) = item.value else { fail .Corrupt }
-        json_charge(mut budget.occurrences, 1)?
+        charge_budget(mut budget.occurrences, 1)?
         if !projected(field) { validate_json_object(source, field.expand_dots ?? false, mut budget)?; continue }
         groups.push_entry(i, source.clone())
     }
@@ -74,9 +74,9 @@ priv fn build_json_rows(documents: [Document], schema: Option<Schema>, plans: An
     let split = chunk_target.is_some() && documents.len() > 1
     let remaining = if split { chunk_target ?? BUILDER_SEGMENT_LIMIT } else { BUILDER_SEGMENT_LIMIT }
     for i in 0..documents.len() {
-        if split { json_charge(mut remaining, sizes[i])? }
+        if split { charge_budget(mut remaining, sizes[i])? }
         let row = json_row(s, names, plans, documents[i], sizes[i], mut packed)?
-        json_charge(mut remaining, packed.len())?
+        charge_budget(mut remaining, packed.len())?
         rows.push(move row)
     }
     move rows

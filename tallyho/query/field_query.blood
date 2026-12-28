@@ -57,8 +57,7 @@ priv fn single_operand(c: Clause, occur: Occurrence, boost: f64, analyzer: Analy
     let input = operand_input(c)?
     if c.lower is .Some(lo) { input += lo.len() }
     if c.upper is .Some(hi) { input += hi.len() }
-    if input > budget.input { fail .Limit }
-    budget.input -= input
+    charge_budget(mut budget.input, input)?
     plan_operand(c, occur, boost, analyzer, budget.mode, mut budget.filter_work)?
 }
 
@@ -73,8 +72,7 @@ priv fn retain_single(c: Clause, move part: SearchClause, mut budget: VariantBud
     if budget.mode is .Parsing && c.kind == "term" && part.words.len() == 1 && !part.positions.is_empty() {
         size -= 8
     }
-    if size > budget.output { fail .Limit }
-    budget.output -= size
+    charge_budget(mut budget.output, size)?
     move part
 }
 
@@ -102,8 +100,7 @@ priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer
         require_access(schema, c.field, json_predicate_access(c))?
         check_json_options(c)?
         let input = builder_json_size(c)
-        if input > budget.input { fail .Limit }
-        budget.input -= input
+        charge_budget(mut budget.input, input)?
         for field in schema.fields {
             if field.name != c.field { continue }
             // Explicit JSON predicates keep their required token counts during parsing.
@@ -116,8 +113,7 @@ priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer
                 fail .Invalid
             }
             let bytes = json_plan_bytes(json)
-            if bytes > budget.output { fail .Limit }
-            budget.output -= bytes
+            charge_budget(mut budget.output, bytes)?
             let lexical = !json.score_field.is_empty()
             return SearchClause { field: c.field.clone(), kind: "json", json: .Some(move json),
                                   words: [], occur, boost, lexical, slop: c.slop }
@@ -192,8 +188,7 @@ priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer
                 continue
             }
             let size = field.name.len() + shared_size
-            if size > budget.output { fail .Limit }
-            budget.output -= size
+            charge_budget(mut budget.output, size)?
             result.lexical = common.lexical
             result.variants.push(SearchClause {
                 field: field.name.clone(), words: common.words.clone(), positions: common.positions.clone(),
@@ -224,15 +219,13 @@ priv fn plan_fields(c: Clause, occur: Occurrence, boost: f64, defaults: Analyzer
                 size -= 8
             }
         }
-        if size > budget.output { fail .Limit }
-        budget.output -= size
+        charge_budget(mut budget.output, size)?
         part.field = field.name.clone()
         if part.lexical { result.lexical = true }
         result.variants.push(move part)
     }
     if promoted {
-        if positions > budget.output { fail .Limit }
-        budget.output -= positions
+        charge_budget(mut budget.output, positions)?
     }
     if !result.variants.is_empty() { result.nonpositional.clear() }
     else if !parsed && result.nonpositional.is_empty() { fail .Invalid }

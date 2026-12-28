@@ -82,13 +82,13 @@ priv fn plan_composite(spec: AggSpec, schema: Option<Schema>, names: Map<str, u6
     for i in 0..spec.sources.len() {
         let .Some(s) = spec.sources.get_view(i) else { fail .Invalid }
         validate_composite_source(s)?
-        json_charge(mut bytes, builder_json_size(spec.sources[i]))?
+        charge_budget(mut bytes, builder_json_size(spec.sources[i]))?
         let kind = composite_field(s, schema, names, shards, node, i)?
         if s.kind == "histogram" && !(kind is .I64 || kind is .U64 || kind is .F64) { fail .Invalid }
         if s.kind == "date_histogram" && !(kind is .Date) { fail .Invalid }
         if !spec.after.is_empty() {
             if spec.after[i].len() > 65540 { fail .Limit }
-            json_charge(mut bytes, builder_json_size(spec.after[i]))?
+            charge_budget(mut bytes, builder_json_size(spec.after[i]))?
             let unbound = reducing && shards.is_empty() && s.kind == "terms"
             plan.after.push(composite_part(s, kind, spec.after[i], unbound)?)
         }

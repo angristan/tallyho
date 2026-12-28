@@ -139,7 +139,7 @@ priv fn analysis_plan(analyzer: Analyzer) -> AnalysisPlan fails { Error } {
 
 priv fn bounded_analysis_plan(analyzer: Analyzer, mut work: u64) -> AnalysisPlan fails { Error } {
     if extended_analysis(analyzer) {
-        json_charge(mut work, registry_cost(analyzer)?)?
+        charge_budget(mut work, registry_cost(analyzer)?)?
     }
     if !supported_language(analyzer.language) { fail .Invalid }
     if analyzer.synonyms.len() > 256 { fail .Limit }
@@ -215,9 +215,9 @@ priv fn analyze_prefix(text: str, plan: AnalysisPlan, mut stream: TokenStream) -
     if plan.aliases.len() != 0 {
         for item in mut items {
             if plan.aliases.get_view(item.text) is .Some(target) {
-                json_charge(mut stream.synonym_bytes, target.len())?
+                charge_budget(mut stream.synonym_bytes, target.len())?
                 if !plan.tokens.steps.is_empty() || !plan.phrases.rules.is_empty() {
-                    json_charge(mut stream.filter_work, target.len())?
+                    charge_budget(mut stream.filter_work, target.len())?
                 }
                 item.text = target.to_owned()
             }
@@ -270,7 +270,7 @@ priv fn token_spellings(move items: Vec<Token>) -> Vec<str> {
 priv fn filter_query_tokens(text: str, analyzer: Analyzer, mut work: u64) -> Vec<Token> fails { Error } {
     if !filtered_analysis(analyzer) && !extended_analysis(analyzer) { return analyze_tokens(text, analyzer)? }
     if analyzer.compounds.len() > 1024 { fail .Limit }
-    for entry in analyzer.compounds { json_charge(mut work, entry.len() + 1)? }
+    for entry in analyzer.compounds { charge_budget(mut work, entry.len() + 1)? }
     let plan = bounded_analysis_plan(analyzer, mut work)?
     let stream = analysis_stream(plan)
     stream.filter_work = work
@@ -293,8 +293,7 @@ pub fn analyze(text: str, analyzer: Analyzer) -> Vec<str> fails { Error } {
     for word in mut words {
         let stem = stem_word(word, analyzer.language)
         if aliases.get_view(stem) is .Some(target) {
-            if target.len() > remaining { fail .Limit }
-            remaining -= target.len()
+            charge_budget(mut remaining, target.len())?
             word = target.to_owned()
         } else {
             word = move stem

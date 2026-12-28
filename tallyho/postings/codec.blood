@@ -20,14 +20,14 @@ priv fn posting_bitmap_bytes(ids: [u64], n: u64) -> u64 {
 }
 
 @inline
-priv fn posting_uint(data: [u8], mut r: bind.Reader, max: u64) -> u64 fails { Error } {
+priv fn read_varint(data: [u8], mut r: bind.Reader, max: u64) -> u64 fails { Error } {
     bind.unsigned(data, mut r, max) catch { std.Malformed { .. } => fail .Corrupt }
 }
 
 priv fn read_posting_rows(data: [u8], mut r: bind.Reader, rows: u64,
                           mut ids: [u64; 128], n: u64) fails { Error } {
     // At least one posting remains, so df <= rows guarantees rows > 0.
-    let first = posting_uint(data, mut r, rows - 1)?
+    let first = read_varint(data, mut r, rows - 1)?
     ids[0] = first
     if n == 1 { return }
     if r.at >= data.len { fail .Corrupt }
@@ -36,7 +36,7 @@ priv fn read_posting_rows(data: [u8], mut r: bind.Reader, rows: u64,
     if width == 0 {
         for i in 1..n {
             let prev = ids[i - 1]
-            let gap = posting_uint(data, mut r, rows - 1 - prev)?
+            let gap = read_varint(data, mut r, rows - 1 - prev)?
             if gap == 0 { fail .Corrupt }
             ids[i] = prev + gap
         }
@@ -70,7 +70,7 @@ priv fn read_posting_list(data: [u8], rows: u64, mode: DecodeMode, mut counts: V
     let r = bind.reader_with_limit(data, POSTING_BYTES) catch {
         bind.TooLarge { .. } => fail .Corrupt
     }
-    let df = posting_uint(data, mut r, rows)?
+    let df = read_varint(data, mut r, rows)?
     if df > POSTING_UNITS / POSTING_COST || df > (data.len - r.at) / 2 { fail .Corrupt }
     let left = POSTING_UNITS - df * POSTING_COST
     let out: Vec<Posting> = []
@@ -84,14 +84,14 @@ priv fn read_posting_list(data: [u8], rows: u64, mode: DecodeMode, mut counts: V
         if base > 0 && ids[0] <= last { fail .Corrupt }
         last = ids[n - 1]
         for i in 0..n {
-            let freq = posting_uint(data, mut r, left)?
+            let freq = read_varint(data, mut r, left)?
             if freq == 0 || freq > data.len - r.at { fail .Corrupt }
             left -= freq
             let positions: Vec<u64> = []
             if emit { positions.reserve(freq) }
             let pos: u64 = 0
             for j in 0..freq {
-                let gap = posting_uint(data, mut r, std.u64.MAX - pos)?
+                let gap = read_varint(data, mut r, std.u64.MAX - pos)?
                 if j > 0 && gap == 0 { fail .Corrupt }
                 pos += gap
                 if emit { positions.push(pos) }

@@ -31,21 +31,21 @@ priv fn check_unbound_filter_budget(query: Query, mut budget: VariantBudget) fai
         let occur = clause_occurrence(c)?
         if c.kind == "json" {
             check_json_options(c)?
-            json_charge(mut budget.input, builder_json_size(c))?
+            charge_budget(mut budget.input, builder_json_size(c))?
             let plan = plan_json_mode(c, Analyzer {}, .Unbound, mut budget.filter_work)?
-            json_charge(mut budget.output, json_plan_bytes(plan))?
+            charge_budget(mut budget.output, json_plan_bytes(plan))?
             // Unbound phrase planning skips the scored field and positional arrays.
             if c.json is .Some(predicate) && predicate is .ScoredPhrase { .. } {
-                json_charge(mut budget.output, c.field.len() + 1 + plan.path.len())?
+                charge_budget(mut budget.output, c.field.len() + 1 + plan.path.len())?
             }
-            json_charge(mut budget.output, c.positions.len() * 16)?
+            charge_budget(mut budget.output, c.positions.len() * 16)?
         } else if c.kind == "text_range" {
             // Unbound endpoints are source text, not the normalized output.
-            json_charge(mut budget.input, operand_input(c)?)?
-            if c.lower is .Some(lo) { json_charge(mut budget.input, lo.len())? }
-            if c.upper is .Some(hi) { json_charge(mut budget.input, hi.len())? }
+            charge_budget(mut budget.input, operand_input(c)?)?
+            if c.lower is .Some(lo) { charge_budget(mut budget.input, lo.len())? }
+            if c.upper is .Some(hi) { charge_budget(mut budget.input, hi.len())? }
             let _ = plan_operand(c, occur, 0.0, Analyzer {}, .Unbound, mut budget.filter_work)?
-            json_charge(mut budget.output, c.field.len())?
+            charge_budget(mut budget.output, c.field.len())?
         } else {
             let part = plan_single(c, occur, 0.0, Analyzer {}, mut budget)?
             // Unbound sets skip analysis, but raw spellings are already final.
@@ -53,9 +53,9 @@ priv fn check_unbound_filter_budget(query: Query, mut budget: VariantBudget) fai
                 part.words = c.terms.clone()
                 part.words.sort()
                 part.words.dedup()
-                json_charge(mut budget.output, planned_words(part))?
+                charge_budget(mut budget.output, planned_words(part))?
             } else if c.kind == "phrase" || c.kind == "phrase_prefix" {
-                json_charge(mut budget.output, c.positions.len() * 8)?
+                charge_budget(mut budget.output, c.positions.len() * 8)?
             }
         }
     }
@@ -88,7 +88,7 @@ priv fn tree_selection(spec: AggSpec, mut total: u64, mut bytes: u64) -> TreeSel
     }
     // Count escaped bytes before retaining a query signature for reduction.
     if spec.filter is .Some(q) {
-        json_charge(mut bytes, builder_json_size(q))?
+        charge_budget(mut bytes, builder_json_size(q))?
         selection.identity = std.json.encode(q)
         selection.keys.push("match")
     } else {
@@ -96,10 +96,10 @@ priv fn tree_selection(spec: AggSpec, mut total: u64, mut bytes: u64) -> TreeSel
         for f in spec.filters { filter_root(mut entries, f.name)? }
         if spec.other is .Some(name) { filter_root(mut entries, name)? }
         for item in move entries {
-            json_charge(mut bytes, item.name.len())?
+            charge_budget(mut bytes, item.name.len())?
             selection.keys.push(move item.name)
         }
-        json_charge(mut bytes, builder_json_size(spec.filters))?
+        charge_budget(mut bytes, builder_json_size(spec.filters))?
         selection.identity = std.json.encode(spec.filters)
     }
     move selection

@@ -72,21 +72,21 @@ priv fn paged_rank(seg: Segment, word: str, exclusive: bool, max_arcs: u64 = 102
     let r = bind.reader_with_budget(offset, 0, 0)
     let rank: u64 = 0
     let end = seg.flat.words
-    let header = fst_uint(data, mut r, 2 * end + 1)?
+    let header = read_varint(data, mut r, 2 * end + 1)?
     if header / 2 != end { fail .Corrupt }
     for code: u32 in word.chars() {
         rank += header % 2
-        let arcs = fst_uint(data, mut r, end - rank)?
+        let arcs = read_varint(data, mut r, end - rank)?
         let matched = for i in 0..arcs {
             if budget == 0 { fail .Limit }
             budget -= 1
-            let label = fst_uint(data, mut r, 0x10ffff)?
+            let label = read_varint(data, mut r, 0x10ffff)?
             if label > code.to_u64() { return rank }
-            let target = fst_uint(data, mut r, offset)?
+            let target = read_varint(data, mut r, offset)?
             if target >= offset { fail .Corrupt }
             let next = r.at
             r.at = target
-            header = fst_uint(data, mut r, 2 * (end - rank) + 1)?
+            header = read_varint(data, mut r, 2 * (end - rank) + 1)?
             let count = header / 2
             if count == 0 || end - rank - count < arcs - i - 1 { fail .Corrupt }
             if label == code.to_u64() {

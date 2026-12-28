@@ -106,8 +106,7 @@ priv fn passage_at(index: Index, request: PassageQuery, source: str, ordinal: u6
 // Includes escaped IDs, scores, evidence, context and array separators.
 priv fn append_passage_hit(mut page: PassagePage, move hit: PassageHit, mut budget: u64) fails { Error } {
     let size = builder_json_size(hit) + if page.hits.is_empty() { 0 } else { 1 }
-    if size > budget { fail .Limit }
-    budget -= size
+    charge_budget(mut budget, size)?
     page.hits.push(move hit)
 }
 

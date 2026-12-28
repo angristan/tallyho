@@ -60,10 +60,10 @@ test "rectangular directories check layout markers, coverage and individual UTF-
     reject_table_core(seg, marker)
     assert (try decode_directory(seg.directory, seg.size + 1, wire)) is .Err(.Corrupt)
     let r = bind.reader_with_budget(DIRECTORY_BYTES, plain.len(), 0)
-    assert posting_uint(plain, mut r, 64)? == 4
-    assert posting_uint(plain, mut r, 1)? == 0
+    assert read_varint(plain, mut r, 64)? == 4
+    assert read_varint(plain, mut r, 1)? == 0
     let _ = read_record_block(plain, mut r, 0, 513, 0, seg.size, PACKED_RECORD_BYTES)?
-    let _ = posting_uint(plain, mut r, 2 * PACKED_RECORD_BYTES)?
+    let _ = read_varint(plain, mut r, 2 * PACKED_RECORD_BYTES)?
     // Move one byte of the second 海 to the first ID without changing the total.
     assert plain[r.at] == 4
     plain[DIRECTORY_BYTES] += 1
@@ -99,8 +99,8 @@ test "rectangular numeric pages, term bands and word boundaries are checked insi
             assert meta.rows[512].numbers[0].value == 512
         } else { reject_table_core(seg, padded) }
     }
-    assert json_row_text(plain, mut r, 64)? == "a" && posting_uint(plain, mut r, 3)? == 2
-    assert json_row_text(plain, mut r, 64)? == "b" && posting_uint(plain, mut r, 3)? == 1
+    assert json_row_text(plain, mut r, 64)? == "a" && read_varint(plain, mut r, 3)? == 2
+    assert json_row_text(plain, mut r, 64)? == "b" && read_varint(plain, mut r, 3)? == 1
     for count in [0u8, 4] {
         let broken = plain.clone()
         broken[bands + 2] = count
@@ -112,9 +112,9 @@ test "rectangular numeric pages, term bands and word boundaries are checked insi
         reject_table_core(seg, broken)
     }
     let first = r.at
-    assert posting_uint(plain, mut r, 64)? == 5
-    let _ = posting_uint(plain, mut r, stored)?
-    let _ = posting_uint(plain, mut r, 513)?
+    assert read_varint(plain, mut r, 64)? == 5
+    let _ = read_varint(plain, mut r, stored)?
+    let _ = read_varint(plain, mut r, 513)?
     assert plain[r.at] == 5
     // "café" and "zebra" still occupy ten bytes together.
     plain[first] -= 1

@@ -67,17 +67,17 @@ priv fn open_small(data: [u8], rows: u64, mode: PostingMode) -> BlockTable fails
     let r = bind.reader_with_limit(data, POSTING_BYTES) catch { bind.TooLarge { .. } => fail .Corrupt }
     r.at = 3
     let limit = std.num.min(rows - 1, std.u32.MAX.to_u64())
-    let first = posting_uint(data, mut r, limit)?
+    let first = read_varint(data, mut r, limit)?
     let last = first
     let peak: u64 = 1
     let budget = POSTING_UNITS - df * POSTING_COST
     if df > 1 {
-        last += posting_uint(data, mut r, limit - first)?
-        if !(mode is .Basic) { peak = posting_uint(data, mut r, budget)? }
+        last += read_varint(data, mut r, limit - first)?
+        if !(mode is .Basic) { peak = read_varint(data, mut r, budget)? }
     }
-    let occurrences = if mode is .Basic { df } else { posting_uint(data, mut r, budget)? }
+    let occurrences = if mode is .Basic { df } else { read_varint(data, mut r, budget)? }
     if df == 1 { peak = occurrences }
-    let counts = if mode is .Position { posting_uint(data, mut r, data.len)? } else { data.len - r.at }
+    let counts = if mode is .Position { read_varint(data, mut r, data.len)? } else { data.len - r.at }
     let start = r.at
     let pos = start + counts
     let end = data.len
@@ -246,14 +246,14 @@ priv fn frame_counts(data: [u8], f: BlockFrame, mut values: [Frequency; 128]) fa
         if f.mode is .Basic {
             count = 1
         } else if f.mode is .Freq {
-            count = posting_uint(pairs, mut r, left)?
+            count = read_varint(pairs, mut r, left)?
         } else if single {
             count = pairs[2 * i].to_u64()
             last = pairs[2 * i + 1].to_u64()
             if (count | last) >= 128 || count > left { fail .Corrupt }
         } else {
-            count = posting_uint(pairs, mut r, left)?
-            last = posting_uint(pairs, mut r, std.u64.MAX)?
+            count = read_varint(pairs, mut r, left)?
+            last = read_varint(pairs, mut r, std.u64.MAX)?
         }
         if count == 0 || (f.mode is .Position && last < count - 1) { fail .Corrupt }
         left -= count
@@ -272,7 +272,7 @@ priv fn frame_positions(stream: [u8], values: [Frequency], emit: bool, mut out: 
         if emit { positions.reserve(v.count) }
         let pos: u64 = 0
         for j in 0..(v.count - 1) {
-            let delta = posting_uint(stream, mut r, v.last - pos)?
+            let delta = read_varint(stream, mut r, v.last - pos)?
             if j > 0 && delta == 0 { fail .Corrupt }
             pos += delta
             if pos >= v.last { fail .Corrupt }

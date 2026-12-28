@@ -80,10 +80,10 @@ priv fn import_json_value(kind: FieldKind, c: std.json.Cursor) -> TypedValue fai
 
 priv fn import_json_item(mut doc: TypedDocument, field: SchemaField, c: std.json.Cursor,
                          mut remaining: u64, mut names: u64) fails { Error, std.json.Bad } {
-    json_charge(mut remaining, 1)?
+    charge_budget(mut remaining, 1)?
     if c.kind()? is .Null { return }
     // A single short array can repeat a long schema name thousands of times.
-    json_charge(mut names, field.name.len())?
+    charge_budget(mut names, field.name.len())?
     let value = import_json_value(field.kind, c)?
     doc.fields.push(TypedField { name: field.name.clone(), value: move value })
 }
@@ -121,7 +121,7 @@ priv fn decode_json_document(schema: Schema, plan: ProjectionPlan, id: str, sour
                     let .Some(item) = c.next_elem()? else { break }
                     import_json_item(mut doc, field, item, mut remaining, mut names)?
                 }
-                if remaining == before { json_charge(mut remaining, 1)? }
+                if remaining == before { charge_budget(mut remaining, 1)? }
             } else {
                 import_json_item(mut doc, field, c, mut remaining, mut names)?
             }

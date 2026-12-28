@@ -11,7 +11,7 @@ priv fn collect_json_level(mut state: Collector, level: Level, selector: JsonFas
         let group = fields[field].groups[slot]
         if !(selector.kind is .Text) {
             let values = json_fast_keys(group, selector.kind)
-            json_charge(mut state.json_work, values.len())?
+            charge_budget(mut state.json_work, values.len())?
             collect_numbers(mut state, level, source, selector.field, parent, name, visit, children, values.len()) { i =>
                 values[i]
             }?
@@ -19,7 +19,7 @@ priv fn collect_json_level(mut state: Collector, level: Level, selector: JsonFas
         }
         if level.kind == "value_count" && !group.strings.is_empty() {
             for item in group.strings {
-                json_charge(mut state.json_work, 1 + item.value.len())?
+                charge_budget(mut state.json_work, 1 + item.value.len())?
                 charge_group(mut state, item.value.len())?
             }
             let slot = metric_group(mut state, parent, name, selector.field)?
@@ -32,7 +32,7 @@ priv fn collect_json_level(mut state: Collector, level: Level, selector: JsonFas
                 metric = metric_group(mut state, parent, name, selector.field)?
             }
             for item in group.strings {
-                json_charge(mut state.json_work, 1 + item.value.len())?
+                charge_budget(mut state.json_work, 1 + item.value.len())?
                 if level.kind == "cardinality" {
                     charge_group(mut state, item.value.len())?
                     remember_distinct(mut state, metric, item.value, level)?

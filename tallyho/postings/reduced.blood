@@ -60,8 +60,7 @@ priv fn encode_reduced(hits: Vec<u64>, mode: PostingMode, mut out: Vec<u8>) fail
             if i > base { bits |= row - (hits[i - 1] >> 32) - 1 }
             let count = hits[i] & 0xffff_ffff
             if count == 0 { fail .Invalid }
-            if count > left { fail .Limit }
-            left -= count
+            charge_budget(mut left, count)?
             peak = std.num.max(peak, count)
             total += count
         }

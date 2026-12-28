@@ -244,7 +244,7 @@ priv fn plan_json_mode(c: Clause, analyzer: Analyzer, mode: PlanMode, mut work: 
 
 priv fn json_in_range(values: Vec<i64>, bounds: JsonBounds, mut work: u64) -> bool fails { Error } {
     for n in values {
-        json_charge(mut work, 1)?
+        charge_budget(mut work, 1)?
         if bounds.low is .Some(lo) && (n < lo || (n == lo && !bounds.include_lower)) { continue }
         if bounds.high is .Some(hi) && (n > hi || (n == hi && !bounds.include_upper)) { continue }
         return true
@@ -265,7 +265,7 @@ priv fn json_sloppy(plan: JsonPlan) -> bool {
 
 priv fn json_slop_order(plan: JsonPlan, dfs: Vec<u64>, mut work: u64) -> Vec<SlopWord> fails { Error } {
     if !json_sloppy(plan) { return [] }
-    json_charge(mut work, plan.order.len())?
+    charge_budget(mut work, plan.order.len())?
     let last = phrase_at(plan.positions, plan.order.len() - 1)
     let order: Vec<SlopWord> = []
     for i in 0..plan.order.len() {
@@ -276,7 +276,7 @@ priv fn json_slop_order(plan: JsonPlan, dfs: Vec<u64>, mut work: u64) -> Vec<Slo
         order.push(word)
         let at = i
         while at > 0 && order[at - 1].df > df {
-            json_charge(mut work, 1)?
+            charge_budget(mut work, 1)?
             order[at] = order[at - 1]
             at -= 1
         }
@@ -289,14 +289,14 @@ priv fn json_slop_order(plan: JsonPlan, dfs: Vec<u64>, mut work: u64) -> Vec<Slo
 // that list but advance independent cursors, as in phrase_frequency.
 priv fn json_phrase(strings: [JsonString], plan: JsonPlan, order: Vec<SlopWord>,
                     scored: bool, mut work: u64) -> u64 fails { Error } {
-    json_charge(mut work, strings.len)?
+    charge_budget(mut work, strings.len)?
     // Positive slop can reuse a position for repeated query words.
     if strings.len == 1 && strings[0].tokens.len() <
        (if order.is_empty() { plan.order.len() } else { plan.words.len() }) { return 0 }
     let count: u64 = 0
     if plan.order.len() == 1 {
         for token in strings[0].tokens {
-            json_charge(mut work, json_comparison_work(token.text))?
+            charge_budget(mut work, json_comparison_work(token.text))?
             if token.text != plan.words[0] { continue }
             if !scored { return 1 }
             count += 1
@@ -306,14 +306,14 @@ priv fn json_phrase(strings: [JsonString], plan: JsonPlan, order: Vec<SlopWord>,
     // Reserve both arrays before allocation. Each token pays for the
     // worst-case binary search depth plus the final equality check.
     let comparisons = 1 + (64 - plan.words.len().leading_zeros())
-    json_charge(mut work, plan.words.len() + plan.order.len())?
+    charge_budget(mut work, plan.words.len() + plan.order.len())?
     let lists: Vec<Vec<u64>> = Vec.filled(plan.words.len(), [])
     // Projection order is source order within this exact path. Extents
     // include internal analyzer holes and are bounded by the JSON row budget.
     let base: u64 = 0
     for item in strings {
         for token in item.tokens {
-            json_charge(mut work, comparisons * json_comparison_work(token.text))?
+            charge_budget(mut work, comparisons * json_comparison_work(token.text))?
             let slot = json_word_slot(plan.words, token.text)
             if slot < plan.words.len() && plan.words[slot] == token.text {
                 lists[slot].push(base + token.position)
@@ -322,7 +322,7 @@ priv fn json_phrase(strings: [JsonString], plan: JsonPlan, order: Vec<SlopWord>,
         base += item.extent + 1
     }
     if !order.is_empty() {
-        json_charge(mut work, lists.len())?
+        charge_budget(mut work, lists.len())?
         let rows: Vec<SlopList> = []
         for positions in move lists {
             if positions.is_empty() { return 0 }
@@ -342,7 +342,7 @@ priv fn json_phrase(strings: [JsonString], plan: JsonPlan, order: Vec<SlopWord>,
             let slot = plan.order[i]
             loop {
                 if offsets[i] == lists[slot].len() { return count }
-                json_charge(mut work, 1)?
+                charge_budget(mut work, 1)?
                 prev = lists[slot][offsets[i]]
                 if prev >= target { break }
                 offsets[i] += 1
@@ -378,7 +378,7 @@ priv fn json_group_matches(group: JsonGroup, plan: JsonPlan, mut work: u64) -> b
         .Null => group.has_null,
         .Term | .Prefix | .Regex | .Fuzzy | .FuzzyPrefix | .TextRange | .TermSet => {
             for item in group.strings {
-                json_charge(mut work, 1)?
+                charge_budget(mut work, 1)?
                 for token in item.tokens {
                     if json_token_matches(token.text, plan, mut work)? { return true }
                 }
@@ -387,7 +387,7 @@ priv fn json_group_matches(group: JsonGroup, plan: JsonPlan, mut work: u64) -> b
         },
         .Exact => {
             for item in group.strings {
-                json_charge(mut work, json_comparison_work(item.value))?
+                charge_budget(mut work, json_comparison_work(item.value))?
                 if item.value == plan.exact { return true }
             }
             false
@@ -419,14 +419,14 @@ priv fn json_group_matches(group: JsonGroup, plan: JsonPlan, mut work: u64) -> b
 // the comparison by the query path even when that path has no group.
 priv fn json_query_group(field: TypedJsonProjection, path: str, mut work: u64) -> Option<u64> fails { Error } {
     let comparisons = 1 + (64 - field.groups.len().leading_zeros())
-    json_charge(mut work, comparisons * json_comparison_work(path))?
+    charge_budget(mut work, comparisons * json_comparison_work(path))?
     json_group_index(field, path)
 }
 
 priv fn matches_json_with_budget(fields: Vec<TypedJsonProjection>, name: str, plan: JsonPlan,
                                  mut work: u64) -> bool fails { Error } {
     for field in fields {
-        json_charge(mut work, json_comparison_work(field.name))?
+        charge_budget(mut work, json_comparison_work(field.name))?
         if field.name != name { continue }
         if plan.op is .FastExists { return fast_json_presence(field, plan, mut work)? }
         if plan.path.is_empty() { return field.roots != 0 }

@@ -42,8 +42,7 @@ priv fn graph_chunk(graph: Hnsw, bytes: [u8], mut state: GraphEncoder, mut out: 
         let node = graph.nodes[state.slot]
         let levels = if node.position == 0 { node.layers.len() } else { hnsw_levels(state.slot, o.neighbors) }
         let cost = hnsw_node_cost(o, node.id, levels)
-        if cost > state.budget { fail .Limit }
-        state.budget -= cost
+        charge_budget(mut state.budget, cost)?
         bind.Pack.pack(node.id, mut out.items)
         out.push(if node.live { 1 } else { 0 })
         if node.position == 0 {
@@ -57,8 +56,7 @@ priv fn graph_chunk(graph: Hnsw, bytes: [u8], mut state: GraphEncoder, mut out: 
             out.push_bytes(bytes[node.position..end])
             if node.layers.is_empty() {
                 let links = node.links.to_u64() * 16
-                if links > state.budget { fail .Limit }
-                state.budget -= links
+                charge_budget(mut state.budget, links)?
             }
         }
         for layer in node.layers {
@@ -161,7 +159,7 @@ priv fn hnsw_read_layer(bytes: [u8], mut r: bind.Reader, o: HnswOptions, level: 
     // physical slot checks duplicate targets without allocating a row set.
     let mark = (slot * HNSW_LEVELS + level + 1).to_u32()
     for _ in 0..count {
-        let target = posting_uint(bytes, mut r, seen.len() - 1)?
+        let target = read_varint(bytes, mut r, seen.len() - 1)?
         if target == slot || seen[target] == mark ||
            (level != 0 && hnsw_levels(target, o.neighbors) <= level) { fail .Corrupt }
         seen[target] = mark
@@ -185,10 +183,10 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
     let r = bind.reader_with_budget(4, HNSW_FRAME, 0)
     let field = json_row_text(data, mut r, 1024)?
     let model = json_row_text(data, mut r, 1024)?
-    let dimensions = posting_uint(data, mut r, EMBEDDING_DIMENSIONS)?
-    let neighbors = posting_uint(data, mut r, 64)?
-    let ef_construction = posting_uint(data, mut r, HNSW_WINDOW)?
-    let quantized = posting_uint(data, mut r, 1)? == 1
+    let dimensions = read_varint(data, mut r, EMBEDDING_DIMENSIONS)?
+    let neighbors = read_varint(data, mut r, 64)?
+    let ef_construction = read_varint(data, mut r, HNSW_WINDOW)?
+    let quantized = read_varint(data, mut r, 1)? == 1
     let o = HnswOptions { field: move field, model: move model, dimensions, neighbors, ef_construction, quantized }
     let g = new_hnsw(o) catch { _ => fail .Corrupt }
     let n = json_row_count(data, mut r, HNSW_SLOTS, hnsw_width(o) + 4)?
@@ -210,7 +208,7 @@ priv fn read_hnsw(bytes: [u8], origin: u64) -> Hnsw fails { Error } {
             if g.nodes[previous].live { fail .Corrupt }
             g.latest.insert_str_view(id, slot)
         }
-        let live = posting_uint(data, mut r, 1)? == 1
+        let live = read_varint(data, mut r, 1)? == 1
         let height = hnsw_levels(slot, neighbors)
         json_row_charge(mut budget, hnsw_node_cost(o, id, height))?
         let position = if owned { 0u64 } else { origin + r.at }

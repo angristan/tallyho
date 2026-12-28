@@ -40,8 +40,7 @@ priv fn compile_steps(filters: Vec<TokenFilter>) -> Vec<TokenStep> fails { Error
             .AlphaNumOnly => TokenStep { kind: .AlphaNumOnly },
             .RemoveLong(limit) => TokenStep { kind: .RemoveLong, limit },
             .StopWords(words) => {
-                if words.len() > remaining { fail .Limit }
-                remaining -= words.len()
+                charge_budget(mut remaining, words.len())?
                 let stops = Set.new<str>()
                 for word in words {
                     if word.len() > 256 { fail .Limit }
@@ -79,7 +78,7 @@ priv fn lowercase_token(word: str) -> str {
 
 priv fn run_steps(steps: Vec<TokenStep>, mut word: str, mut work: u64) -> bool fails { Error } {
     for step in steps {
-        json_charge(mut work, 1 + word.len())?
+        charge_budget(mut work, 1 + word.len())?
         match step.kind {
             .Lowercase => word = lowercase_token(word),
             .AsciiFold => word = fold_ascii_token(word),

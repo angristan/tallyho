@@ -16,8 +16,7 @@ priv fn pack_chain(a: Analyzer, mut out: Vec<u8>) fails { Error } {
                 bind.Pack.pack(limit, mut out.items)
             },
             .StopWords(words) => {
-                if words.len() > remaining { fail .Limit }
-                remaining -= words.len()
+                charge_budget(mut remaining, words.len())?
                 for word in words { if word.len() > 256 { fail .Limit } }
                 out.push(4)
                 bind.Pack.pack(words, mut out.items)
@@ -46,11 +45,11 @@ priv fn read_chain(bytes: [u8], mut r: bind.Reader, mut a: Analyzer) fails { Err
     let count = json_row_count(bytes, mut r, 16, 1)?
     let remaining: u64 = 1024
     for _ in 0..count {
-        let step: TokenFilter = match posting_uint(bytes, mut r, 5)? {
+        let step: TokenFilter = match read_varint(bytes, mut r, 5)? {
             0 => .Lowercase,
             1 => .AsciiFold,
             2 => .AlphaNumOnly,
-            3 => .RemoveLong(posting_uint(bytes, mut r, std.u64.MAX)?),
+            3 => .RemoveLong(read_varint(bytes, mut r, std.u64.MAX)?),
             4 => {
                 let n = json_row_count(bytes, mut r, remaining, 1)?
                 remaining -= n

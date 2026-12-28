@@ -32,7 +32,7 @@ priv fn slop_finish(mut trace: SlopTrace, previous: u64, tokens: Vec<u64>, at: u
     trace.matched[tokens[at]] = true
     let path = previous
     while path > 0 {
-        slop_charge(mut work, 1)?
+        charge_budget(mut work, 1)?
         let link = trace.links[path - 1]
         trace.matched[link.token] = true
         path = link.previous
@@ -40,11 +40,6 @@ priv fn slop_finish(mut trace: SlopTrace, previous: u64, tokens: Vec<u64>, at: u
 }
 
 priv const SLOP_POINTS: u64 = 2_097_152
-
-priv fn slop_charge(mut work: u64, n: u64) fails { Error } {
-    if n > work { fail .Limit }
-    work -= n
-}
 
 priv fn slop_gap(a: u64, b: u64) -> u64 {
     if a < b { b - a } else { a - b }
@@ -79,7 +74,7 @@ priv fn slop_extend(left: Vec<SlopPoint>, right: Vec<u64>, shift: u64,
     let end = if scan_left { left.len() } else { right.len() }
     let path: u64 = 0
     while true {
-        slop_charge(mut work, 1)?
+        charge_budget(mut work, 1)?
         let previous = if scan_left { left[at].path } else { a.path }
         path = slop_link(mut trace, previous, tokens, if scan_left { j } else { at })?
         slop_push(mut next, low, a.cost + (high - low), path)?
@@ -100,7 +95,7 @@ priv fn slop_merge(left: Vec<SlopPoint>, right: Vec<u64>, shift: u64, slop: u64,
     if left.is_empty() || right.is_empty() { return 0 }
     // Covers the cursor walk, including the tail and any consumed lookahead
     // for a two-word query. Intermediate lookahead is charged separately.
-    slop_charge(mut work, left.len() + right.len())?
+    charge_budget(mut work, left.len() + right.len())?
     let count: u64 = 0
     let i: u64 = 0
     let j: u64 = 0
@@ -148,7 +143,7 @@ priv fn slop_row(lists: Vec<SlopList>, order: Vec<SlopWord>, slop: u64,
     let first = lists[order[0].slot]
     let positions = first.hits[first.at].positions
     if positions.len() > SLOP_POINTS { fail .Limit }
-    slop_charge(mut work, positions.len())?
+    charge_budget(mut work, positions.len())?
     for i in 0..positions.len() {
         let path = slop_link(mut trace, 0, first.tokens, i)?
         left.push(SlopPoint { pos: positions[i] + order[0].shift, cost: 0, path })
@@ -211,7 +206,7 @@ priv fn slop_order(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>
 // open_blocks bounds the final cumulative count; decode_blocks checks
 // every frame against those counts before allocating any postings.
 priv fn charge_phrase_list(seg: Segment, info: TermInfo, mut units: u64) fails { Error } {
-    slop_charge(mut units, info.length)?
+    charge_budget(mut units, info.length)?
     if info.df > units / (POSTING_COST + 1) { fail .Limit }
     units -= info.df * (POSTING_COST + 1)
     if !seg.meta.patterns || info.df <= 128 { return }
@@ -221,7 +216,7 @@ priv fn charge_phrase_list(seg: Segment, info: TermInfo, mut units: u64) fails {
     if table.df != info.df { fail .Corrupt }
     let total = std.bytes.load_u32_le(data, table.payload - 4).to_u64()
     let covered = info.length + info.df
-    if total > covered { slop_charge(mut units, total - covered)? }
+    if total > covered { charge_budget(mut units, total - covered)? }
 }
 
 priv fn slop_counts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>, slop: u64,
@@ -282,7 +277,7 @@ priv fn prepare_slop(seg: Segment, field: str, clause: SearchClause, mut work: u
         return SlopPreview { order: move order }
     }
     // Lookup keys and a logarithmic number of stable sorting passes.
-    slop_charge(mut work, planned_words(clause) + n * (field.len() + gap_width(n - 1)))?
+    charge_budget(mut work, planned_words(clause) + n * (field.len() + gap_width(n - 1)))?
     let first = lookup_terms(seg, field, clause.words[0], "term")?
     if first.is_empty() { return SlopPreview {} }
     let terms: Vec<u64> = []

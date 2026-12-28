@@ -339,7 +339,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let weight = exact_weight(fields, clause)?
         let start = only ?? 0
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
-        json_charge(mut json_work, end - start)?
+        charge_budget(mut json_work, end - start)?
         for i in start..end {
             if i % 2048 == 0 && stop.is_set() { return }
             if !row_live(seg, i) { continue }
@@ -364,7 +364,7 @@ priv fn scan_clause(seg: Segment, clause: SearchClause, fields: Map<str, FieldSt
         let end = if only.is_some() { start + 1 } else { row_count(seg) }
         for i in start..end {
             if i % 2048 == 0 && stop.is_set() { return }
-            json_charge(mut json_work, 1)?
+            charge_budget(mut json_work, 1)?
             if row_live(seg, i) && matches_json_with_budget(seg.meta.json_rows[i], clause.field, json, mut json_work)? {
                 visit(i, 0, clause.field, Weight {}, 1)?
             }

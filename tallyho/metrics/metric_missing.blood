@@ -50,7 +50,7 @@ priv fn missing_number(mut state: Collector, level: Level, source: LevelSource, 
         numeric_term_slot(mut state, level, parent, name, value, visit, children)?
         return
     }
-    if level.json.is_some() { json_charge(mut state.json_work, 1)? }
+    if level.json.is_some() { charge_budget(mut state.json_work, 1)? }
     let metric = metric_group(mut state, parent, name, field)?
     collect_metric_number(mut state, level, metric, value)?
 }
@@ -77,7 +77,7 @@ priv fn collect_metric_number(mut state: Collector, level: Level, metric: u64, v
 
 priv fn missing_text_metric(mut state: Collector, level: Level, field: str, parent: u64, name: str) fails { Error } {
     let .Some(key) = level.missing else { return }
-    if level.json.is_some() { json_charge(mut state.json_work, 1 + key.len())? }
+    if level.json.is_some() { charge_budget(mut state.json_work, 1 + key.len())? }
     charge_group(mut state, key.len())?
     if level.tantivy_metrics == .Some(true) { return }
     let slot = metric_group(mut state, parent, name, field)?

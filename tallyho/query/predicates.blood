@@ -55,8 +55,7 @@ priv fn plan_set(c: Clause, analyzer: Analyzer, mode: PlanMode, mut work: u64) -
     let words: Vec<str> = []
     let remaining: u64 = 65536
     for term in c.terms {
-        if term.len() > remaining { fail .Limit }
-        remaining -= term.len()
+        charge_budget(mut remaining, term.len())?
         if mode is .Unbound { continue }
         if c.kind == "raw_term_set" {
             if term.is_empty() && !raw_empty(analyzer) { fail .Invalid }
@@ -155,8 +154,7 @@ priv fn plan_operand(c: Clause, occur: Occurrence, boost: f64, analyzer: Analyze
             let left: u64 = 65536
             for term in c.terms {
                 if term.is_empty() && (c.kind == "regex_phrase" || (!(mode is .Unbound) && !raw_empty(analyzer))) { fail .Invalid }
-                if term.len() > left { fail .Limit }
-                left -= term.len()
+                charge_budget(mut left, term.len())?
                 if c.kind == "regex_phrase" { let _ = regex_phrase_matcher(term)? }
             }
             clause.words = c.terms.clone()

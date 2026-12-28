@@ -34,9 +34,9 @@ priv enum JsonFastLocation { Missing, Root, Group { field: u64, slot: u64 } }
 
 priv fn json_fast_lookup(fields: Vec<TypedJsonProjection>, name: str, path: str, mut work: u64)
     -> JsonFastLocation fails { Error } {
-    json_charge(mut work, 1)?
+    charge_budget(mut work, 1)?
     for i in 0..fields.len() {
-        json_charge(mut work, json_comparison_work(fields[i].name))?
+        charge_budget(mut work, json_comparison_work(fields[i].name))?
         if fields[i].name != name { continue }
         if path.is_empty() {
             if fields[i].roots != 0 { return .Root }
@@ -60,7 +60,7 @@ priv fn json_fast_keys(group: JsonGroup, kind: FieldKind) -> view Vec<i64> from 
 }
 
 priv fn json_fast_numbers(keys: Vec<i64>, kind: FieldKind, mut work: u64) -> Vec<TypedValue> fails { Error } {
-    json_charge(mut work, keys.len())?
+    charge_budget(mut work, keys.len())?
     let values: Vec<TypedValue> = Vec.with_capacity(keys.len())
     for key in keys { values.push(typed_key_number(kind, key)?) }
     move values
@@ -68,10 +68,10 @@ priv fn json_fast_numbers(keys: Vec<i64>, kind: FieldKind, mut work: u64) -> Vec
 
 priv fn json_fast_group(group: JsonGroup, kind: FieldKind, mut work: u64) -> JsonFastValues fails { Error } {
     let values = if kind is .Text {
-        json_charge(mut work, group.strings.len())?
+        charge_budget(mut work, group.strings.len())?
         let strings: Vec<TypedValue> = Vec.with_capacity(group.strings.len())
         for item in group.strings {
-            json_charge(mut work, item.value.len())?
+            charge_budget(mut work, item.value.len())?
             strings.push(.Text(item.value.clone()))
         }
         move strings

@@ -50,8 +50,7 @@ priv fn multi_values(mut state: MultiInput, columns: Columns, row: u64,
     if plan.numeric {
         let .Some(col) = columns.numbers.get_view(plan.name) else { fail .Corrupt }
         let span = numeric_span(col, row)
-        if span.len > state.inputs { fail .Limit }
-        state.inputs -= span.len
+        charge_budget(mut state.inputs, span.len)?
         let seen = Set.new<i64>()
         for i in 0..span.len {
             let key = numeric_at(col, span, i)
@@ -69,8 +68,7 @@ priv fn multi_values(mut state: MultiInput, columns: Columns, row: u64,
         for code in codes {
             let scratch = ""
             let key = tag_key(col, code.to_u64(), mut scratch)
-            if key.len() > state.bytes { fail .Limit }
-            state.bytes -= key.len()
+            charge_budget(mut state.bytes, key.len())?
             values.push(state.tags.ensure_str(key, 0).to_i64())
         }
     }
@@ -151,8 +149,7 @@ priv fn emit_multi(state: MultiCollector, plans: Vec<FastPlan>, size: u64) -> Ve
                 key.push(typed_key_number(plans[i].kind, n)?)
             } else {
                 let j = n.to_u64()
-                if tags[j].len() > bytes { fail .Limit }
-                bytes -= tags[j].len()
+                charge_budget(mut bytes, tags[j].len())?
                 key.push(fast_tag(plans[i].kind, tags[j])?)
             }
         }

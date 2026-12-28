@@ -70,11 +70,6 @@ priv struct HighlightBudget {
     output: u64 = 8_388_608
 }
 
-priv fn highlight_charge(mut left: u64, size: u64) fails { Error } {
-    if size > left { fail .Limit }
-    left -= size
-}
-
 // Include discarded candidates, gram overlap and filter expansion even for
 // queries that select rows without a text clause.
 priv fn analysis_remaining(stream: TokenStream) -> u64 {
@@ -92,9 +87,9 @@ priv fn project_highlight(index: Index, seg: Segment, doc: Document, spec: Highl
         let text = doc.text[state.values[i]].value
         let before = analysis_remaining(stream)
         let items = analyze_value(text, state.analysis, mut stream)?
-        highlight_charge(mut budget.work, before - analysis_remaining(stream))?
+        charge_budget(mut budget.work, before - analysis_remaining(stream))?
         charge_highlights(items, plan, spec.field, keep, state.parts, mut budget.work)?
-        if !items.is_empty() { highlight_charge(mut budget.work, state.setup)? }
+        if !items.is_empty() { charge_budget(mut budget.work, state.setup)? }
         let marks = snippet_marks(seg, items, plan, spec.field, keep, state.parts, mut state.slop, mut budget.work)?
         if spec.mode == "snippet" {
             let s = render_snippet(text, items, marks, spec.width)
@@ -157,18 +152,18 @@ priv fn highlighted_with_budget(index: Index, query: Query, fields: Vec<Highligh
             segment = at.segment
         }
         let doc = cached_document(index.segments[segment], at.row, mut cache)?
-        highlight_charge(mut budget.records, doc.id.len() + doc.stored.len())?
-        for tag in doc.tags { highlight_charge(mut budget.records, tag.name.len() + tag.value.len())? }
-        for number in doc.numbers { highlight_charge(mut budget.records, number.name.len() + 8)? }
+        charge_budget(mut budget.records, doc.id.len() + doc.stored.len())?
+        for tag in doc.tags { charge_budget(mut budget.records, tag.name.len() + tag.value.len())? }
+        for number in doc.numbers { charge_budget(mut budget.records, number.name.len() + 8)? }
         // Group interleaved values once. Charge even empty values and those
         // after a snippet's first match, independent of selection order.
         for j in 0..doc.text.len() {
             let item = doc.text[j]
-            highlight_charge(mut budget.records, item.name.len() + item.value.len())?
-            highlight_charge(mut budget.passage.work, 1 + item.name.len())?
+            charge_budget(mut budget.records, item.name.len() + item.value.len())?
+            charge_budget(mut budget.passage.work, 1 + item.name.len())?
             if slots.lookup(item.name) is .Some(slot) {
-                highlight_charge(mut budget.passage.source, item.value.len())?
-                highlight_charge(mut budget.passage.work, 1 + plan.clauses.len())?
+                charge_budget(mut budget.passage.source, item.value.len())?
+                charge_budget(mut budget.passage.work, 1 + plan.clauses.len())?
                 states[slot].values.push(j)
             }
         }
@@ -179,12 +174,12 @@ priv fn highlighted_with_budget(index: Index, query: Query, fields: Vec<Highligh
                                       mut states[i], mut budget.passage)?
             states[i].weights = std.mem.replace(mut budget.passage.weights, Map.new())
             states[i].values.clear()
-            highlight_charge(mut budget.output, h.field.len())?
+            charge_budget(mut budget.output, h.field.len())?
             if h.passage is .Some(p) {
-                highlight_charge(mut budget.output, p.text.len() + p.html.len() + 16 * p.spans.len())?
+                charge_budget(mut budget.output, p.text.len() + p.html.len() + 16 * p.spans.len())?
             }
             if h.snippet is .Some(s) {
-                highlight_charge(mut budget.output, s.text.len() + s.html.len() + 16 * s.spans.len())?
+                charge_budget(mut budget.output, s.text.len() + s.html.len() + 16 * s.spans.len())?
             }
             highlights.push(move h)
         }

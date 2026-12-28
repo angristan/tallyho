@@ -57,11 +57,6 @@ priv struct JsonBudget {
     filter_work: u64 = BUILDER_DOCUMENT_LIMIT
 }
 
-priv fn json_charge(mut remaining: u64, amount: u64) fails { Error } {
-    if amount > remaining { fail .Limit }
-    remaining -= amount
-}
-
 @derive(Copy)
 priv enum JsonEventKind { Present, Null, Signed(i64), Unsigned(i64), Float(i64), Boolean(i64), Date(i64), String(u64) }
 
@@ -83,9 +78,9 @@ priv struct JsonTraversal {
 // separate storage: their analysis must run in source order across paths.
 priv fn json_event(mut out: JsonTraversal, mut budget: JsonBudget, path: str, kind: JsonEventKind) fails { Error } {
     if !out.collect { return }
-    json_charge(mut budget.occurrences, 1)?
-    json_charge(mut budget.scratch, 128 + path.len())?
-    json_charge(mut budget.bytes, 8)?
+    charge_budget(mut budget.occurrences, 1)?
+    charge_budget(mut budget.scratch, 128 + path.len())?
+    charge_budget(mut budget.bytes, 8)?
     let order = out.events.len()
     out.events.push(JsonEvent { path: path.clone(), order, kind })
 }
@@ -126,7 +121,7 @@ priv fn json_number_events(mut out: JsonTraversal, mut budget: JsonBudget, path:
 priv fn json_traverse(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
                       cursor: std.json.Cursor, depth: u64) fails { Error, std.json.Bad } {
     if depth > JSON_DEPTH { fail .Limit }
-    json_charge(mut budget.values, 1)?
+    charge_budget(mut budget.values, 1)?
     let c = cursor
     match c.kind()? {
         .Object => {
@@ -158,8 +153,8 @@ priv fn json_traverse(mut out: JsonTraversal, mut budget: JsonBudget, path: str,
                     }
                 }
                 let ordinal = out.strings.len()
-                json_charge(mut budget.occurrences, 1)?
-                json_charge(mut budget.bytes, 48 + value.len())?
+                charge_budget(mut budget.occurrences, 1)?
+                charge_budget(mut budget.bytes, 48 + value.len())?
                 json_event(mut out, mut budget, path, .String(ordinal))?
                 out.strings.push(JsonString { value: move value, ordinal })
             }
@@ -228,7 +223,7 @@ priv fn json_preflight(source: str) fails { Error } {
 }
 
 priv fn json_root(mut out: JsonTraversal, mut budget: JsonBudget, value: str) fails { Error } {
-    json_charge(mut budget.source, value.len())?
+    charge_budget(mut budget.source, value.len())?
     json_preflight(value)?
     let root = std.json.Cursor.new(value)
     try {
@@ -268,12 +263,12 @@ priv fn json_analyze(mut strings: Vec<JsonString>, plan: AnalysisPlan, mut budge
         stream.output_bytes = std.num.min(stream.output_bytes, budget.bytes)
         stream.synonym_bytes = std.num.min(stream.synonym_bytes, budget.bytes)
         let words = analyze_value(item.value, plan, mut stream)?
-        json_charge(mut budget.tokens, words.len())?
-        json_charge(mut budget.bytes, words.len() * 16)?
+        charge_budget(mut budget.tokens, words.len())?
+        charge_budget(mut budget.bytes, words.len() * 16)?
         item.tokens = Vec.with_capacity(words.len())
         for word in move words {
             let Token { text, position, position_length, .. } = move word
-            json_charge(mut budget.bytes, text.len())?
+            charge_budget(mut budget.bytes, text.len())?
             item.extent = std.num.max(item.extent, position + position_length)
             item.tokens.push(JsonToken { text: move text, position })
         }
@@ -293,8 +288,8 @@ priv fn project_json_groups(name: str, values: Vec<str>, plan: AnalysisPlan, ind
 priv fn project_json_field(field: SchemaField, values: Vec<str>, plan: AnalysisPlan,
                            mut budget: JsonBudget) -> TypedJsonProjection fails { Error } {
     let name = field.name
-    json_charge(mut budget.bytes, 24)?
-    json_charge(mut budget.bytes, name.len())?
+    charge_budget(mut budget.bytes, 24)?
+    charge_budget(mut budget.bytes, name.len())?
     let out = JsonTraversal { collect: true, expand_dots: field.expand_dots ?? false,
                               infer_dates: field.infer_dates ?? false }
     for value in values { json_root(mut out, mut budget, value)? }
@@ -307,7 +302,7 @@ priv fn project_json_field(field: SchemaField, values: Vec<str>, plan: AnalysisP
     for event in move events {
         let JsonEvent { path, kind, .. } = move event
         if groups.is_empty() || groups[groups.len() - 1].path != path {
-            json_charge(mut budget.bytes, 56 + path.len())?
+            charge_budget(mut budget.bytes, 56 + path.len())?
             groups.push(JsonGroup { path: move path })
         }
         let i = groups.len() - 1

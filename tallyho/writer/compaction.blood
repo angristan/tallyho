@@ -56,7 +56,7 @@ priv fn compact_record(seg: Segment, row: u64, mut words: CompactWords) -> Optio
     let bytes = segment_bytes(seg)[start..stop]
     if compressed || bytes[0] != 3 { return .None }
     let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
-    let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+    let size = read_varint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
     if size < 8 || size < cached_length(seg, row) { fail .Corrupt }
     let length: u64 = 0
     while length < size {

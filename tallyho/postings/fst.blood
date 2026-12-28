@@ -171,10 +171,6 @@ priv struct FstCursor<T: Copy> {
     edit: T
 }
 
-priv fn fst_uint(data: [u8], mut r: bind.Reader, limit: u64) -> u64 fails { Error } {
-    bind.unsigned(data, mut r, limit) catch { std.Malformed { .. } => fail .Corrupt }
-}
-
 // A frame resumes at the next sibling. Unary chains use constant stack
 // space. Each child consumes a nonempty interval of its parent's ranks.
 priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
@@ -185,7 +181,7 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
     let remaining = maximum
     let stack: Vec<FstCursor<T>> = []
     let r = bind.reader_with_budget(root, 0, 0)
-    let header = fst_uint(data, mut r, (end - base) * 2 + 1)?
+    let header = read_varint(data, mut r, (end - base) * 2 + 1)?
     if header / 2 != end - base { fail .Corrupt }
     let frame = FstCursor {
         offset: root, at: r.at, left: 0, rank: base, end,
@@ -201,8 +197,7 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
             }
             if accepted && prefix {
                 let size = frame.end - frame.rank
-                if size > remaining { fail .Limit }
-                remaining -= size
+                charge_budget(mut remaining, size)?
                 for i in frame.rank..frame.end { hits.push(i) }
                 frame.rank = frame.end
             } else {
@@ -215,7 +210,7 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
                     frame.rank += 1
                 }
                 r.at = frame.at
-                frame.left = fst_uint(data, mut r, frame.end - frame.rank)?
+                frame.left = read_varint(data, mut r, frame.end - frame.rank)?
                 frame.at = r.at
             }
             entering = false
@@ -227,15 +222,15 @@ priv fn fst_walk<T: Copy>(data: [u8], root: u64, base: u64, end: u64,
             continue
         }
         r.at = frame.at
-        let label = fst_uint(data, mut r, 0x10ffff)?
+        let label = read_varint(data, mut r, 0x10ffff)?
         if (label >= 0xd800 && label <= 0xdfff) || label + 1 <= frame.previous { fail .Corrupt }
         frame.previous = label + 1
-        let target = fst_uint(data, mut r, frame.offset)?
+        let target = read_varint(data, mut r, frame.offset)?
         if target >= frame.offset { fail .Corrupt }
         frame.at = r.at
         frame.left -= 1
         r.at = target
-        header = fst_uint(data, mut r, (frame.end - frame.rank) * 2 + 1)?
+        header = read_varint(data, mut r, (frame.end - frame.rank) * 2 + 1)?
         let count = header / 2
         if count == 0 { fail .Corrupt }
         let rank = frame.rank

@@ -95,7 +95,7 @@ priv fn suggest_plan(index: Index, request: SuggestQuery) -> SuggestPlan fails {
         if ids.len() > 65536 { fail .Limit }
         let bytes: u64 = 4_194_304
         for id in ids {
-            json_charge(mut bytes, id.len())?
+            charge_budget(mut bytes, id.len())?
             let _ = plan.ids.insert_str_view(id)
         }
     }
@@ -115,7 +115,7 @@ priv fn suggest_plan(index: Index, request: SuggestQuery) -> SuggestPlan fails {
         for seg in index.segments {
             let terms: Vec<SuggestTerm> = []
             let ordinals = suggest_expand(seg, request.field, t.text, prefix, radius, remaining)?
-            json_charge(mut remaining, ordinals.len())?
+            charge_budget(mut remaining, ordinals.len())?
             expansion_read_ahead(seg, ordinals.len())
             for ordinal in ordinals {
                 let key = term_word(seg, ordinal)?
@@ -127,8 +127,8 @@ priv fn suggest_plan(index: Index, request: SuggestQuery) -> SuggestPlan fails {
                 let info = term_info(seg, ordinal)?
                 let df: u64 = 0
                 if !seg.all_live || request.allowed_ids.is_some() {
-                    json_charge(mut plan.remaining, info.df)?
-                    json_charge(mut plan.bytes, info.length)?
+                    charge_budget(mut plan.remaining, info.df)?
+                    charge_budget(mut plan.bytes, info.length)?
                     let _ = scan_until(seg, ordinal, .None, std.sync.WaitFlag.new()) { item =>
                         if suggest_visible(seg, item.row, request.allowed_ids.is_some(), plan.ids) { df += 1 }
                         true
@@ -248,7 +248,7 @@ priv fn suggest_segment(seg: Segment, s: u64, stride: u64, request: SuggestQuery
                 if state.matched < i { return true }
                 if last && !search_hits {
                     state.choices[i] = term.slot.to_u16()
-                    json_charge(mut output.render_bytes, request.text.len() + 256 * plan.tokens.len())?
+                    charge_budget(mut output.render_bytes, request.text.len() + 256 * plan.tokens.len())?
                     suggest_add(mut output, request, plan, state, state.score + w.quality, state.edits + w.edits, 1)?
                     return true
                 }
@@ -307,8 +307,8 @@ priv fn suggest_run(index: Index, request: SuggestQuery, search_hits: bool) -> S
             for i in 0..plan.tokens.len() {
                 for term in plan.terms[i * index.segments.len() + s] {
                     let info = term_info(seg, term.ordinal)?
-                    json_charge(mut plan.remaining, info.df)?
-                    json_charge(mut plan.bytes, info.length)?
+                    charge_budget(mut plan.remaining, info.df)?
+                    charge_budget(mut plan.bytes, info.length)?
                 }
             }
             suggest_segment(seg, s, index.segments.len(), request, plan, search_hits, mut output)?

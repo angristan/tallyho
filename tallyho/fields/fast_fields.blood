@@ -135,13 +135,13 @@ priv fn fast_tag_budget(field: FastField) -> FastTagBudget {
 }
 
 priv fn fast_tag_matches(columns: Columns, row: u64, tag: Field, name: str, mut budget: FastTagBudget) -> bool fails { Error } {
-    json_charge(mut budget.work, 1)?
-    json_charge(mut budget.bytes, tag.name.len())?
+    charge_budget(mut budget.work, 1)?
+    charge_budget(mut budget.bytes, tag.name.len())?
     if tag.name != name { return false }
     if columns.indirect.contains(name) {
         let .Some(col) = columns.tags.get_view(name) else { fail .Corrupt }
-        json_charge(mut budget.bytes, tag_size(col, tag_ordinals(col, row)[0].to_u64()))?
-    } else { json_charge(mut budget.bytes, tag.value.len())? }
+        charge_budget(mut budget.bytes, tag_size(col, tag_ordinals(col, row)[0].to_u64()))?
+    } else { charge_budget(mut budget.bytes, tag.value.len())? }
     true
 }
 

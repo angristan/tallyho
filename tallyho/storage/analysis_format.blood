@@ -152,14 +152,14 @@ priv fn pack_filters(a: Analyzer, mut out: Vec<u8>) fails { Error } {
 priv fn read_filters(bytes: [u8], mut r: bind.Reader, mut a: Analyzer) fails { Error } {
     let n = json_row_count(bytes, mut r, 1024, 1)?
     for _ in 0..n { a.compounds.push(json_row_text(bytes, mut r, 256)?) }
-    let width = posting_uint(bytes, mut r, 4)?
+    let width = read_varint(bytes, mut r, 4)?
     if width == 1 { fail .Corrupt }
     if width != 0 { a.shingle_width = .Some(width) }
 }
 
 priv fn read_declarations(bytes: [u8], mut r: bind.Reader, mut analyzer: Analyzer,
                           filtered: bool, extended: bool, greedy: bool) -> Vec<FieldAnalysis> fails { Error } {
-    let count = posting_uint(bytes, mut r, 1024)?
+    let count = read_varint(bytes, mut r, 1024)?
     let declarations: Vec<FieldAnalysis> = []
     let names = Set.new<str>()
     for _ in 0..count {
@@ -181,10 +181,10 @@ priv fn read_declarations(bytes: [u8], mut r: bind.Reader, mut analyzer: Analyze
         for field in mut declarations { read_chain(bytes, mut r, mut field.analyzer)? }
     }
     if greedy {
-        if posting_uint(bytes, mut r, 1)? == 1 { analyzer.tantivy_compounds = .Some(true) }
+        if read_varint(bytes, mut r, 1)? == 1 { analyzer.tantivy_compounds = .Some(true) }
         let enabled = greedy_compounds(analyzer)
         for field in mut declarations {
-            if posting_uint(bytes, mut r, 1)? == 1 { field.analyzer.tantivy_compounds = .Some(true) }
+            if read_varint(bytes, mut r, 1)? == 1 { field.analyzer.tantivy_compounds = .Some(true) }
             if greedy_compounds(field.analyzer) { enabled = true }
         }
         if !enabled { fail .Corrupt }

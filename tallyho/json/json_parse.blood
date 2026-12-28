@@ -36,8 +36,7 @@ priv fn json_key_list(text: str, mut at: u64) -> Vec<str> fails { Error } {
         let key = json_query_key(text, mut at)?
         // json_child adds one separator and two hex digits per decoded byte.
         let size = 1 + key.len() * 2
-        if size > remaining { fail .Limit }
-        remaining -= size
+        charge_budget(mut remaining, size)?
         keys.push(move key)
         json_key_space(text, mut at)
         if query_take(text, mut at, ']') { break }

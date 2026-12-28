@@ -173,8 +173,7 @@ priv fn queue_term(mut heap: std.BinaryHeap<TermHead>, index: Index, query: Term
     if ordinal == term_count(seg) || term_field(seg, ordinal) != query.field { return }
     let word = term_word(seg, ordinal)?
     if !word.starts_with(query.prefix) { return }
-    if word.len() > budget.strings { fail .Limit }
-    budget.strings -= word.len()
+    charge_budget(mut budget.strings, word.len())?
     heap.push(TermHead { word: word.clone(), segment, ordinal })
 }
 
@@ -209,7 +208,7 @@ priv fn term_membership(index: Index, filter: Query, limit: u64) -> Vec<Vec<bool
     let fields = Map.new<str, FieldStats>()
     let json_work = JSON_QUERY_WORK
     for seg in index.segments {
-        json_charge(mut remaining, row_count(seg))?
+        charge_budget(mut remaining, row_count(seg))?
         let mask: Vec<bool> = Vec.with_capacity(row_count(seg))
         if filter.clauses.is_empty() && filter.nodes.is_empty() {
             for i in 0..row_count(seg) { mask.push(allowed(seg, i, filter, plan)) }

@@ -19,8 +19,7 @@ priv fn append_set_value(field: SchemaField, value: TypedValue, mut clause: Clau
     match schema_key(field, value)? {
         .Numeric(n) => clause.numbers.push(n),
         .Tag(key) => {
-            if key.len() > remaining { fail .Limit }
-            remaining -= key.len()
+            charge_budget(mut remaining, key.len())?
             clause.terms.push(key.clone())
         },
         .Words(_) => fail .Invalid,
@@ -41,8 +40,7 @@ priv fn plan_typed_set(c: Clause, mut clause: SearchClause) fails { Error } {
     if c.terms.is_empty() { fail .Invalid }
     let remaining: u64 = 65536
     for key in c.terms {
-        if key.len() > remaining { fail .Limit }
-        remaining -= key.len()
+        charge_budget(mut remaining, key.len())?
     }
     clause.words = c.terms.clone()
     clause.words.sort()

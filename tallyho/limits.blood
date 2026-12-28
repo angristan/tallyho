@@ -1,0 +1,22 @@
+namespace tallyho
+
+// On-disk byte limits. The builder reserves 16 bytes for segment framing.
+priv const MAX_FILE: u64 = 268_435_456
+priv const MAX_LIST: u64 = 1_048_576
+priv const BUILDER_SEGMENT_LIMIT: u64 = MAX_FILE - 16
+priv const BUILDER_DOCUMENT_LIMIT: u64 = 16_777_216
+
+// Collectors share these limits across segments and shards.
+priv const AGG_BUCKET_LIMIT: u64 = 100_000
+priv const AGG_DISTINCT: u64 = 100_000
+priv const AGG_SAMPLES: u64 = 1_000_000
+priv const AGG_DEPTH_LIMIT: u64 = 8
+priv const AGG_WORK: u64 = 16_777_216
+priv const AGG_BYTES: u64 = 268_435_456
+
+// Check before subtracting so a failed charge leaves the budget intact.
+@inline
+priv fn charge_budget(mut remaining: u64, amount: u64) fails { Error } {
+    if amount > remaining { fail .Limit }
+    remaining -= amount
+}

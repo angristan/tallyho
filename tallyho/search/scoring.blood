@@ -91,7 +91,7 @@ priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str
     for clause in plan.clauses {
         if clause.kind != "regex_phrase" || !clause.lexical || clause.boost == 0.0 { continue }
         if index.fields.get_view(clause.field).is_none() || fields.get_view(clause.field).is_some() { continue }
-        if bytes != std.u64.MAX { json_charge(mut bytes, 128 + clause.field.len())? }
+        if bytes != std.u64.MAX { charge_budget(mut bytes, 128 + clause.field.len())? }
         let _ = fields.ensure_str(clause.field, FieldStats { frequency: Map.new() })
     }
     for seg in index.segments {
@@ -110,7 +110,7 @@ priv fn add_text_frequencies(index: Index, plan: SearchPlan, mut fields: Map<str
                         let df = live_frequency(seg, term, seg.all_live || plan.tantivy_stats, stop)?
                         if df == 0 { continue }
                         let field = term_field(seg, term)
-                        if bytes != std.u64.MAX { json_charge(mut bytes, 128 + field.len() + word.len())? }
+                        if bytes != std.u64.MAX { charge_budget(mut bytes, 128 + field.len() + word.len())? }
                         let slot = fields.ensure_str(field, FieldStats { frequency: Map.new() })
                         let values = fields.values_view_mut()
                         let at = values[slot].frequency.ensure_str(word, 0)
@@ -413,7 +413,7 @@ priv fn combined_stats(shards: Vec<Index>, plan: SearchPlan, mut work: u64, mut 
         for index in shards { add_text_frequencies(index, plan, mut fields, mut bytes)? }
         for i in 0..fields.len() {
             for index in shards {
-                json_charge(mut bytes, 1 + fields.keys_view()[i].len())?
+                charge_budget(mut bytes, 1 + fields.keys_view()[i].len())?
                 let info = index.fields.lookup(fields.keys_view()[i]) ?? FieldTotals {}
                 let stats = fields.values_view_mut()
                 add_population(mut stats[i], info, index.physical_rows, plan)?
@@ -422,7 +422,7 @@ priv fn combined_stats(shards: Vec<Index>, plan: SearchPlan, mut work: u64, mut 
     }
     if plan.needs_exact_stats {
         for clause in plan.clauses {
-            if !clause.exact_slot.is_empty() && clause.boost > 0.0 { json_charge(mut bytes, 256)? }
+            if !clause.exact_slot.is_empty() && clause.boost > 0.0 { charge_budget(mut bytes, 256)? }
         }
         for index in shards { add_exact_stats(index, plan, mut fields, mut work)? }
     }
@@ -432,7 +432,7 @@ priv fn combined_stats(shards: Vec<Index>, plan: SearchPlan, mut work: u64, mut 
             collect_json_stats(index, plan, mut paths, mut work)?
             for i in 0..paths.len() {
                 let path = paths.values_view()[i]
-                json_charge(mut bytes, 128 + paths.keys_view()[i].len())?
+                charge_budget(mut bytes, 128 + paths.keys_view()[i].len())?
                 let slot = fields.ensure_str(paths.keys_view()[i], FieldStats { frequency: Map.new() })
                 let stats = fields.values_view_mut()
                 if path.documents > std.u64.MAX - stats[slot].documents ||
@@ -440,7 +440,7 @@ priv fn combined_stats(shards: Vec<Index>, plan: SearchPlan, mut work: u64, mut 
                 stats[slot].documents += path.documents
                 stats[slot].length += path.length
                 for j in 0..path.frequency.len() {
-                    json_charge(mut bytes, 64 + path.frequency.keys_view()[j].len())?
+                    charge_budget(mut bytes, 64 + path.frequency.keys_view()[j].len())?
                     let at = stats[slot].frequency.ensure_str(path.frequency.keys_view()[j], 0)
                     let counts = stats[slot].frequency.values_view_mut()
                     let df = path.frequency.values_view()[j]

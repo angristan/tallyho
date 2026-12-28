@@ -54,7 +54,7 @@ priv fn read_embedding(name: str, bytes: [u8]) -> DecodedEmbedding fails { Error
     if field != name || !valid_name(field) { fail .Corrupt }
     let model = json_row_text(bytes, mut r, 1024)?
     if model.trim().is_empty() { fail .Corrupt }
-    let n = posting_uint(bytes, mut r, EMBEDDING_DIMENSIONS)?
+    let n = read_varint(bytes, mut r, EMBEDDING_DIMENSIONS)?
     let (values, scale) = embedding_values(bytes[3], bytes[r.at..], n)?
     let e = Embedding { field: move field, model: move model, values: move values }
     DecodedEmbedding { value: move e, scale }

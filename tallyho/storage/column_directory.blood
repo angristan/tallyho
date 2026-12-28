@@ -163,7 +163,7 @@ priv fn table_size(bytes: [u8], mut r: bind.Reader, maximum: u64) -> u64 fails {
             return value
         }
     }
-    posting_uint(bytes, mut r, maximum)?
+    read_varint(bytes, mut r, maximum)?
 }
 
 priv fn read_table_records(bytes: [u8], mut r: bind.Reader, docs: u64, stored: u64, end: u64, wire: u32,
@@ -240,7 +240,7 @@ priv fn table_name(bytes: [u8], mut r: bind.Reader, mut names: Set<str>) -> str 
 
 priv fn read_table_columns(bytes: [u8], mut r: bind.Reader, docs: u64, mut table: ColumnDirectory,
                            mut columns: Columns, mut names: Set<str>) fails { Error } {
-    let text = posting_uint(bytes, mut r, TABLE_FIELDS)?
+    let text = read_varint(bytes, mut r, TABLE_FIELDS)?
     if text < 2 || text * docs > bytes.len - r.at { fail .Corrupt }
     for _ in 0..text {
         let name = table_name(bytes, mut r, mut names)?
@@ -252,7 +252,7 @@ priv fn read_table_columns(bytes: [u8], mut r: bind.Reader, docs: u64, mut table
         }
         table.norms.insert(move name, move col)
     }
-    let numbers = posting_uint(bytes, mut r, TABLE_FIELDS)?
+    let numbers = read_varint(bytes, mut r, TABLE_FIELDS)?
     let pages = (docs + 63) / 64
     for _ in 0..numbers {
         let name = table_name(bytes, mut r, mut names)?
@@ -299,7 +299,7 @@ priv fn read_term_bands(bytes: [u8], mut r: bind.Reader, words: u64, mut table: 
         if !table.norms.contains(name) || (n != 0 && !(table.bands[table.bands.len() - 1].field.cmp(name) is .Less)) {
             fail .Corrupt
         }
-        let count = posting_uint(bytes, mut r, words - n)?
+        let count = read_varint(bytes, mut r, words - n)?
         if count == 0 { fail .Corrupt }
         n += count
         table.bands.push(TermBand { field: move name, end: n })
@@ -322,9 +322,9 @@ priv fn term_triple(bytes: [u8], mut r: bind.Reader, remaining: u64, docs: u64)
         r.at += 3
         if length > remaining || df > docs { fail .Corrupt }
     } else {
-        size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
-        length = posting_uint(bytes, mut r, remaining)?
-        df = posting_uint(bytes, mut r, docs)?
+        size = read_varint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+        length = read_varint(bytes, mut r, remaining)?
+        df = read_varint(bytes, mut r, docs)?
     }
     if size == 0 || length == 0 || df == 0 { fail .Corrupt }
     (size, length, df)

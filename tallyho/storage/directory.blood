@@ -139,7 +139,7 @@ priv fn decode_metadata(bytes: [u8], size: u64) -> Metadata fails { Error } {
 // introduce each field exactly once in directory order before reusing it.
 priv fn read_value_order(bytes: [u8], mut r: bind.Reader, row: Row, version: u32) -> Vec<u64> fails { Error } {
     let fields = row.lengths.len()
-    let count = posting_uint(bytes, mut r, 65536)?
+    let count = read_varint(bytes, mut r, 65536)?
     // Shared text appears in both streams. Check the exact logical total
     // against the pinned schema once we know which names share storage.
     let columns = row.tags.len() + row.numbers.len()
@@ -152,7 +152,7 @@ priv fn read_value_order(bytes: [u8], mut r: bind.Reader, row: Row, version: u32
     let next: u64 = 0
     let remaining = BUILDER_DOCUMENT_LIMIT
     for _ in 0..count {
-        let ordinal = posting_uint(bytes, mut r, fields - 1)?
+        let ordinal = read_varint(bytes, mut r, fields - 1)?
         if ordinal > next { fail .Corrupt }
         if ordinal == next { next += 1 }
         // A short sequence of repeated ordinals can expand into many copies
@@ -233,7 +233,7 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
     let cost: u64 = 0
     for i in 0..docs {
         let id: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
-        let flags = posting_uint(bytes, mut r, 2 * BUILDER_DOCUMENT_LIMIT + 1)?
+        let flags = read_varint(bytes, mut r, 2 * BUILDER_DOCUMENT_LIMIT + 1)?
         if blocked && flags == 0 && remaining == 0 {
             let block = read_record_block(bytes, mut r, i, docs - i, at, end - at, block_limit)?
             blocks.push(block)
@@ -241,7 +241,7 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
             remaining = block.count
             inside = 0
             raw = block.raw
-            flags = posting_uint(bytes, mut r, 2 * raw)?
+            flags = read_varint(bytes, mut r, 2 * raw)?
         }
         let length = flags >> 1
         if id.is_empty() || length == 0 { fail .Corrupt }
@@ -305,8 +305,8 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
     for i in 0..words {
         let field: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
         let word: str = bind.Pack.unpack(bytes, mut r) catch { e => fail .Corrupt }
-        let length = posting_uint(bytes, mut r, stored - at)?
-        let df = posting_uint(bytes, mut r, docs)?
+        let length = read_varint(bytes, mut r, stored - at)?
+        let df = read_varint(bytes, mut r, docs)?
         let crc = directory_crc(bytes, mut r)?
         if length == 0 || df == 0 { fail .Corrupt }
         if word.is_empty() { has_empty = true }
@@ -341,7 +341,7 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
                     fail .Corrupt
                 }
                 if version >= CAPABILITY_FORMAT {
-                    let n = posting_uint(bytes, mut r, 1024)?
+                    let n = read_varint(bytes, mut r, 1024)?
                     if n == 0 { fail .Corrupt }
                     for _ in 0..n {
                         let f: FieldLayout = bind.Pack.unpack(bytes, mut r) catch { _ => fail .Corrupt }
@@ -379,7 +379,7 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
             let bounds = Vec.filled(row.lengths.len(), 0u64)
             for i in 0..row.lengths.len() {
                 let length = row.lengths[i]
-                let end = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+                let end = read_varint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
                 if length.value < 0 || length.value > BUILDER_DOCUMENT_LIMIT.to_i64() ||
                    (length.value == 0) != (end == 0) {
                     fail .Corrupt
@@ -427,7 +427,7 @@ priv fn read_plain_directory(bytes: [u8], size: u64, wire: u32, version: u32, re
         table.allow_dates = (wire & JSON_OPTIONS_FORMAT) != 0
         json_rows = Vec.with_capacity(rows.len())
         for _ in 0..rows.len() {
-            let length = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+            let length = read_varint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
             if length == 0 || r.at > bytes.len || length > bytes.len - r.at { fail .Corrupt }
             json_rows.push(decode_json_row(bytes[r.at..r.at + length], mut table)?)
             r.at += length

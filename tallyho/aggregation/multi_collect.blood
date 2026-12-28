@@ -44,11 +44,9 @@ priv struct MultiBudget {
 priv fn multi_range_keys(level: Level, mut remaining: u64) fails { Error } {
     if level.ranges.len() > 1024 { fail .Limit }
     let bytes = term_options(level)?
-    if bytes > remaining { fail .Limit }
-    remaining -= bytes
+    charge_budget(mut remaining, bytes)?
     for r in level.ranges {
-        if r.key.len() > remaining { fail .Limit }
-        remaining -= r.key.len()
+        charge_budget(mut remaining, r.key.len())?
     }
 }
 

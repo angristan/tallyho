@@ -1,13 +1,5 @@
 namespace tallyho
 
-priv const AGG_BUCKET_LIMIT: u64 = 100_000
-priv const AGG_DISTINCT: u64 = 100_000
-priv const AGG_SAMPLES: u64 = 1_000_000
-priv const AGG_DEPTH_LIMIT: u64 = 8
-
-priv const AGG_WORK: u64 = 16_777_216
-priv const AGG_BYTES: u64 = 268_435_456
-
 priv struct Group {
     children: Map<str, u64>
     heap: u64 = 0
@@ -272,8 +264,7 @@ priv fn reserve_samples(mut state: Collector, slot: u64, count: u64, level: Leve
     if limit <= AGG_SAMPLES && count > AGG_SAMPLES - state.samples { fail .Limit }
     if state.groups[slot].samples.is_empty() {
         let bytes = level.percentiles.len() * 8
-        if bytes > state.output { fail .Limit }
-        state.output -= bytes
+        charge_budget(mut state.output, bytes)?
     }
     if limit > AGG_SAMPLES { state.raised_samples += count } else { state.samples += count }
 }
@@ -331,11 +322,11 @@ priv fn collect_level(mut state: Collector, level: Level, source: LevelSource, p
         let count: u64 = 0
         if columns.unique_tags {
             for key in columns.tags.keys_view() {
-                json_charge(mut budget.work, 1)?
-                json_charge(mut budget.bytes, key.len())?
+                charge_budget(mut budget.work, 1)?
+                charge_budget(mut budget.bytes, key.len())?
             }
             if columns.tags.get_view(level.field) is .Some(col) {
-                json_charge(mut budget.bytes, table_tag(col, row).len())?
+                charge_budget(mut budget.bytes, table_tag(col, row).len())?
                 count = 1
             }
         }
@@ -524,8 +515,7 @@ priv fn fill_empty_buckets(mut state: Collector, parent: u64, level: Level) fail
         let field = value_count_field(level)
         charge_group(mut state, field.len())?
         let bytes = level.percentiles.len() * 16
-        if bytes > state.output { fail .Limit }
-        state.output -= bytes
+        charge_budget(mut state.output, bytes)?
         let _ = insert_group(mut state, parent, field, 0)?
         return
     }

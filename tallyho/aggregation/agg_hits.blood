@@ -248,8 +248,8 @@ priv fn charge_tree_rank(columns: Columns, row: u64, query: Query, mut work: u64
     charge_rank_field(columns, row, query.sort, mut work, mut bytes)?
     charge_rank_field(columns, row, query.tie_break, mut work, mut bytes)?
     if query.weight_by_field is .Some(name) {
-        json_charge(mut bytes, name.len())?
-        json_charge(mut work, 1)?
+        charge_budget(mut bytes, name.len())?
+        charge_budget(mut work, 1)?
     }
     if query.decay.amplitude != 0.0 {
         charge_rank_field(columns, row, query.decay.field, mut work, mut bytes)?
@@ -259,9 +259,9 @@ priv fn charge_tree_rank(columns: Columns, row: u64, query: Query, mut work: u64
 priv fn charge_rank_field(columns: Columns, row: u64, name: str, mut work: u64, mut bytes: u64)
     fails { Error } {
     if name.is_empty() { return }
-    json_charge(mut bytes, name.len())?
+    charge_budget(mut bytes, name.len())?
     if columns.numbers.get_view(name) is .Some(col) {
-        json_charge(mut work, numeric_span(col, row).len)?
+        charge_budget(mut work, numeric_span(col, row).len)?
     }
 }
 

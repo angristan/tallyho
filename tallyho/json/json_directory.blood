@@ -3,7 +3,7 @@ namespace tallyho
 // Mirror the positional Pack layout. Even the shortest element must fit
 // in the remaining input before reserving from a wire count.
 priv fn json_row_count(bytes: [u8], mut r: bind.Reader, limit: u64, minimum: u64) -> u64 fails { Error } {
-    let count = posting_uint(bytes, mut r, limit)?
+    let count = read_varint(bytes, mut r, limit)?
     if count > (bytes.len - r.at) / minimum { fail .Corrupt }
     count
 }
@@ -55,14 +55,14 @@ priv fn json_integer_count(signed: Vec<i64>, unsigned: Vec<i64>) -> u64 fails { 
 priv fn json_row_string(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget) -> JsonString fails { Error } {
     let value = json_row_text(bytes, mut r, std.num.min(budget.source, 65536))?
     budget.source -= value.len()
-    let ordinal = posting_uint(bytes, mut r, 4095)?
-    let extent = posting_uint(bytes, mut r, std.num.max(1u64, value.len()))?
+    let ordinal = read_varint(bytes, mut r, 4095)?
+    let extent = read_varint(bytes, mut r, std.num.max(1u64, value.len()))?
     let n = json_row_count(bytes, mut r, budget.tokens, 2)?
     budget.tokens -= n
     let tokens: Vec<JsonToken> = Vec.with_capacity(n)
     for _ in 0..n {
         let text = json_row_text(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
-        let position = posting_uint(bytes, mut r, extent)?
+        let position = read_varint(bytes, mut r, extent)?
         tokens.push(JsonToken { text: move text, position })
     }
     JsonString { value: move value, ordinal, extent, tokens: move tokens }
@@ -70,7 +70,7 @@ priv fn json_row_string(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget)
 
 priv fn json_row_group(bytes: [u8], mut r: bind.Reader, mut budget: JsonBudget, move path: str,
                        allow_dates: bool) -> JsonGroup fails { Error } {
-    let flags = posting_uint(bytes, mut r, if allow_dates { 3u64 } else { 1u64 })?
+    let flags = read_varint(bytes, mut r, if allow_dates { 3u64 } else { 1u64 })?
     let has_null = (flags & 1) != 0
     let before = budget.values
     if has_null {
@@ -118,7 +118,7 @@ priv fn decode_json_row(bytes: [u8], mut table: JsonPathReader) -> Vec<TypedJson
     let fields: Vec<TypedJsonProjection> = Vec.with_capacity(n)
     for _ in 0..n {
         let name = json_row_text(bytes, mut r, 1024)?
-        let roots = posting_uint(bytes, mut r, budget.values)?
+        let roots = read_varint(bytes, mut r, budget.values)?
         if roots == 0 { fail .Corrupt }
         budget.values -= roots
         let count = json_row_count(bytes, mut r, budget.values, 7)?

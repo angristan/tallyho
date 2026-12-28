@@ -27,9 +27,9 @@ priv fn pack_record_block(block: RecordBlock, mut out: Vec<u8>) {
 
 priv fn read_record_block(bytes: [u8], mut r: bind.Reader, first: u64, remaining: u64,
                           offset: u64, available: u64, limit: u64 = RECORD_BYTES) -> RecordBlock fails { Error } {
-    let count = posting_uint(bytes, mut r, std.num.min(remaining, limit / 2))?
-    let raw = posting_uint(bytes, mut r, limit)?
-    let stored = posting_uint(bytes, mut r, std.num.min(raw, available))?
+    let count = read_varint(bytes, mut r, std.num.min(remaining, limit / 2))?
+    let raw = read_varint(bytes, mut r, limit)?
+    let stored = read_varint(bytes, mut r, std.num.min(raw, available))?
     // Even a minimal gzip member needs its header, deflate stream and trailer.
     if count < 2 || raw < count * 2 || stored < 20 || stored >= raw { fail .Corrupt }
     RecordBlock { first, count, offset, raw, stored, crc: directory_crc(bytes, mut r)? }

@@ -104,7 +104,7 @@ priv fn word_ordinal(seg: Segment, code: u8, bytes: [u8], mut r: bind.Reader) ->
 
 priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Document fails { Error } {
     let r = bind.reader_with_budget(1, BUILDER_DOCUMENT_LIMIT, 0)
-    let size = posting_uint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
+    let size = read_varint(bytes, mut r, BUILDER_DOCUMENT_LIMIT)?
     if size < 8 || size < cached_length(seg, row) { fail .Corrupt }
     let buffer = std.bytes.Bytes.with_capacity(size)
     let first = true
@@ -115,7 +115,7 @@ priv fn decode_words(seg: Segment, row: u64, bytes: [u8], move id: str) -> Docum
         let code = bytes[r.at]
         r.at += 1
         if code == 127 {
-            let n = posting_uint(bytes, mut r, size - buffer.len())?
+            let n = read_varint(bytes, mut r, size - buffer.len())?
             if r.at + n > bytes.len { fail .Corrupt }
             buffer.push_bytes(bytes[r.at..r.at + n])
             r.at += n

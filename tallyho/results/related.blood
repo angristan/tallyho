@@ -45,8 +45,7 @@ priv fn external_vector(index: Index, text: Vec<Field>, fields: Vec<str>) -> Ter
         if !fields.is_empty() && !fields.contains(field.name) { continue }
         check_access(index.schema, field.name, .TextIndex)?
         let size = field.name.len() + field.value.len()
-        if size > remaining { fail .Limit }
-        remaining -= size
+        charge_budget(mut remaining, size)?
         groups.push_entry(field.name.clone(), i)
         if groups.len() > 64 { fail .Limit }
     }

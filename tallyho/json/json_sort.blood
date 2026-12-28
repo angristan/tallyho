@@ -19,7 +19,7 @@ priv enum JsonSortValue {
 priv fn json_sort_number(values: Vec<i64>, plan: JsonSortPlan, mut work: u64)
     -> JsonSortValue fails { Error } {
     if values.is_empty() { return .Missing }
-    json_charge(mut work, if plan.first { 1 } else { values.len() })?
+    charge_budget(mut work, if plan.first { 1 } else { values.len() })?
     let best = values[0]
     if !plan.first {
         for i in 1..values.len() {
@@ -43,7 +43,7 @@ priv fn json_sort_value(fields: Vec<TypedJsonProjection>, plan: JsonSortPlan, mu
     let best: u64 = 0
     for i in 0..group.strings.len() {
         let value = group.strings[i].value
-        json_charge(mut work, json_comparison_work(value))?
+        charge_budget(mut work, json_comparison_work(value))?
         if plan.first { break }
         if i == 0 { continue }
         let order = value.cmp(group.strings[best].value)

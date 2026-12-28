@@ -61,8 +61,7 @@ priv fn encode_document(model: TextModel, mut encoder: ModelEncoder, mut doc: Ty
     // most 128 doubles, a 1 KiB name, model fingerprint and frame header.
     let frame = embedding_field(value)?
     let .Bytes(bytes) = frame.value else { fail .Invalid }
-    if bytes.len() > encoder.frames { fail .Limit }
-    encoder.frames -= bytes.len()
+    charge_budget(mut encoder.frames, bytes.len())?
     doc.fields.push(move frame)
     true
 }

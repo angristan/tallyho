@@ -34,8 +34,7 @@ priv struct PassageBudget {
 priv fn passage_weight(index: Index, field: str, word: str, mut budget: PassageBudget)
     -> u64 fails { Error } {
     if budget.weights.lookup(word) is .Some(weight) { return weight }
-    if index.segments.len() > budget.probes { fail .Limit }
-    budget.probes -= index.segments.len()
+    charge_budget(mut budget.probes, index.segments.len())?
     let key_bytes = field.len() + word.len()
     if index.segments.len() > budget.work / key_bytes { fail .Limit }
     budget.work -= index.segments.len() * key_bytes
@@ -46,8 +45,7 @@ priv fn passage_weight(index: Index, field: str, word: str, mut budget: PassageB
         for term in exact_terms(seg, field, word)? {
             if !seg.all_live {
                 let size = term_info(seg, term)?.length
-                if size > budget.bytes { fail .Limit }
-                budget.bytes -= size
+                charge_budget(mut budget.bytes, size)?
             }
             df += live_frequency(seg, term, seg.all_live)?
         }
@@ -156,8 +154,7 @@ priv fn passage_values(index: Index, seg: Segment, doc: Document, request: Passa
     let value_index: u64 = 0
     for item in doc.text {
         if item.name != request.field { continue }
-        if item.value.len() > budget.source { fail .Limit }
-        budget.source -= item.value.len()
+        charge_budget(mut budget.source, item.value.len())?
         let items = analyze_value(item.value, analysis, mut stream)?
         charge_highlights(items, plan, request.field, keep, [], mut budget.work)?
         let marks = snippet_marks(seg, items, plan, request.field, keep, [], mut cache, mut budget.work)?

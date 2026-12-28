@@ -136,8 +136,7 @@ priv fn prepare_source(mut update: PassageUpdate, base: Index, batch: PassageBat
     if update.legacy {
         for chunk in mut chunks { chunk.parts[0].continues = .None }
     }
-    if chunks.len() > remaining { fail .Limit }
-    remaining -= chunks.len()
+    charge_budget(mut remaining, chunks.len())?
     let unchanged = Vec.filled<bool>(chunks.len(), false)
     let reuse = Map.new<str, Address>()
     let cache = RecordCache {}
@@ -159,8 +158,7 @@ priv fn prepare_source(mut update: PassageUpdate, base: Index, batch: PassageBat
             cached_segment = at.segment
         }
         let prior = read_passage(seg, at.row, mut cache)?
-        if prior.text.len() > bytes { fail .Limit }
-        bytes -= prior.text.len()
+        charge_budget(mut bytes, prior.text.len())?
         if ordinal < chunks.len() && chunks[ordinal].text == prior.text &&
            std.json.encode(chunks[ordinal].parts) == std.json.encode(prior.parts) {
             unchanged[ordinal] = true

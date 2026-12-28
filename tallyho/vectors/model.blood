@@ -45,8 +45,8 @@ pub fn decode_text_model(bytes: [u8]) -> TextModel fails { Error } {
     let analyzer = std.json.decode<Analyzer>(analysis) catch { _ => fail .Corrupt }
     validate_analyzer(analyzer) catch { _ => fail .Corrupt }
     if std.json.encode(analyzer) != analysis { fail .Corrupt }
-    let n = posting_uint(data, mut r, LSA_WORDS)?
-    let dims = posting_uint(data, mut r, LSA_DIMENSIONS)?
+    let n = read_varint(data, mut r, LSA_WORDS)?
+    let dims = read_varint(data, mut r, LSA_DIMENSIONS)?
     if dims == 0 || dims > n || n * dims > LSA_CELLS ||
        r.at + n * (9 + 8 * dims) > data.len { fail .Corrupt }
     let vocabulary = Map.with_capacity<str, u64>(n)

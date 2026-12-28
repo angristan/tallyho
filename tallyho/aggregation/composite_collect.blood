@@ -6,8 +6,7 @@ priv fn composite_bins(mut input: MultiInput, columns: Columns, row: u64,
                        field: FastPlan, source: CompositeSource, limit: u64) -> Vec<i64> fails { Error } {
     let .Some(col) = columns.numbers.get_view(field.name) else { fail .Corrupt }
     let span = numeric_span(col, row)
-    if span.len > input.inputs { fail .Limit }
-    input.inputs -= span.len
+    charge_budget(mut input.inputs, span.len)?
     let grid = Level { kind: "date_histogram", interval: source.fixed_interval ?? 1,
                        calendar: source.calendar_interval.clone() }
     let seen = Set.new<i64>()

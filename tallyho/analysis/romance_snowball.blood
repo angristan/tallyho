@@ -1,0 +1,41 @@
+namespace tallyho
+
+@derive(Copy)
+priv struct RomanceRegions {
+    rv: u64
+    r1: u64
+    r2: u64
+}
+
+// Italian and Spanish classify vowels differently. Both record byte offsets
+// after each scalar. R1 and R2 follow successive vowel-to-consonant transitions.
+priv fn romance_regions(word: str, is_vowel: u32 -> bool) -> RomanceRegions {
+    let r = RomanceRegions { rv: word.len(), r1: word.len(), r2: word.len() }
+    let at: u64 = 0
+    let index: u64 = 0
+    let first = false
+    let second = false
+    let previous = false
+    for c: u32 in word.chars() {
+        at += std.text.scalar_len(word.byte(at))
+        let vowel = is_vowel(c)
+        if previous && !vowel {
+            if r.r1 == word.len() { r.r1 = at }
+            else if r.r2 == word.len() { r.r2 = at }
+        }
+        if index == 0 { first = vowel }
+        else if index == 1 { second = vowel }
+        else if r.rv == word.len() {
+            if (!second && vowel) || (second && (!first || !vowel)) { r.rv = at }
+        }
+        previous = vowel
+        index += 1
+    }
+    r
+}
+
+priv fn romance_drop(mut word: str, suffix: str, boundary: u64) -> bool {
+    if !word.ends_with(suffix) || word.len() - suffix.len() < boundary { return false }
+    word = word[0..word.len() - suffix.len()].clone()
+    true
+}
