@@ -33,9 +33,18 @@ priv fn write_report(output: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
+priv fn write_stderr_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe("$line\n")?
+}
+
+// A lost diagnostic must preserve the original failure status.
+priv fn diagnostic(line: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    write_stderr_line(line) catch { std.sys.IoError { .. } => return status }
+    status
+}
+
 priv fn report_error(mode: str, e: tallyho.Error) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("${mode}: ${benchmark_error(e)}")
-    1
+    diagnostic("${mode}: ${benchmark_error(e)}", 1)
 }
 
 priv fn benchmark_error(e: tallyho.Error) -> str {

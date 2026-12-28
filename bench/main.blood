@@ -28,7 +28,9 @@ priv fn run(size: u64) needs { std.sys.Stdio } fails { tallyho.Error } {
     let index = tallyho.in_memory(batch)?
     defer tallyho.close(move index)
     let build = std.perf.now_ns() - start
-    std.sys.Stdio.eprintln("docs=$size build_us=${build / 1000} data_bytes=${tallyho.stats(index).bytes}")
+    // These stderr rows are the only report. A lost row fails the benchmark.
+    let summary = "docs=$size build_us=${build / 1000} data_bytes=${tallyho.stats(index).bytes}"
+    write_stderr_line(summary) catch { _ => fail .Io }
     let queries: Vec<str> = ["component42", "migration", "review", "migration release", "body:\"check database\"", "migr*", "migart~*"]
     for text in queries {
         let q = tallyho.parse(text)?
@@ -42,7 +44,8 @@ priv fn run(size: u64) needs { std.sys.Stdio } fails { tallyho.Error } {
             if page.total != expected.total || !same_ranking(page.hits, expected.hits) { fail .Corrupt }
         }
         samples.sort()
-        std.sys.Stdio.eprintln("$text total=${expected.total} p50_ns=${samples[50]} p95_ns=${samples[95]} p99_ns=${samples[99]}")
+        let row = "$text total=${expected.total} p50_ns=${samples[50]} p95_ns=${samples[95]} p99_ns=${samples[99]}"
+        write_stderr_line(row) catch { _ => fail .Io }
     }
 }
 

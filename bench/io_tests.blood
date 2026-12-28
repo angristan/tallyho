@@ -1,5 +1,36 @@
 namespace measure
 
+// The standard BrokenPipe layer fails stdout only.
+priv layer ClosedStderr: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.BrokenPipe, "<stderr>")
+    }
+    ..
+}
+
+test "a closed stderr fails the benchmark report and preserves diagnostic exit codes" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.MemFs } {
+        provide { ClosedStderr } {
+            assert (try run(100)) is .Err(.Io)
+            assert report_error("stream", .Invalid) == 1
+            assert recall(["3", "Q4"]) == 2
+            assert store(["verify", "absent", "1"]) == 1
+        }
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "benchmark rows and diagnostics stay on stderr with distinct failure statuses" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.MemFs } {
+        write_stderr_line("docs=100")?
+        assert report_error("stream", .Io) == 1
+        assert recall(["3", "Q4"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "docs=100\nstream: I/O failure\nrecall options: invalid document or query\n"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
 test "whole requests accept the byte limit and consume just one extra byte on overflow" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("hello")
