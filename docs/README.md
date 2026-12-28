@@ -64,8 +64,10 @@ for pushes and pull requests. To repeat one job locally:
   mode. It builds the [quickstart](../examples/quickstart/default.nix) from a
   local Git mirror of the proposed library and checks its output and cleanup.
 
-The original `-A tests` and `-A integration` targets still work. The latter
-combines `ci.integration` and `ci.checks` in one build.
+`-A tests` runs the same tests without forcing cold mode. `-A integration`
+covers both `ci.integration` and `ci.checks`, with one workspace for both
+release builds. To check the quickstart on its own, run
+`nix-build examples/quickstart -A tests.output --no-out-link`.
 
 With Blood 0.0.25, run `blood pkg fetch` from the repository root. To work
 offline with Nix, run these tests inside the [temporary workspace setup](benchmarks/methods/search.md#run-blood-directly)

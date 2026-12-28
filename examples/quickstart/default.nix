@@ -1,10 +1,25 @@
 let
   pkgs = import ../../pkgs.nix;
   deps = import ../../nix/deps.nix { inherit pkgs; };
+  attrs =
+    finalAttrs:
+    pkgs.bloodBuild
+    // {
+      nativeBuildInputs = pkgs.bloodBuild.nativeBuildInputs ++ [
+        pkgs.git
+        pkgs.b3sum
+      ];
+      passthru.tests.output = pkgs.runCommand "tallyho-quickstart-check" { } ''
+        export HOME=$TMPDIR/home
+        mkdir -p "$HOME" "$TMPDIR/quickstart"
+        TMPDIR="$TMPDIR/quickstart" ${finalAttrs.finalPackage}/bin/quickstart > quickstart.out
+        diff -u ${./expected.txt} quickstart.out
+        rmdir "$TMPDIR/quickstart"
+        touch "$out"
+      '';
+    };
 in
-pkgs.runCommand "tallyho-quickstart" (pkgs.bloodBuild // {
-  nativeBuildInputs = pkgs.bloodBuild.nativeBuildInputs ++ [ pkgs.git pkgs.b3sum ];
-}) ''
+pkgs.runCommand "tallyho-quickstart" attrs ''
   export HOME=$TMPDIR/home BLOOD_CACHE_DIR=$TMPDIR/cache BLOOD_JOBS=$NIX_BUILD_CORES
   export BLOOD_PKG_CACHE=$TMPDIR/packages
   mkdir -p "$HOME" "$out/bin"
