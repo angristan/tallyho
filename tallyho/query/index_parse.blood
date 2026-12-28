@@ -208,22 +208,27 @@ priv fn prune_parsed(mut query: Query, mut keep: Vec<bool>, requirements: Vec<u6
     }
     let clauses = std.mem.take(mut query.clauses)
     let ids = Vec.filled<u64>(keep.len(), 0)
-    for i in 0..keep.len() {
-        if !keep[i] { continue }
-        ids[i] = query.clauses.len()
-        query.clauses.push(clauses[i].clone())
+    let clause_id: u64 = 0
+    for clause in move clauses {
+        if keep[clause_id] {
+            ids[clause_id] = query.clauses.len()
+            query.clauses.push(move clause)
+        }
+        clause_id += 1
     }
     if query.clauses.is_empty() { query.clauses.push(Clause { kind: "none" }) }
     let nodes = std.mem.take(mut query.nodes)
     let roots = Vec.filled<u64>(n, 0)
-    for i in 0..n {
-        if !live[i] { continue }
-        let node = nodes[i].clone()
-        if node.kind == "leaf" { node.clause = ids[node.clause] }
-        node.children.retain { child => live[child] }
-        for child in mut node.children { child = roots[child] }
-        roots[i] = query.nodes.len()
-        query.nodes.push(move node)
+    let node_id: u64 = 0
+    for node in move nodes {
+        if live[node_id] {
+            if node.kind == "leaf" { node.clause = ids[node.clause] }
+            node.children.retain { child => live[child] }
+            for child in mut node.children { child = roots[child] }
+            roots[node_id] = query.nodes.len()
+            query.nodes.push(move node)
+        }
+        node_id += 1
     }
     check_nodes(query)?
 }

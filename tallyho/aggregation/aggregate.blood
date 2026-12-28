@@ -153,8 +153,8 @@ priv fn charge_aggregation(mut state: Collector, work: u64, bytes: u64) fails { 
 
 // Index zero holds the root. Charge the complete path before copying a key:
 // a long parent can otherwise be repeated in every output record.
-priv fn ensure_group(mut state: Collector, parent: u64, key: str, order: i64) -> u64 fails { Error } {
-    if state.groups[parent].children.lookup(key) is .Some(slot) {
+priv fn ensure_group(mut state: Collector, parent: u64, key: view str, order: i64) -> u64 fails { Error } {
+    if state.groups[parent].children.lookup_str(key) is .Some(slot) {
         // A formatted label must identify one and only one numeric key.
         if state.groups[slot].order != order { fail .Limit }
         return slot
@@ -162,12 +162,12 @@ priv fn ensure_group(mut state: Collector, parent: u64, key: str, order: i64) ->
     insert_group(mut state, parent, key, order)?
 }
 
-priv fn insert_group(mut state: Collector, parent: u64, key: str, order: i64) -> u64 fails { Error } {
+priv fn insert_group(mut state: Collector, parent: u64, key: view str, order: i64) -> u64 fails { Error } {
     let slot = state.groups.len()
     let path_bytes = state.groups[parent].path_bytes + key.len()
     if slot > state.limit || path_bytes > state.output { fail .Limit }
     state.output -= path_bytes
-    state.groups[parent].children.insert(key.clone(), slot)
+    state.groups[parent].children.insert_str_view(key, slot)
     state.groups.push(Group { children: Map.new(), path_bytes, order })
     slot
 }
@@ -283,7 +283,7 @@ priv fn tag_bucket(mut state: Collector, level: Level, source: LevelSource, pare
     if level.kind == "facet" {
         let end = facet_end(key, level.prefix)
         if end == 0 { return .None }
-        return .Some(bucket_group(mut state, parent, name, key[0..end].clone(), 0)?)
+        return .Some(bucket_group(mut state, parent, name, key[0..end], 0)?)
     }
     if !accepts_term(mut state, source, key)? { return .None }
     .Some(bucket_group(mut state, parent, name, key, 0)?)

@@ -77,6 +77,25 @@ test "bucket lookups charge the spec name even when the bucket already exists" {
     assert (try bucket_group(mut state, 0, name, "y", 0)) is .Err(.Limit)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn existing_facet(mut state: Collector, level: Level, path: str) -> Option<u64> fails { Error } {
+    tag_bucket(mut state, level, LevelSource {}, 0, "", path)?
+}
+
+test "a repeated facet borrows its prefix and charges only the lookup" {
+    let level = Level { kind: "facet", field: "topic", prefix: "/" }
+    let state = new_collector(Aggregation { levels: [level.clone()] })
+    let prefix = "/a-long-component-that-needs-heap-storage"
+    let first = "$prefix/one"
+    let second = "$prefix/two"
+    state.bytes = first.len() + second.len()
+    state.output = prefix.len()
+    let slot = tag_bucket(mut state, level, LevelSource {}, 0, "", first)?
+    assert slot.is_some() && state.output == 0
+    assert existing_facet(mut state, level, second)? == slot
+    assert state.bytes == 0 && state.output == 0
+}
+
 test "numeric metrics charge field and spec lookups once while counting repeated samples" {
     let field = std.text.repeat("n", 256)
     let name = std.text.repeat("s", 128)
