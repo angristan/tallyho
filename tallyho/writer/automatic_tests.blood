@@ -21,6 +21,27 @@ test "automatic merges drain the eighth commit" {
     }
 }
 
+@timeout(ms: 10000)
+test "an inline merge worker lets the callback run and drains one pending check on return" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let (value, quiet) = with_auto_merges(root) { _ => 42u64 }
+        assert value == 42 && quiet.attempts == 0 && !std.sys.Fs.exists(root)?
+        let ((writes, rejected), report) = with_auto_merges(root) { commits =>
+            let writes = try auto_sequence(commits, 8)
+            (move writes, try auto_commit(commits, Batch { deletes: [""] }, .None))
+        }
+        assert writes is .Ok(8) && rejected is .Err(.Invalid)
+        assert report.attempts == 1 && report.published == 1 && report.failures == 0
+        let current = open_index(root)?
+        defer close(move current)
+        assert stats(current).generation == 9 && stats(current).documents == 8
+        assert payload(current) == "offset:7"
+    }
+}
+
 test "empty and rejected scopes never schedule; a foreground error still drains earlier work" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("tallyho")?

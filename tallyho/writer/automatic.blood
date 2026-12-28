@@ -79,11 +79,17 @@ pub fn with_auto_merges<T>(root: str, work: AutoCommits -> T from { work })
     let channel = std.sync.Channel.new<bool>(1)
     let commits = AutoCommits { root: root.clone(), pending: channel.sink() }
     let result = scope {
-        let task = fork { drain_merges(root, channel) }
+        // A fork can run inline, even on PoolTasks. The producer can't wait
+        // for its own signal. In that case drain only after closing the sink.
+        let producer = std.perf.thread_id()
+        let task = fork {
+            if std.perf.thread_id() == producer { Option<MergeReport>.None }
+            else { Option<MergeReport>.Some(drain_merges(root, channel)) }
+        }
         let value = work(commits)
         let AutoCommits { pending, .. } = move commits
         std.sync.Sink.release(move pending)
-        let report = task.join_ok()
+        let report = task.join_ok() ?? drain_merges(root, channel)
         (move value, report)
     }
     std.sync.Channel.release(move channel)

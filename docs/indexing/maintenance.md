@@ -82,8 +82,10 @@ One worker per scope waits for successful commits. It runs [the merge
 policy](#merge-small-segments) while the caller continues. A burst can
 leave at most one more request queued. The worker checks the latest
 snapshot on each request. When the callback returns, the scope closes
-the queue, drains pending work and joins the worker. A slow merge can
-delay return.
+the queue, drains pending work and joins the worker. If the scheduler
+runs the worker inline, the caller runs one check after the callback
+returns, provided at least one commit succeeded. A slow merge can delay
+return.
 
 - `report.attempts` counts maintenance calls, including no-ops.
 - `report.published` counts confirmed merge publications. A newer
