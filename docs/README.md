@@ -50,10 +50,16 @@ memory. Old mappings can hold disk space until readers close.
 ## Development and testing
 
 From the repository root, `nix-build --no-out-link` runs the library tests
-and builds `th`. `nix-build checks.nix --no-out-link` also checks the
-standalone example’s output and cleanup, the benchmark driver and the CLI.
-For a focused test, [prepare a Blood workspace](benchmarks/methods/search.md#run-blood-directly)
-and select a directory or a `*_tests.blood` file:
+and builds `th`. [CI](../.github/workflows/ci.yml) runs
+`nix-build checks.nix --no-out-link` on Linux x86-64 for pushes and pull
+requests. It also checks the benchmark driver and CLI and builds the
+[quickstart](../examples/quickstart/default.nix) against a local Git mirror
+of the proposed library. The example must print the expected results and
+remove its temporary index.
+
+With Blood 0.0.25, run `blood pkg fetch` from the repository root. To work
+offline with Nix, run these tests inside the [temporary workspace setup](benchmarks/methods/search.md#run-blood-directly)
+before it removes the package cache. Select a directory or a `*_tests.blood` file:
 
 ```sh
 blood test tallyho/phrase/
@@ -64,6 +70,13 @@ The [library](../tallyho/) is one Blood package. Keep tests beside the code
 they cover. For a change that spans directories, run `blood test tallyho/ bench/`
 and `blood check tallyho cli bench`. The [Nix workspace](../nix/workspace.nix)
 shows which sources each build includes.
+
+When changing the Blood pin, update [the workspace](../workspace.blood)
+and [Nix recipe](../nix/blood.nix) together and run `blood pkg update`.
+Keep compiler workarounds beside the affected code, with the upstream
+issue, any fix and the check that allows removal. Find them with
+`rg 'anomalyco/blood/(issues|pull)|view_escapes' tallyho bench nix tests`
+and repeat those checks with the new compiler.
 
 | Start in | Follow the implementation |
 | --- | --- |

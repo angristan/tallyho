@@ -1,0 +1,43 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Tests and static CLI (Linux x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Set up Nix 2.36.1
+        shell: bash
+        run: |
+          # The compiler needs v3 even when building a generic executable.
+          /lib64/ld-linux-x86-64.so.2 --help | grep -F 'x86-64-v3 (supported'
+
+          tmp=$(mktemp -d "$RUNNER_TEMP/nix.XXXXXXXX")
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd "$tmp"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+            https://releases.nixos.org/nix/nix-2.36.1/nix-2.36.1-x86_64-linux.tar.xz \
+            -o nix.tar.xz
+          echo 'f2e2db957cdd61d1553e1080e984044413cf46c714ce06ba2e2cc9b84297e678  nix.tar.xz' |
+            sha256sum --check --strict
+          tar -xJf nix.tar.xz
+          printf '%s\n' 'sandbox = true' 'sandbox-fallback = false' > nix.conf
+          ./nix-2.36.1-x86_64-linux/install --daemon --no-channel-add --yes \
+            --daemon-user-count 4 --nix-extra-conf-file "$tmp/nix.conf"
+          grep -Fxq 'sandbox = true' /etc/nix/nix.conf
+          grep -Fxq 'sandbox-fallback = false' /etc/nix/nix.conf
+          echo '/nix/var/nix/profiles/default/bin' >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test Tallyho, the quickstart and the CLI
+        env:
+          NIX_REMOTE: daemon
+        run: nix-build checks.nix --no-out-link --option allow-import-from-derivation false --cores 4
