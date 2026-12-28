@@ -11,13 +11,13 @@ Use hyphens or underscores in command names. For example, `field_stats`
 and `field-stats` are equivalent. Each index read opens a fresh snapshot,
 so results from separate commands may reflect different commits.
 
-For [short questions](hybrid.md#search-short-notes-without-a-vector),
+For [short questions](retrieval/hybrid.md#search-short-notes-without-a-vector),
 `th question-clauses` reads a question and returns weighted lexical
 clauses. Pass the clauses, any filters and the original question to
 `th search-notes INDEX`. Check `answer` before showing the first hit
 as an answer. The ranked list remains available after abstention.
 
-To try [local support](hybrid.md#check-for-local-support), use
+To try [local support](retrieval/hybrid.md#check-for-local-support), use
 `th support-clauses` on a field with positions. Both builders take
 `text` (up to 8,192 UTF-8 bytes), optional `field` (default `body`) and
 optional `analyzer`. Match the index analyzer. For example:
@@ -30,22 +30,22 @@ Use the returned array as `lexical.clauses`. To opt into the evidence
 check separately, pass `"evidence":{"text":"How many canvas bags?","intent":"Support"}`
 to `search-notes` or `search-passages`. Keep access filters in `lexical`.
 
-For semantic search, use [external vectors](hybrid.md) with
-`commit-vectors`, `knn` and `hybrid`, or [train a local encoder](lsa.md)
+For semantic search, use [external vectors](retrieval/hybrid.md) with
+`commit-vectors`, `knn` and `hybrid`, or [train a local encoder](retrieval/lsa.md)
 with `train-model`, `model-info`, `encode-text`, `commit-text` and
 `search-text`. A model path is separate from the index directory.
 `commit-vectors` defaults to bit-preserving `F64` and accepts
-[compact coordinates](hybrid.md#coordinate-precision) via `storage`.
+[compact coordinates](retrieval/hybrid.md#coordinate-precision) via `storage`.
 `min_cosine` is an inclusive bound on vector evidence, including in
-[hybrid queries](hybrid.md#ranking-and-filters).
-For [approximate search](ann.md#try-the-cli), use `build-ann`, `sync-ann`,
+[hybrid queries](retrieval/hybrid.md#ranking-and-filters).
+For [approximate search](retrieval/ann.md#try-the-cli), use `build-ann`, `sync-ann`,
 `ann-knn` and `ann-hybrid` with a separate `.ann` file. For text input,
-use [`suggest` or `typo-search`](suggestions.md) for short queries and
-[`spelling-search`](relevance.md#typo-tolerant-bm25-for-natural-language-queries)
+use [`suggest` or `typo-search`](results/suggestions.md) for short queries and
+[`spelling-search`](results/relevance.md#typo-tolerant-bm25-for-natural-language-queries)
 for longer queries. `th header INDEX ID` retrieves tags and numbers
 without reading the stored text.
 
-For [long conversations](conversations.md), preview message boundaries
+For [long conversations](retrieval/conversations.md), preview message boundaries
 with `split-passages`. Use `plan-passages INDEX` and `commit-passages INDEX`
 to replace conversations, then `search-passages INDEX` or
 `ann-passages INDEX GRAPH.ann` to find evidence grouped by conversation.
@@ -80,7 +80,7 @@ alongside the original `text`. It splits a token only when dictionary
 words cover it completely. `shingles` joins 2–4 consecutive positions.
 Here it returns tokens for `rain coat` and `coat sale`.
 
-Both [token filters](filter-tokens.md) accept `preserve_original`
+Both [token filters](analysis/filter-tokens.md) accept `preserve_original`
 (default `false`). Leave it off when chaining them: both require
 nonoverlapping byte spans, increasing positions and `position_length` 1.
 
@@ -95,7 +95,7 @@ operand at byte offset 4.
 On a typed index, `query-index INDEX TEXT` parses with the snapshot's
 analyzers and searches it. `parse-index INDEX` and `parse-index-lenient
 INDEX` read `{text, options?}` and return a query or a query with warnings.
-See [parsing with the index analyzer](index-parse.md) for stopwords,
+See [parsing with the index analyzer](search/index-parse.md) for stopwords,
 multi-token input and field-specific analysis.
 
 ## Inspect text
@@ -132,7 +132,7 @@ an empty postings stream.
 the maximum is 10,000. To continue, pass the last term as `after` with
 the same optional prefix. If supplied, `after` must start with the prefix.
 
-[`terms-with-prefix`](inspection-compatibility.md) ranks the full prefix
+[`terms-with-prefix`](results/inspect.md#compatibility-with-tantivy-py-0262) ranks the full prefix
 by document count and breaks ties alphabetically by UTF-8 bytes.
 The first request returns `red` with two documents and three occurrences.
 Filtering to `b` gives `red` and `rose`, each with one document and one
@@ -183,7 +183,7 @@ echo '{"id":"a","field":"body","query":{"clauses":[{"text":"fox"}]}}' | th snipp
 echo '{"id":"a","field":"body","query":{"clauses":[{"text":"fox"}]},"width":3}' | th best-passage "$idx"
 ```
 
-`snippet` centers the excerpt on the first match. [`best-passage`](passages.md)
+`snippet` centers the excerpt on the first match. [`best-passage`](results/passages.md)
 selects the window with the highest sum of matched token weights. It returns
 the original byte range, excerpt, relative spans, HTML and score. Only pass
 trusted markup to `open` and `close`: the renderer inserts them verbatim.
@@ -224,7 +224,7 @@ Pass similarity options directly to `similar` or under the optional
 `exclude_terms` to filter analyzed terms. An empty seed or a seed with
 no eligible terms returns no hits. A `boost` of 0 keeps matches with zero scores.
 
-For [Tantivy-style similarity](relevance.md#comparing-similar-documents-with-tantivy),
+For [Tantivy-style similarity](results/relevance.md#comparing-similar-documents-with-tantivy),
 set `tantivy_mlt: true`. This lets an indexed seed match itself.
 
 ## Count, group and page through matches
@@ -245,11 +245,11 @@ echo '{"query":{"limit":1},"keys":[{"kind":"keyword","field":"team"}]}' | th sea
   (all matches), `groups` (distinct values) and `hits` (paged winners).
   Missing values contribute only to `total`. Multiple distinct keywords
   on a matching document cause an error.
-- [`search-sorted`](sorted.md) orders hits by up to eight keys.
+- [`search-sorted`](results/sorted.md) orders hits by up to eight keys.
   `top-hits` returns groups with a key, count and the best hits in each.
   The example returns one hit for `alpha` with a count of two.
 - `search-after` takes a query. `search-sorted-after` takes the same
-  `keys` and optional `query` as [`search-sorted`](sorted.md#page-through-a-custom-order).
+  `keys` and optional `query` as [`search-sorted`](results/sorted.md#page-through-a-custom-order).
   Both keep one snapshot open and write one JSON page per line until exhausted.
   Each page includes `generation`, `total` and `hits`. Use offset zero.
   `limit` sets the page size (default 10).
@@ -272,7 +272,7 @@ echo '{"field":"region"}' | th missing-bucket "$idx"
 echo '{"buckets":{"fields":["team","region"],"size":5}}' | th multi-terms "$idx"
 ```
 
-- [`filter-buckets`](filter-buckets.md) returns one entry per named
+- [`filter-buckets`](aggregation/selections.md#filter-buckets) returns one entry per named
   query in request order. A document can match several filters. `other`
   names the optional final bucket for matches outside all filters.
   Here `foxes` and `rest` each count one document. Each entry's `buckets`
@@ -281,10 +281,10 @@ echo '{"buckets":{"fields":["team","region"],"size":5}}' | th multi-terms "$idx"
   `missing`. Here the keys are `unknown` and `west`. Buckets below
   `min_doc_count` are removed before the size limit. Set `order` to
   `count_desc` (default), `count_asc`, `key_asc` or `key_desc`.
-- [`missing-bucket`](missing.md) returns one entry for documents without
+- [`missing-bucket`](aggregation/selections.md#missing-fields) returns one entry for documents without
   an indexed value: `{"name":"region","count":1,"buckets":[]}`. Pass
   `nested` alongside `field` to aggregate those documents.
-- [`multi-terms`](multi-terms.md) counts each distinct combination of
+- [`multi-terms`](aggregation/terms-and-tuples.md#standalone-tuple-collector) counts each distinct combination of
   2–8 fields once per document. Only document `a` has both tags, so the
   sole key is `[{"Keyword":{"value":"alpha"}},{"Keyword":{"value":"west"}}]`.
   Schemaless indexes use tags. Typed indexes accept fast fields
@@ -293,12 +293,12 @@ echo '{"buckets":{"fields":["team","region"],"size":5}}' | th multi-terms "$idx"
 
 ## Compute several metrics per bucket
 
-Use [`th aggregate-tree INDEX`](aggregation-tree.md) to run named
+Use [`th aggregate-tree INDEX`](aggregation/trees.md) to run named
 aggregations over the same matches. Pass `tree.specs` and an optional
 `query`. `parent` is the zero-based index of an earlier spec. Siblings
 run on the same bucket. The result is a depth-first array of rows whose
 `path` pairs each spec name with its key or metric field.
-The [runnable example](aggregation-tree.md#example) computes a sum and
+The [runnable example](aggregation/trees.md#example) computes a sum and
 an average for each topic.
 
 ## Return hits and aggregations together
@@ -312,7 +312,7 @@ th multi-collect "$idx" <<'JSON'
 JSON
 ```
 
-[`multi-collect`](multi-collect.md) returns `page` and `aggregations` from
+[`multi-collect`](aggregation/multi-collect.md) returns `page` and `aggregations` from
 one search, plus `tree` when requested. Here `page.hits` contains one hit.
 Both matches contribute to `page.total`, the `alpha` bucket in
 `aggregations[0].buckets` and the `best` row's count in `tree`. Supply
@@ -333,12 +333,12 @@ echo '{"facets":{"field":"topic","roots":["/","/books"]}}' | th collect-facets "
 echo '{"field":"topic","path":"/books"}' | th facet-filter "$catalog" | th search "$catalog"
 ```
 
-[`collect-facets`](facet-collector.md) accepts an optional `query` beside
+[`collect-facets`](aggregation/facets.md) accepts an optional `query` beside
 `facets`. It counts each matching document once per root and immediate
 child. `facet-filter` produces a query for a path and all its descendants.
 Only document `1` matches `/books`.
 
-For [escaped facets](facet-collector.md#literal-components), convert
+For [escaped facets](aggregation/facets.md#literal-components), convert
 literal components without opening an index:
 
 ```sh
@@ -349,7 +349,7 @@ echo '"/a%2Fb/100%25"' | th decode-facet  # ["a/b","100%"]
 ## Persist a typed batch
 
 Use a separate index for typed documents. The first `commit-typed` or
-`import-json` pins the [schema](schema.md) and analyzer. Supply the same schema and analyzer
+`import-json` pins the [schema](fields/schema.md) and analyzer. Supply the same schema and analyzer
 on later batches, including deletes. The analyzer defaults to `{}`.
 
 ```sh
@@ -378,17 +378,17 @@ takes the same request as `aggregate` (`aggregation` and an optional
 `schema` returns `null` and `get-typed`, `query-typed` and `typed-aggregate` fail.
 
 `parse-typed` converts text to a query using the supplied schema.
-[`parse-typed-lenient`](typed-parse.md#recovering-invalid-operands) takes
+[`parse-typed-lenient`](search/typed-parse.md#recovering-invalid-operands) takes
 the same input and returns `query` and `warnings`. Check the warnings:
 dropping an invalid exclusion or requirement can broaden a search.
 `query-typed` uses the index schema and runs the query. `fast-values`
 reads one document's values and `fast-stats` summarizes the field.
 Both default to `kind: "typed"`; use `"number"` or `"keyword"` for
-schemaless columns. [`numeric-buckets`](numeric-buckets.md) counts
+schemaless columns. [`numeric-buckets`](aggregation/histograms.md#standalone-numeric-buckets) counts
 documents per distinct value. For `F64` histograms, set `interval` and
 optionally `count_values: true` to count repeated values separately.
 
-[`fast-field-values`](fast-fields.md) reads the first numeric value for
+[`fast-field-values`](fields/fast-fields.md) reads the first numeric value for
 each ID in order. The example returns two copies of `{"U64":{"value":950}}`.
 An absent value gives `null`; an unknown or deleted ID fails the request.
 
@@ -407,7 +407,7 @@ JSON
 
 The first row's `hits[0].id` is `a`. Its `hit_fields[0]` is
 `[{"name":"price","values":[{"U64":{"value":950}}]}]`. List up to 64
-distinct [typed fast fields](fast-fields.md) on the spec in the order
+distinct [typed fast fields](fields/fast-fields.md) on the spec in the order
 you want them returned. Missing fields have empty `values`. Omit
 `docvalue_fields` to omit `hit_fields`. The same tree works in `multi-collect`.
 For `Json`, select a path separately as shown below.
@@ -416,7 +416,7 @@ For `Json`, select a path separately as shown below.
 
 Pass each JSON object as a string inside `Json.value`. Indexing enables
 path queries. `fast: true` enables reads and sorting on this field and
-selects [format 11](format-v3.md). You can use fast access alone by setting
+selects [format 11](storage/format.md). You can use fast access alone by setting
 `indexed: false`. Rebuild to change these settings on an existing index.
 
 ```sh
@@ -433,7 +433,7 @@ th query-index "$items" 'meta:["title"]@scored_phrase:"red red"'
 echo '{"clauses":[{"kind":"json","field":"meta","json":{"ScoredPhrase":{"keys":["title"],"text":"red red"}}}]}' | th explain "$items" a
 ```
 
-Both [scored queries](json-scoring.md) rank `a` first. The phrase has
+Both [scored queries](fields/json-lexical.md#rank-json-strings-with-bm25) rank `a` first. The phrase has
 two overlapping starts in `a` and one in `b`. A phrase cannot cross
 strings. Use `ScoredTerm` for the first query in JSON. For constant scores
 use `@term` (`Term`) or `@text` (`Text`).
@@ -445,7 +445,7 @@ echo '{"selector":{"field":"meta","keys":["price"],"kind":"U64"}}' | th visit-fa
 echo '{"keys":[{"kind":"json","field":"","json":{"field":"meta","keys":["price"],"kind":"U64"}}]}' | th search-sorted "$items"
 ```
 
-Each [selector](json-fast.md) names a field, literal object keys and a
+Each [selector](fields/json-fast.md) names a field, literal object keys and a
 scalar kind (`Text`, `I64`, `U64`, `F64` or `Bool`). Arrays add no key.
 `fast-json` returns the `projection` shown in the first line below.
 `visit-fast-json` writes one line per live match in snapshot order,
@@ -463,7 +463,7 @@ documents and `has_null` counts one. The nested `values` summary reports
 `documents: 3`, `missing: 1`, `count: 3` and `cardinality: 2`. A present
 path with no scalar of the selected kind also counts toward `missing`.
 
-The [JSON sort key](sorted.md) requires an empty outer `field` and a
+The [JSON sort key](results/sorted.md) requires an empty outer `field` and a
 nonempty path in `json.keys`. The example returns `b`, `a`, `c`: maximum
 price descending, missing last. Ascending uses the minimum. Override
 with `mode: "first"`, `"min"` or `"max"` and `missing_first: true`.
@@ -472,7 +472,7 @@ with `mode: "first"`, `"min"` or `"max"` and `missing_first: true`.
 
 `commit-with-payload`, `commit-typed-with-payload` and `import-json-with-payload`
 publish a batch and a string checkpoint atomically. Set `batch` to a
-`Batch`, `TypedBatch` or [JsonBatch](import-json.md), respectively.
+`Batch`, `TypedBatch` or [JsonBatch](fields/import-json.md), respectively.
 All commit commands return the new `generation`.
 
 ```sh
@@ -519,7 +519,7 @@ Omitting `payload` preserves the previous checkpoint. Use the optional
 `expected_generation` to protect a read-modify-write operation. A stale
 generation or a competing commit aborts the batch. After an interrupted
 response, check the checkpoint before retrying to avoid duplicate records.
-See [generated IDs and writer limits](writer.md#append-independent-documents).
+See [generated IDs and writer limits](indexing/writer.md#append-independent-documents).
 
 ## Clean up after an interrupted commit
 
@@ -527,11 +527,11 @@ After checking the generation and checkpoint, use `th gc INDEX` on a
 trusted, dedicated index. Collection verifies every referenced segment
 and each candidate under the exclusive lock. It leaves the generation
 unchanged. Check `skipped`, `failed` and `synced` in the
-[collection report](garbage-collection.md) even when the command succeeds.
+[collection report](indexing/maintenance.md#collect-unreferenced-segments) even when the command succeeds.
 
 ## Import objects and search fast-only fields
 
-[`import-json`](import-json.md) takes one batch. Pass each object's text
+[`import-json`](fields/import-json.md) takes one batch. Pass each object's text
 as a `source` string so repeated keys survive. A bad row rejects the entire
 batch, including deletes. The receipt gives the published generation.
 
@@ -554,7 +554,7 @@ JSON
 Only `b` matches. Its two scores of 5 count once, and `["a","b"]` is
 below `["a"]`. In `a`, both scores are excluded endpoints and `"a.b"`
 is one literal key. `query-index` and `query-typed` use default options.
-Use `parse-index` or `parse-typed` to enable [extended operators](parse-operators.md).
+Use `parse-index` or `parse-typed` to enable [extended operators](search/parse-operators.md).
 
 The [synthetic import comparison](../tests/typed_import_conformance.py)
 checks per-field values and order for five documents across eight field
@@ -564,7 +564,7 @@ and rejection of a batch with a bad final row.
 ## Convert typed input
 
 The following commands run without an index. Supply the same
-[schema](schema.md) for documents and queries. The examples insert a
+[schema](fields/schema.md) for documents and queries. The examples insert a
 document and search for it using the converted clause.
 
 ```sh
@@ -591,7 +591,7 @@ JSON
 `typed-filter` takes the same request as `typed-clause` and creates a
 required, zero-boost filter on a non-text field. `typed-range` returns an
 indexed range clause. `typed-fast-range` takes the same request and returns
-a [fast range clause](typed-intervals.md#fast-ranges) for a typed index.
+a [fast range clause](search/parse-operators.md#fast-ranges) for a typed index.
 Omit `lower` or `upper` for an open end. Both
 `include_lower` and `include_upper` default to true. Preserve 64-bit
 integers when passing converted values between commands.

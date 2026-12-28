@@ -1,4 +1,4 @@
-"""Synthetic differential test for IpMapped. See docs/ip-compatibility.md."""
+"""Synthetic differential test for IpMapped. See docs/fields/schema.md#ipv4-and-ipv6-compatibility."""
 
 import argparse
 from collections import Counter

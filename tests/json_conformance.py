@@ -1,4 +1,4 @@
-"""Optional synthetic differential test. See docs/json-conformance.md."""
+"""Optional synthetic differential test. See docs/testing/json-conformance.md."""
 
 import argparse
 import json

@@ -52,7 +52,7 @@ The primary comparison uses lexical search alone.
   assistant reply. There are 20 questions in each of seven groups,
   including ten translations in each direction. Measure the first
   source, first answering exchange, separate second citation and
-  adjacent context. Repeat after adding [64 exchanges per source](../passage-benchmark.md).
+  adjacent context. Repeat after adding [64 exchanges per source](methods/passages.md).
   The length control reuses the same 140 judgments. A better citation
   policy must preserve or improve both first-source and first-reply
   counts at each length and improve first replies at least once.

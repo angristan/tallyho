@@ -10,17 +10,17 @@ library. When moving to 0.16:
 
 - Add `Support` to exhaustive matches on `EvidenceIntent`. Upgrade
   executors and response decoders before requesting the new intent:
-  a [passage hit](conversations.md#read-the-evidence) can report
-  `promoted: "Support"`. [Support clauses](hybrid.md#check-for-local-support)
+  a [passage hit](retrieval/conversations.md#read-the-evidence) can report
+  `promoted: "Support"`. [Support clauses](retrieval/hybrid.md#check-for-local-support)
   use positions and can change rankings. The evidence check works
   independently of clause generation. `Auto` remains the default.
-- [Parallel opens](packed.md#decode-projected-segments-in-parallel),
-  [parallel posting checks](execution.md#parallel-counted-or) and
-  [scoped reloads](live-readers.md#serve-the-old-view-while-preparing-a-reload)
+- [Parallel opens](storage/packed.md#decode-projected-segments-in-parallel),
+  [parallel posting checks](search/execution.md#parallel-counted-or) and
+  [scoped reloads](indexing/live-readers.md#serve-the-old-view-while-preparing-a-reload)
   need `std.tasks.Tasks`. Existing `search_parallel` callers can see
   additional worker activity. The serial APIs keep their signatures,
   scoring and integrity checks.
-- [Automatic readers](live-readers.md#refresh-at-the-start-of-a-request)
+- [Automatic readers](indexing/live-readers.md#refresh-at-the-start-of-a-request)
   now support `try_check_reader`. Handle `.Skipped` (interval still
   running) and `.Busy` (check due, lease unavailable) separately.
   `with_reload` joins before returning and can wait for a writer.
@@ -30,52 +30,52 @@ When moving from 0.14 to 0.15:
 
 - Add `AnswerType` to exhaustive matches on `EvidenceIntent`. Upgrade
   query executors and response decoders before sending the new intent.
-  A [passage hit](conversations.md#read-the-evidence) can now report
+  A [passage hit](retrieval/conversations.md#read-the-evidence) can now report
   `promoted: "AnswerType"`. The option keeps `Auto` document order and
-  can change [answer decisions](hybrid.md#decide-whether-to-show-an-answer)
+  can change [answer decisions](retrieval/hybrid.md#decide-whether-to-show-an-answer)
   and citations.
 - `search` and `top_k` retain their existing signatures, ordering and
-  arithmetic. [Parallel counted search](execution.md#parallel-counted-or),
-  [parallel projected opens](packed.md#decode-projected-segments-in-parallel)
-  and [scoped commits](writer.md#read-while-a-commit-runs) require
+  arithmetic. [Parallel counted search](search/execution.md#parallel-counted-or),
+  [parallel projected opens](storage/packed.md#decode-projected-segments-in-parallel)
+  and [scoped commits](indexing/writer.md#read-while-a-commit-runs) require
   `std.tasks.Tasks`. Existing callers can keep using serial APIs.
-- Use [cached impacts](impact.md#reusing-a-validated-summary) only
+- Use [cached impacts](search/impact.md#reusing-a-validated-summary) only
   with immutable files. An opt-in hit can defer detection of damage
   to the primary postings, including on deep pages. The ordinary
   deep-page collectors still check those postings.
-- If you use [nonblocking reloads](live-readers.md#skip-a-contended-reload),
+- If you use [nonblocking reloads](indexing/live-readers.md#skip-a-contended-reload),
   handle `.Busy` separately from `.Unchanged`: the old reader still
   works, but the writer may have a pending update.
 
 When moving from 0.13 to 0.14:
 
 - The default BM25 arithmetic and fusion settings are unchanged.
-  With `tantivy_f32`, [IDF rounding](scoring.md#tantivy-comparisons)
+  With `tantivy_f32`, [IDF rounding](search/scoring.md#tantivy-comparisons)
   can change scores and ordering. Use the same version on every executor.
 - Pretrained `Auto` keeps the 0.13 evidence rules. To try the additional
   cues, send `intent: "Expanded"`. Update exhaustive matches on
   `EvidenceIntent`. Passage hits can report `preference_rank` when
   the chosen citation came from rank three or four.
-- [Answer assessment](hybrid.md#decide-whether-to-show-an-answer) now
+- [Answer assessment](retrieval/hybrid.md#decide-whether-to-show-an-answer) now
   defaults to term support for built-in LSA and sketch model IDs when
   the vector branch is enabled and a query vector is present. Use
   `basis: "Terms"` to assess a lexical fallback or `basis: "Cosine"`
   for cosine assessment on a built-in model. Older CLIs
   can ignore `basis`. Upgrade before depending on it.
-- `open_ann` remains serial. The [parallel API](ann.md#open-large-sidecars-with-a-scheduler)
+- `open_ann` remains serial. The [parallel API](retrieval/ann.md#open-large-sidecars-with-a-scheduler)
   needs a task pool. Both read THA v1 and THG v1. The CLI uses the
   parallel opener for large files when workers are available.
 
 All five versions read 0.11 indexes unchanged. A write that saves space
-by [compressing the inline frames](format-v3.md#inline-frames-and-packs)
+by [compressing the inline frames](storage/format.md#inline-frames-and-packs)
 sets `0x80000` alongside `0x40000` on `CURRENT`. A 0.11 binary refuses
 that manifest. The guard can disappear on a spill or full compaction.
 Keep old writers out even if one snapshot happens to be readable.
 Segment files, immutable packs, THA v1 and THG v1 retain their layouts.
 
 Update every 0.11 or older query client before relying on
-[single-precision BM25](scoring.md#tantivy-comparisons) or
-[answer assessment](hybrid.md#decide-whether-to-show-an-answer).
+[single-precision BM25](search/scoring.md#tantivy-comparisons) or
+[answer assessment](retrieval/hybrid.md#decide-whether-to-show-an-answer).
 The older CLI ignores unknown request fields on compatible
 indexes. In particular it can return double-precision results for
 `tantivy_f32: true` or omit an answer decision. Recompile embedded
@@ -88,11 +88,11 @@ comparison of the first two hits. If either inspected field exceeds
 65,536 bytes, ranking returns `Limit` even at `k: 1`. A 0.11 request
 that never read those fields could succeed. Use `Literal` for code
 matching alone or omit `evidence` to skip these reads. The
-[assessment](hybrid.md#decide-whether-to-show-an-answer) can return
+[assessment](retrieval/hybrid.md#decide-whether-to-show-an-answer) can return
 `TooLong` with a ranked page only after ranking succeeds.
 
 Tallyho 0.11 reads 0.10 indexes without rewriting them. Once an index
-has eight segments, a [small commit](transactions.md#small-commits)
+has eight segments, a [small commit](indexing/transactions.md#small-commits)
 can set `0x40000` on `CURRENT`. The manifest then stores inline segments,
 references immutable packs, or both. Older binaries refuse this layout,
 including on append. Full compaction removes this extension; other
@@ -102,12 +102,12 @@ file names or sizes from the number of segments. Use
 
 Embedding, THA v1 and THG v1 encodings stay compatible. Replacements
 reuse graph slots, bulk deletions can prune links, and approximate results
-can change. An edited [ANN reader](ann.md#open-a-saved-cache) can still
+can change. An edited [ANN reader](retrieval/ann.md#open-a-saved-cache) can still
 pin its previous sidecar when `ann_mapped` is false. Recompile Blood
 callers against the new reader, writer and graph definitions.
 
 Tallyho 0.10 keeps the 0.9 segment, manifest, embedding and graph formats.
-New [conversation indexes](conversations.md#read-the-evidence) use passage
+New [conversation indexes](retrieval/conversations.md#read-the-evidence) use passage
 catalog version 2 to mark messages that continue across boundaries.
 Older passage readers reject that catalog. Updating an existing version 1
 index preserves its catalog and original encoding. Recompile Blood callers
@@ -124,16 +124,16 @@ and keep the same graph, `ef`, filters and `rerank`.
 
 Tallyho 0.8 reads 0.7 indexes. When a packed segment contains at least
 1,024 rows, a new writer can encode repeated positions in a
-[dictionary](blocks.md#position-dictionaries). A 0.7 reader or writer
+[dictionary](storage/postings.md#position-dictionaries). A 0.7 reader or writer
 rejects the resulting `CURRENT`, including on append. To repack older
 rows, compact or rebuild from source after upgrading every client.
 
 Tallyho 0.7 also reads 0.6 indexes. When writing at least 1,024 rows with
-matching fields, it can select a [mapped rectangular directory](packed.md#mapped-rectangular-core)
+matching fields, it can select a [mapped rectangular directory](storage/packed.md#mapped-rectangular-core)
 automatically. The new guard makes 0.6 reject that manifest, including
 on append. An already open reader can finish using its older snapshot.
 
-Use a 0.7 or newer client for [grouped tags and range exclusions](query.md#global-filters),
+Use a 0.7 or newer client for [grouped tags and range exclusions](search/syntax.md#global-filters),
 even on an older index. **The 0.6 CLI silently drops `tag_filters`
 and treats an excluded numeric range as an inclusion.** In a two-row
 test it returned both teams when asked for one, and returned the row
@@ -141,7 +141,7 @@ inside the excluded range. The disk format guard cannot protect a
 query against an older client on a compatible index.
 
 This contract covers the local development line after the
-[0.1.0 candidate](release-0.1.0.md), commit
+[0.1.0 candidate](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/release-0.1.0.md), commit
 `7124eac16ca268ffd680fa86da44e7d3b03d2310`. Keep the original data,
 indexing configuration and any embedding model so you can rebuild.
 
@@ -149,9 +149,9 @@ indexing configuration and any embedding model so you can rebuild.
 
 | Surface | Guarantee and boundary |
 | --- | --- |
-| Reading an existing Tallyho index | Readers accept valid, supported [manifest and segment versions](format-v3.md) through base 11, including the legacy 1 and 2 encodings. Opening and verification do not migrate files. Unsupported versions and required extension bits fail with `Unsupported`. |
+| Reading an existing Tallyho index | Readers accept valid, supported [manifest and segment versions](storage/format.md) through base 11, including the legacy 1 and 2 encodings. Opening and verification do not migrate files. Unsupported versions and required extension bits fail with `Unsupported`. |
 | Appending | Compatible commits preserve older segments and publish a new `CURRENT` atomically. Schema and analyzer compatibility is checked on write. Reindex to change a field's kind, capabilities or JSON projection rules. |
-| Rebuilding | An untyped [scan with `commit_rebuild`](transactions.md#rebuild-from-a-source-scan) can retire all prior segments if every live ID is replaced or deleted. Omitted live IDs survive. |
+| Rebuilding | An untyped [scan with `commit_rebuild`](indexing/transactions.md#rebuild-from-a-source-scan) can retire all prior segments if every live ID is replaced or deleted. Omitted live IDs survive. |
 | Visibility | Within one index, a later upsert replaces the entire document for that ID. A delete hides it. An open snapshot keeps its documents, generation and checkpoint across changes. Generations are local to the directory. |
 | Compaction | The live documents and checkpoint survive. The generation, physical row addresses, segment boundaries, dictionary entries and serialized bytes can change. Scores that depend on physical statistics or segment-local wildcard simplification can change too. |
 | Blood callers | The public functions from the candidate remain available. Recompile callers with the matching [pinned compiler and standard library](../pkgs.nix). Update exhaustive matches on `FieldKind` for `.IpMapped`; its values still use `TypedValue.Ip`. There is no stable binary ABI. |
@@ -166,30 +166,30 @@ documents when moving from another engine such as Tantivy.
 
 ### Optional behavior
 
-- [Boolean parsing and wildcard scores](boolean-compatibility.md) require
+- [Boolean parsing and wildcard scores](search/boolean-compatibility.md) require
   `ParseOptions.tantivy_boolean`. Keep the resulting query and all its
   nodes together. `tantivy_stats`, `tantivy_norms`, `tantivy_slop` and
-  `tantivy_json_positions` remain independent. [Single-precision BM25](scoring.md#tantivy-comparisons)
+  `tantivy_json_positions` remain independent. [Single-precision BM25](search/scoring.md#tantivy-comparisons)
   accepts only flat term and phrase queries.
-- [String term filters, unused buckets and empty metrics](aggregation-compatibility.md)
+- [String term filters, unused buckets and empty metrics](aggregation/compatibility.md)
   have separate switches. In particular, `tantivy_metrics: true` now
   emits empty metric rows; check their counts and handle nulls. A client
   already using this option should check its response decoder. Dictionary
   enumeration can reveal keys outside the filtered result.
-- [Mapped IP addresses](ip-compatibility.md) and
-  [dotted keys or inferred dates](json-compatibility.md) change the stored
+- [Mapped IP addresses](fields/schema.md#ipv4-and-ipv6-compatibility) and
+  [dotted keys or inferred dates](fields/json-compatibility.md) change the stored
   schema. The original `Ip` and `Json` declarations keep their meanings.
-- [Mutable memory indexes and automatic disk refresh](live-readers.md) are
+- [Mutable memory indexes and automatic disk refresh](indexing/live-readers.md) are
   explicit APIs. A manual reader changes only on reload. Automatic refresh
   runs at request boundaries. Both reject generation rollback or changes
   to the segment IDs, guards or checkpoint at the same generation. If
   those match but valid inline bytes or pack descriptors have changed,
-  readers reopen the snapshot. A [writer](writer.md) still pinned to the
+  readers reopen the snapshot. A [writer](indexing/writer.md) still pinned to the
   prior manifest rejects that same-generation replacement as `Corrupt`.
-- [Hybrid retrieval](hybrid.md) stores caller-supplied vectors in ordinary
+- [Hybrid retrieval](retrieval/hybrid.md) stores caller-supplied vectors in ordinary
   `Bytes` fields. Earlier readers may see those bytes without understanding
   their meaning. Do not let a writer unaware of the embedding replace a
-  document that needs one. [Learned models](lsa.md) are separate files.
+  document that needs one. [Learned models](retrieval/lsa.md) are separate files.
   Readers limited to `THV` v1 can open a typed index containing newer
   frames because `Bytes` is opaque. Their embedding decoder rejects
   `F32` (v2) and `I8` (v3) with `Unsupported`. Generic `verify` cannot
@@ -199,12 +199,12 @@ documents when moving from another engine such as Tantivy.
   Upgrade the writer and query clients before using either option.
   Keep full-precision sources if you may need to rebuild. A graph
   cache cannot restore lost precision.
-- [Conversation search](conversations.md) uses a dedicated typed schema
+- [Conversation search](retrieval/conversations.md) uses a dedicated typed schema
   and a versioned checkpoint for model widths. Its passage IDs and
   citations belong to the same snapshot. Keep the original conversations.
   Use the passage update API for edits. Older generic writers can break
   the relationship between the rows, citations and checkpoint.
-- The [HNSW graph](hnsw.md) (`THG` v1) and [snapshot cache](ann.md)
+- The [HNSW graph](retrieval/hnsw.md) (`THG` v1) and [snapshot cache](retrieval/ann.md)
   (`THA` v1) are independent of segment versions. Rebuild the cache
   from the typed index if the cache cannot be loaded. A read-only
   query syncs in memory; `sync-ann` writes the refreshed file.
@@ -212,11 +212,11 @@ documents when moving from another engine such as Tantivy.
   default. To reproduce a 0.7 graph search, set `adaptive: false` and
   the same `ef` and `rerank`. An older CLI can silently ignore `adaptive`.
   Never truncate or overwrite a mapped file in place. Use `save_ann`
-  for atomic replacement. The 0.9 [optional checkpoint](ann.md#reuse-a-verified-pair)
+  for atomic replacement. The 0.9 [optional checkpoint](retrieval/ann.md#reuse-a-verified-pair)
   belongs in trusted application state. Losing it costs a full sync.
   The CLI continues to verify the association on each open. `AnnPage`
   can include `sign_seeds` or `filtered_slots` when those paths run.
-- [Suggestions and autocomplete](suggestions.md) and [spelling repair](relevance.md#typo-tolerant-bm25-for-natural-language-queries)
+- [Suggestions and autocomplete](results/suggestions.md) and [spelling repair](results/relevance.md#typo-tolerant-bm25-for-natural-language-queries)
   are separate requests. Existing query defaults stay the same.
 
 ## Changing versions safely
@@ -242,13 +242,13 @@ projection options, including explicit `false`. By 0.6, the writer also used
 `0x08000000` for impacts and `0x10000000` for rectangular directories.
 Version 0.7 adds `0x20000000` for their mapped variant. Version 0.8
 adds `0x40000000` for position dictionaries in packed segments.
-Version 0.11 adds the [manifest-only `0x40000` bit](format-v3.md#inline-frames-and-packs).
+Version 0.11 adds the [manifest-only `0x40000` bit](storage/format.md#inline-frames-and-packs).
 Version 0.12 adds `0x80000` for compressed inline runs.
 Appends and partial merges preserve guards for retained segments.
 A full rewrite can remove a storage guard when no output segment uses
 that layout. It cannot change field declarations or guarantee a downgrade.
-See the [complete version table](format-v3.md#compatibility)
-and the [early record-block exception](record-blocks.md#downgrading).
+See the [complete version table](storage/format.md#compatibility)
+and the [early record-block exception](storage/record-blocks.md#downgrading).
 An ordinary append trusts the current manifest for retained segments.
 It cannot detect a missing guard in an externally rewritten, correctly
 checksummed manifest without an earlier snapshot. Verify a restored
@@ -282,11 +282,8 @@ LLD. The build rejects an unexpected ELF architecture, a dynamic loader,
 shared-library dependencies or runtime library search paths. The two
 Linux outputs had no Nix store references. A copied `bin/th` needs
 neither Blood nor Nix at runtime.
-See the [0.16 platform checks](benchmarks/validation-016.md#linux-and-macos),
-[0.15 checks](benchmarks/validation-015.md#linux-and-macos),
-[0.14 checks](benchmarks/validation-014.md),
-[0.13 checks](benchmarks/performance-013.md#compatibility-and-recovery)
-and [0.8 build size comparisons](benchmarks/performance-08.md#build-targets).
+See the [0.16 platform checks](benchmarks/validation-016.md#linux-and-macos)
+and [earlier validation reports](benchmarks/README.md#historical-measurements).
 
 The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/ce933903670d402ed4b2dcd1040fa4c2501c8c09#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
@@ -371,7 +368,7 @@ Use a trusted local filesystem with advisory locking, stable file IDs for
 Keep the root and lock file in place while in use. Do not modify mapped
 files in place. Old mappings can keep retired disk space allocated.
 `Uncertain` means the manifest rename may already have succeeded: reopen
-and reconcile the checkpoint before retrying. [Recovery tests](stress.md)
+and reconcile the checkpoint before retrying. [Recovery tests](testing/stress.md)
 exercise process death with a running kernel; hardware failures and
 power loss remain separate risks. Checksums detect accidental damage.
 Access controls, encryption, backups and authentication are the caller's

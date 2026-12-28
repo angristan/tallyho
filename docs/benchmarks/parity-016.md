@@ -11,7 +11,7 @@ medians were **114.14 → 90.34 → 69.59 ms**.
 On a warm reader the choice of collector matters. Tallyho was
 usually faster than Tantivy when we asked for an exact count and
 20 hits. Tantivy was still faster at returning 33 hits for this
-common term without a count. Tallyho's [cached collectors](../impact.md#reusing-a-validated-summary)
+common term without a count. Tallyho's [cached collectors](../search/impact.md#reusing-a-validated-summary)
 can reverse that result if the application can guarantee file
 integrity between reads.
 
@@ -74,7 +74,7 @@ eight workers and 62.18–86.87 ms with Tantivy.
 **Clean snapshots behave differently.** On clean 2M, requesting
 only the hits first with four workers took longer than 0.15 in
 all ten host rounds and eight of ten VM rounds. On an all-live
-range, [top-only search](../execution.md#parallel-counted-or) can
+range, [top-only search](../search/execution.md#parallel-counted-or) can
 skip positions in blocks that cannot win. Workers wait for prior
 position validation before repeating the primary checksum there.
 Counting can validate those positions on the first call.
@@ -231,7 +231,7 @@ and each version won five rounds.
 **Counted OR benefits most from workers.** On the edited 10M
 four-term OR, six workers saved 29.17 ms on the host and 37.70 ms
 in the VM in the median pair against 0.15. Every counted pair
-improved. The [counted collector](../execution.md#parallel-counted-or)
+improved. The [counted collector](../search/execution.md#parallel-counted-or)
 can split the ranking itself. Top-only keeps a single cutoff and
 ranks on the caller. Its paired change was +0.30 ms on the host
 and −4.88 ms in the VM. The host's rare OR went the other way:
@@ -318,10 +318,10 @@ medians. They cannot establish a change in tail latency.
 
 ## What the timers cover
 
-The [Blood driver](../../bench/main.blood) opens an existing index, plans
+The [Blood driver](https://github.com/angristan/tallyho/blob/cc5cedf745fb01ba18b84142b9d71ba3f648ec70/bench/main.blood) opens an existing index, plans
 inside the query call and returns stable IDs. Counted search returns the
 exact total and the page. Top-only returns the page. The
-[native Rust driver](../../tests/native-tantivy/src/main.rs) uses Tantivy
+[native Rust driver](https://github.com/angristan/tallyho/blob/cc5cedf745fb01ba18b84142b9d71ba3f648ec70/tests/native-tantivy/src/main.rs) uses Tantivy
 0.26.2's `TopDocs` with and without `Count`. It constructs the query and
 looks up stored IDs outside the search timer. All queries in this timing
 comparison use `tantivy_norms`. Tallyho keeps live statistics and `f64`
@@ -341,10 +341,10 @@ that collector on the same query. It reports nearest-rank percentiles
 of the repetitions. Only then does it switch collectors. The first
 call of the second collector benefits from the first collector's work.
 Both drivers compare repeats with the first call, including any
-total. The [Rust driver](../../tests/native-tantivy/src/main.rs#L265-L287)
+total. The [Rust driver](https://github.com/angristan/tallyho/blob/cc5cedf745fb01ba18b84142b9d71ba3f648ec70/tests/native-tantivy/src/main.rs#L265-L287)
 compares document addresses and numeric scores. It resolves the
 stored IDs once per collector after the repetitions. The
-[Blood driver](../../bench/main.blood#L17-L22) compares IDs and
+[Blood driver](https://github.com/angristan/tallyho/blob/cc5cedf745fb01ba18b84142b9d71ba3f648ec70/bench/main.blood#L17-L22) compares IDs and
 score bits. It also checks that the two collectors agree. For
 cached and parallel counted searches it checks the total and page
 against ordinary `search` **after** timing the entire request.
@@ -377,7 +377,7 @@ All three workloads have clean and edited copies. The 100 batches
 replace eight documents and delete two each. The 100K tickets have
 two text fields, tags and numbers. The 2M and 10M documents have
 ordered IDs and a single body field. Asking for 33 hits crosses the
-[32-hit summary boundary](../impact.md#reusing-a-validated-summary).
+[32-hit summary boundary](../search/impact.md#reusing-a-validated-summary).
 The 33rd hit in `wide` or `deep` follows earlier searches for `w0`;
 only `first33`, `width` and `tail` start at 33.
 
@@ -391,7 +391,7 @@ to primary bytes can go undetected. Reserve this option for immutable
 snapshots whose integrity the application can guarantee.
 
 The Linux host used Blood 0.0.23 for continuity with the
-[0.15 measurements](parity-015.md). The offline Linux VM used the
+[0.15 measurements](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/parity-015.md). The offline Linux VM used the
 project's pinned Blood 0.0.25. Both used x86-64 static release builds,
 a generic CPU target, optimization level 3 and LTO off. The optimized
 Rust comparator was identical in both. Each series had eight logical
@@ -489,7 +489,7 @@ query and set `allowed_ids` to the sorted union of returned IDs across
 the **measured** limits and collectors. Set `limit` to the size of
 that union. Run the Blood benchmark with this single query and pass
 the query object alone to
-[`native-tantivy score`](../../tests/native-tantivy/src/main.rs#L342-L388).
+[`native-tantivy score`](https://github.com/angristan/tallyho/blob/cc5cedf745fb01ba18b84142b9d71ba3f648ec70/tests/native-tantivy/src/main.rs#L342-L388).
 This rescored 4,791 query–ID combinations. Each native lookup starts
 a new scorer in the original segment. Its score matched the counted
 collector on each of that collector's returned hits.
@@ -497,7 +497,7 @@ collector on each of that collector's returned hits.
 ### Scoring options at 10,000 hits
 
 We kept the same documents, requests, native pages and bucketed
-lengths. We varied two [scoring options](../scoring.md#tantivy-comparisons)
+lengths. We varied two [scoring options](../search/scoring.md#tantivy-comparisons)
 on the host. **Live** counts surviving rows. **Physical** sets
 `tantivy_stats`, which includes superseded rows in segments that
 still have live documents. `f32` enables `tantivy_f32`. All four
@@ -629,7 +629,7 @@ selected hits. The counted APIs also agreed on total and generation.
 After scoring every match and breaking ties by ascending stored ID
 in both engines, **all 230 canonical top-20 lists agreed**, including
 20 empty lists. Actual native collectors can choose different tied IDs.
-This comparison uses [bucketed field lengths and physical statistics](../scoring.md#tantivy-comparisons)
+This comparison uses [bucketed field lengths and physical statistics](../search/scoring.md#tantivy-comparisons)
 and `tantivy_f32` where supported. The fuzzy prefix query retains its
 ordinary precision. We repeated each query with the clause order reversed.
 
@@ -649,7 +649,7 @@ that Tallyho ordered strictly and Tantivy tied.
 **Tickets.** All ticket differences came from the compacted index.
 Tantivy reported 5,468,034 body tokens. The surviving documents contained
 5,569,941. Both engines counted 517,259 title tokens. After a merge
-with deletions, Tantivy can [estimate totals from rounded lengths](performance-09.md#why-a-native-merge-changes-ticket-rankings).
+with deletions, Tantivy can [estimate totals from rounded lengths](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/performance-09.md#why-a-native-merge-changes-ticket-rankings).
 Average field length changes the relative weight of a body match.
 
 Using the exact totals in the native statistics provider made all
@@ -661,7 +661,7 @@ across both orders. The main table keeps the native totals.
 
 **Ordered documents.** All 122 strict reversals came from the same
 case: one replacement, four common terms, reverse order. The previous
-[0.15 run](parity-015.md#one-reversal-in-the-last-scoring-window) found
+[0.15 run](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/parity-015.md#one-reversal-in-the-last-scoring-window) found
 one on 10M in forward order. Tallyho's scores stayed identical.
 Rebuilding the native indexes changed comparison results in 24 of 36
 snapshot, statistics and order combinations. Native segment IDs and
@@ -677,8 +677,8 @@ reproduce **every** aggregate score on both sides from the same native
 term contributions just by changing the addition order.
 
 In this exhaustive comparison, Tallyho [visits the clauses in request
-order](../../tallyho/search.blood#L561-L564) and [rounds each addition
-to `f32`](../../tallyho/search.blood#L312-L316).
+order](https://github.com/angristan/tallyho/blob/4b5a00d50cdddef09d153d71f0d730fe02bd7469/tallyho/search.blood#L561-L564) and [rounds each addition
+to `f32`](https://github.com/angristan/tallyho/blob/4b5a00d50cdddef09d153d71f0d730fe02bd7469/tallyho/search.blood#L312-L316).
 Tantivy 0.26.2's [buffered union](https://github.com/quickwit-oss/tantivy/blob/72d1ef9a6468aa68bbc69dcc80cdf60aaf64364d/src/query/union/buffered_union.rs#L9-L80)
 starts a window at the first remaining physical document ID and consumes
 up to 4,096 positions. When a scorer runs out, the last active scorer
@@ -719,14 +719,14 @@ checks both returned pages separately.
 ## Reproduce
 
 Use the [build revisions](validation-016.md#which-code-ran) and the
-[benchmark recipe](../benchmark.md#prepare-the-workspace) for each
+[benchmark recipe](methods/search.md#prepare-the-workspace) for each
 Tallyho version. Use the same compiler for both. For the historical
 host series apply the [Blood 0.0.23 override](validation-016.md#reproduce)
 to the checkout providing `bench.nix`. Build the
 [native comparator](../../tests/native-tantivy/README.md) in release
 mode with its lock file. Create `multi` at 100,000 rows and `ordered`
 at 2,000,000 and 10,000,000 using the
-[fixture recipe](performance-013.md#reproduce). Build the initial
+[fixture recipe](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/performance-013.md#reproduce). Build the initial
 Tallyho indexes with the **0.15** `bench-static --stream`. Build the
 `ranked` driver separately against **0.16**. Keep the clean copies, apply the
 [100 batches](../../tests/native-tantivy/README.md#replay-replacements-and-deletes)
@@ -772,7 +772,7 @@ open-plus-first times in milliseconds:
 jq '.host.records["first33.large-up.exact.p4"].process[1:] | map(.[1] / 1e6)' "$data"
 ```
 
-For the [serial allocation check](../benchmark.md#prepare-the-workspace)
+For the [serial allocation check](methods/search.md#measure-allocations)
 build the 0.16 `allocations` driver and its `query_input.blood` helper
 against each library. Copy each index into a new directory as `index`
 and pass that relative path from its parent. Give each fresh process
@@ -797,8 +797,8 @@ the `matched` control's `effective_tokens` as `token_totals` on the
 native side. Include only `body` for ordered indexes and `body` and
 `title` for tickets. The native driver rejects `owner` and `repo`.
 
-For offset and weighted controls, reuse the [offset pages](parity-015.md#checking-offsets)
-and [weighted fixtures](parity-015.md#weighted-queries) under `after_crc`
+For offset and weighted controls, reuse the [offset pages](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/parity-015.md#checking-offsets)
+and [weighted fixtures](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/parity-015.md#weighted-queries) under `after_crc`
 in [validation-015.json](https://github.com/angristan/tallyho/blob/507d6cab2cb7bb8f5229b0fedd99ddae9749f470/docs/benchmarks/validation-015.json). Use one repeat on the
 0.16 benchmark, checking both collectors in each of three configurations:
 ordinary; `parallel_open`, `parallel_exact` and `parallel_top`; and

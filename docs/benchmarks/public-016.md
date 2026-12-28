@@ -1,9 +1,9 @@
 # Tallyho 0.16 on public retrieval tasks
 
 For general search, start with the original BM25 clauses. The
-[Support clauses](../hybrid.md#check-for-local-support) gave mixed
+[Support clauses](../retrieval/hybrid.md#check-for-local-support) gave mixed
 results: better early ranking on some collections, lower scores on
-others. Where recall matters more, compare the [local sketch](../lsa.md#try-a-lexical-sketch)
+others. Where recall matters more, compare the [local sketch](../retrieval/lsa.md#try-a-lexical-sketch)
 with BM25 on representative queries. Both can run on the indexed text
 alone.
 
@@ -146,8 +146,8 @@ including on the evidence page.
 
 ## Reproduce
 
-Use the [pinned BEIR exports](../recall-benchmark.md#run-a-fixture)
-and the [static benchmarks](../benchmark.md#prepare-the-workspace) from
+Use the [pinned BEIR exports](methods/recall.md#run-a-fixture)
+and the [static benchmarks](methods/search.md#prepare-the-workspace) from
 `dda0bc08efd5b9627a820177cd05989bdc81c450` and
 `9725ffe6171f2cd3b1036166316121208f380747`. Run the export and
 [validation](../../tests/recall/report.py) tools from the 0.16 checkout.
@@ -214,4 +214,4 @@ For the correction replay use only `support` with `lexical` and `lsa`
 at `4b5a00d50cdddef09d153d71f0d730fe02bd7469`. Use new output paths.
 For each question, compare the ordered hits and the answer decision
 separately. The ranking hash excludes the answer; the normalized report
-hash includes it. See [the definitions](../recall-benchmark.md).
+hash includes it. See [the definitions](methods/recall.md).

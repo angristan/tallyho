@@ -1,4 +1,4 @@
-"""Optional aggregation differential test. See docs/aggregation-conformance.md."""
+"""Optional aggregation differential test. See docs/testing/aggregation-conformance.md."""
 
 import argparse
 import json

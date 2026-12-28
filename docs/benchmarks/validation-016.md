@@ -7,7 +7,7 @@
 each other's indexes on Linux. Embedded callers need to recompile.
 Check the [new enum case and scheduler requirements](../compatibility.md)
 before using support clauses or parallel reads. Run `th verify INDEX`
-for a full integrity check. Even [ordinary collectors](../impact.md#reusing-a-validated-summary)
+for a full integrity check. Even [ordinary collectors](../search/impact.md#reusing-a-validated-summary)
 can use only the impact summary for the first 32 hits on eligible
 fully live snapshots.
 
@@ -68,7 +68,7 @@ advisories from `blood lint`.
 | Host, 0.0.23 | `cc5cedf` | 2,440 | 1,731 | 22 |
 | VM, 0.0.25 | `cc5cedf` | 2,473 | 1,731 | 22 |
 
-The final advisory count matches [0.15](validation-015.md#which-code-ran).
+The final advisory count matches [0.15](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/validation-015.md#which-code-ran).
 Nine findings concern public APIs with multiple boolean parameters.
 The [test data](validation-016.json) list counts by category.
 
@@ -85,9 +85,9 @@ optional release tests covered [hard limits](../../tests/hard_cap_tests.blood),
   in development with one worker and in release with four. It covered
   [in-memory search](../../README.md#embed-the-library),
   [disk search and lookup](../contracts.md),
-  [automatic and scoped refresh](../live-readers.md),
-  [projected opens](../packed.md#decode-projected-segments-in-parallel)
-  and [concurrent publication](../writer.md#read-while-a-commit-runs).
+  [automatic and scoped refresh](../indexing/live-readers.md),
+  [projected opens](../storage/packed.md#decode-projected-segments-in-parallel)
+  and [concurrent publication](../indexing/writer.md#read-while-a-commit-runs).
 - **Benchmark inputs.** The [allocation driver](../../tests/allocations.blood)
   passed three release tests and the [contention driver](../../tests/contention.blood)
   passed nine. We checked malformed JSON, misplaced query keys, input
@@ -122,7 +122,7 @@ optional release tests covered [hard limits](../../tests/hard_cap_tests.blood),
 
 On the Linux host, three writers replaced, deleted and reinserted
 overlapping parcel IDs while two readers and a compactor ran. The
-[stress test](../stress.md) reconstructed each snapshot from the
+[stress test](../testing/stress.md) reconstructed each snapshot from the
 actual publication order. The seed fixes the generated requests.
 The final live count also depends on the order of writes. The
 unseeded control used rotating replacements.
@@ -157,8 +157,8 @@ reader progress, stale views, maintenance and full compaction.
   brought the count from 1,306 to zero against counted Tantivy
   and from 1,314 to two against its top-only collector.
   The locked Tantivy 0.26.2 comparator passed 13 tests.
-- The host passed all 27 optional [Python comparisons](../conformance.md),
-  including [expected JSON differences](../json-conformance.md#differences-checked-separately).
+- The host passed all 27 optional [Python comparisons](../testing/conformance.md),
+  including [expected JSON differences](../testing/json-conformance.md#differences-checked-separately).
   We also matched 243 native JSON phrase scores and frequencies.
   In eight supplemental similarity runs each on the corrected and
   final readers, Tallyho gave one output fingerprint. The binding
@@ -214,7 +214,7 @@ and compatibility checks. We have no physical ARM measurements.
   originals kept it at 55. Full, keyword and empty listings matched
   clean rebuilds. The first test script expected the 100,000-session
   cache format. We reproduced the 512-session layout on the host and
-  checked its [manifest flags](../format-v3.md) (`0x14000203`), CRC
+  checked its [manifest flags](../storage/format.md) (`0x14000203`), CRC
   and external segments separately. All three stages also matched
   the host 0.15/0.16 exchange. The emulator needed a library search
   path in the VM. We passed it to QEMU and used `-U LD_LIBRARY_PATH`
@@ -248,7 +248,7 @@ Each target's list of unresolved imports matched its 0.15 list.
 
 ## Reproduce
 
-Use the [workspace recipe](../benchmark.md#prepare-the-workspace) in
+Use the [workspace recipe](methods/search.md#prepare-the-workspace) in
 a disposable copy. Use the [pinned compiler](../../nix/blood.nix)
 for the VM checks. To repeat the host controls with
 [Blood 0.0.23](https://github.com/grisetio/blood-nix/commit/2fc168fc7611d011ecacc20c7e6a6d3ed063c89d),
@@ -275,7 +275,7 @@ BLOOD_THREADS=1 blood test --release "${focus[@]}"
 BLOOD_THREADS=8 TALLYHO_REQUIRE_PARALLEL=1 blood test --release "${focus[@]}"
 ```
 
-Use a second copy for the [optional tests](validation-014.md#repeating-the-checks).
+Use a second copy for the [optional tests](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/validation-014.md#repeating-the-checks).
 For the integration checks set `th`, `old` and `arm` to the absolute
 paths of the final native, reference native and final ARM64 executables.
 Use a Linux x86-64 host with a local filesystem for this example:

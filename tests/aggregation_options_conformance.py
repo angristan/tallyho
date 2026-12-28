@@ -1,4 +1,4 @@
-"""Optional differential test. See docs/aggregation-options-conformance.md."""
+"""Optional differential test. See docs/testing/aggregation-conformance.md#check-paginated-hits-and-sibling-metrics-together."""
 
 import argparse
 import json

@@ -1,4 +1,4 @@
-"""Persistent search comparison. See docs/benchmark.md for the isolated invocation."""
+"""Persistent search comparison. See docs/benchmarks/methods/search.md for the isolated invocation."""
 
 import argparse
 import json

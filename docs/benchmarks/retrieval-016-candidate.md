@@ -64,12 +64,12 @@ primary run has missing or skipped decisions or shows no answers.
 
 ## Candidate rules
 
-- [Build clauses](../../tallyho/support_clauses.blood) from analyzed
+- [Build clauses](https://github.com/angristan/tallyho/blob/9725ffe6171f2cd3b1036166316121208f380747/tallyho/support_clauses.blood) from analyzed
   words. Start with `question_clauses`. Downweight additional generic
   words from 1 to 0.2. Add up to eight distinct ordered pairs of nearby
   subject terms (slop 2, boost 0.25), then at most 16 additional
   English or French inflections (boost 0.35). Stop at 256 clauses.
-- [Check notes](../../tallyho/support.blood) using complete identifiers,
+- [Check notes](https://github.com/angristan/tallyho/blob/9725ffe6171f2cd3b1036166316121208f380747/tallyho/support.blood) using complete identifiers,
   sentence boundaries, case-sensitive codes and distinct subject stems
   in 16 words. For numbers, colors and times require a compatible value
   in the window. Names and identifiers use the sentence. Keep the status
@@ -78,7 +78,7 @@ primary run has missing or skipped decisions or shows no answers.
   and a lead of at least 1.4 times the strongest rival. Preserve the
   limited exceptions for exact codes, status and promoted candidates.
   The lexical and locally fitted runs use term evidence.
-- [Select a reply](../../tallyho/reply_support.blood) within the winning
+- [Select a reply](https://github.com/angristan/tallyho/blob/9725ffe6171f2cd3b1036166316121208f380747/tallyho/reply_support.blood) within the winning
   branch for up to eight leading sources. When a question has subject
   words and no code, consider up to four exchanges. Require an assistant
   reply and a shared subject in a user or assistant turn. Only assistant
@@ -87,7 +87,7 @@ primary run has missing or skipped decisions or shows no answers.
   alone require at least 80% of the lexical score or the same cosine
   band. Preserve the branch maxima and offer the original winner as the
   second citation after a switch. Coded questions retain the existing
-  [code selection](../../tallyho/passage_choice.blood) with assistant
+  [code selection](https://github.com/angristan/tallyho/blob/9725ffe6171f2cd3b1036166316121208f380747/tallyho/passage_choice.blood) with assistant
   checks for values and status.
 
 ## Public ranking controls

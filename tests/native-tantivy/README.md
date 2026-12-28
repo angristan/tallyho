@@ -87,7 +87,7 @@ python3 -ISB tests/multifield.py "$cli/bin/th" "$bench/bin/bench-th" --native na
   --size 100000 --batch-size 10000 --limit 20 --repeats 21 > tickets.json
 ```
 
-The second command uses the [rectangular workload's](../../docs/benchmark.md#replay-the-rectangular-workload)
+The second command uses the [rectangular workload's](../../docs/benchmarks/methods/search.md#replay-the-rectangular-workload)
 commit schedule. Seed 173 varies title and body lengths and timeout
 frequency. Each body includes a unique ticket token. Both writers take the
 same JSON lines, commit once per line and store every field. The driver
@@ -154,7 +154,7 @@ live documents, zero filter scores, no offset and a limit of 1–10,000.
 Text scores must be positive in Tallyho's default precision. A very
 common term's IDF can round to zero in Tantivy or with `tantivy_f32`.
 The membership mask and the −1 sentinel distinguish a zero from a miss.
-For the [single-precision control](../../docs/scoring.md#tantivy-comparisons)
+For the [single-precision control](../../docs/search/scoring.md#tantivy-comparisons)
 set `tantivy_f32`, `tantivy_stats` and `tantivy_norms` to `true` on
 each eligible query, including in `updates`. Omit `tantivy_f32` on
 the fuzzy prefix probe. The flags select the behavior of Tallyho;

@@ -18,7 +18,7 @@ Two writers split 100 batches by parity. Each batch replaced eight
 documents and deleted two. One, two or four readers rotated through
 counted queries and fetched the first hit when present. **Poll** tries
 `try_reload_if_changed` before each search. **Queue** uses
-[`with_reload`](../live-readers.md#serve-the-old-view-while-preparing-a-reload)
+[`with_reload`](../indexing/live-readers.md#serve-the-old-view-while-preparing-a-reload)
 to wait for a shared lease on a worker while serving the pinned view.
 The reader joins and installs the result between groups of requests.
 Neither policy guarantees fairness or a freshness deadline.
@@ -189,19 +189,19 @@ A second garbage collection after compaction removed nothing.
 
 ## Reproduce
 
-Use the [fixture recipe](performance-013.md#reproduce) and check the
+Use the [fixture recipe](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/performance-013.md#reproduce) and check the
 starting `CURRENT`, mixed requests and query order against the
 [per-run data](maintenance-016.json). Start each trial on a fresh
 copy. The contention and foreground runs used CPUs 0–7 and Blood
 0.0.23.
 
-- Follow the [contention instructions](../contention.md#run-on-a-disposable-index).
+- Follow the [contention instructions](methods/contention.md#run-on-a-disposable-index).
   Run four rounds, alternating policy order. Use readers/workers
   `1/4`, `1/8`, `2/8` and `4/10` with `--parallel`, and `2/6` and
   `4/10` without. Compare `direct` and `queued` within each round
   in `series` in [contention-016.json](contention-016.json) and
   [contention-replay-016.json](contention-replay-016.json).
-- Use the [foreground and updates commands](foreground-015.md#reproduce)
+- Use the [foreground and updates commands](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/foreground-015.md#reproduce)
   with `mixed` even for the delayed first batch. Repeat both APIs
   and both delay positions. See `fgready` and `fgrepeat` in
   [foreground-016.json](foreground-016.json).

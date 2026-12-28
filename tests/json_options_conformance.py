@@ -1,4 +1,4 @@
-"""Synthetic JSON projections and phrase controls. See docs/json-compatibility.md."""
+"""Synthetic JSON projections and phrase controls. See docs/fields/json-compatibility.md."""
 
 import argparse
 from datetime import datetime, timezone

@@ -1,4 +1,4 @@
-"""Optional metric comparison. See docs/metric-conformance.md."""
+"""Optional metric comparison. See docs/testing/aggregation-conformance.md#compare-metrics-with-tantivy."""
 
 import argparse
 import json

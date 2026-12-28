@@ -1,7 +1,7 @@
 # Tallyho 0.16: finding a reply without a model
 
-For conversation search, try [support clauses](../hybrid.md#check-for-local-support)
-with the [`Support` evidence check](../conversations.md#read-the-evidence).
+For conversation search, try [support clauses](../retrieval/hybrid.md#check-for-local-support)
+with the [`Support` evidence check](../retrieval/conversations.md#read-the-evidence).
 On 140 fictional questions, the right conversation came first **108
 times instead of 94**. Its first citation contained the designated
 reply **59 times instead of 55**. Showing a second citation raised
@@ -178,7 +178,7 @@ and other decisions stayed the same.
 
 ## Reproduce
 
-Use the [benchmark builds](../benchmark.md#prepare-the-workspace) from
+Use the [benchmark builds](methods/search.md#prepare-the-workspace) from
 the two [frozen revisions](retrieval-016-candidate.md). Run the commands
 from the frozen **0.16 candidate checkout**, which contains both fixtures
 and the validators for `Support`. Use four workers and the static release
@@ -222,7 +222,7 @@ for length in short long; do
 done
 ```
 
-The [note](../recall-benchmark.md) and [passage](../passage-benchmark.md)
+The [note](methods/recall.md) and [passage](methods/passages.md)
 validators checked all 21 combinations across both builds: nine on 0.15,
 twelve on the frozen candidate. We also ran `passages.py --reference-th`
 with each matching CLI on its lexical reports. The source score checks

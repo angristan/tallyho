@@ -1,4 +1,4 @@
-"""Optional synthetic differential test. See docs/field-conformance.md."""
+"""Optional synthetic differential test. See docs/testing/conformance.md#compare-field-analyzers-with-tantivy."""
 
 import argparse
 import json

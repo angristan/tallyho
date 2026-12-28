@@ -1,4 +1,4 @@
-"""Optional differential test for composite pages. See docs/composite.md."""
+"""Optional differential test for composite pages. See docs/aggregation/composite.md."""
 
 import argparse
 import datetime

@@ -44,7 +44,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Snowball algorithms
 
-The [analyzers](docs/analyzer-compatibility.md) implement the classic
+The [analyzers](docs/analysis/analyzer-compatibility.md) implement the classic
 English, French, German, Italian and Spanish Snowball algorithms in Blood.
 For the algorithm sources and license, see
 [Snowball](https://github.com/snowballstem/snowball/tree/3cc18577c85ae6aedc5e7d2d5671974aaba5dc61/algorithms)

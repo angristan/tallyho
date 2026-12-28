@@ -1,4 +1,4 @@
-"""Optional synthetic differential test. See docs/json-score-conformance.md."""
+"""Optional synthetic differential test. See docs/testing/json-conformance.md#compare-json-string-scores-with-tantivy."""
 
 import argparse
 import json

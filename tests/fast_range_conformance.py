@@ -1,4 +1,4 @@
-"""Optional synthetic fast-only range comparison. See docs/fast-range-conformance.md."""
+"""Optional synthetic fast-only range comparison. See docs/testing/conformance.md#compare-fast-only-ranges-with-tantivy."""
 
 import argparse
 from datetime import UTC, datetime, timedelta

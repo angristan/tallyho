@@ -1,4 +1,4 @@
-"""Optional dictionary and numeric batch comparison. See docs/inspection-compatibility.md."""
+"""Optional dictionary and numeric batch comparison. See docs/results/inspect.md#compatibility-with-tantivy-py-0262."""
 
 import argparse
 from collections import Counter

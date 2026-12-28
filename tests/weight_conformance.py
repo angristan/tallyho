@@ -1,4 +1,4 @@
-"""Optional synthetic comparison with tantivy-py 0.26.2. See docs/weight.md."""
+"""Optional synthetic comparison with tantivy-py 0.26.2. See docs/search/scoring.md#weight-scores-by-a-numeric-field."""
 
 import argparse
 import json

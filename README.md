@@ -20,29 +20,29 @@ Tallyho runs in your process and keeps its index in memory or a local
 directory. The `th` command lets other languages query and update the
 same on-disk index using JSON.
 
-- **Full-text search.** [BM25](docs/scoring.md) ranking, field boosts,
-  [Boolean queries](docs/query.md), phrases, prefixes, regex and fuzzy matching.
-- **Structured data.** Filter on [typed fields](docs/schema.md) and
-  [JSON paths](docs/json-fields.md), count [facets](docs/facet-collector.md)
-  and compute [nested aggregations](docs/aggregation-tree.md).
-- **Hybrid search.** Combine text rankings with [exact cosine search](docs/hybrid.md)
-  or [HNSW](docs/ann.md) using reciprocal rank fusion. Supply embeddings
-  or [train an encoder locally](docs/lsa.md).
-- **Passage retrieval.** Find the [best excerpt](docs/passages.md) in a document
-  or [rank conversations](docs/conversations.md) by the exchange that matched.
+- **Full-text search.** [BM25](docs/search/scoring.md) ranking, field boosts,
+  [Boolean queries](docs/search/syntax.md), phrases, prefixes, regex and fuzzy matching.
+- **Structured data.** Filter on [typed fields](docs/fields/schema.md) and
+  [JSON paths](docs/fields/json-fields.md), count [facets](docs/aggregation/facets.md)
+  and compute [nested aggregations](docs/aggregation/trees.md).
+- **Hybrid search.** Combine text rankings with [exact cosine search](docs/retrieval/hybrid.md)
+  or [HNSW](docs/retrieval/ann.md) using reciprocal rank fusion. Supply embeddings
+  or [train an encoder locally](docs/retrieval/lsa.md).
+- **Passage retrieval.** Find the [best excerpt](docs/results/passages.md) in a document
+  or [rank conversations](docs/retrieval/conversations.md) by the exchange that matched.
 
 ## How it works
 
-**Readers pin a [snapshot](docs/live-readers.md).** A search, its highlights
+**Readers pin a [snapshot](docs/indexing/live-readers.md).** A search, its highlights
 and subsequent lookups see the same version of a document until the reader
 reloads. Writers publish a batch by atomically replacing the
-[`CURRENT` manifest](docs/transactions.md). An indexer can commit its
+[`CURRENT` manifest](docs/indexing/transactions.md). An indexer can commit its
 position in a change stream alongside the documents it processed.
 
-**Ranking happens at query time.** A [finite-state transducer](docs/fst.md)
+**Ranking happens at query time.** A [finite-state transducer](docs/storage/postings.md#fielded-term-transducer)
 maps field and term pairs to entries in each segment’s inverted index.
 For single-term queries on ordered segments, Tallyho can score a
-[short list of candidates](docs/impact.md) with current BM25 statistics.
+[short list of candidates](docs/search/impact.md) with current BM25 statistics.
 If it can’t prove the page is complete, it falls back to the full posting list.
 
 ## Search performance
@@ -92,14 +92,14 @@ and [test instructions](docs/README.md#development-and-testing).
 ## Storage and compatibility
 
 Tallyho is experimental. Keep the source data so you can rebuild.
-Its [index format](docs/format-v3.md) is incompatible with Tantivy.
+Its [index format](docs/storage/format.md) is incompatible with Tantivy.
 Check [compatibility](docs/compatibility.md) before upgrading.
 
 Use a dedicated, trusted directory and keep backups elsewhere. Even fields
 hidden from results can remain on disk. Tallyho provides neither encryption
 nor secure erasure. If a commit returns `Uncertain`, reopen the index and
 check the generation, checkpoint and affected documents before
-[retrying](docs/transactions.md#publication-and-recovery).
+[retrying](docs/indexing/transactions.md#publication-and-recovery).
 
 ## License
 

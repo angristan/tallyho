@@ -1,4 +1,4 @@
-"""Optional synthetic differential test against Tantivy 0.26.2. See docs/exact-score.md."""
+"""Optional synthetic differential test against Tantivy 0.26.2. See docs/search/scoring.md#bm25-for-exact-typed-terms."""
 
 import argparse
 from datetime import datetime, timedelta

@@ -1,4 +1,4 @@
-"""Optional synthetic differential test. See docs/conformance.md."""
+"""Optional synthetic differential test. See docs/testing/conformance.md."""
 
 import argparse
 from itertools import combinations, product

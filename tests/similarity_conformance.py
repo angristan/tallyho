@@ -1,4 +1,4 @@
-"""Compare the two MoreLikeThis seed APIs. See docs/relevance.md."""
+"""Compare the two MoreLikeThis seed APIs. See docs/results/relevance.md."""
 
 import argparse
 import json

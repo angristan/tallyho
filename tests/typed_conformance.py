@@ -1,4 +1,4 @@
-"""Optional synthetic differential test. See docs/typed-conformance.md."""
+"""Optional synthetic differential test. See docs/testing/conformance.md#compare-typed-fields-with-tantivy."""
 
 import argparse
 from collections import Counter

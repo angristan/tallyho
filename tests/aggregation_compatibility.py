@@ -1,4 +1,4 @@
-"""Synthetic whole-key filters, term dictionaries and empty metrics. See docs/aggregation-compatibility.md."""
+"""Synthetic whole-key filters, term dictionaries and empty metrics. See docs/aggregation/compatibility.md."""
 
 import argparse
 import json

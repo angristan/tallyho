@@ -1,4 +1,4 @@
-"""Optional top_hits comparison. See docs/hit-pages-conformance.md."""
+"""Optional top_hits comparison. See docs/testing/aggregation-conformance.md#compare-top_hits-pages-with-tantivy."""
 
 import argparse
 import json

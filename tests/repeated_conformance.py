@@ -1,4 +1,4 @@
-"""Optional synthetic differential test. See docs/repeated-conformance.md."""
+"""Optional synthetic differential test. See docs/testing/conformance.md#compare-repeated-text-fields-with-tantivy."""
 
 import argparse
 import json
