@@ -45,6 +45,8 @@ priv fn finish_json_stats(plan: SearchPlan, mut fields: Map<str, FieldStats>, mu
         // sequence (including repeats), once across all segments.
         let words = json_scoring_words(json)
         for word in words { charge_budget(mut work, 1 + word.len())? }
+        // Inline json_weights.insert once pinned Blood accepts writes via values_view_mut()
+        // without live_view: https://github.com/anomalyco/blood/issues/10742
         add_json_weight(mut stats[slot], clause.json_ordinal, words)?
     }
 }

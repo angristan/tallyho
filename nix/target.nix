@@ -31,6 +31,8 @@ assert lib.assertMsg (builtins.elem opt [ "3" "s" "z" ]) "Expected opt=3, s or z
 assert lib.assertMsg (if host.isLinux then linux && builtins.elem host.system [ "x86_64-linux" "aarch64-linux" ] else
   host.system == "aarch64-darwin" && builtins.elem system [ "aarch64-darwin" "x86_64-darwin" ])
   "Build Linux targets on Linux and macOS targets on Apple Silicon with an SDK";
+# Blood 0.0.25 includes https://github.com/anomalyco/blood/pull/6212.
+# Drop full LTO once x86_64-darwin links and passes the Mach-O checks without it.
 entry: output: ''
   (
     export BLOOD_CPU=generic

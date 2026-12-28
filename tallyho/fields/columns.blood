@@ -150,6 +150,8 @@ priv fn read_columns(mut rows: Vec<Row>, names: Set<str>) -> Columns fails { Err
             if !names.contains(tag.name) { continue }
             let .Some(slot) = columns.tags.index_of_str_opt(tag.name) else { fail .Corrupt }
             let col = columns.tags.values_view_mut()
+            // Inline ensure once pinned Blood accepts in-place dictionary updates via
+            // values_view_mut() without live_view: https://github.com/anomalyco/blood/issues/10742
             append_owned_tag(mut col[slot], i, std.mem.take(mut tag.value))
         }
     }
