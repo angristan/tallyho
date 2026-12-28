@@ -127,3 +127,34 @@ a 60-second timeout. The harness removes its temporary indexes on normal
 exit and on assertion failures. These checks cover process death with
 the kernel still running. They cannot establish power-loss durability,
 storage hardware behavior or coverage of every possible interleaving.
+
+## Automatic merges when Linux denies worker creation
+
+Run this separate probe as an unprivileged user on Linux with glibc.
+From the checkout root, use Blood 0.0.25 with the locked `regex` package
+already cached and a temporary filesystem that allows execution:
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cp -R workspace.blood package.lock tallyho cli "$tmp/"
+  mkdir "$tmp/bench"
+  cp bench/package.blood "$tmp/bench/"
+  cp tests/auto_merges.blood "$tmp/bench/main.blood"
+  (cd "$tmp" && blood --frozen build --release measure.main -o ./probe)
+  python3 -ISB tests/auto_merges.py "$tmp/probe"
+)
+```
+
+The launcher gives only the probe child `BLOOD_THREADS=4` and
+`RLIMIT_NPROC=1`. It runs the probe in a fresh private directory and
+kills it after 30 seconds if it hangs. A control fork must run on the
+caller's thread before the caller joins it. This checks the inline path
+even when the pool's reported width varies.
+
+An empty `with_auto_merges` callback must run without creating an index
+or scheduling maintenance. On a separate path, eight synthetic commits
+must drain in one successful maintenance attempt. Reopening must show
+eight documents in one segment at generation 9 with checkpoint `offset:7`.

@@ -1,0 +1,61 @@
+namespace measure
+
+// Check before joining: a join can itself run queued work on the caller.
+priv fn ran_inline() -> bool needs { std.tasks.Tasks } {
+    let caller = std.perf.thread_id()
+    let ran = std.sync.WaitFlag.new()
+    scope {
+        let control = fork {
+            ran.notify_all()
+            std.perf.thread_id()
+        }
+        let before_join = ran.is_set()
+        let worker = control.join_ok()
+        before_join && worker == caller
+    }
+}
+
+priv fn publish(commits: tallyho.AutoCommits) -> u64 needs { std.sys.Fs } fails { tallyho.Error } {
+    let last: u64 = 0
+    for i in 0..8 {
+        let batch = tallyho.Batch { documents: [tallyho.Document { id: "doc$i" }] }
+        last = tallyho.auto_commit(commits, batch, .Some("offset:$i"))?
+    }
+    last
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, tallyho.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !ran_inline() {
+            std.sys.Stdio.eprintln("control fork did not run inline on the caller")
+            return 1
+        }
+        if std.sys.Fs.exists("empty")? || std.sys.Fs.exists("index")? {
+            std.sys.Stdio.eprintln("expected fresh probe directories")
+            return 1
+        }
+        let (called, quiet) = tallyho.with_auto_merges("empty") { _ => true }
+        if !called || quiet.attempts != 0 || quiet.published != 0 || quiet.failures != 0
+            || quiet.first_error.is_some() || std.sys.Fs.exists("empty")? {
+            std.sys.Stdio.eprintln("unexpected empty scope result or index creation")
+            return 1
+        }
+        let (writes, report) = tallyho.with_auto_merges("index") { commits => try publish(commits) }
+        let last = writes?
+        if last != 8 || report.attempts != 1 || report.published != 1 || report.failures != 0
+            || report.first_error.is_some() {
+            std.sys.Stdio.eprintln("expected eight commits and one successful maintenance attempt")
+            return 1
+        }
+        let index = tallyho.open_index("index")?
+        defer tallyho.close(move index)
+        let stats = tallyho.stats(index)
+        if stats.generation != 9 || stats.documents != 8 || stats.segments != 1
+            || tallyho.payload(index) != "offset:7" {
+            std.sys.Stdio.eprintln("unexpected merged snapshot or checkpoint")
+            return 1
+        }
+        std.sys.Stdio.write_out("inline auto merges passed\n")?
+        0
+    }
+}
