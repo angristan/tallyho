@@ -8,7 +8,11 @@ let
     ${workspace}
     ${import ./nix/notices.nix { inherit pkgs; }}
   '';
-  tests = ''
+  # blood-nix pins Clang. Load its LLVM library in-process to avoid spawning Clang per object.
+  tests = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+    libllvm=$(realpath -e ${pkgs.llvmPackages.llvm.lib}/lib/libLLVM.so)
+    BLOOD_TEST_CC=libllvm BLOOD_LIBLLVM="$libllvm" \
+  '' + ''
     blood test tallyho/ ${pkgs.lib.optionalString withBench "bench/"}
   '';
   binaries = ''
