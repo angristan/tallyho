@@ -20,6 +20,9 @@ twice with the same compiler, generic CPU target and release optimization
 `3`. The host build uses glibc. The static build uses the same musl
 toolchain as the CLI. To compare a different checkout with these settings,
 pass `--arg src /absolute/path/to/checkout`.
+If a Nix derivation produces `src`, its lock file must match the packages
+cached by the current checkout. Pass a local path to build the cache from
+another checkout’s own lock file.
 
 ```sh
 bench=$(nix-build --no-out-link bench.nix)
@@ -71,15 +74,19 @@ counters. Mapped files and peak resident memory need separate measurements.
 
 ### Run Blood directly
 
-Start in a clean disposable copy of the source tree. To run focused
-tests or build the two native programs, use the compiler and library
-sources from [pkgs.nix](../../../pkgs.nix). The commands below copy the two
-workspace dependencies into `pkg/`. For tests alone, replace the two
-`blood build` lines with the [test commands](../../README.md#development-and-testing).
+Start in a clean disposable copy of the source tree. For checkouts without
+`package.lock`, including the measured 0.15 and 0.16 revisions, use the
+[earlier workspace recipe](https://github.com/angristan/tallyho/blob/2dc5b3117bcb80c8640f03740f01e25972b1281f/docs/benchmarks/methods/search.md#run-blood-directly).
+
+The commands below use the [pinned compiler](../../../pkgs.nix) and a
+private copy of the [locked package cache](../../../nix/deps.nix). Run
+[focused tests](../../README.md#development-and-testing) or other Blood
+commands inside the parentheses, in place of the two `blood build` lines.
+The subshell removes its cache on exit.
 
 ```sh
 compiler=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood')
-src=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood.source')
+deps=$(nix-build nix/deps.nix --no-out-link)
 python=$(nix-build --no-out-link -E '(import ./pkgs.nix).python3')
 export PATH="$compiler/bin:$python/bin:$PATH"
 export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local BLOOD_DAEMON=0
@@ -87,11 +94,12 @@ export BLOOD_CPU=generic BLOOD_LTO=off
 (
 set -eu
 BLOOD_CACHE_DIR=$(mktemp -d)
-export BLOOD_CACHE_DIR TMPDIR="$BLOOD_CACHE_DIR"
+export BLOOD_CACHE_DIR TMPDIR="$BLOOD_CACHE_DIR" BLOOD_PKG_CACHE="$BLOOD_CACHE_DIR/packages"
 trap 'rm -rf -- "$BLOOD_CACHE_DIR"' EXIT
 blood --version
-mkdir pkg
-cp -R "$src/pkg/regex" "$src/pkg/verify" pkg/
+cp -R "$deps" "$BLOOD_PKG_CACHE"
+chmod -R u+w "$BLOOD_PKG_CACHE"
+blood --frozen pkg fetch --offline
 blood build --release --opt 3 th.main -o ./th
 blood build --release --opt 3 measure.main -o ./bench-th
 )

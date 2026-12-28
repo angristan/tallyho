@@ -27,15 +27,27 @@ its temporary index on exit.
 
 ## Embed the library
 
-Copy [`tallyho/`](../../tallyho/) into your [workspace](workspace.blood).
-The [example build](default.nix) also copies `pkg/regex`
-and its test dependency `pkg/verify` from the Blood release that matches
-the compiler. In your app’s [package manifest](app/package.blood),
-add this to `deps`:
+Use [Blood 0.0.25](../../docs/compatibility.md#build-targets) and Git.
+Run these commands in the directory containing your app’s `package.blood`.
+To try the example, copy the [app directory](app/) outside this repository
+and run them there.
 
-```blood
-Dep { name: "tallyho", caps: [.Fs, .Scheduler] }
+```sh
+rev=36f6574326f485001f9780c98febb8a1f3001303
+blood pkg add "github:angristan/tallyho@$rev" --path tallyho --caps Fs,Scheduler
+blood --frozen check
 ```
+
+`--path` selects the library. `--caps` grants it filesystem and scheduler
+access. If your app restricts `caps`, include both. Blood fetches `regex`
+from the matching compiler release. The example is ready to run with
+`blood run`.
+
+Commit your app’s `package.blood` and the generated `package.lock`.
+In a workspace, the lock file lives at its root. On a fresh checkout,
+run `blood pkg fetch` to populate the cache. To upgrade, repeat
+`blood pkg add` with the full commit ID you’ve chosen, review the lock
+file and test your app.
 
 For a small collection, build the index in memory:
 

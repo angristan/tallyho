@@ -1,10 +1,9 @@
 # Using the Blood API
 
 Run the [quickstart](../examples/quickstart/README.md) to search, replace a document
-and refresh a reader. Its [workspace](../examples/quickstart/workspace.blood)
-and [app manifest](../examples/quickstart/app/package.blood) show how to
-depend on Tallyho. For an [in-memory index](../examples/quickstart/README.md#embed-the-library),
-use `in_memory` instead of opening a directory. [Shared types](../tallyho/types.blood)
+and refresh a reader. [Add Tallyho to your app](../examples/quickstart/README.md#embed-the-library)
+with `blood pkg add`. For a small collection, `in_memory` builds the index
+without opening a directory. [Shared types](../tallyho/types.blood)
 define the JSON shapes used by the [CLI](cli.md).
 Check [compatibility and upgrades](compatibility.md) when changing versions.
 

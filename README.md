@@ -75,9 +75,16 @@ out=$(nix-build examples/quickstart --no-out-link) && "$out/bin/quickstart"
 
 ### Embed the library
 
-Start with [in-memory search](examples/quickstart/README.md#embed-the-library)
-or see how the [standalone app](examples/quickstart/app/main.blood) searches
-a disk index, replaces a document and reloads the reader.
+With Blood 0.0.25, run this beside your app’s `package.blood`:
+
+```sh
+rev=36f6574326f485001f9780c98febb8a1f3001303
+blood pkg add "github:angristan/tallyho@$rev" --path tallyho --caps Fs,Scheduler
+```
+
+Commit `package.blood` and `package.lock` to keep the tested revision
+and its `regex` dependency. See [in-memory search](examples/quickstart/README.md#embed-the-library)
+or the [standalone app](examples/quickstart/app/main.blood) for a disk index.
 
 ### Use the CLI
 
