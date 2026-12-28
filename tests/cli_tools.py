@@ -1,6 +1,8 @@
 """Exercise stdin, stdout and exit status: python3 -ISB tests/cli_tools.py ./th."""
 
 import json
+import os
+import select
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -23,6 +25,30 @@ def value(*args, **request):
 
 def stream(*args, **request):
     return [json.loads(row) for row in invoke(*args, data=request).splitlines()]
+
+
+def check_stdio():
+    cmd = [sys.argv[1], "encode-facet"]
+    for data in (b"\xff", b'["a"'):
+        result = subprocess.run(cmd, input=data, capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout, result
+        assert result.stderr == b"th: invalid arguments, document or query\n", result
+
+    if hasattr(select, "epoll"):
+        # A real EINVAL from read(2) must remain an I/O failure.
+        with select.epoll() as fd:
+            result = subprocess.run(cmd, stdin=fd, capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout, result
+        assert result.stderr == b"th: I/O failure\n", result
+
+    # Close the reader before starting th so even a short write fails.
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as out:
+        result = subprocess.run(cmd, input=b'["a"]', stdout=out, stderr=subprocess.PIPE, timeout=10)
+        assert result.returncode == 1 and result.stderr == b"th: I/O failure\n", result
+        result = subprocess.run([sys.argv[1], "--help"], stdout=out, stderr=subprocess.STDOUT, timeout=10)
+        assert result.returncode == 1, result
 
 
 def check_text():
@@ -798,6 +824,7 @@ with TemporaryDirectory() as root:
     check_passages(root)
     check_semantic(root)
     check_append(root)
+    check_stdio()
     check_text()
     check_filters()
     check_typed(root + "/typed")

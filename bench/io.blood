@@ -3,10 +3,18 @@ namespace measure
 // Whole JSON requests only. Streaming ingestion limits each line separately.
 priv fn read_input(limit: u64) -> str needs { std.sys.Stdio } fails { tallyho.Error } {
     let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) catch { _ => fail tallyho.Error.Io }) > 0 {
-        if buf.len() > limit { fail .Limit }
+    while buf.len() < limit {
+        let remaining = limit - buf.len()
+        let n = std.sys.Stdio.read_in_max(mut buf, remaining) catch { _ => fail .Io }
+        if n == 0 { break }
     }
-    buf.to_str() catch { _ => fail tallyho.Error.Invalid }
+    // As in th, only a successful one-byte probe means the request is too big.
+    if buf.len() == limit {
+        let probe = std.bytes.Bytes.with_capacity(1)
+        let extra = std.sys.Stdio.read_in_max(mut probe, 1) catch { _ => fail .Io }
+        if extra != 0 { fail .Limit }
+    }
+    buf.into_str() catch { _ => fail .Invalid }
 }
 
 priv fn read_json<T: std.Json>(limit: u64) -> T needs { std.sys.Stdio } fails { tallyho.Error } {
@@ -21,7 +29,7 @@ priv fn hashed_input<T: std.Json>(limit: u64) -> (T, str) needs { std.sys.Stdio 
 }
 
 priv fn write_report(output: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => return 1 }
+    std.sys.Stdio.write_out_no_sigpipe("$output\n") catch { std.sys.IoError { .. } => return 1 }
     0
 }
 

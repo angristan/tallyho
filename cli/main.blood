@@ -13,11 +13,21 @@ priv struct TypedCheckpoint { batch: tallyho.TypedBatch, payload: str }
 priv struct JsonCheckpoint { batch: tallyho.JsonBatch, payload: str }
 
 priv fn input() -> str needs { std.sys.Stdio } fails { tallyho.Error } {
+    let limit: u64 = 256 * 1024 * 1024
     let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) catch { e => fail tallyho.Error.Io }) > 0 {
-        if buf.len() > 268435456 { fail tallyho.Error.Limit }
+    while buf.len() < limit {
+        let remaining = limit - buf.len()
+        let n = std.sys.Stdio.read_in_max(mut buf, remaining) catch { _ => fail .Io }
+        if n == 0 { break }
     }
-    buf.to_str() catch { e => fail tallyho.Error.Invalid }
+    // Probe separately so exact-limit EOF doesn't grow the full buffer.
+    // read_all_bytes reports both overflow and a failed EINVAL read as Invalid.
+    if buf.len() == limit {
+        let probe = std.bytes.Bytes.with_capacity(1)
+        let extra = std.sys.Stdio.read_in_max(mut probe, 1) catch { _ => fail .Io }
+        if extra != 0 { fail .Limit }
+    }
+    buf.into_str() catch { _ => fail .Invalid }
 }
 
 @derive(std.Json)
@@ -41,7 +51,7 @@ priv fn request<T: std.Json>() -> T needs { std.sys.Stdio } fails { tallyho.Erro
 }
 
 priv fn line(value: str) needs { std.sys.Stdio } fails { tallyho.Error } {
-    std.sys.Stdio.write_out("$value\n") catch { _ => fail tallyho.Error.Io }
+    std.sys.Stdio.write_out_no_sigpipe("$value\n") catch { _ => fail .Io }
 }
 
 priv fn command_arity(op: str) -> u64 fails { tallyho.Error } {
@@ -267,11 +277,16 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
     }
 }
 
+priv fn report_error(reason: str) needs { std.sys.Stdio } {
+    // Keep the command's failure status even if stderr is closed.
+    std.sys.Stdio.write_err_bytes_no_sigpipe("th: $reason\n") catch { std.sys.IoError { .. } => return }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         run(std.os.args()) catch {
             StaleAppend { .. } => {
-                std.sys.Stdio.eprintln("th: stale writer; check the current generation and payload before retrying")
+                report_error("stale writer; check the current generation and payload before retrying")
                 return 1
             }
             e => {
@@ -284,7 +299,7 @@ pub fn main() -> u8 {
                     .Missing => "index or document not found",
                     .Uncertain => "publication outcome uncertain; reopen and check the generation",
                 }
-                std.sys.Stdio.eprintln("th: $reason")
+                report_error(reason)
                 return 1
             }
         }

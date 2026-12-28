@@ -1,0 +1,18 @@
+namespace measure
+
+test "whole requests accept the byte limit and consume just one extra byte on overflow" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("hello")
+        assert read_input(5)? == "hello"
+        std.sys.Stdio.Capture.feed_text("abcdefg")
+        assert (try read_input(5)) is .Err(.Limit)
+        assert std.sys.Stdio.Capture.stdin_left() == 1
+    }
+}
+
+test "whole requests reject malformed UTF-8 within the limit" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(b"\xff")
+        assert (try read_input(2)) is .Err(.Invalid)
+    }
+}
