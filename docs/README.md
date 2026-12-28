@@ -57,7 +57,7 @@ and select a directory or a `*_tests.blood` file:
 
 ```sh
 blood test tallyho/phrase/
-blood test tallyho/search/idf_tests.blood
+blood test tallyho/search/scoring_tests.blood
 ```
 
 The [library](../tallyho/) is one Blood package. Keep tests beside the code

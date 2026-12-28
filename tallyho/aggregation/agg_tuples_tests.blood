@@ -93,3 +93,183 @@ test "tuple expansion respects missing dimensions and shared work, bucket and ou
     assert (try collect_tuples(mut state, plans, 0, "p", seg.columns, 0, true)) is .Err(.Limit)
     assert state.groups.len() == 1 && state.pending.is_empty()
 }
+
+priv fn endpoint_schema(kind: FieldKind) -> Schema {
+    Schema { fields: [
+        SchemaField { name: "port", kind, multiple: true },
+        SchemaField { name: "host", kind: .Ip, multiple: true },
+    ] }
+}
+
+priv fn endpoint_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "endpoints", fields: ["port", "host"], level: Level { kind: "multi_terms", order: "key_asc" } },
+    ] }
+}
+
+test "multi_terms leaf retains numeric and IP ordering through typed shard reduction" {
+    let index = in_memory_typed(TypedBatch { schema: endpoint_schema(.U64), documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "port", value: .U64(10) },
+            TypedField { name: "port", value: .U64(2) },
+            TypedField { name: "port", value: .U64(2) },
+            TypedField { name: "host", value: .Ip("192.0.2.10") },
+            TypedField { name: "host", value: .Ip("192.0.2.2") },
+        ] },
+        TypedDocument { id: "b", fields: [TypedField { name: "port", value: .U64(2) }] },
+    ] })?
+    defer close(move index)
+    let tree = endpoint_tree()
+    let rows = reduce_aggregation_trees([aggregate_tree_shard(index, Query {}, tree)?], tree)?
+    assert rows.len() == 4
+    assert rows[0].path == ["endpoints", r#"["2","192.0.2.2"]"#]
+    assert rows[1].path == ["endpoints", r#"["2","192.0.2.10"]"#]
+    assert rows[2].path == ["endpoints", r#"["10","192.0.2.2"]"#]
+    assert rows[3].path == ["endpoints", r#"["10","192.0.2.10"]"#]
+    for row in rows { assert row.count == 1 }
+}
+
+priv fn tuple_metric_doc(id: str, local: str, n: i64) -> Document {
+    let doc = analytics_doc(id, n, [local.clone(), "z", "z"])
+    doc.tags.push(Field { name: "region", value: "west" })
+    move doc
+}
+
+priv fn tuple_metric_tree() -> AggregationTree {
+    AggregationTree { specs: [
+        AggSpec { name: "pairs", fields: ["region", "topic"], level: Level { kind: "multi_terms", size: 1 } },
+        AggSpec { name: "stats", parent: .Some(0), level: Level { kind: "stats", field: "n" } },
+    ] }
+}
+
+test "multi_terms merges tuples and child metrics before size and minimum count" {
+    let left = in_memory(Batch { documents: [tuple_metric_doc("a", "x", 3)] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [tuple_metric_doc("b", "y", 7)] })?
+    defer close(move right)
+    let tree = tuple_metric_tree()
+    // Each local tie favors x or y over z. Only z occurs on both shards.
+    for minimum in [1u64, 2u64, 3u64] {
+        tree.max_buckets = 6
+        tree.specs[0].level.min_doc_count = .Some(minimum)
+        let shards: Vec<ShardAggregationTree> = [
+            aggregate_tree_shard(left, Query {}, tree)?, aggregate_tree_shard(right, Query {}, tree)?,
+        ]
+        let rows = reduce_aggregation_trees(shards, tree)?
+        if minimum == 3 {
+            assert rows.is_empty()
+            continue
+        }
+        assert rows.len() == 2
+        assert rows[0].path == ["pairs", r#"["west","z"]"#] && rows[0].count == 2
+        assert rows[1].path == ["pairs", r#"["west","z"]"#, "stats", "n"]
+        assert rows[1].count == 2 && rows[1].sum == 10.0 && rows[1].avg == 5.0
+        tree.max_buckets = 5
+        assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Limit)
+    }
+}
+
+test "multi_collect shares the budget across trimmed multi_terms children and linear siblings" {
+    let index = in_memory(Batch { documents: [tuple_metric_doc("a", "x", 3), tuple_metric_doc("b", "y", 7)] })?
+    defer close(move index)
+    let tree = tuple_metric_tree()
+    let request = MultiRequest { query: Query { limit: 0 }, tree: .Some(tree.clone()), max_buckets: 7,
+        aggregations: [sibling("regions", "terms", "region")] }
+    let result = multi_collect(index, std.json.decode<MultiRequest>(std.json.encode(request))?)?
+    assert result.page.total == 2 && result.page.hits.is_empty()
+    assert result.aggregations[0].buckets[0].count == 2
+    let rows = multi_tree_rows(result)?
+    assert rows.len() == 2 && rows[1].sum == 10.0
+    assert std.json.encode(rows) == std.json.encode(aggregate_tree(index, request.query, tree)?)
+    request.max_buckets = 6
+    assert (try multi_collect(index, request)) is .Err(.Limit)
+}
+
+test "multi_terms validates field lists and rejects incompatible empty shard plans" {
+    let unsigned = in_memory_typed(TypedBatch { schema: endpoint_schema(.U64) })?
+    defer close(move unsigned)
+    let signed = in_memory_typed(TypedBatch { schema: endpoint_schema(.I64) })?
+    defer close(move signed)
+    let tree = endpoint_tree()
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(unsigned, Query {}, tree)?]
+    tree.specs[0].fields = ["host", "port"]
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    tree = endpoint_tree()
+    shards.push(aggregate_tree_shard(signed, Query {}, tree)?)
+    assert (try reduce_aggregation_trees(shards, tree)) is .Err(.Invalid)
+    let invalid: Vec<Vec<str>> = [["port"], ["port", "port"], ["port", "unknown"]]
+    for fields in invalid {
+        tree.specs[0].fields = fields.clone()
+        assert (try aggregate_tree(unsigned, Query {}, tree)) is .Err(.Invalid)
+    }
+}
+
+test "multi_terms ranks merged child sums after minimum count and before size" {
+    let left = in_memory(Batch { documents: [
+        tuple_metric_doc("a", "x", -60), tuple_metric_doc("b", "x", -45), tuple_metric_doc("c", "rare", 100),
+    ] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        tuple_metric_doc("d", "y", 7), tuple_metric_doc("e", "y", 4),
+    ] })?
+    defer close(move right)
+    let tree = tuple_metric_tree()
+    tree.specs[1].level.kind = "sum"
+    tree.specs[0].level.min_doc_count = .Some(2)
+    let shards: Vec<ShardAggregationTree> = [
+        aggregate_tree_shard(left, Query {}, tree)?, aggregate_tree_shard(right, Query {}, tree)?,
+    ]
+    // z has the highest count but sums to 6. The singleton rare sums to 100.
+    tree.specs[0].order_by = "stats"
+    let rows = reduce_aggregation_trees(shards, tree)?
+    assert rows.len() == 2 && rows[0].path == ["pairs", r#"["west","y"]"#] && rows[1].sum == 11.0
+    tree.specs[0].order_direction = "asc"
+    let reversed = reduce_aggregation_trees(shards, tree)?
+    assert reversed.len() == 2 && reversed[0].path == ["pairs", r#"["west","x"]"#] && reversed[1].sum == -105.0
+}
+
+test "multi_terms metric ties use typed keys and missing values stay last" {
+    let schema = endpoint_schema(.U64)
+    schema.fields.push(SchemaField { name: "n", kind: .I64 })
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "port", value: .U64(10) }, TypedField { name: "port", value: .U64(2) },
+            TypedField { name: "host", value: .Ip("192.0.2.10") }, TypedField { name: "host", value: .Ip("192.0.2.2") },
+            TypedField { name: "n", value: .I64(-1) },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "port", value: .U64(1) }, TypedField { name: "host", value: .Ip("192.0.2.1") },
+        ] },
+        TypedDocument { id: "c", fields: [
+            TypedField { name: "port", value: .U64(10) }, TypedField { name: "host", value: .Ip("192.0.2.10") },
+        ] },
+    ] })?
+    defer close(move index)
+    let tree = endpoint_tree()
+    tree.specs[0].level.order = ""
+    tree.specs[0].order_by = "peak"
+    tree.specs.push(AggSpec { name: "peak", parent: .Some(0), level: Level { kind: "max", field: "n" } })
+    let shards: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, Query {}, tree)?]
+    for direction in ["asc", "desc"] {
+        tree.specs[0].order_direction = direction.clone()
+        let rows = reduce_aggregation_trees(shards, tree)?
+        assert rows.len() == 9
+        assert rows[0].path == ["endpoints", r#"["2","192.0.2.2"]"#]
+        assert rows[2].path == ["endpoints", r#"["2","192.0.2.10"]"#]
+        assert rows[4].path == ["endpoints", r#"["10","192.0.2.2"]"#]
+        assert rows[6].path == ["endpoints", r#"["10","192.0.2.10"]"#] && rows[6].count == 2
+        assert rows[8].path == ["endpoints", r#"["1","192.0.2.1"]"#]
+    }
+}
+
+test "multi_terms validates child ordering even without shards" {
+    let tree = tuple_metric_tree()
+    tree.specs[0].order_by = "stats"
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[1].level.kind = "sum"
+    tree.specs[0].level.order = "count_desc"
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    tree.specs[0].level.order = ""
+    tree.specs[1].parent = .None
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+}

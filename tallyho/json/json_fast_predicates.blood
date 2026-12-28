@@ -1,0 +1,72 @@
+namespace tallyho
+
+/// Test scalar values in a JSON column, optionally including descendants.
+/// The object root has no scalar value of its own.
+pub fn typed_json_fast_exists(schema: Schema, name: str, keys: Vec<str>, subpaths: bool) -> Clause fails { Error } {
+    validate_schema(schema)?
+    require_access(schema, name, .FastJson)?
+    if !keys.is_empty() { let _ = json_path(keys)? }
+    Clause { field: name.clone(), kind: "json", json: .Some(.FastExists { keys: keys.clone(), subpaths }) }
+}
+
+priv fn json_predicate_access(c: Clause) -> FieldAccess {
+    if c.json is .Some(p) {
+        match p {
+            .FastExists { .. } | .FastRange { .. } | .FastNumberRange { .. } => return .FastJson,
+            _ => (),
+        }
+    }
+    .JsonIndex
+}
+
+priv fn json_has_scalar(group: JsonGroup) -> bool {
+    !group.strings.is_empty() || !group.booleans.is_empty() || !group.signed.is_empty() ||
+    !group.unsigned.is_empty() || !group.floats.is_empty() || !group.dates.is_empty()
+}
+
+priv fn fast_json_presence(field: TypedJsonProjection, plan: JsonPlan, mut work: u64) -> bool fails { Error } {
+    if !plan.path.is_empty() && json_query_group(field, plan.path, mut work)? is .Some(i) {
+        if json_has_scalar(field.groups[i]) { return true }
+    }
+    let prefix = plan.descendant_prefix
+    if prefix.is_empty() { return false }
+    // Paths are sorted hex components. A longer sibling name may sort
+    // between the exact key and its children. Seek the separator itself.
+    let cost = json_comparison_work(prefix)
+    charge_budget(mut work, (64 - field.groups.len().leading_zeros()) * cost)?
+    let start = field.groups.view_of().partition_point { group => std.text.cmp(group.path, prefix) is .Less }
+    for i in start..field.groups.len() {
+        charge_budget(mut work, cost)?
+        if !field.groups[i].path.starts_with(prefix) { break }
+        if json_has_scalar(field.groups[i]) { return true }
+    }
+    false
+}
+
+priv fn json_fast_range_clause(schema: Schema, name: str, keys: Vec<str>) -> Clause fails { Error } {
+    validate_schema(schema)?
+    require_access(schema, name, .FastJson)?
+    let _ = json_path(keys)?
+    Clause { field: name.clone(), kind: "json" }
+}
+
+/// Match one fast JSON value in the endpoints' shared numeric, date or Boolean domain.
+pub fn typed_json_fast_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
+                             upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let c = json_fast_range_clause(schema, name, keys)?
+    let bounds = json_bounds(lower, upper, include_lower, include_upper)?
+    if bounds.kind is .Date { require_json_dates(schema, name)? }
+    c.json = .Some(.FastRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                                include_lower, include_upper })
+    move c
+}
+
+/// Compare fast JSON numbers across signed, unsigned and binary64 projections.
+pub fn typed_json_fast_number_range(schema: Schema, name: str, keys: Vec<str>, lower: Option<TypedValue>,
+                                    upper: Option<TypedValue>, include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let c = json_fast_range_clause(schema, name, keys)?
+    let _ = json_number_bounds(lower, upper)?
+    c.json = .Some(.FastNumberRange { keys: keys.clone(), lower: lower.clone(), upper: upper.clone(),
+                                      include_lower, include_upper })
+    move c
+}

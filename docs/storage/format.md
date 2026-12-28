@@ -206,8 +206,8 @@ full size before taking the publication lock. The variable area follows:
    then one per tuple in order, including unfiltered analyzers. Each
    record packs a count (0–1,024), that many nonempty dictionary strings
    (up to 256 bytes each) and a width (0 for off, otherwise 2–4).
-   With `0x1000`, append one [chain record](../../tallyho/storage/chain_format.blood)
-   for each analyzer in the same order, after all `0x100` records if present.
+   With `0x1000`, append one chain record for each analyzer in the same
+   order, after all `0x100` records if present.
    Each chain begins with a count (0–16) of ordered filters. Tags 0, 1
    and 2 mean lowercase, ASCII folding and alphanumeric-only. Tag 3 carries
    an unsigned byte limit, 4 a counted list of stopwords and 5 a stemmer

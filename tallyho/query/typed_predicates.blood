@@ -1,0 +1,123 @@
+namespace tallyho
+
+/// Match the leading bits of an IP network, ignoring host bits.
+pub fn typed_cidr(schema: Schema, name: str, cidr: str) -> Clause fails { Error } {
+    let field = schema_query_field(schema, name)?
+    if !ip_kind(field.kind) { fail .Invalid }
+    let slash: u64 = 0
+    while slash < cidr.len() && cidr.byte(slash) != '/' { slash += 1 }
+    if slash == 0 || slash + 1 >= cidr.len() { fail .Invalid }
+    let bits: u64 = 0
+    for i in slash + 1..cidr.len() {
+        let c = cidr.byte(i)
+        if c < '0' || c > '9' { fail .Invalid }
+        bits = bits * 10 + (c - '0').to_u64()
+        if bits > 128 { fail .Invalid }
+    }
+    let ip = std.sys.IpAddr.parse(cidr[0..slash]) catch { _ => fail .Invalid }
+    match ip {
+        .V4(v) => cidr_range(name, ipv4_prefix(field.kind), v.octets(), bits)?,
+        .V6(v) => cidr_range(name, "6", v.octets(), bits)?,
+    }
+}
+
+priv fn cidr_range(name: str, family: str, bytes: [u8], bits: u64) -> Clause fails { Error } {
+    if bits > bytes.len() * 8 { fail .Invalid }
+    let low: [u8; 16] = [0; 16]
+    let high: [u8; 16] = [0; 16]
+    for i in 0..bytes.len() {
+        let host = if i < bits / 8 { 0u8 } else if i == bits / 8 { 255u8 >> (bits % 8).to_u8() } else { 255u8 }
+        low[i] = bytes[i] & (255u8 ^ host)
+        high[i] = bytes[i] | host
+    }
+    Clause { kind: "tag_range", field: name.clone(),
+        lower: .Some("$family${std.enc.hex_str(low[0..bytes.len()])}"),
+        upper: .Some("$family${std.enc.hex_str(high[0..bytes.len()])}") }
+}
+
+// The standard parser keeps nine fractional digits. Retain the remaining
+// significant digits so that comparison and exact alignment agree.
+priv struct TimeBound { ns: i64, tail: str }
+
+priv fn time_bound(text: str) -> TimeBound fails { Error } {
+    let t = std.time.parse_rfc3339(text) catch { _ => fail .Invalid }
+    let end: u64 = 29
+    if text.len() > end && text.byte(19) == '.' {
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        while end > 29 && text.byte(end - 1) == '0' { end -= 1 }
+    }
+    TimeBound { ns: t.ns, tail: if end > 29 { text[29..end].clone() } else { "" } }
+}
+
+/// Compare indexed UTC milliseconds as instants against optional RFC 3339 bounds.
+pub fn typed_rfc3339_range(schema: Schema, name: str, lower: Option<str>, upper: Option<str>,
+                          include_lower: bool, include_upper: bool) -> Clause fails { Error } {
+    let field = schema_query_field(schema, name)?
+    if !(field.kind is .Date) { fail .Invalid }
+    let c = Clause { kind: "number_range", field: name.clone(), include_lower, include_upper }
+    let start: Option<TimeBound> = .None
+    // At a fractional millisecond the floor is below the bound: always
+    // exclude it on the left and include it on the right, even before 1970.
+    if lower is .Some(s) {
+        let t = time_bound(s)?
+        c.low = .Some(std.i64.div_floor(t.ns, 1_000_000))
+        if t.ns % 1_000_000 != 0 || !t.tail.is_empty() { c.include_lower = false }
+        start = .Some(move t)
+    }
+    if upper is .Some(s) {
+        let t = time_bound(s)?
+        if start is .Some(a) {
+            if a.ns > t.ns || (a.ns == t.ns && std.text.cmp(a.tail, t.tail) is .Greater) { fail .Invalid }
+        }
+        c.high = .Some(std.i64.div_floor(t.ns, 1_000_000))
+        if t.ns % 1_000_000 != 0 || !t.tail.is_empty() { c.include_upper = true }
+    }
+    c
+}
+
+/// Match any exact value on one indexed scalar field. A match scores once.
+pub fn typed_set(schema: Schema, name: str, values: Vec<TypedValue>) -> Clause fails { Error } {
+    let field = schema_query_field(schema, name)?
+    if values.is_empty() || field.kind is .Text || field.kind is .Json { fail .Invalid }
+    if values.len() > 1024 { fail .Limit }
+    let clause = set_clause(field)
+    let remaining: u64 = 65536
+    for value in values { append_set_value(field, value, mut clause, mut remaining)? }
+    move clause
+}
+
+priv fn set_clause(field: SchemaField) -> Clause {
+    Clause { field: field.name.clone(), kind: if numeric_kind(field.kind) { "number_set" } else { "tag_set" } }
+}
+
+priv fn append_set_value(field: SchemaField, value: TypedValue, mut clause: Clause, mut remaining: u64) fails { Error } {
+    match schema_key(field, value)? {
+        .Numeric(n) => clause.numbers.push(n),
+        .Tag(key) => {
+            charge_budget(mut remaining, key.len())?
+            clause.terms.push(key.clone())
+        },
+        .Words(_) => fail .Invalid,
+    }
+}
+
+// Raw clauses carry the same encoded keys as typed_set. Check limits before
+// deduplication and keep the original member order in the public query.
+priv fn plan_typed_set(c: Clause, mut clause: SearchClause) fails { Error } {
+    if c.field.is_empty() || !c.text.is_empty() { fail .Invalid }
+    if c.kind == "number_set" {
+        if c.numbers.is_empty() { fail .Invalid }
+        clause.numbers = c.numbers.clone()
+        clause.numbers.sort()
+        clause.numbers.dedup()
+        return
+    }
+    if c.terms.is_empty() { fail .Invalid }
+    let remaining: u64 = 65536
+    for key in c.terms {
+        charge_budget(mut remaining, key.len())?
+    }
+    clause.words = c.terms.clone()
+    clause.words.sort()
+    clause.words.dedup()
+}

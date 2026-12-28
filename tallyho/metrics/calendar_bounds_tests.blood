@@ -113,3 +113,87 @@ test "calendar rejects reversed bounds, unsigned dates and extensions without ze
     request.levels[0].hard_bounds_u64 = .Some(UnsignedHistogramBounds { min: 0, max: 1 })
     assert (try reduce_aggregations([], request)) is .Err(.Invalid)
 }
+
+priv fn calendar_request(unit: str) -> Aggregation {
+    Aggregation { levels: [
+        Level { kind: "date_histogram", field: "n", calendar: unit.clone() },
+    ] }
+}
+
+test "UTC seconds through days floor before the epoch and include the lower edge" {
+    let widths: Vec<i64> = [1000, 60_000, 3_600_000, 86_400_000]
+    let units = ["second", "minute", "hour", "day"]
+    for i in 0..units.len() {
+        let width = widths[i]
+        let index = in_memory(Batch { documents: [
+            analytics_doc("a", width, []), analytics_doc("b", -1, []),
+            analytics_doc("c", width - 1, []), analytics_doc("d", -width, []),
+            analytics_doc("e", -width - 1, []),
+        ] })?
+        defer close(move index)
+        let request = calendar_request(units[i])
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 4 && rows[0].path[0] == "-${2 * width}"
+        assert rows[1].path[0] == "-$width" && rows[1].count == 2
+        assert rows[2].path[0] == "0" && rows[3].path[0] == "$width"
+        request.levels[0].interval = width
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+        request.levels[0].calendar = ""
+        assert std.json.encode(rows) == std.json.encode(aggregate(index, Query {}, request)?)
+    }
+}
+
+test "quarters follow Gregorian boundaries across leap day and year end" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", -1, []), analytics_doc("b", 0, []),
+        analytics_doc("c", 951782400000, []), analytics_doc("d", 954547199999, []),
+        analytics_doc("e", 954547200000, []), analytics_doc("f", 962409600000, []),
+        analytics_doc("g", 970358400000, []), analytics_doc("h", -2203891200000, []),
+    ] })?
+    defer close(move index)
+    let rows = aggregate(index, Query {}, calendar_request("quarter"))?
+    assert rows.len() == 7 && rows[0].path[0] == "-2208988800000"
+    assert rows[1].path[0] == "-7948800000" && rows[2].path[0] == "0"
+    assert rows[3].path[0] == "946684800000" && rows[3].count == 2
+    assert rows[4].path[0] == "954547200000" && rows[5].path[0] == "962409600000"
+    assert rows[6].path[0] == "970358400000"
+}
+
+test "calendar keys retain millisecond precision at both signed limits" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", std.i64.MAX, []), analytics_doc("b", std.i64.MIN, []),
+    ] })?
+    defer close(move index)
+    let units = ["second", "week", "quarter"]
+    let low = ["-9223372036854776000", "-9223372037433600000", "-9223372040803200000"]
+    let high = ["9223372036854775000", "9223372036310400000", "9223372032768000000"]
+    for i in 0..units.len() {
+        let rows = aggregate(index, Query {}, calendar_request(units[i]))?
+        assert rows.len() == 2 && rows[0].path[0] == low[i] && rows[1].path[0] == high[i]
+        let request = calendar_request(units[i])
+        request.levels[0].min_doc_count = .Some(0)
+        assert (try aggregate(index, Query {}, request)) is .Err(.Limit)
+    }
+}
+
+test "typed weeks merge across shards at Monday midnight UTC" {
+    let left = in_memory(Batch { documents: [
+        analytics_doc("a", 345600000, []), analytics_doc("b", -259200000, []),
+    ] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("c", 345599999, []), analytics_doc("d", -259200001, []),
+    ] })?
+    defer close(move right)
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .Date }] }
+    let request = typed_aggregation(schema, calendar_request("week"))?
+    let shards: Vec<ShardAggregation> = []
+    shards.push(aggregate_shard(left, Query {}, request)?)
+    shards.push(aggregate_shard(right, Query {}, request)?)
+    let rows = reduce_aggregations(shards, request)?
+    assert rows.len() == 3 && rows[0].path[0] == "-864000000"
+    assert rows[1].path[0] == "-259200000" && rows[1].count == 2
+    assert rows[2].path[0] == "345600000"
+    request.levels[0].calendar = "day"
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+}

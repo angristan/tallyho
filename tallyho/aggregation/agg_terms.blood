@@ -190,3 +190,78 @@ priv fn fill_terms(mut state: Collector, parent: u64, name: str, i: u64, level: 
         let _ = bucket_group(mut state, parent, name, key, 0)?
     }
 }
+
+// The final order already excludes children below the minimum. Add those
+// counts and the sorted tail separately, so a multi-valued row can contribute
+// to several omitted buckets. An absent named map is an empty terms group.
+priv fn emit_terms_metadata(mut state: Collector, level: Level, root: Option<u64>, order: Vec<u64>,
+                            path: Vec<str>, name: str, mut output: Vec<Bucket>) fails { Error } {
+    let bytes = name.len()
+    for part in path { bytes += part.len() }
+    if state.groups.len() > state.limit || bytes > state.output { fail .Limit }
+    state.limit -= 1
+    state.output -= bytes
+    charge_group(mut state, bytes)?
+    let other: u64 = 0
+    if root is .Some(parent) {
+        let minimum = level.min_doc_count ?? 0
+        if minimum > 0 {
+            charge_aggregation(mut state, state.groups[parent].children.len(), 0)?
+            for slot in state.groups[parent].children.values_view() {
+                if state.groups[slot].count < minimum { other += state.groups[slot].count }
+            }
+        }
+        if level.size > 0 && level.size < order.len() {
+            charge_aggregation(mut state, order.len() - level.size, 0)?
+            for rank in level.size..order.len() {
+                let slot = state.groups[parent].children.values_view()[order[rank]]
+                other += state.groups[slot].count
+            }
+        }
+    }
+    let prefix = path.clone()
+    if !name.is_empty() { prefix.push(name.clone()) }
+    output.push(Bucket { path: move prefix, count: 0, sum_other_doc_count: .Some(other),
+                         doc_count_error_upper_bound: .Some(0) })
+}
+
+priv fn numeric_term_kind(number: str) -> FieldKind fails { Error } {
+    match number {
+        "i64" => .I64,
+        "u64" => .U64,
+        "f64" => .F64,
+        "bool" => .Bool,
+        _ => fail .Invalid,
+    }
+}
+
+// Use the same literal parser and sortable key as an indexed field.
+priv fn numeric_term_literal(kind: FieldKind, text: str) -> i64 fails { Error } {
+    let field = SchemaField { name: "", kind }
+    let .Numeric(key) = schema_key(field, typed_literal(kind, text)?)? else { fail .Invalid }
+    key
+}
+
+priv fn numeric_term_label(number: str, value: i64) -> str fails { Error } {
+    match number {
+        "u64" => "${agg_unsigned(value)}",
+        "f64" => {
+            if value.unsigned_abs() >= 0x7ff0_0000_0000_0000 { fail .Invalid }
+            std.json.encode(agg_float(value))
+        },
+        "bool" => match value {
+            0 => "false",
+            1 => "true",
+            _ => fail .Invalid,
+        },
+        _ => "$value",
+    }
+}
+
+priv fn numeric_term_slot(mut state: Collector, level: Level, parent: u64, name: str,
+                          value: i64, visit: u64, children: bool) fails { Error } {
+    let key = numeric_term_label(level.numeric_type, value)?
+    charge_group(mut state, key.len())?
+    let slot = bucket_group(mut state, parent, name, key, value)?
+    if enter_bucket(mut state.groups[slot], visit) && children { state.pending.push(slot) }
+}

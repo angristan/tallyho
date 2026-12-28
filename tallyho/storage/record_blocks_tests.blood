@@ -357,3 +357,36 @@ test "incompressible bytes fall back to independent raw records with their origi
         assert record_crc(row.id, data.view_of()[row.offset..row.offset + row.length]) == row.crc
     }
 }
+
+test "record block trials preserve the standalone cutoff with a long compressible tail" {
+    let noise: Vec<u8> = []
+    let seed: u64 = 7
+    for _ in 0..4096 {
+        seed = (seed * 1664525 + 1013904223) & 0xffff_ffff
+        noise.push((seed >> 24).to_u8())
+    }
+    assert std.compress.gzip.compress(noise).len() >= noise.len()
+    // Individually incompressible rows share a dictionary in the block.
+    // The final row saves almost its entire length even on its own.
+    let plain = noise.clone()
+    plain.push_bytes(noise.view_of())
+    for _ in 0..8192 { plain.push(0) }
+    let rows: Vec<Row> = []
+    for i in 0..3 {
+        rows.push(Row { id: "$i", lengths: [], tags: [], numbers: [], offset: i * 4096,
+                        length: if i == 2 { 8192 } else { 4096 }, compressed: false })
+    }
+    let tail = std.compress.gzip.compress(plain.view_of()[8192..16384])
+    let tie = 8192 + tail.len() - 2 - 12
+    assert !record_block_saves_space(plain, tie, rows, 0, 3)
+    assert record_block_saves_space(plain, tie - 1, rows, 0, 3)
+
+    let blocks: Vec<RecordBlock> = []
+    let data: Vec<u8> = []
+    flush_records(plain, mut rows, 0, 3, mut blocks, mut data)?
+    assert blocks.len() == 1 && data == std.compress.gzip.compress(plain)
+    assert data.len() < tie && blocks[0].crc == std.hash.crc32(data)
+    for row in rows {
+        assert row.crc == record_crc(row.id, plain.view_of()[row.offset..row.offset + row.length])
+    }
+}

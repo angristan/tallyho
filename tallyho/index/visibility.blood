@@ -1,0 +1,307 @@
+namespace tallyho
+
+// Strict order proves uniqueness within a freshly mapped directory.
+priv fn direct_directory(seg: Segment) -> bool {
+    if seg.start == 0 || !seg.live.is_empty() || !seg.meta.deletes.is_empty() { return false }
+    if seg.flat.count != 0 { return true }
+    if !seg.table.records.is_empty() { return seg.table.ordered }
+    for i in 1..row_count(seg) {
+        if !(seg.meta.rows[i - 1].id.cmp(seg.meta.rows[i].id) is .Less) { return false }
+    }
+    true
+}
+
+// Keep snapshot addresses stable. Strict separation of adjacent ranges
+// proves that no row shadows another, regardless of publication order.
+priv fn directory_order(segments: Vec<Segment>) -> Vec<u64> {
+    for seg in segments {
+        if row_count(seg) == 0 || !direct_directory(seg) { return [] }
+    }
+    disjoint_order(segments)
+}
+
+priv fn disjoint_order(segments: Vec<Segment>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for s in 0..segments.len() { order.push(s) }
+    order.sort_by { a, b => stored_id(segments[a], 0).cmp(stored_id(segments[b], 0)) }
+    for i in 1..order.len() {
+        let prev = segments[order[i - 1]]
+        if !(row_id(prev, row_count(prev) - 1).cmp(stored_id(segments[order[i]], 0)) is .Less) { return [] }
+    }
+    move order
+}
+
+// Keep just one-based row numbers for common point reads. Bound collision
+// work even for adversarial IDs; a full window falls back to binary search.
+priv fn row_hints(rows: Vec<Row>) -> Vec<u32> {
+    if rows.len() < 1024 || rows.len() > std.u32.MAX.to_u64() { return [] }
+    let hints = Vec.filled(rows.len() * 2 + 3, 0u32)
+    for i in 0..rows.len() {
+        let start = std.hash.crc32(rows[i].id).to_u64() % (hints.len() - 3)
+        for slot in start..start + 4 {
+            if hints[slot] == 0 {
+                hints[slot] = (i + 1).to_u32()
+                break
+            }
+        }
+    }
+    move hints
+}
+
+priv fn locate_id(index: Index, id: str) -> Option<Address> {
+    if index.direct_ids { return ordered_address(index.segments, index.id_order, id) }
+    if index.base_order.is_empty() { return index.locations.lookup(id) }
+    if index.locations.lookup(id) is .Some(at) { return .Some(at) }
+    let .Some(at) = ordered_address(index.segments, index.base_order, id) else { return .None }
+    if !row_live(index.segments[at.segment], at.row) { return .None }
+    .Some(at)
+}
+
+priv fn ordered_address(segments: Vec<Segment>, order: Vec<u64>, id: str) -> Option<Address> {
+    let segment: u64 = 0
+    if !order.is_empty() {
+        // Find the last range starting at or before id. The row lookup
+        // also rejects gaps between ranges.
+        let lo: u64 = 0
+        let hi = order.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if stored_id(segments[order[mid]], 0).cmp(id) is .Greater { hi = mid }
+            else { lo = mid + 1 }
+        }
+        if lo == 0 { return .None }
+        segment = order[lo - 1]
+    }
+    let seg = segments[segment]
+    if seg.flat.digits != 0 {
+        let .Some(row) = numbered_row(seg.flat, id) else { return .None }
+        return .Some(Address { segment, row })
+    }
+    if !seg.id_hints.is_empty() {
+        let start = std.hash.crc32(id).to_u64() % (seg.id_hints.len() - 3)
+        for slot in start..start + 4 {
+            let hint = seg.id_hints[slot]
+            if hint == 0 { return .None }
+            let row = hint.to_u64() - 1
+            if stored_id(seg, row) == id { return .Some(Address { segment, row }) }
+        }
+    }
+    if !id.starts_with(seg.table.prefix) { return .None }
+    let suffix = id[seg.table.prefix.len()..id.len()]
+    let lo: u64 = 0
+    let hi = row_count(seg)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cmp = if seg.table.id_start == 0 { stored_id(seg, mid).cmp(suffix) }
+                  else { std.bytes.cmp(mapped_suffix(seg, mid), suffix) }
+        match cmp {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(Address { segment, row: mid }),
+        }
+    }
+    .None
+}
+
+// Keep the oldest run of strictly increasing, non-overlapping compact
+// ranges. All newer segments (including out-of-order ranges) still go
+// through the usual duplicate and tombstone checks, newest first.
+priv fn ordered_base(segments: Vec<Segment>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let s = segments.len()
+    while s > 0 {
+        s -= 1
+        let seg = segments[s]
+        if !compact_directory(seg) || !direct_directory(seg) { break }
+        if !order.is_empty() {
+            let prev = segments[s + 1]
+            if !(row_id(prev, row_count(prev) - 1).cmp(stored_id(seg, 0)) is .Less) { break }
+        }
+        order.push(s)
+    }
+    move order
+}
+
+priv fn hide_row(mut words: Vec<u64>, n: u64, row: u64) -> bool {
+    if words.is_empty() { words = Vec.filled<u64>((n + 63) / 64, 0) }
+    if hidden_row(words.view_of(), row) { return false }
+    words[row / 64] |= 1u64 << (row % 64)
+    true
+}
+
+// A newer live row and a still older tombstone can both name the same
+// base row. Mask it once for point reads, postings and live statistics.
+priv fn hide_base_id(mut segments: Vec<Segment>, order: Vec<u64>, id: str) -> u64 {
+    let .Some(at) = ordered_address(segments, order, id) else { return 0 }
+    let n = row_count(segments[at.segment])
+    if !hide_row(mut segments[at.segment].hidden, n, at.row) { return 0 }
+    segments[at.segment].all_live = false
+    1
+}
+
+priv fn resolve_base(mut segments: Vec<Segment>, order: Vec<u64>, locations: Map<str, Address>,
+                     deleted: Set<str>) -> u64 {
+    let count: u64 = 0
+    for s in order {
+        let n = row_count(segments[s])
+        segments[s].ordered_ids = true
+        count += n
+    }
+    for id in locations.keys_view() { count -= hide_base_id(mut segments, order, id) }
+    for id in deleted.items_view() { count -= hide_base_id(mut segments, order, id) }
+    count
+}
+
+// Cache per-field totals and ID lookup once. An address always belongs to
+// this snapshot; resolving it never reopens a path after releasing the lock.
+// Mapped segments arrive newest first. The locations map owns the first
+// live occurrence. Only tombstones and older versions need additional sets.
+// In-memory segment builders already supply their own visibility masks.
+priv fn resolve_live(mut seg: Segment, s: u64, mut locations: Map<str, Address>,
+                     mut deleted: Set<str>) fails { Error } {
+    if seg.start == 0 {
+        if seg.live.len() != row_count(seg) { fail .Corrupt }
+        for r in 0..seg.live.len() {
+            if seg.live[r] { locations.insert_str_view(stored_id(seg, r), Address { segment: s, row: r }) }
+        }
+        return
+    }
+    let other = Set.new<str>()
+    for id in seg.meta.deletes {
+        if !other.insert_str_view(id) { fail .Corrupt }
+        let _ = deleted.insert_str_view(id)
+    }
+    seg.live = Vec.with_capacity(row_count(seg))
+    let first = locations.len()
+    let ordered = seg.table.ordered
+    for r in 0..row_count(seg) {
+        let address = Address { segment: s, row: r }
+        let live = if generated_ids(seg) {
+            resolve_row(row_id(seg, r), address, first, mut locations, deleted, mut other)?
+        } else {
+            let id = stored_id(seg, r)
+            if seg.flat.count == 0 && ordered && r > 0 && !(stored_id(seg, r - 1).cmp(id) is .Less) { ordered = false }
+            resolve_row(id, address, first, mut locations, deleted, mut other)?
+        }
+        seg.live.push(live)
+    }
+    seg.ordered_ids = ordered
+}
+
+priv fn resolve_row(id: view str, address: Address, first: u64, mut locations: Map<str, Address>,
+                    deleted: Set<str>, mut other: Set<str>) -> bool fails { Error } {
+    if deleted.len() == 0 || !deleted.contains(id) {
+        let before = locations.len()
+        let slot = locations.ensure_str(id, address)
+        if slot == before { return true }
+        // Map entries are append-only until all segments are resolved.
+        if slot >= first { fail .Corrupt }
+    }
+    // A newer segment can hide both occurrences of an invalid ID.
+    if !other.insert_str_view(id) { fail .Corrupt }
+    false
+}
+
+priv fn finish_index(move index: Index) -> Index fails { Error } {
+    errdefer close(move index)
+    if index.schema is .Some(schema) { check_schema_rows(index, schema)? }
+    let fields = Map.new<str, FieldTotals>()
+    let rows: u64 = 0
+    let need_modes = false
+    for seg in index.segments {
+        rows += row_count(seg)
+        if seg.posting_modes.len() == 0 { need_modes = true }
+    }
+    if index.segments.len() == 1 {
+        index.direct_ids = direct_directory(index.segments[0])
+    } else {
+        index.id_order = directory_order(index.segments)
+        index.direct_ids = !index.id_order.is_empty()
+    }
+    if !index.direct_ids { index.base_order = ordered_base(index.segments) }
+    let first = index.segments.len() - index.base_order.len()
+    let mapped = if index.direct_ids { 0u64 } else { rows }
+    for s in index.base_order { mapped -= row_count(index.segments[s]) }
+    let locations = Map.with_capacity<str, Address>(std.num.min(mapped, 262144))
+    let base_count: u64 = 0
+    let deleted = Set.new<str>()
+    let declarations = field_declarations(index.schema)
+    let layout = field_layout(index.schema)
+    let modes = if need_modes { reduced_fields(index.schema) } else { Map.new() }
+    let json_budget = JsonPostingBudget {}
+    let json_totals = Map.new<str, FieldTotals>()
+    if index.schema is .Some(s) {
+        for field in s.fields {
+            if field.kind is .Json && field.indexed { json_totals.insert_str_view(field.name, FieldTotals {}) }
+            if field.fieldnorms is .Some(false) {
+                fields.insert_str_view(field.name, FieldTotals { no_norms: true })
+            }
+        }
+    }
+    let bytes: u64 = 0
+    // Keep the manifest declaration stable when newer segments use an
+    // equivalent spelling of the analyzer.
+    for s in 0..index.segments.len() {
+        if !same_analysis(index.analyzer, index.segments[s].meta.analyzer) { fail .Corrupt }
+        if !same_declarations(declarations, index.segments[s].meta.field_analyzers) { fail .Corrupt }
+        if !same_layout(layout, index.segments[s].meta.layout) { fail .Corrupt }
+        // A freshly built segment already owns the modes for this layout.
+        if modes.len() != 0 && index.segments[s].posting_modes.len() == 0 {
+            index.segments[s].posting_modes = modes.clone()
+        }
+        for field in declarations {
+            if field.analyzer.shingle_width != index.analyzer.shingle_width {
+                index.segments[s].shingle_widths.insert_str_view(field.name, field.analyzer.shingle_width ?? 1)
+            }
+        }
+        bytes += index.segments[s].size
+        if index.direct_ids {
+            index.segments[s].ordered_ids = true
+            if !compact_directory(index.segments[s]) {
+                index.segments[s].live = Vec.filled(row_count(index.segments[s]), true)
+            }
+            index.segments[s].id_hints = row_hints(index.segments[s].meta.rows)
+        } else if s < first {
+            resolve_live(mut index.segments[s], s, mut locations, mut deleted)?
+            if compact_directory(index.segments[s]) {
+                index.segments[s].all_live = !index.segments[s].live.contains(false)
+            }
+        } else if s == first {
+            base_count = resolve_base(mut index.segments, index.base_order, locations, deleted)
+        }
+        // Tantivy drops a segment once its last document disappears.
+        let n = row_count(index.segments[s])
+        if s >= first && !index.segments[s].all_live {
+            let removed = count_hidden(index.segments[s].hidden)
+            if removed == n {
+                index.segments[s].has_live = false
+                index.segments[s].hidden = []
+                continue
+            }
+            base_lengths(index.segments[s], index.segments[s].hidden, removed, mut fields)
+            prepare_validation(mut index.segments[s])
+        } else {
+            let implicit = compact_directory(index.segments[s]) && index.segments[s].all_live
+            if !implicit && !(index.direct_ids && n != 0) && !index.segments[s].live.contains(true) {
+                index.segments[s].has_live = false
+                index.segments[s].all_live = false
+                continue
+            }
+            let all_live = add_lengths(mut index.segments[s], mut fields)?
+            index.segments[s].all_live = all_live
+            cache_hidden(mut index.segments[s])
+        }
+        index.physical_rows += n
+        if index.segments[s].version >= JSON_FORMAT && json_totals.len() != 0 {
+            add_json_lengths(index.segments[s], mut json_totals)?
+            let lists = build_json_postings(index.segments[s], json_totals, mut json_budget)
+            index.segments[s].json_postings = move lists
+        }
+    }
+    index.json_totals = move json_totals
+    index.fields = move fields
+    index.count = if index.direct_ids { rows } else { base_count + locations.len() }
+    index.locations = move locations
+    index.bytes = bytes
+    move index
+}

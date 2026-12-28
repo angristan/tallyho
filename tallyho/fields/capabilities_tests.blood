@@ -1,0 +1,290 @@
+namespace tallyho
+
+priv fn capability_values(doc: TypedDocument, name: str) -> Vec<TypedValue> {
+    let values: Vec<TypedValue> = []
+    for field in doc.fields {
+        if field.name == name { values.push(field.value.clone()) }
+    }
+    move values
+}
+
+priv fn check_capability_combination(indexed: bool, fast: bool, stored: bool) fails { Error } {
+    let schema = catalog_schema()
+    for field in mut schema.fields {
+        field.multiple = true
+        field.indexed = indexed
+        field.fast = .Some(fast)
+        field.stored = .Some(stored)
+    }
+    let source = catalog_input("x")
+    let doc = source.clone()
+    doc.fields.push(TypedField { name: "name", value: .Text("") })
+    for field in source.fields { doc.fields.push(field.clone()) }
+    doc.fields.push(TypedField { name: "debt", value: .I64(12) })
+    validate_schema(schema)?
+    assert (try typed_document(schema, doc)) is .Err(.Invalid)
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [doc.clone()] })?
+    defer close(move index)
+    check_routed_values(index, schema, doc, indexed, fast, stored)?
+}
+
+priv fn check_routed_values(index: Index, schema: Schema, doc: TypedDocument,
+                            indexed: bool, fast: bool, stored: bool) fails { Error } {
+    verify(index)?
+    let result = get_typed(index, "x")?
+    let raw = get(index, "x")?
+    assert result.stored == "application" && raw.stored == "application"
+    if stored {
+        assert result.fields.len() == doc.fields.len()
+        assert raw.text.len() == 3 && raw.tags.len() == 12 && raw.numbers.len() == 11
+    } else {
+        assert result.fields.is_empty()
+        assert raw.text.is_empty() && raw.tags.is_empty() && raw.numbers.is_empty()
+    }
+    for field in schema.fields {
+        let expected = capability_values(doc, field.name)
+        if stored {
+            assert std.json.encode(capability_values(result, field.name)) == std.json.encode(expected)
+        }
+        let selector: FastField = .Typed(field.name.clone())
+        if fast {
+            let values = fast_values(index, "x", selector)?
+            if field.kind is .Keyword {
+                assert values.len() == 1 && values[0] is .Keyword("blue")
+            } else if field.kind is .Facet {
+                assert values.len() == 2 && values[0] is .Facet("/art/print") && values[1] is .Facet("/art/paper")
+            } else {
+                assert std.json.encode(values) == std.json.encode(expected)
+            }
+        } else {
+            assert (try fast_values(index, "x", selector)) is .Err(.Invalid)
+        }
+        let needle: TypedValue = if field.kind is .Text { .Text("balloon") } else { expected[0].clone() }
+        if indexed {
+            let q = Query { clauses: [typed_clause(schema, field.name, needle)?] }
+            assert search(index, q)?.total == 1
+        } else {
+            assert (try typed_clause(schema, field.name, needle)) is .Err(.Invalid)
+        }
+    }
+    let text = Query { clauses: [Clause { field: "name", text: "balloon" }] }
+    let tag = Query { tags: [Field { name: "label", value: "blue" }] }
+    let range = Query { ranges: [Range { name: "debt", low: 10, high: 15 }] }
+    if indexed {
+        assert count(index, tag)? == 1 && count(index, range)? == 1
+        assert count(index, Query { ranges: [Range { name: "debt", low: 0, high: 10 }] })? == 0
+    } else {
+        for q in [text.clone(), tag.clone(), range.clone()] {
+            assert (try count(index, q)) is .Err(.Invalid)
+            assert (try search(index, q)) is .Err(.Invalid)
+        }
+        assert (try parse_typed(schema, "label:blue", ParseOptions {})) is .Err(.Invalid)
+    }
+    if indexed && stored {
+        assert snippet(index, "x", "name", text, 64)?.html == "The red <mark>balloon</mark>"
+    } else {
+        assert (try snippet(index, "x", "name", text, 64)) is .Err(.Invalid)
+        let request = PassageRequest { id: "x", field: "name", query: text.clone() }
+        assert (try best_passage(index, request)) is .Err(.Invalid)
+    }
+}
+
+test "all seven field capability combinations route repeated text and scalar values" {
+    let tested: u64 = 0
+    for indexed in [false, true] {
+        for fast in [false, true] {
+            for stored in [false, true] {
+                if !indexed && !fast && !stored { continue }
+                check_capability_combination(indexed, fast, stored)?
+                tested += 1
+            }
+        }
+    }
+    assert tested == 7
+}
+
+test "capability defaults respect retention and reject analyzers on unindexed fields" {
+    let schema = Schema { fields: [
+        SchemaField { name: "note", kind: .Text, indexed: false, fast: .Some(false), stored: .Some(false) },
+    ] }
+    assert (try validate_schema(schema)) is .Err(.Invalid)
+    schema.fields[0].fast = .Some(true)
+    validate_schema(schema)?
+    schema.retain_source = true
+    assert (try validate_schema(schema)) is .Err(.Invalid)
+    schema.fields[0].stored = .None
+    schema.fields[0].analyzer = .Some(Analyzer {})
+    assert (try validate_schema(schema)) is .Err(.Invalid)
+    schema.fields[0].indexed = true
+    validate_schema(schema)?
+    schema.fields[0].kind = .Keyword
+    assert (try validate_schema(schema)) is .Err(.Invalid)
+    schema.fields[0].analyzer = .None
+    schema.fields[0].indexed = false
+    schema.fields.push(SchemaField { name: "body", kind: .Text })
+    schema.fields.push(SchemaField { name: "rank", kind: .I64 })
+    let doc = TypedDocument { id: "x", fields: [
+        TypedField { name: "rank", value: .I64(9) },
+        TypedField { name: "note", value: .Keyword("private") },
+        TypedField { name: "body", value: .Text("hello") },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [doc.clone()] })?
+    defer close(move index)
+    assert std.json.encode(get_typed(index, "x")?) == std.json.encode(doc)
+    let notes = fast_values(index, "x", .Typed("note"))?
+    assert notes[0] is .Keyword("private")
+    assert fast_number(index, "x", "rank")? == .Some(9)
+    assert (try fast_values(index, "x", .Typed("body"))) is .Err(.Invalid)
+}
+
+priv fn capability_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "body", kind: .Text, multiple: true, stored: .Some(false) },
+        SchemaField { name: "raw", kind: .Text, indexed: false, fast: .Some(true), multiple: true },
+        SchemaField { name: "note", kind: .Text, indexed: false, stored: .Some(true) },
+        SchemaField { name: "label", kind: .Keyword, fast: .Some(false) },
+        SchemaField { name: "rank", kind: .I64, indexed: false, fast: .Some(true), multiple: true },
+        SchemaField { name: "code", kind: .Keyword, stored: .Some(false) },
+        SchemaField { name: "price", kind: .I64, stored: .Some(true) },
+    ] }
+}
+
+priv fn capability_doc(id: str, word: str) -> TypedDocument {
+    TypedDocument { id: id.clone(), stored: "payload", fields: [
+        TypedField { name: "body", value: .Text("first") },
+        TypedField { name: "raw", value: .Text("Café, RAW!") },
+        TypedField { name: "rank", value: .I64(4) },
+        TypedField { name: "price", value: .I64(20) },
+        TypedField { name: "label", value: .Keyword("blue") },
+        TypedField { name: "raw", value: .Text("") },
+        TypedField { name: "note", value: .Text("unsearchable") },
+        TypedField { name: "body", value: .Text(word.clone()) },
+        TypedField { name: "code", value: .Keyword("hidden") },
+        TypedField { name: "rank", value: .I64(8) },
+        TypedField { name: "raw", value: .Text("Café, RAW!") },
+    ] }
+}
+
+priv fn check_capability_snapshot(index: Index, word: str) fails { Error } {
+    verify(index)?
+    for segment in index.segments { assert segment.version == 9 }
+    assert std.json.encode(index_schema(index)) == std.json.encode(capability_schema())
+    let doc = get_typed(index, "x")?
+    assert doc.stored == "payload" && doc.fields.len() == 3
+    assert capability_values(doc, "note")[0] is .Text("unsearchable")
+    assert capability_values(doc, "label")[0] is .Keyword("blue")
+    assert capability_values(doc, "price")[0] is .I64(20)
+    let raw = get(index, "x")?
+    assert raw.stored == "payload"
+    assert raw.text.len() == 1 && raw.text[0].name == "note" && raw.text[0].value == "unsearchable"
+    assert raw.tags.len() == 1 && raw.tags[0].name == "label" && raw.tags[0].value == "blue"
+    assert raw.numbers.len() == 1 && raw.numbers[0].name == "price" && raw.numbers[0].value == 20
+    let values = fast_values(index, "x", .Typed("raw"))?
+    assert values.len() == 3 && values[0] is .Text("Café, RAW!") && values[1] is .Text("") && values[2] is .Text("Café, RAW!")
+    let keys = fast_values(index, "x", .Keyword("raw"))?
+    assert keys.len() == 2 && keys[0] is .Keyword("Café, RAW!") && keys[1] is .Keyword("")
+    let ranks = fast_values(index, "x", .Typed("rank"))?
+    assert ranks.len() == 2 && ranks[0] is .I64(4) && ranks[1] is .I64(8)
+    let codes = fast_values(index, "x", .Typed("code"))?
+    assert codes[0] is .Keyword("hidden")
+    assert count(index, Query { clauses: [Clause { field: "body", text: word.clone() }] })? == 1
+    assert count(index, Query { clauses: [Clause { text: "unsearchable" }] })? == 0
+    assert count(index, Query { clauses: [Clause { text: "café" }] })? == 0
+    assert (try search(index, Query { limit: 0, ranges: [Range { name: "rank", low: 4, high: 8 }] })) is .Err(.Invalid)
+}
+
+test "version nine writers preserve private fields through deletion, replacement and compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-capabilities")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = capability_schema()
+        let input = TypedBatch { schema: schema.clone(), documents: [capability_doc("x", "before")] }
+        assert commit_typed(root, input)? == 1
+        let current = std.sys.Fs.read("$root/CURRENT")?
+        assert std.bytes.load_u32_le(current.view_of(), 4) == 9
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        check_capability_snapshot(pinned, "before")?
+        let wrong = schema.clone()
+        wrong.fields[3].fast = .Some(true)
+        assert (try open_typed_writer(root, Analyzer {}, wrong)) is .Err(.Invalid)
+        wrong = schema.clone()
+        wrong.fields[6].stored = .None
+        assert (try commit_typed(root, TypedBatch { schema: wrong.clone() })) is .Err(.Invalid)
+        wrong = schema.clone()
+        wrong.fields[0].fast = .Some(false)
+        assert (try open_typed_writer(root, Analyzer {}, wrong)) is .Err(.Invalid)
+        let writer = open_typed_writer(root, Analyzer {}, schema)?
+        upsert_typed(mut writer, capability_doc("x", "after"))?
+        upsert_typed(mut writer, capability_doc("discard", "discarded"))?
+        delete_id(mut writer, "discard")?
+        upsert_typed(mut writer, capability_doc("remove", "temporary"))?
+        assert commit_writer(mut writer)? is .Some(2)
+        let removal = Query { clauses: [Clause { field: "body", text: "temporary" }] }
+        assert delete_query(mut writer, removal)? is .Some(1)
+        assert commit_writer(mut writer)? is .Some(3)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert reader.segments.len() == 3 && reader.segments[0].meta.rows.is_empty()
+        assert stats(reader).documents == 1
+        assert (try get(reader, "discard")) is .Err(.Missing)
+        assert (try get_typed(reader, "remove")) is .Err(.Missing)
+        check_capability_snapshot(reader, "after")?
+        assert compact(root)? == 4
+        let merged = std.sys.Fs.read("$root/CURRENT")?
+        assert std.bytes.load_u32_le(merged.view_of(), 4) == 9
+        check_capability_snapshot(pinned, "before")?
+        assert reload_if_changed(root, mut reader)?
+        assert stats(reader).segments == 1
+        check_capability_snapshot(reader, "after")?
+        assert count(reader, Query { clauses: [Clause { text: "before" }] })? == 0
+    }
+}
+
+test "explanations check schema access before looking up missing document IDs" {
+    let index = in_memory_typed(TypedBatch { schema: capability_schema() })?
+    defer close(move index)
+    assert (try explain(index, Query { sort: "label" }, "missing")) is .Err(.Invalid)
+    let query = Query { clauses: [Clause { kind: "number_range", field: "rank" }] }
+    assert (try explain(index, query, "missing")) is .Err(.Invalid)
+    assert (try explain(index, Query { sort: "rank" }, "missing")) is .Err(.Missing)
+}
+
+test "registered aggregation accepts equivalent analyzer declarations" {
+    let schema = Schema { fields: [
+        SchemaField { name: "body", kind: .Text, stored: .Some(true),
+            analyzer: .Some(Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["one", "two"] }) }) },
+        SchemaField { name: "n", kind: .I64 },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "x", fields: [TypedField { name: "n", value: .I64(12) }] },
+    ] })?
+    defer close(move index)
+    let req = Aggregation { levels: [Level { field: "n", kind: "sum" }] }
+    schema.fields[0].analyzer = .Some(Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["two", "one"] }) })
+    assert typed_aggregate(index, schema, Query {}, req)?[0].sum == 12.0
+    schema.fields[0].analyzer = .Some(Analyzer { tokenizer: .Some(Tokenizer { stopwords: ["two"] }) })
+    assert (try typed_aggregate(index, schema, Query {}, req)) is .Err(.Invalid)
+}
+
+test "similarity and vectors support the full registered field name length" {
+    let field = std.text.repeat("v", 1024)
+    let schema = Schema { fields: [SchemaField { name: field.clone(), kind: .Text, stored: .Some(false) }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [text_value(field, "bird")] },
+        TypedDocument { id: "y", fields: [text_value(field, "bird")] },
+    ] })?
+    defer close(move index)
+    let request = VectorRequest { id: "x", fields: [field.clone()] }
+    assert term_vector(index, request)?.tokens == 1
+    let opts = Similarity { fields: [field.clone()] }
+    let q = more_like_this(index, "x", opts)?
+    assert search(index, q)?.hits[0].id == "y"
+    let seed: Vec<Field> = [Field { name: field.clone(), value: "bird" }]
+    assert search(index, more_like_this_text(index, seed, opts)?)?.total == 2
+    request.fields[0].push("x")
+    assert (try term_vector(index, request)) is .Err(.Limit)
+    opts.fields[0].push("x")
+    assert (try more_like_this(index, "x", opts)) is .Err(.Limit)
+}

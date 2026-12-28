@@ -129,3 +129,19 @@ priv fn run_filters(index: Index, base: Query, request: FilterBuckets, move plan
     }
     move output
 }
+
+/// Count live query matches with no value in the indexed or fast field.
+pub fn missing_bucket(index: Index, query: Query, field: str,
+                      nested: Option<Aggregation>) -> FilterBucket fails { Error } {
+    if field.len() > 1024 { fail .Limit }
+    let absent = missing_filter(index.schema, field)?
+    let request = FilterBuckets {
+        filters: [NamedFilter { name: field.clone(), query: move absent }],
+    }
+    let plan = plan_filters(index, query, request)?
+    if nested is .Some(agg) { plan.nested = aggregation_plan(index.schema, agg)? }
+    // Slot zero holds the missing count. Nested groups occupy slots 1..=max_buckets.
+    let last_slot = plan.nested.request.max_buckets
+    let results = run_filters(index, query, request, move plan, last_slot)?
+    results.pop() catch { _ => fail .Invalid }
+}

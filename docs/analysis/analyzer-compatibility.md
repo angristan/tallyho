@@ -120,7 +120,7 @@ Use the same analyzer for every batch. Writers compare the default analyzer and 
 Preserve the distinction between an inherited analyzer and an explicit
 declaration. With the [extensions that select a tokenizer](analysis.md#analysis-order),
 omission and `Tokenizer {}` are equivalent. Otherwise omission selects legacy analysis.
-[Compatibility checks](../../tallyho/index/index.blood) compare tokenizer kind,
+[Compatibility checks](../../tallyho/analysis/analysis.blood) compare tokenizer kind,
 effective language, lowercase and folding flags, byte cutoff, regex pattern,
 normalized stopword and compound sets, analyzed synonym mappings and
 exact shingle width. Order and duplicates in either set are immaterial.

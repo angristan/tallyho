@@ -191,7 +191,7 @@ documents match.
 
 ## Summarize the snapshot
 
-[`fast_json_stats`](../../tallyho/json/json_fast_collect.blood) covers all live
+[`fast_json_stats`](../../tallyho/json/json_fast.blood) covers all live
 documents in the snapshot. Its `JsonFastStats` result has two document
 counts and a nested [`FastStats`](../../tallyho/fields/fast_fields.blood):
 

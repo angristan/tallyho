@@ -95,3 +95,30 @@ test "FST validation covers truncation, changed keys, unreachable bytes and dama
     bad.push(0)
     assert (try validate_fst(bad.view_of(), terms)) is .Err(.Corrupt)
 }
+
+test "FST clause expansion preserves ordinals across a wide Unicode dictionary" {
+    let words: Vec<str> = []
+    let alphabet = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "é", "猫", "𐐀"]
+    for a in alphabet {
+        for b in alphabet {
+            for c in alphabet { words.push("$a$b${c}tail") }
+        }
+    }
+    let seg = distance_fixture(words, FORMAT)?
+    defer close_segment(move seg)
+    for kind in ["term", "prefix", "fuzzy", "fuzzy_prefix"] {
+        let prefix = kind.ends_with("prefix")
+        let radius: u64 = if kind.starts_with("fuzzy") { 1 } else { 0 }
+        let query = if prefix { "h猫é" } else { "h猫étail" }
+        let clause = SearchClause {
+            field: "猫", kind: kind.clone(), words: [query.clone()], occur: .Required,
+            boost: 1.0, slop: 0, lexical: true
+        }
+        // Both fields share a root. Only the second field's ordinals qualify.
+        let expected: Vec<u64> = []
+        for i in 0..words.len() {
+            if distance_oracle(query, words[i], prefix, radius, true) { expected.push(words.len() + i) }
+        }
+        assert clause_terms(seg, clause)? == expected
+    }
+}

@@ -23,7 +23,7 @@ opening, first queries and warm searches after updates.
 
 ## Snapshot and scoring
 
-When [opening a snapshot](../../tallyho/index/index.blood), the reader resolves
+When [opening a snapshot](../../tallyho/index/visibility.blood), the reader resolves
 mapped segments newest first. Tombstones and newer versions hide older
 rows with the same stable ID. A compact segment with every row visible
 can omit the live mask. In-memory builders supply their own masks.
@@ -149,7 +149,7 @@ or decay.
 The ordered collector computes one set of BM25 weights across the base
 and newer segments. It masks superseded base rows before counting or
 comparing scores. Base hits stay as `(range, row)` pairs. When an edit
-can enter the page, the [merge](../../tallyho/writer/ordered_merge.blood) reuses
+can enter the page, the [merge](../../tallyho/writer/merge.blood) reuses
 the heap's storage and compares tied rows by their IDs in the snapshot.
 Both phases share the same `offset + limit` budget. Comparing ties
 can temporarily reconstruct numbered IDs. Only returned hits retain

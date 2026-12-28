@@ -85,3 +85,121 @@ test "fast JSON validates selectors before lookup and refuses unqualified reads"
     verify(required)?
     assert fast_json(required, "b", "meta", [], .Text)?.present
 }
+
+priv fn json_fast_x(kind: FieldKind) -> JsonFastField {
+    JsonFastField { field: "meta", keys: ["x"], kind }
+}
+
+test "fast JSON streams source order and counts presence independently of scalar kind" {
+    let a = json_query_doc("a", r#"{"x":[null,7,2,7,"z",-1,true,-2.5],"x":""}"#)
+    a.fields.push(TypedField { name: "meta", value: .Json(r#"{"x":["z",false,1.25,18446744073709551615]}"#) })
+    let index = in_memory_typed(TypedBatch { schema: fast_json_schema(false), documents: [
+        move a, json_query_doc("b", r#"{"x":[null,null]}"#), json_query_doc("c", r#"{"x":[]}"#),
+        json_query_doc("d", r#"{"x":true}"#), json_query_doc("e", "{}"), TypedDocument { id: "f" },
+    ] })?
+    defer close(move index)
+    assert get_typed(index, "a")?.fields.is_empty()
+    let ids: Vec<str> = []
+    let total = visit_fast_json(index, Query { offset: 2, limit: 0 }, json_fast_x(.U64)) { id, row =>
+        ids.push(id.clone())
+        assert row.present == (id != "e" && id != "f")
+        assert row.has_null == (id == "a" || id == "b")
+        if id == "a" {
+            assert row.values.len() == 4 && row.values[0] is .U64(7) && row.values[1] is .U64(2)
+            assert row.values[2] is .U64(7) && row.values[3] is .U64(n) && n == std.u64.MAX
+        } else { assert row.values.is_empty() }
+        true
+    }?
+    assert total == 6 && ids == ["a", "b", "c", "d", "e", "f"]
+    let stopped = visit_fast_json(index, Query {}, json_fast_x(.Text)) { id, row =>
+        assert id == "a" && row.values.len() == 3 && row.values[0] is .Text("z")
+        assert row.values[1] is .Text("") && row.values[2] is .Text("z")
+        false
+    }?
+    assert stopped == 1
+    let stats = fast_json_stats(index, json_fast_x(.U64))?
+    assert stats.present == 4 && stats.has_null == 2 && stats.values.documents == 6 && stats.values.missing == 5
+    assert stats.values.count == 4 && stats.values.max_per_document == 4 && stats.values.cardinality == 3
+    assert stats.values.min is .Some(.U64(2)) && stats.values.max is .Some(.U64(hi)) && hi == std.u64.MAX
+    let signed = fast_json_stats(index, json_fast_x(.I64))?.values
+    assert signed.min is .Some(.I64(-1)) && signed.max is .Some(.I64(7))
+    let floats = fast_json_stats(index, json_fast_x(.F64))?.values
+    assert floats.min is .Some(.F64(lo)) && lo == -2.5 && floats.max is .Some(.F64(hi)) && hi == 1.25
+    let flags = fast_json_stats(index, json_fast_x(.Bool))?.values
+    assert flags.count == 3 && flags.missing == 4 && flags.cardinality == 2
+    assert flags.min is .Some(.Bool(false)) && flags.max is .Some(.Bool(true))
+    let text = fast_json_stats(index, json_fast_x(.Text))?.values
+    assert text.count == 3 && text.cardinality == 2 && text.min is .Some(.Text("")) && text.max is .Some(.Text("z"))
+    let root = fast_json_stats(index, JsonFastField { field: "meta", keys: [], kind: .Text })?
+    assert root.present == 5 && root.has_null == 0 && root.values.missing == 6
+    assert root.values.count == 0 && root.values.min.is_none() && root.values.max.is_none()
+}
+
+test "fast JSON collectors validate access even without hits" {
+    let index = in_memory_typed(TypedBatch { schema: fast_json_schema(false), documents: [json_query_doc("a", "{}")] })?
+    defer close(move index)
+    let query = Query { allowed_ids: .Some(["none"]) }
+    let empty = visit_fast_json(index, query, json_fast_x(.Text)) { _id, _row => false }?
+    assert empty == 0
+    for selector in [json_fast_x(.Keyword), JsonFastField { field: "other", keys: [], kind: .Bool },
+                     JsonFastField { field: "label", keys: [], kind: .Text }] {
+        let rejected = try visit_fast_json(index, query, selector) { _id, _row => true }
+        assert rejected is .Err(.Invalid)
+        assert (try fast_json_stats(index, selector)) is .Err(.Invalid)
+    }
+    let deep = JsonFastField { field: "meta", keys: Vec.filled(33, ""), kind: .Text }
+    let rejected = try visit_fast_json(index, query, deep) { _id, _row => true }
+    assert rejected is .Err(.Limit)
+    assert (try fast_json_stats(index, deep)) is .Err(.Limit)
+}
+
+test "fast JSON query and selected duplicate bytes share one budget" {
+    let schema = fast_json_schema(true)
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        json_query_doc("a", r#"{"x":["abcd","abcd",2,3]}"#),
+    ] })?
+    defer close(move index)
+    let selector = json_fast_x(.Text)
+    // Row, field, two path comparisons, two strings and eight decoded bytes.
+    let work: u64 = 4 + 2 + 8
+    let seen = visit_fast_json_with_budget(index, Query {}, selector, mut work) { _id, _row => true }?
+    assert seen == 1 && work == 0
+    work = 13
+    assert (try fast_json_stats_with_budget(index, selector, mut work)) is .Err(.Limit)
+    work = 5
+    assert (try fast_json_stats_with_budget(index, json_fast_x(.I64), mut work)) is .Err(.Limit)
+    let query = Query { clauses: [typed_json_exists(schema, "meta", ["x"])?] }
+    work = 14
+    let exhausted = try visit_fast_json_with_budget(index, query, selector, mut work) { _id, _row => true }
+    assert exhausted is .Err(.Limit)
+    let matched = visit_fast_json(index, query, selector) { _id, row => row.present }?
+    assert matched == 1
+}
+
+test "fast JSON stats and stream skip deletes and superseded rows across segments" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-json-fast")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let schema = fast_json_schema(false)
+        assert commit_typed(root, TypedBatch { schema: schema.clone(), documents: [
+            json_query_doc("gone", r#"{"x":[null,99]}"#), json_query_doc("a", r#"{"x":-1}"#),
+            json_query_doc("b", r#"{"x":7}"#),
+        ] })? == 1
+        assert commit_typed(root, TypedBatch { schema: move schema, deletes: ["gone"],
+            documents: [json_query_doc("a", r#"{"x":7}"#)] })? == 2
+        let index = open_index(root)?
+        defer close(move index)
+        let selector = json_fast_x(.I64)
+        let stats = fast_json_stats(index, selector)?
+        assert stats.present == 2 && stats.has_null == 0 && stats.values.documents == 2
+        assert stats.values.count == 2 && stats.values.cardinality == 1 && stats.values.min is .Some(.I64(7))
+        let seen = visit_fast_json(index, Query {}, selector) { id, row =>
+            assert id != "gone" && row.values.len() == 1 && row.values[0] is .I64(7)
+            true
+        }?
+        assert seen == 2
+        let work: u64 = 5
+        assert (try fast_json_stats_with_budget(index, selector, mut work)) is .Err(.Limit)
+    }
+}

@@ -248,3 +248,143 @@ test "compressed documents split by decoded size and an empty rewrite advances g
         assert payload(after) == "offset" && get(first, "doc4")?.stored.len() == 3000
     }
 }
+
+test "a missing second chunk leaves a readable generation zero and hides the first chunk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-bootstrap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let en = Analyzer { language: "en" }
+        let writer = open_writer(root, en)?
+        upsert(mut writer, search_doc("a", "lost"))?
+        upsert(mut writer, search_doc("b", "lost"))?
+        let tx = prepare_writer_budget(writer, .Some("unpublished"), 1)?
+        // Fail the second rename without putting a segment in the fresh root.
+        std.sys.Fs.remove("$root/.txn-0/seg-2.th") catch {
+            e => {
+                abort_prepared(move tx)
+                fail e
+            }
+        }
+        assert (try publish_prepared(move tx)) is .Err(.Io)
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/seg-2.th")?
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert stats(reader).generation == 0 && stats(reader).segments == 0
+        assert stats(reader).documents == 0 && payload(reader).is_empty()
+        assert reader.analyzer.language == "en"
+        assert (try open_writer(root, Analyzer {})) is .Err(.Invalid)
+
+        let retry = Batch { analyzer: en, documents: [search_doc("c", "kept")] }
+        assert commit(root, retry)? == 1
+        assert reload_if_changed(root, mut reader)?
+        assert payload(reader).is_empty() && stats(reader).documents == 1
+        assert get(reader, "c")?.id == "c" && count(reader, parse("lost")?)? == 0
+        verify(reader)?
+    }
+}
+
+test "a segment appearing after preparation prevents bootstrap without CURRENT" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-bootstrap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, search_doc("new", "pending"))?
+        let tx = prepare(writer, .Some("pending"))?
+        let orphan = Batch { documents: [search_doc("old", "unclaimed")] }
+        write_chunk(root, orphan, 1, .None) catch {
+            e => {
+                abort_prepared(move tx)
+                fail e
+            }
+        }
+        let before = std.sys.Fs.read("$root/seg-1.th") catch {
+            e => {
+                abort_prepared(move tx)
+                fail e
+            }
+        }
+        assert (try publish_prepared(move tx)) is .Err(.Corrupt)
+        assert std.sys.Fs.read("$root/seg-1.th")? == before
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/CURRENT")?
+        assert (try pin_stats(root)) is .Err(.Missing)
+    }
+}
+
+test "a blocked first CURRENT preserves other staging files and pending changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-bootstrap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, search_doc("a", "pending"))?
+        std.sys.Fs.make_dir_all("$root/.txn-0/keep")?
+        std.sys.Fs.make_dir_all("$root/CURRENT")?
+        assert (try commit_checkpoint(mut writer, "blocked")) is .Err(.Io)
+        assert std.sys.Fs.exists("$root/.txn-0/keep")? && !std.sys.Fs.exists("$root/.txn-1")?
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        std.sys.Fs.remove("$root/CURRENT")?
+        assert commit_writer(mut writer)? is .Some(1)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert get(reader, "a")?.id == "a" && payload(reader).is_empty()
+    }
+}
+
+test "staging skips abandoned directories and preserves a live prepared write" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        for i in 0..1025 { std.sys.Fs.create_dir_mode("$root/.txn-$i", 448)? }
+        std.sys.Fs.make_dir_all("$root/.txn-0/keep")?
+        upsert(mut writer, Document { id: "x" })?
+        let first = prepare(writer, .None)?
+        let second = prepare(writer, .None) catch {
+            e => {
+                abort_prepared(move first)
+                fail e
+            }
+        }
+        abort_prepared(move second)
+        assert publish_prepared(move first)? is .Some(1)
+        assert std.sys.Fs.exists("$root/.txn-0/keep")?
+        for i in 0..1025 { assert std.sys.Fs.exists("$root/.txn-$i")? }
+        assert !std.sys.Fs.exists("$root/.txn-1025")? && !std.sys.Fs.exists("$root/.txn-1026")?
+    }
+}
+
+test "generation zero checks the index before validating a delete query" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let writer = open_writer(root, Analyzer {})?
+        let invalid = Query { ascending: true }
+        assert (try delete_query(mut writer, invalid)) is .Err(.Invalid)
+        assert delete_query(mut writer, Query {})? is .Some(0)
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+        std.sys.Fs.make_dir_all("$root/seg-1.th")?
+        assert (try delete_query(mut writer, invalid)) is .Err(.Corrupt)
+        std.sys.Fs.remove("$root/seg-1.th")?
+        assert append_budget(root, Batch { deletes: ["a", "b"] }, .None, 1)? == 2
+        assert delete_query(mut writer, invalid)? is .None
+    }
+}
+
+test "compaction of a recovered empty snapshot requires CURRENT at installation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let _ = open_writer(root, Analyzer {})?
+        save_manifest(root, Manifest { segments: [] })?
+        let index = open_index(root)?
+        defer close(move index)
+        std.sys.Fs.remove("$root/CURRENT")?
+        assert (try merge_snapshot(root, index, 0)) is .Err(.Missing)
+        assert !std.sys.Fs.exists("$root/CURRENT")? && !std.sys.Fs.exists("$root/seg-1.th")?
+    }
+}

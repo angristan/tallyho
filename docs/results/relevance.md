@@ -157,7 +157,7 @@ initial indexing, replacement with deletions and compaction. The reference
 rebuilds from live documents for the last stage. Both seed APIs matched
 on all 120 pages with a maximum absolute score difference below 0.000001.
 
-The [native tests](../../tallyho/results/similarity_compat_tests.blood) compare scores
+The [native tests](../../tallyho/results/related_tests.blood) compare scores
 with Python Tantivy 0.26.2 on small text indexes, including sparse fields.
 Scores can differ through rounding and analyzer choices. Tallyho keeps its
 deterministic tie order and strict `max_terms` cap. With `max_query_terms=1`,

@@ -128,7 +128,7 @@ A missing ID fails with `.Missing` when reached. Read and callback errors
 propagate; earlier callback effects remain.
 
 To check a batch before writing, pass complete untyped documents to
-[`matching_documents(index, docs)?`](../../tallyho/index/matching.blood). It returns
+[`matching_documents(index, docs)?`](../../tallyho/index/index.blood). It returns
 one boolean per input in order, even for repeated IDs. Missing IDs give
 `false`; typed indexes return `.Invalid`. The comparison includes omitted
 tags, numbers, text and the stored string. Field order and repetitions

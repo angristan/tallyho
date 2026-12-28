@@ -203,3 +203,137 @@ test "typed operators and sets reject malformed expressions and enforce expanded
     for _ in 0..210 { nodes.push("NOT NOT NOT i:IN [1] ") }
     assert (try parse_typed(s, nodes, ParseOptions {})) is .Err(.Limit)
 }
+
+test "typed lenient parsing preserves strict queries and configured scores" {
+    let s = parse_fixture()
+    let options = ParseOptions { default_fields: ["title", "body"],
+        fuzzy_fields: [FuzzyField { field: "title" }],
+        field_boosts: [FieldBoost { field: "tag", boost: 2.0 }] }
+    for text in ["", "　", "+i:-2 -tag:foo^2 u:[1 TO 5}", "ip:(fe80::1 OR ::1) AND ok:true",
+        "(tag:IN [a b b]^3)^4 OR café", "i:(>=1 AND <3) -tag:IN [a]", "title:IN [a b] *",
+        "path:(/a/b/c OR title:/x\\/ (a b)/)^2 title:ok"] {
+        let result = parse_typed_lenient(s, text, options)?
+        assert result.warnings.is_empty()
+        assert std.json.encode(result.query) == std.json.encode(parse_typed(s, text, options)?)
+    }
+}
+
+test "typed warnings point into the original input and invalid sets roll back" {
+    let s = parse_fixture()
+    let text = "tag:\"猫 café\"　+i:bad u:IN [1 nope 3] ok:true i:[5 TO 1] tag:end"
+    let r = parse_typed_lenient(s, text, ParseOptions {})?
+    assert r.warnings.len() == 3
+    assert r.warnings[0].offset == "tag:\"猫 café\"　".len()
+    assert r.warnings[1].offset == "tag:\"猫 café\"　+i:bad ".len()
+    assert r.warnings[2].offset == "tag:\"猫 café\"　+i:bad u:IN [1 nope 3] ok:true ".len()
+    assert std.json.encode(r.query) == std.json.encode(parse_typed(s, "tag:\"猫 café\" ok:true tag:end", ParseOptions {})?)
+}
+
+test "typed recovery keeps failed scopes and sets atomic" {
+    let s = parse_fixture()
+    for bad in ["missing:(foo (* OR ok:true) bar)", "hidden:IN [a * b]", "missing:/a * b/",
+        "missing:(title:/a ) * b/ *)", "i:IN [1 ) * 2]", "i:IN [1 2]^oops",
+        "i:(1 2)^bad", "title:[1 TO ]", "u:>bad", "ip:wrong", "tag:\"bad escape\\q *\""] {
+        let r = parse_typed_lenient(s, "$bad title:ok", ParseOptions {})?
+        assert r.warnings.len() == 1 && r.warnings[0].offset == 0
+        assert r.query.clauses.len() == 1 && r.query.clauses[0].text == "ok"
+        assert r.query.nodes.is_empty() && r.query.ranges.is_empty()
+    }
+    let r = parse_typed_lenient(s, "i:(1 OR bad OR 3) AND ok:true", ParseOptions {})?
+    assert r.warnings.len() == 1 && r.warnings[0].offset == 8
+    check_nodes(r.query)?
+    assert std.json.encode(r.query) == std.json.encode(parse_typed(s, "i:(1 OR 3) AND ok:true", ParseOptions {})?)
+}
+
+test "failed facet group keeps the following operand" {
+    let s = parse_fixture()
+    let r = parse_typed_lenient(s, "path:(/a/b/c)^bad title:ok", ParseOptions {})?
+    assert r.warnings.len() == 1 && r.warnings[0].offset == 0
+    assert std.json.encode(r.query) == std.json.encode(parse_typed(s, "title:ok", ParseOptions {})?)
+}
+
+test "empty group after invalid fraction keeps the following operand" {
+    let s = parse_fixture()
+    let r = parse_typed_lenient(s, "i:(1/2) title:ok", ParseOptions {})?
+    assert r.warnings.len() == 2 && r.warnings[0].offset == 3 && r.warnings[1].offset == 0
+    assert std.json.encode(r.query) == std.json.encode(parse_typed(s, "title:ok", ParseOptions {})?)
+}
+
+test "unknown groups distinguish literal slashes from regex delimiters" {
+    let s = parse_fixture()
+    for bad in ["missing:(1/2)", "missing:(/a/b/c)", "missing:(/a)", "missing:(path:/a/b/c *)",
+        "missing:(path:(/a title:/x ) * y/) *)", "missing:(title:(/x ) * y/) path:/b)",
+        "missing:(/x ) * y/ *)", "missing:(title:/x\\/ ) * y/ *)", "missing:(i:IN [1/2 ) *] *)"] {
+        for tail in ["title:ok", "title:/ok/"] {
+            let r = parse_typed_lenient(s, "$bad $tail", ParseOptions {})?
+            assert r.warnings.len() == 1 && r.warnings[0].offset == 0
+            assert std.json.encode(r.query) == std.json.encode(parse_typed(s, tail, ParseOptions {})?)
+        }
+    }
+}
+
+test "typed recovery never turns wholly invalid input into all documents" {
+    let s = parse_fixture()
+    let index = in_memory_typed(TypedBatch { schema: s.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "i", value: .I64(1) }] },
+    ] })?
+    defer close(move index)
+    for text in ["i:no", "NOT i:no", "hidden:*", "missing:(foo *)", "i:IN [1 bad *]", "i:(bad)", "u>=5", "tag:\"unterminated *"] {
+        let r = parse_typed_lenient(s, text, ParseOptions {})?
+        assert !r.warnings.is_empty()
+        assert r.query.clauses.len() == 1 && r.query.clauses[0].kind == "none"
+        assert search(index, r.query)?.total == 0
+    }
+}
+
+test "typed leniency preserves schema option and resource errors" {
+    let s = parse_fixture()
+    let bad = Schema { fields: [s.fields[0].clone(), s.fields[0].clone()] }
+    assert (try parse_typed_lenient(bad, "", ParseOptions {})) is .Err(.Invalid)
+    assert (try parse_typed_lenient(s, "bad", ParseOptions { default_fields: ["i"] })) is .Err(.Invalid)
+    assert (try parse_typed_lenient(s, "", ParseOptions { fuzzy_fields: [FuzzyField { field: "hidden" }] })) is .Err(.Invalid)
+    let warnings = ""
+    for _ in 0..32 { warnings.push("i:no ") }
+    assert parse_typed_lenient(s, warnings, ParseOptions {})?.warnings.len() == 32
+    let set = "i:IN ["
+    for _ in 0..256 { set.push("1 ") }
+    let deep = ""
+    for _ in 0..33 { deep.push("(") }
+    let long = "x:"
+    for _ in 0..321 { long.push("1") }
+    let huge = ""
+    for _ in 0..32769 { huge.push("é") }
+    for text in [huge, "${warnings}i:no", "${set}1]", "${set}] foo", "${deep}1", long, "\"a b\"~1025"] {
+        assert (try parse_typed_lenient(s, text, ParseOptions {})) is .Err(.Limit)
+    }
+}
+
+test "typed recovery preserves surrounding joins and reports structural offsets" {
+    let s = parse_fixture()
+    let options = ParseOptions { conjunction_by_default: true }
+    let text = "猫 AND i:wrong OR ok:true"
+    let r = parse_typed_lenient(s, text, options)?
+    assert r.warnings.len() == 1 && r.warnings[0].offset == 8
+    assert std.json.encode(r.query) == std.json.encode(parse_typed(s, "猫 AND ok:true", options)?)
+    let group = "tag:é (i:1 OR u:2"
+    let repaired = parse_typed_lenient(s, group, options)?
+    assert repaired.warnings.len() == 1 && repaired.warnings[0].offset == group.len()
+    check_nodes(repaired.query)?
+}
+
+test "typed recovery keeps mixed delimiters bounded and offsets on scalar boundaries" {
+    let s = parse_fixture()
+    for a in ["猫　", "i:(", "missing:(", "NOT ", "tag:IN [", "title:/", "ip:"] {
+        for b in ["", "é", ")*", "i:no", "\"\\猫", "foo] ", "IN [1 bad]", "(* OR "] {
+            for c in ["", ")", " title:ok", "　OR tag:é"] {
+                let text = "$a$b$c"
+                let r = parse_typed_lenient(s, text, ParseOptions {})?
+                check_nodes(r.query)?
+                assert !r.query.clauses.is_empty()
+                for w in r.warnings {
+                    assert w.offset <= text.len() && text.is_char_boundary(w.offset)
+                }
+            }
+        }
+    }
+}

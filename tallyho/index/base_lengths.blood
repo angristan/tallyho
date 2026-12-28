@@ -1,0 +1,124 @@
+namespace tallyho
+
+priv fn count_hidden(hidden: Vec<u64>) -> u64 {
+    let count: u64 = 0
+    for word in hidden { count += word.popcount() }
+    count
+}
+
+// The compact decoder summed the physical lengths. Visit whichever set
+// is smaller: subtract overwritten rows or add the remaining live ones.
+@inline
+priv fn visible_length(hidden: Vec<u64>, n: u64, removed: u64, physical: u64, length: u64 -> u64) -> u64 {
+    let survivors = removed > n / 2
+    let sum: u64 = 0
+    for i in 0..hidden.len() {
+        let bits = hidden[i]
+        if survivors { bits = ~bits & std.u64.mask_below(std.num.min(64u64, n - 64 * i)) }
+        while bits != 0 {
+            sum += length(64 * i + bits.trailing_zeros())
+            bits &= bits - 1
+        }
+    }
+    if survivors { sum } else { physical - sum }
+}
+
+priv fn base_lengths(seg: Segment, hidden: Vec<u64>, removed: u64, mut fields: Map<str, FieldTotals>) {
+    let n = row_count(seg)
+    if seg.flat.count != 0 {
+        let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
+        let totals = fields.values_view_mut()
+        totals[slot].physical_length += seg.flat.total
+        totals[slot].documents += n - removed
+        totals[slot].length += visible_length(hidden, n, removed, seg.flat.total) { r => cached_length(seg, r) }
+        return
+    }
+    for i in 0..seg.table.norms.len() {
+        let slot = fields.ensure_str(seg.table.norms.keys_view()[i], FieldTotals {})
+        let col = seg.table.norms.values_view()[i]
+        let totals = fields.values_view_mut()
+        totals[slot].physical_length += col.total
+        totals[slot].documents += n - removed
+        totals[slot].length += visible_length(hidden, n, removed, col.total) { r => col.values[r].to_u64() }
+    }
+}
+
+priv fn add_lengths(mut seg: Segment, mut fields: Map<str, FieldTotals>) -> bool fails { Error } {
+    if compact_directory(seg) {
+        let unused: Vec<u32> = []
+        return sum_lengths(seg, seg.live, seg.all_live, mut fields, mut unused)?
+    }
+    // The sorted term directory identifies the only field any posting
+    // can name. For large mapped segments retain its lengths contiguously
+    // so that scoring doesn't chase a pointer to every row's directory.
+    let n = seg.meta.terms.len()
+    let cache = seg.start != 0 && seg.version >= 2 && seg.version < POSITION_FORMAT &&
+                row_count(seg) >= 1024 && n != 0 && term_field(seg, 0) == term_field(seg, n - 1)
+    let lengths: Vec<u32> = []
+    if cache { lengths = Vec.filled(row_count(seg), 0u32) }
+    let all_live = sum_lengths(seg, seg.live, false, mut fields, mut lengths)?
+    seg.lengths = move lengths
+    all_live
+}
+
+// A staged visibility mask can be scored without changing the retained reader.
+priv fn sum_lengths(seg: Segment, mask: Vec<bool>, implicit: bool, mut fields: Map<str, FieldTotals>,
+                    mut lengths: Vec<u32>) -> bool fails { Error } {
+    if !seg.table.records.is_empty() {
+        for i in 0..seg.table.norms.len() {
+            let slot = fields.ensure_str(seg.table.norms.keys_view()[i], FieldTotals {})
+            let col = seg.table.norms.values_view()[i]
+            let totals = fields.values_view_mut()
+            totals[slot].physical_length += col.total
+            if implicit {
+                totals[slot].documents += col.values.len()
+                totals[slot].length += col.total
+            } else {
+                for j in 0..col.values.len() {
+                    if mask[j] {
+                        totals[slot].documents += 1
+                        totals[slot].length += col.values[j].to_u64()
+                    }
+                }
+            }
+        }
+        return implicit
+    }
+    if seg.flat.count != 0 {
+        let slot = fields.ensure_str(seg.flat.field, FieldTotals {})
+        let totals = fields.values_view_mut()
+        totals[slot].physical_length += seg.flat.total
+        if implicit {
+            totals[slot].documents += seg.flat.count
+            totals[slot].length += seg.flat.total
+            return true
+        }
+        for i in 0..seg.flat.count {
+            if mask[i] {
+                totals[slot].documents += 1
+                totals[slot].length += cached_length(seg, i)
+            }
+        }
+        return false
+    }
+    let all_live = true
+    let slot: u64 = 0
+    let cache = !lengths.is_empty()
+    for i in 0..row_count(seg) {
+        let live = mask[i]
+        if !live { all_live = false }
+        for length in seg.meta.rows[i].lengths {
+            if length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+            if cache && length.name == term_field(seg, 0) { lengths[i] = length.value.to_u32() }
+            if fields.len() == 0 || fields.keys_view()[slot] != length.name {
+                slot = fields.ensure_str(length.name, FieldTotals {})
+            }
+            let values = fields.values_view_mut()
+            values[slot].physical_length += length.value.to_u64()
+            if !live { continue }
+            values[slot].documents += 1
+            values[slot].length += length.value.to_u64()
+        }
+    }
+    all_live
+}

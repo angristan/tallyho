@@ -255,3 +255,48 @@ test "a speculative read-ahead probe cannot make a range depend on prior reads" 
         assert (try verify(bad)) is .Err(.Corrupt)
     }
 }
+
+test "directory advice excludes mapped formats, posting dictionaries and large record regions" {
+    let raw = Vec.filled<u8>(1024, 0)
+    raw.put_u32_le(8, 896)
+    for wire in [FORMAT | FLAT_FORMAT, FORMAT | PACKED_FORMAT | SPLIT_FORMAT, ANALYSIS_FORMAT] {
+        raw.put_u32_le(4, wire)
+        assert !cold_directory(raw.view_of())
+    }
+    raw.put_u32_le(4, CAPABILITY_FORMAT)
+    assert cold_directory(raw.view_of())
+    raw.put_u32_le(24, 42)
+    assert !cold_directory(raw.view_of())
+    raw.put_u32_le(24, 0)
+    raw.put_u32_le(8, 895)
+    assert !cold_directory(raw.view_of())
+}
+
+test "a large projected byte directory keeps the original records pinned after unlink" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-cold-directory")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = TypedBatch { schema: Schema { fields: [
+            SchemaField { name: "dense", kind: .Bytes, indexed: false, stored: .Some(true), fast: .Some(true) },
+        ] } }
+        let vector = Embedding { field: "dense", model: "test", values: Vec.filled(384, 1.0) }
+        for i in 0..1536 {
+            vector.values[i % 384] = -1.0
+            let doc = TypedDocument { id: "d$i", stored: "source:$i" }
+            add_embedding_as(batch.schema, mut doc, vector, .I8)?
+            batch.documents.push(move doc)
+            vector.values[i % 384] = 1.0
+        }
+        let _ = commit_typed(root, batch)?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let seg = reader.segments[0]
+        assert seg.map.len() >= 1024 * 1024 && cold_directory(seg.map.view_of())
+        std.sys.Fs.remove("$root/seg-1.th")?
+        for i in [0u64, 767, 1535] {
+            assert std.json.encode(get_typed(reader, "d$i")?) == std.json.encode(batch.documents[i])
+        }
+        verify(reader)?
+    }
+}

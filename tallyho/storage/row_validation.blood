@@ -1,5 +1,67 @@
 namespace tallyho
 
+priv fn check_row(row: Row, repeated: RepeatedFields) fails { Error } {
+    if row.length == 0 || row.length > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    // A single text field cannot collide with another field. Avoid a
+    // temporary hash table for every row of a text-only collection.
+    if row.lengths.len() == 1 && row.numbers.is_empty() && row.tags.is_empty() {
+        let length = row.lengths[0]
+        if !valid_name(length.name) || repeated.numbers.contains(length.name) ||
+           length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+        return
+    }
+    let names = Set.new<str>()
+    for length in row.lengths {
+        if !valid_name(length.name) || !names.insert_str_view(length.name) || repeated.numbers.contains(length.name) ||
+            length.value < 0 || length.value.to_u64() > BUILDER_DOCUMENT_LIMIT { fail .Corrupt }
+    }
+    for number in row.numbers {
+        if !valid_name(number.name) || (!names.insert_str_view(number.name) && !repeated.numbers.contains(number.name)) { fail .Corrupt }
+    }
+    for tag in row.tags {
+        if !valid_name(tag.name) || (names.contains(tag.name) && !repeated.fast_text.contains(tag.name)) { fail .Corrupt }
+    }
+}
+
+priv fn check_term_key(terms: Vec<Term>, i: u64) fails { Error } {
+    let t = terms[i]
+    if i > 0 {
+        let prev = terms[i - 1]
+        if prev.field == t.field {
+            if !(std.text.cmp(prev.word, t.word) is .Less) { fail .Corrupt }
+            return
+        }
+        if std.text.cmp(prev.field, t.field) is .Greater { fail .Corrupt }
+    }
+    // Equal fields inherit the first key's name check.
+    if !valid_name(t.field) { fail .Corrupt }
+}
+
+// Legacy JSON stores explicit offsets. Binary offsets are checked as they
+// are reconstructed from the lengths in the directory.
+priv fn check_layout(meta: Metadata, size: u64, repeated: RepeatedFields) fails { Error } {
+    let at: u64 = 0
+    for i in 0..meta.terms.len() {
+        let t = meta.terms[i]
+        if t.offset != at || t.length == 0 || t.length > size - at { fail .Corrupt }
+        if t.df == 0 || t.df > meta.rows.len() { fail .Corrupt }
+        check_term_key(meta.terms, i)?
+        if t.word.is_empty() && !allows_empty(meta.analyzer, meta.field_analyzers, t.field) { fail .Corrupt }
+        at += t.length
+    }
+    // The visibility pass checks uniqueness, including superseded keys.
+    for i in 0..meta.rows.len() {
+        check_row(meta.rows[i], repeated)?
+        if meta.rows[i].id.is_empty() { fail .Corrupt }
+        if meta.rows[i].offset != at || meta.rows[i].length > size - at { fail .Corrupt }
+        at += meta.rows[i].length
+    }
+    for i in 0..meta.deletes.len() {
+        if meta.deletes[i].is_empty() { fail .Corrupt }
+    }
+    if meta.fst_length != size - at { fail .Corrupt }
+}
+
 // Called in decode order with one manifest. The preceding row has already
 // passed all name, collision and repetition checks under the same rules.
 priv fn check_next_row(rows: Vec<Row>, i: u64, repeated: RepeatedFields) fails { Error } {

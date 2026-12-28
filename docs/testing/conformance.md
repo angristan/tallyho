@@ -353,7 +353,7 @@ The comparator builds raw clauses directly. For application input, use
 [`typed_fast_range`](../search/parse-operators.md#fast-ranges), `th typed-fast-range`
 or [`FAST_RANGE`](../search/parse-operators.md). The [CLI tests](../../tests/cli_tools.py)
 compare the converter and parser on fast-only I64 and IP fields.
-[Native tests](../../tallyho/fields/fast_range_tests.blood) also check invalid bounds,
+[Native tests](../../tallyho/fields/fast_predicates_tests.blood) also check invalid bounds,
 boosts and visibility across pending writes and compaction.
 
 The raw `fast_number_range` clause takes `low` and `high` as signed keys.

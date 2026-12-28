@@ -1,0 +1,138 @@
+namespace tallyho
+
+// Both lists are sorted. Keep only the starting positions whose next word
+// occurs at the expected distance, including overlapping phrase matches.
+priv fn intersect_positions(mut starts: Vec<u64>, next: Vec<u64>, distance: u64) {
+    let j: u64 = 0
+    let kept: u64 = 0
+    for i in 0..starts.len() {
+        let start = starts[i]
+        if start > std.u64.MAX - distance { break }
+        let target = start + distance
+        while j < next.len() && next[j] < target { j += 1 }
+        if j == next.len() { break }
+        if next[j] == target {
+            starts[kept] = start
+            kept += 1
+        }
+    }
+    starts.truncate(kept)
+}
+
+// For a fixed start the earliest reachable end leaves the most room
+// for every remaining word. Both sequences stay ordered after filtering.
+priv fn intersect_gapped(mut starts: Vec<u64>, mut ends: Vec<u64>, next: Vec<u64>, distance: u64, step: u64, slop: u64) {
+    let j: u64 = 0
+    let kept: u64 = 0
+    for i in 0..starts.len() {
+        while j < next.len() && next[j] < ends[i] + step { j += 1 }
+        if j == next.len() { break }
+        if next[j] - starts[i] > distance + slop { continue }
+        starts[kept] = starts[i]
+        ends[kept] = next[j]
+        kept += 1
+    }
+    starts.truncate(kept)
+    ends.truncate(kept)
+}
+
+priv fn phrase_postings(seg: Segment, first: u64, words: Vec<str>, slop: u64) -> Vec<Posting> fails { Error } {
+    let result = phrase_starts(seg, first, words, [], slop, words.len())?
+    let PhraseStarts { hits, .. } = move result
+    hits
+}
+
+priv struct PhraseStarts {
+    hits: Vec<Posting> = []
+    ends: Vec<Vec<u64>> = []
+}
+
+priv fn phrase_starts(seg: Segment, first: u64, words: Vec<str>, sequence: Vec<u64>, slop: u64, n: u64)
+    -> PhraseStarts fails { Error } {
+    let hits = postings(seg, first)?
+    let ends: Vec<Vec<u64>> = []
+    if slop > 0 {
+        for hit in hits { ends.push(hit.positions.clone()) }
+    }
+    for k in 1..n {
+        let distance = phrase_at(sequence, k)
+        let step = distance - phrase_at(sequence, k - 1)
+        let terms = lookup_terms(seg, term_field(seg, first), words[k], "term")?
+        if terms.is_empty() { return PhraseStarts {} }
+        let next = postings(seg, terms[0])?
+        let j: u64 = 0
+        for i in 0..hits.len() {
+            if hits[i].positions.is_empty() { continue }
+            while j < next.len() && next[j].row < hits[i].row { j += 1 }
+            if j < next.len() && next[j].row == hits[i].row {
+                if slop == 0 {
+                    intersect_positions(mut hits[i].positions, next[j].positions, distance)
+                } else {
+                    intersect_gapped(mut hits[i].positions, mut ends[i], next[j].positions, distance, step, slop)
+                }
+            } else {
+                hits[i].positions.clear()
+            }
+        }
+    }
+    if !ends.is_empty() {
+        let i: u64 = 0
+        ends.retain { _item =>
+            let keep = !hits[i].positions.is_empty()
+            i += 1
+            keep
+        }
+    }
+    hits.retain { hit => !hit.positions.is_empty() }
+    PhraseStarts { hits: move hits, ends: move ends }
+}
+
+// Limit the final dictionary interval before allocating or decoding the suffixes.
+priv fn prefix_interval(seg: Segment, field: str, prefix: str, maximum: u64) -> (u64, u64) fails { Error } {
+    let start = term_bound(seg, field, prefix, false)?
+    let end = start
+    while end < term_count(seg) && term_field(seg, end) == field && term_word(seg, end)?.starts_with(prefix) {
+        if end - start == std.num.min(maximum, 1024) { fail .Limit }
+        end += 1
+    }
+    (start, end)
+}
+
+priv fn matches_suffix(starts: PhraseStarts, i: u64, next: Vec<u64>, distance: u64, step: u64, slop: u64) -> bool {
+    let heads = starts.hits[i].positions
+    let j: u64 = 0
+    for k in 0..heads.len() {
+        let target = if slop == 0 { heads[k] + distance } else { starts.ends[i][k] + step }
+        while j < next.len() && next[j] < target { j += 1 }
+        if j == next.len() { return false }
+        if next[j] <= heads[k] + distance + slop { return true }
+    }
+    false
+}
+
+priv fn phrase_prefix_rows(seg: Segment, first: u64, c: SearchClause) -> Vec<Frequency> fails { Error } {
+    let n = c.words.len() - 1
+    let (begin, end) = prefix_interval(seg, term_field(seg, first), c.words[n], c.max_expansions)?
+    if begin == end { return [] }
+    let starts = phrase_starts(seg, first, c.words, c.positions, c.slop, n)?
+    if starts.hits.is_empty() { return [] }
+    expansion_read_ahead(seg, end - begin)
+    let distance = phrase_at(c.positions, n)
+    let step = distance - phrase_at(c.positions, n - 1)
+    let found = Vec.filled<bool>(starts.hits.len(), false)
+    let out: Vec<Frequency> = []
+    for term in begin..end {
+        for suffix in postings(seg, term)? {
+            let at = starts.hits.view_of().partition_point { hit => hit.row < suffix.row }
+            if at == starts.hits.len() { break }
+            if found[at] || starts.hits[at].row != suffix.row { continue }
+            if matches_suffix(starts, at, suffix.positions, distance, step, c.slop) {
+                found[at] = true
+                // Tantivy scores all occurrences of the completed phrase,
+                // including starts followed by a different suffix.
+                out.push(Frequency { row: suffix.row, count: starts.hits[at].positions.len(), last: 0 })
+            }
+        }
+    }
+    out
+}

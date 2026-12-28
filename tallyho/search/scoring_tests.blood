@@ -1,0 +1,279 @@
+namespace tallyho
+
+test "Tantivy fieldnorm preserves short fields and floors long fields" {
+    for n in 0..=40u64 {
+        assert tantivy_norm(n) == n
+    }
+    assert tantivy_norm(41) == 40
+    assert tantivy_norm(42) == 42
+    assert tantivy_norm(1024) == 984
+    assert tantivy_norm(1047) == 984
+    assert tantivy_norm(1048) == 1048
+    assert tantivy_norm(4294967295) == 2013265944
+    assert tantivy_norm(std.u64.MAX) == 2013265944
+}
+
+test "Tantivy 0.26.2 fieldnorm table matches both ends of every bucket" {
+    // Walk the decoder table by ID, independently of the bit-width calculation.
+    let lower: u64 = 0
+    let step: u64 = 1
+    for id in 0..255u64 {
+        if id >= 40 && id % 8 == 0 { step *= 2 }
+        assert tantivy_norm(lower) == lower
+        assert tantivy_norm(lower + step - 1) == lower
+        lower += step
+    }
+    assert lower == 2013265944
+    assert tantivy_norm(lower) == lower
+}
+
+// Reconstruct the first clean 10M dense_or inversion from ranking-012.json.
+// The lengths and frequencies below reproduce all eight native clause scores.
+test "single precision IDF preserves the native order of a one-step BM25 pair" {
+    let a = std.text.repeat("w0 ", 9)
+    a.push(std.text.repeat("w1 ", 4))
+    a.push(std.text.repeat("w2 ", 6))
+    a.push("w3 ")
+    a.push(std.text.repeat("pad ", 16))
+    let b = std.text.repeat("w0 ", 6)
+    b.push("w1 w1 w2 w2 w3 w3 ")
+    b.push(std.text.repeat("pad ", 20))
+    let index = in_memory(Batch { documents: [competitive_doc("a", a), competitive_doc("b", b)] })?
+    defer close(move index)
+    let stats = FieldStats { documents: 10_000_000, length: 246_214_825, frequency: Map.new(),
+                             tantivy_norms: true, tantivy_f32: true }
+    let q = Query { tantivy_f32: .Some(true), tantivy_norms: true, tantivy_stats: true }
+    let df = [9_683_981u64, 8_117_756, 6_597_166, 5_454_147]
+    for i in 0..df.len() {
+        stats.frequency.insert("w$i", df[i])
+        q.clauses.push(Clause { field: "body", text: "w$i" })
+    }
+    let fields = Map.new<str, FieldStats>()
+    fields.insert("body", move stats)
+    let plan = plan_index(index, q, index.count)?
+    let seg = index.segments[0]
+    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    assert collect_precision(seg, plan, fields, mut heap, std.sync.WaitFlag.new())? == 2
+    let hits = page_hits(move heap, 0)
+    assert hits[0].id == "b" && hits[1].id == "a"
+    let work = std.u64.MAX
+    let rows = match_rows(seg, q, plan, fields, mut work)?
+    let leaves = [[1031098939u32, 1051151738, 1060671034, 1057129419],
+                  [1030254300u32, 1049060601, 1057425428, 1061473384]]
+    for i in 0..2u64 {
+        let expected = std.f32.from_bits(1070532338u32 + i.to_u32()).to_f64()
+        let why = explain_segment(seg, i, q, plan, fields, 1, mut work)?
+        assert why.matched && why.score == expected
+        assert rows[i].score == expected && hits[1 - i].score == expected
+        for j in 0..4u64 {
+            assert why.clauses[j].score == std.f32.from_bits(leaves[i][j]).to_f64()
+        }
+    }
+}
+
+test "single precision phrases use Linux logf rounding before summing IDFs" {
+    let batch = Batch {}
+    for i in 0..18u64 {
+        let text = if i < 6 { "red blue" } else { "gray blue" }
+        batch.documents.push(competitive_doc("$i", text))
+    }
+    let index = in_memory(batch)?
+    defer close(move index)
+    let q = Query { clauses: [Clause { field: "body", kind: "phrase", text: "red blue" }],
+                    tantivy_f32: .Some(true), limit: 3 }
+    let page = search(index, q)?
+    assert page.total == 6 && page.hits.len() == 3
+    assert std.json.encode(page.hits) == std.json.encode(top_k(index, q)?)
+    for i in 0..3u64 {
+        assert page.hits[i].id == "$i"
+        assert page.hits[i].score == std.f32.from_bits(0x3f8cb606).to_f64()
+    }
+    assert !explain(index, q, "6")?.matched
+}
+
+// Linux glibc logf: zero IDF, interval edges near one, two inputs
+// sensitive to half-ulp center shifts, an exponent change and 2^65.
+test "single precision IDF range reduction matches Linux logf" {
+    let inputs = [0x3f800000u32, 0x3f800001, 0x3f82ffff, 0x3f830000, 0x3f842d53,
+                  0x3f9aba11, 0x3fa1a0a3, 0x3fb2ffff, 0x3fb30000, 0x60000000]
+    let outputs = [0u32, 0x33ffffff, 0x3cbdc89a, 0x3cbdc8d9, 0x3d0387e7,
+                   0x3e422e97, 0x3e6edcc0, 0x3eabb3b6, 0x3eabb3b9, 0x423437e0]
+    for i in 0..inputs.len() {
+        assert idf_log(std.f32.from_bits(inputs[i])).to_bits() == outputs[i]
+    }
+}
+
+test "physical BM25 statistics include missing fields and superseded versions until compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-population")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [
+            search_doc("a", "cat"), search_doc("b", "cat cat dog"), Document { id: "c" },
+            search_doc("d", "dog fish"),
+        ] })?
+        let _ = commit(root, Batch { documents: [search_doc("b", "dog")], deletes: ["d"] })?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let q = Query { tantivy_stats: true, clauses: [Clause { text: "cat" }] }
+        let physical = check_competitive(reader, q, true)?
+        assert physical.page.total == 1 && physical.page.hits[0].id == "a"
+        let score = physical.page.hits[0].score
+        let expected = std.f64.ln(6.0 / 2.5) * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 5.0 / 7.0))
+        assert (score - expected).abs() < 1e-12
+        assert explain(reader, q, "a")?.score == score
+        assert check_competitive(reader, q, false)?.page.hits[0].score == score
+        assert field_stats(reader, "title")?.documents == 2 && term_stats(reader, "title", "cat")?.documents == 1
+        q.tantivy_stats = false
+        let original = search(reader, q)?.hits[0].score
+        assert (original - std.f64.ln(2.0)).abs() < 1e-12
+        let _ = compact(root)?
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert search(fresh, q)?.hits[0].score == original
+        q.tantivy_stats = true
+        assert search(reader, q)?.hits[0].score == score
+        assert search(fresh, q)?.hits[0].score != score
+    }
+}
+
+test "physical statistics exclude wholly replaced segments and their terms" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-dead-segment")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = commit(root, Batch { documents: [search_doc("a", "cat cat dog"), search_doc("b", "cat")] })?
+        let _ = commit(root, Batch { documents: [search_doc("a", "cat")], deletes: ["b"] })?
+        let reader = open_index(root)?
+        defer close(move reader)
+        let q = Query { tantivy_stats: true, clauses: [Clause { text: "cat" }, Clause { text: "dog" }] }
+        let page = check_competitive(reader, q, true)?.page
+        assert page.total == 1 && page.hits[0].id == "a"
+        assert (page.hits[0].score - std.f64.ln(4.0 / 3.0)).abs() < 1e-12
+        assert check_competitive(reader, q, false)?.page.hits[0].score == page.hits[0].score
+        let _ = commit(root, Batch { deletes: ["a"] })?
+        assert reload_if_changed(root, mut reader)?
+        assert count(reader, q)? == 0 && search(reader, q)?.hits.is_empty()
+        assert reader.physical_rows == 0
+    }
+}
+
+test "phrase prefix scores its complete phrase once per field with all of its occurrences" {
+    let reader = in_memory(Batch { documents: [
+        search_doc("one", "quick red fox quick red sky"),
+        search_doc("two", "quick red fox quick red fog"),
+        search_doc("miss", "quick red sky"),
+        search_doc("single", "quick red food"),
+        search_doc("short", "red fox"),
+    ] })?
+    defer close(move reader)
+    let q = Query { clauses: [Clause { kind: "phrase_prefix", text: "quick red fo", boost: 2.0 }] }
+    let reference = Query { clauses: [Clause { kind: "phrase", text: "quick red", boost: 2.0 }] }
+    let page = search(reader, q)?
+    assert page.total == 3 && count(reader, q)? == 3
+    for hit in page.hits {
+        assert hit.score == explain(reader, reference, hit.id)?.score
+        assert hit.score == explain(reader, q, hit.id)?.score
+    }
+    assert explain(reader, q, "one")?.score == explain(reader, q, "two")?.score
+    assert !explain(reader, q, "miss")?.matched
+    q.clauses[0].text = "red fo"
+    for hit in search(reader, q)?.hits { assert hit.score == 2.0 }
+}
+
+priv fn overflow_query() -> Query {
+    Query {
+        clauses: [Clause { kind: "id", text: "a", boost: 1.0e308 }, Clause { kind: "id", text: "b" }],
+        nodes: [Node { kind: "leaf", boost: 2.0 }, Node { kind: "leaf", clause: 1 },
+                Node { kind: "and", children: [0, 1] }],
+    }
+}
+
+test "a rejected branch cannot overflow the score of a different document or a sibling" {
+    let index = in_memory(Batch { documents: [Document { id: "a" }, Document { id: "b" }] })?
+    defer close(move index)
+    let q = overflow_query()
+    assert count(index, q)? == 0
+    assert search(index, q)?.total == 0
+    assert !explain(index, q, "a")?.matched
+    q.nodes.push(Node { kind: "leaf", clause: 1 })
+    q.nodes.push(Node { kind: "or", children: [2, 3] })
+    assert search(index, q)?.total == 1
+    assert top_k(index, q)?[0].id == "b"
+    assert explain(index, q, "b")?.score == 1.0
+    q.nodes[2] = Node { kind: "or", minimum: 2, children: [0, 1] }
+    q.nodes[3] = Node { kind: "leaf", clause: 0 }
+    q.nodes[4] = Node { kind: "constant", children: [3], boost: 3.0 }
+    q.nodes.push(Node { kind: "dismax", children: [2, 4] })
+    let page = search(index, q)?
+    assert page.total == 1 && page.hits[0].id == "a" && page.hits[0].score == 3.0
+    let why = explain(index, q, "a")?
+    assert why.matched && why.nodes[0].matched && !why.nodes[2].matched && why.score == 3.0
+    assert why.nodes[0].overflowed && why.nodes[0].score == 0.0 && !why.nodes[2].overflowed
+    assert std.json.decode<Explanation>(std.json.encode(why))?.score == 3.0
+}
+
+test "an explanation is isolated from other rows and can describe a rejected overflow" {
+    let doc = example_text("a", "silver")
+    doc.text.push(Field { name: "body", value: "silver" })
+    let index = in_memory(Batch { documents: [move doc, example_text("b", "gold")] })?
+    defer close(move index)
+    let q = overflow_query()
+    q.nodes[2].kind = "or"
+    assert (try search(index, q)) is .Err(.Invalid)
+    assert (try explain(index, q, "a")) is .Err(.Invalid)
+    assert explain(index, q, "b")?.score == 1.0
+    q.allowed_ids = .Some(["b"])
+    assert !explain(index, q, "a")?.matched
+    q.nodes.clear()
+    q.clauses[0] = Clause { kind: "prefix", text: "sil", boost: 1.0e308 }
+    assert search(index, q)?.total == 1
+    let why = explain(index, q, "a")?
+    assert !why.passed_filters && why.clauses[0].matched && !why.matched
+    assert why.clauses[0].overflowed && why.clauses[0].score == 0.0
+    assert std.json.decode<Explanation>(std.json.encode(why))?.score == 0.0
+    q.allowed_ids = .None
+    q.clauses[1].occur = "must"
+    assert !explain(index, q, "a")?.matched && search(index, q)?.total == 1
+}
+
+test "flat explanation preserves field addition order below the unit of precision" {
+    let doc = example_text("a", "silver")
+    doc.text.push(Field { name: "body", value: "silver" })
+    let index = in_memory(Batch { documents: [move doc] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "all", boost: 9_007_199_254_740_992.0 },
+                              Clause { kind: "prefix", text: "sil" }] }
+    let why = explain(index, q, "a")?
+    assert why.clauses[1].score == 2.0 && why.score == search(index, q)?.hits[0].score
+}
+
+test "decay subtracts integral timestamps before converting to floating point" {
+    for now in [9_007_199_254_740_993i64, std.i64.MAX, std.i64.MIN + 1] {
+        let index = in_memory(Batch { documents: [
+            Document { id: "z", numbers: [Number { name: "tick", value: now }] },
+            Document { id: "a", numbers: [Number { name: "tick", value: now - 1 }] },
+        ] })?
+        defer close(move index)
+        let q = Query { clauses: [Clause { kind: "all" }],
+                        decay: Decay { field: "tick", now, half_life: 1.0, amplitude: 1.0 } }
+        let page = search(index, q)?
+        assert page.hits[0].id == "z" && page.hits[0].score == 2.0 && page.hits[1].score == 1.5
+        assert explain(index, q, "a")?.decay_factor == 1.5
+        q.decay.now = std.i64.MAX
+        if now < 0 { assert explain(index, q, "a")?.decay_factor == 1.0 }
+        q.decay.now = std.i64.MIN
+        assert explain(index, q, "z")?.decay_factor == 2.0
+    }
+}
+
+test "ranked collapse checks finite scores even for documents with no group" {
+    let index = in_memory(Batch { documents: [Document { id: "x", numbers: [Number { name: "ts", value: 0 }] }] })?
+    defer close(move index)
+    let q = Query { clauses: [Clause { kind: "all", boost: 1.0e308 }],
+                    decay: Decay { field: "ts", amplitude: 1.0 } }
+    assert (try collapse(index, q, .Keyword("team"))) is .Err(.Invalid)
+    assert (try collapse(index, q, .Number("num"))) is .Err(.Invalid)
+    q.limit = 0
+    assert collapse(index, q, .Number("num"))?.total == 1
+}

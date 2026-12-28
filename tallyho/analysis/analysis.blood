@@ -301,3 +301,53 @@ pub fn analyze(text: str, analyzer: Analyzer) -> Vec<str> fails { Error } {
     }
     words
 }
+
+priv fn same_tokenizer(a: Analyzer, b: Analyzer) -> bool {
+    if configured_analysis(a) != configured_analysis(b) { return false }
+    if !configured_analysis(a) { return a.language == b.language }
+    let .Ok(x) = try effective_tokenizer(a) else { return false }
+    let .Ok(y) = try effective_tokenizer(b) else { return false }
+    if (try validate_tokenizer(x)).is_err() || (try validate_tokenizer(y)).is_err() { return false }
+    if x.kind != y.kind || x.language != y.language || x.lowercase != y.lowercase ||
+       x.ascii_folding != y.ascii_folding || x.max_token_bytes != y.max_token_bytes ||
+       x.pattern != y.pattern { return false }
+    if gram_kind(x.kind) && (x.min_gram != y.min_gram || x.max_gram != y.max_gram ||
+                             x.prefix_only != y.prefix_only) { return false }
+    let left = stop_set(x)
+    let right = stop_set(y)
+    if left.len() != right.len() { return false }
+    for word in left.items_view() { if !right.contains(word) { return false } }
+    true
+}
+
+priv fn same_analysis(a: Analyzer, b: Analyzer) -> bool {
+    if greedy_compounds(a) != greedy_compounds(b) { return false }
+    if a.shingle_width != b.shingle_width || a.compounds.is_empty() != b.compounds.is_empty() { return false }
+    if !same_tokenizer(a, b) { return false }
+    if a.filters.len() != b.filters.len() || a.phrase_synonyms.is_empty() != b.phrase_synonyms.is_empty() { return false }
+    if !extended_analysis(a) && !filtered_analysis(a) && a.synonyms.is_empty() && b.synonyms.is_empty() { return true }
+    let .Ok(first) = try analysis_plan(a) else { return false }
+    let .Ok(second) = try analysis_plan(b) else { return false }
+    if extended_analysis(a) {
+        let left = Analyzer {}
+        let right = Analyzer {}
+        normalized_extensions(first, mut left)
+        normalized_extensions(second, mut right)
+        if std.json.encode(left) != std.json.encode(right) { return false }
+    }
+    if first.compounds is .Some(left) {
+        let .Some(right) = second.compounds else { return false }
+        if left.words.len() != right.words.len() { return false }
+        for word in left.words.items_view() { if !right.words.contains(word) { return false } }
+    }
+    // Compare the analyzed mappings. Stemming a canonical value twice can
+    // change it, so retain the original spelling when persisting a batch.
+    let x = first.aliases
+    let y = second.aliases
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        let .Some(value) = y.get_view(x.keys_view()[i]) else { return false }
+        if value != x.values_view()[i] { return false }
+    }
+    true
+}

@@ -57,3 +57,118 @@ test "a middle-page ANN write failure aborts the staged file and preserves the p
         assert load_ann(path)?.graph.count == 15
     }
 }
+
+test "I8 projected and graph inverses match at maximum width and with a lone trailing peak" {
+    for n in [1u64, 385, EMBEDDING_DIMENSIONS] {
+        let options = ann_example()
+        options.dimensions = n
+        let e = sample_embedding(0.0, 0.0)
+        e.values = Vec.filled<f64>(n, if n == EMBEDDING_DIMENSIONS { 3.0 } else { 0.5 })
+        e.values[n - 1] = -3.0
+        let .Bytes(frame) = embedding_field_as(e, .I8)?.value else { fail Error.Invalid }
+        let decoded = read_embedding(options.field, frame.view_of())?
+        let expected = hnsw_vector(options, decoded.value, true)?
+        let scan = ann_sync_buffers(options, true)
+        let .Some(.Codes(inverse)) = ann_codes(std.enc.hex_str(frame.view_of()), mut scan)? else { fail Error.Invalid }
+        assert inverse == expected.inverse
+        assert std.bytes.eq(scan.codes.view_of()[8..], expected.codes.view_of())
+        let scratch: Vec<u8> = []
+        assert std.bytes.eq(std.hash.blake3(scan.coordinates.view_of()), ann_digest(decoded, mut scratch))
+        for owned in [false, true] {
+            let r = bind.reader_with_budget(8, HNSW_FRAME, 0)
+            let v = hnsw_read_vector(scan.codes.view_of(), mut r, options, owned)?
+            assert r.at == n + 8 && v.inverse == expected.inverse
+            if owned { assert std.bytes.eq(v.codes.view_of(), expected.codes.view_of()) }
+        }
+    }
+}
+
+test "I8 graph rejects a missing peak and reserved codes beside a valid peak" {
+    let options = ann_example()
+    options.dimensions = 385
+    let codes = Vec.filled<u8>(options.dimensions, 253)
+    let r = bind.reader_with_budget(0, HNSW_FRAME, 0)
+    assert (try hnsw_read_vector(codes.view_of(), mut r, options, false)) is .Err(.Corrupt)
+    codes[1] = 0
+    for i in [0u64, 384] {
+        codes[i] = 255
+        let cursor = bind.reader_with_budget(0, HNSW_FRAME, 0)
+        assert (try hnsw_read_vector(codes.view_of(), mut cursor, options, true)) is .Err(.Corrupt)
+        codes[i] = 253
+    }
+}
+
+test "graph norm preserves exact maximum width sums and checks the final lane" {
+    let codes = Vec.filled<u8>(16384, 254)
+    codes[0] = 0
+    assert hnsw_code_norm(codes.view_of())? == (16384u64 * 127 * 127).to_f64()
+    codes[16383] = 255
+    assert (try hnsw_code_norm(codes.view_of())) is .Err(.Corrupt)
+}
+
+test "graph norm checks every lane and tail against scalar squares" {
+    for width in [15u64, 16, 17, 31, 32, 33] {
+        let codes = Vec.filled<u8>(width, 127)
+        let sum: i32 = 0
+        for i in 0..width {
+            codes[i] = (1 + (i * 73) % 253).to_u8()
+            let x = codes[i].to_i32() - 127
+            sum += x * x
+        }
+        assert (try hnsw_code_norm(codes.view_of())) is .Err(.Corrupt)
+        for i in 0..width {
+            let saved = codes[i]
+            let x = saved.to_i32() - 127
+            for code in [0u8, 254] {
+                codes[i] = code
+                assert hnsw_code_norm(codes.view_of())? == (sum - x * x + 127 * 127).to_f64()
+            }
+            codes[i] = 255
+            let other = (i + 1) % width
+            let adjacent = codes[other]
+            codes[other] = 0
+            assert (try hnsw_code_norm(codes.view_of())) is .Err(.Corrupt)
+            codes[other] = adjacent
+            codes[i] = saved
+        }
+    }
+}
+
+test "ANN validation accepts reordered live IDs and rejects missing IDs with valid checksums" {
+    let cache = detach_ann(build_ann(in_memory_typed(mapped_ann_docs(8)?)?, ann_example())?)
+    let first = cache.graph.nodes[0].id.clone()
+    cache.graph.nodes[0].id = cache.graph.nodes[7].id.clone()
+    cache.graph.nodes[7].id = move first
+    let valid = encode_ann(cache)?
+    cache.graph.nodes[7].id = "missing"
+    let bad = encode_ann(cache)?
+    for mapped in [true, false] {
+        let decoded = read_ann(valid.view_of(), mapped)?
+        assert decoded.graph.latest.lookup(decoded.slots.keys_view()[0]) == .Some(7)
+        let id = decoded.slots.keys_view()[0]
+        assert ann_node(decoded.graph, id, 0)?.id == id
+        assert ann_node(decoded.graph, id, 7)?.id == id
+        assert (try ann_node(decoded.graph, "missing", 7)) is .Err(.Corrupt)
+        assert (try read_ann(bad.view_of(), mapped)) is .Err(.Corrupt)
+    }
+}
+
+test "graph validation follows the last retired occurrence before a live duplicate" {
+    let g = hnsw_fixture(true)?
+    let q = sample_embedding(1.0, 0.0)
+    for i in 0..10 { hnsw_upsert(mut g, "$i", q)? }
+    g.nodes[0].live = false
+    g.nodes[1].live = false
+    g.nodes[1].id = "0"
+    g.nodes[2].id = "0"
+    let bytes = encode_hnsw(g)?
+    let decoded = decode_hnsw(bytes.view_of())?
+    assert decoded.latest.lookup("0") == .Some(2)
+    for hint in 0..3 {
+        let current = ann_node(decoded, "0", hint)?
+        assert current.live && current.id == "0"
+    }
+    assert decoded.latest.lookup("9") == .Some(9)
+    g.nodes[3].id = "0"
+    assert hnsw_corrupt(g)?
+}

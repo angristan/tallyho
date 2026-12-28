@@ -1,0 +1,294 @@
+namespace tallyho
+
+priv fn fast_exists_batch() -> TypedBatch {
+    TypedBatch { schema: Schema { fields: [
+        SchemaField { name: "rank", kind: .I64, indexed: false, fast: .Some(true), multiple: true },
+        SchemaField { name: "raw", kind: .Text, indexed: false, fast: .Some(true) },
+        SchemaField { name: "title", kind: .Text, fast: .Some(true) },
+        SchemaField { name: "label", kind: .Keyword, fast: .Some(false) },
+        SchemaField { name: "note", kind: .Text, indexed: false, stored: .Some(true) },
+    ] }, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "rank", value: .I64(0) },
+            TypedField { name: "raw", value: .Text("") },
+            TypedField { name: "title", value: .Text("red fox") },
+            TypedField { name: "label", value: .Keyword("blue") },
+            TypedField { name: "note", value: .Text("private") },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "title", value: .Text("") },
+            TypedField { name: "rank", value: .I64(2) },
+            TypedField { name: "rank", value: .I64(3) },
+        ] },
+        TypedDocument { id: "c" },
+    ] }
+}
+
+priv fn check_fast_exists(index: Index, schema: Schema) fails { Error } {
+    let rank = typed_fast_exists(schema, "rank")?
+    assert rank.kind == "fast_exists" && rank.field == "rank"
+    assert clause_ids(index, rank)? == ["a", "b"]
+    assert clause_ids(index, typed_fast_exists(schema, "raw")?)? == ["a"]
+    assert clause_ids(index, typed_fast_exists(schema, "title")?)? == ["a", "b"]
+    let q = Query { clauses: [rank.clone()] }
+    assert count(index, q)? == 2
+    let buckets = filter_buckets(index, Query {}, FilterBuckets {
+        filters: [NamedFilter { name: "ranked", query: q.clone() }], other: .Some("missing")
+    })?
+    assert buckets[0].count == 2 && buckets[1].count == 1
+    q.tags.push(Field { name: "label", value: "blue" })
+    assert count(index, q)? == 1
+    q.clauses[0].occur = "must"
+    q.clauses.push(Clause { field: "title", text: "red", occur: "must" })
+    assert snippet(index, "a", "title", q, 64)?.html == "<mark>red</mark> fox"
+    assert (try snippet(index, "a", "raw", q, 64)) is .Err(.Invalid)
+    for name in ["label", "note", "unknown"] {
+        assert (try typed_fast_exists(schema, name)) is .Err(.Invalid)
+        let bad = Query { clauses: [Clause { kind: "fast_exists", field: name.clone() }], limit: 0 }
+        assert (try search(index, bad)) is .Err(.Invalid)
+        assert (try count(index, bad)) is .Err(.Invalid)
+    }
+    assert (try clause_ids(index, Clause { kind: "exists", field: "rank" })) is .Err(.Invalid)
+    assert (try parse_typed(schema, "rank:*", ParseOptions {})) is .Err(.Invalid)
+    let label = parse_typed(schema, "label:*", ParseOptions {})?
+    assert label.clauses[0].kind == "exists" && count(index, label)? == 1
+}
+
+test "fast presence uses typed columns independently of storage and indexing" {
+    let batch = fast_exists_batch()
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    check_fast_exists(index, batch.schema)?
+    for c in [
+        Clause { kind: "fast_exists" },
+        Clause { kind: "fast_exists", field: "rank", text: "0" },
+        Clause { kind: "fast_exists", field: "rank", low: .Some(0) },
+        Clause { kind: "fast_exists", field: "rank", terms: ["red"] },
+        Clause { kind: "fast_exists", field: "rank", numbers: [1] },
+        Clause { kind: "fast_exists", field: "rank", slop: 1 },
+    ] {
+        assert (try clause_ids(index, c)) is .Err(.Invalid)
+    }
+}
+
+test "fast presence requires a declared column even with legacy selector defaults" {
+    let schema = Schema { retain_source: true, fields: [
+        SchemaField { name: "key", kind: .Keyword },
+        SchemaField { name: "title", kind: .Text },
+        SchemaField { name: "note", kind: .Keyword, indexed: false },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "key", value: .Keyword("") }] },
+    ] })?
+    defer close(move index)
+    let key = typed_fast_exists(schema, "key")?
+    assert clause_ids(index, key)? == ["a"]
+    for name in ["title", "note", "unknown"] {
+        assert (try typed_fast_exists(schema, name)) is .Err(.Invalid)
+        assert (try clause_ids(index, Clause { kind: "fast_exists", field: name.clone() })) is .Err(.Invalid)
+    }
+    let raw = in_memory(Batch { documents: [
+        Document { id: "a", tags: [Field { name: "key", value: "" }] },
+    ] })?
+    defer close(move raw)
+    assert (try clause_ids(raw, key)) is .Err(.Invalid)
+    assert clause_ids(raw, Clause { kind: "exists", field: "key" })? == ["a"]
+}
+
+test "fast presence survives reopen and deletes only matching live documents" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-fast-exists")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = fast_exists_batch()
+        assert commit_typed(root, batch)? == 1
+        let reader = open_index(root)?
+        defer close(move reader)
+        check_fast_exists(reader, batch.schema)?
+        let writer = open_typed_writer(root, Analyzer {}, batch.schema)?
+        let q = Query { clauses: [typed_fast_exists(batch.schema, "rank")?] }
+        assert delete_query(mut writer, q)? is .Some(2)
+        assert commit_writer(mut writer)? is .Some(2)
+        assert reload_if_changed(root, mut reader)?
+        assert count(reader, q)? == 0
+        assert clause_ids(reader, Clause { kind: "all" })? == ["c"]
+    }
+}
+
+priv fn fast_range_schema() -> Schema {
+    Schema { fields: [
+        SchemaField { name: "n", kind: .I64, indexed: false, fast: .Some(true), multiple: true },
+        SchemaField { name: "ip", kind: .Ip, indexed: false, fast: .Some(true), multiple: true },
+        SchemaField { name: "flag", kind: .Bool, fast: .Some(true) },
+        SchemaField { name: "title", kind: .Text, fast: .Some(true) },
+        SchemaField { name: "label", kind: .Keyword },
+        SchemaField { name: "f", kind: .F64 },
+        SchemaField { name: "x", kind: .Date, fast: .Some(false) },
+    ] }
+}
+
+priv fn fast_range_doc(id: str, numbers: Vec<i64>, addresses: Vec<str>) -> TypedDocument {
+    let doc = TypedDocument { id: id.clone() }
+    for n in numbers { doc.fields.push(TypedField { name: "n", value: .I64(n) }) }
+    for ip in addresses { doc.fields.push(TypedField { name: "ip", value: .Ip(ip.clone()) }) }
+    move doc
+}
+
+priv fn fast_range_batch() -> TypedBatch {
+    TypedBatch { schema: fast_range_schema(), documents: [
+        fast_range_doc("a", [-5, 5], ["::1", "::3"]),
+        fast_range_doc("b", [5, 0, 0, -5], ["::1", "::2", "::2", "::3"]),
+        fast_range_doc("c", [std.i64.MIN, std.i64.MAX], ["0.0.0.0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]),
+        TypedDocument { id: "missing" },
+    ] }
+}
+
+test "fast ranges bind both endpoints to one occurrence and score each row once" {
+    let batch = fast_range_batch()
+    let s = batch.schema
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let n = typed_fast_range(s, "n", .Some(.I64(-5)), .Some(.I64(5)), false, false)?
+    let ip = typed_fast_range(s, "ip", .Some(.Ip("::1")), .Some(.Ip("::3")), false, false)?
+    assert n.kind == "fast_number_range" && ip.kind == "fast_tag_range"
+    for clause in [n, ip] {
+        let q = Query { clauses: [clause.clone()] }
+        check_count_ids(index, q, ["b"])?
+        assert search(index, q)?.hits[0].score == 1.0
+        q.clauses[0].boost = 2.5
+        assert search(index, q)?.hits[0].score == 2.5
+        assert aggregate_tree(index, Query {}, identity_filter(q))?[0].count == 1
+        q.clauses[0].occur = "not"
+        check_count_ids(index, q, ["a", "c", "missing"])?
+    }
+    assert clause_ids(index, typed_fast_range(s, "n", .None, .Some(.I64(0)), true, true)?)? == ["a", "b", "c"]
+    assert clause_ids(index, typed_fast_range(s, "n", .Some(.I64(std.i64.MAX)), .None, false, true)?)?.is_empty()
+    assert clause_ids(index, typed_fast_range(s, "n", .None, .Some(.I64(std.i64.MIN)), true, false)?)?.is_empty()
+    assert clause_ids(index, typed_fast_range(s, "ip", .Some(.Ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")),
+                                              .None, false, true)?)?.is_empty()
+    assert clause_ids(index, typed_fast_range(s, "ip", .None, .Some(.Ip("::")), true, false)?)? == ["c"]
+    assert (try typed_range(s, "n", .Some(.I64(0)), .None, true, true)) is .Err(.Invalid)
+    assert (try count(index, Query { ranges: [Range { name: "n", low: -1, high: 1 }] })) is .Err(.Invalid)
+}
+
+test "fast range validation checks domains, flags and encoded endpoints on empty snapshots" {
+    let s = fast_range_schema()
+    let index = in_memory_typed(TypedBatch { schema: s.clone() })?
+    defer close(move index)
+    let raw = empty()
+    defer close(move raw)
+    for name in ["unknown", "flag", "label", "title", "x", "ip"] {
+        let c = Clause { kind: "fast_number_range", field: name.clone(), low: .Some(0) }
+        assert (try count(index, Query { clauses: [c] })) is .Err(.Invalid)
+    }
+    assert (try typed_fast_range(s, "flag", .Some(.Bool(false)), .None, true, true)) is .Err(.Invalid)
+    assert (try typed_fast_range(s, "n", .Some(.U64(0)), .None, true, true)) is .Err(.Invalid)
+    assert (try typed_fast_range(s, "n", .None, .None, true, true)) is .Err(.Invalid)
+    assert (try typed_fast_range(s, "n", .None, .Some(.I64(1)), false, true)) is .Err(.Invalid)
+    assert (try typed_fast_range(s, "n", .Some(.I64(2)), .Some(.I64(1)), true, true)) is .Err(.Invalid)
+    let n = typed_fast_range(s, "n", .Some(.I64(0)), .None, true, true)?
+    let ip = typed_fast_range(s, "ip", .Some(.Ip("192.0.2.1")), .None, true, true)?
+    for c in [n, ip] { assert (try count(raw, Query { clauses: [c.clone()] })) is .Err(.Invalid) }
+    for c in [
+        Clause { kind: "fast_number_range", field: "n" },
+        Clause { kind: "fast_number_range", field: "n", low: .Some(0), include_upper: false },
+        Clause { kind: "fast_tag_range", field: "ip", lower: .Some("4FFff1111") },
+        Clause { kind: "fast_tag_range", field: "ip", upper: .Some("::2") },
+        Clause { kind: "fast_tag_range", field: "ip", high: .Some(0) },
+        Clause { kind: "fast_number_range", field: "n", low: .Some(1), upper: .Some("x") },
+        Clause { kind: "fast_number_range", field: "n", high: .Some(1), text: "0" },
+    ] {
+        let q = Query { clauses: [c.clone()], limit: 0 }
+        assert (try search(index, q)) is .Err(.Invalid)
+        assert (try reduce_aggregation_trees([], identity_filter(q))) is .Err(.Invalid)
+    }
+    for c in [
+        Clause { kind: "fast_tag_range", field: "label", lower: .Some("400000000") },
+        Clause { kind: "fast_number_range", field: "f", low: .Some(std.i64.MIN) },
+        Clause { kind: "fast_number_range", field: "f", high: .Some(0x7ff0000000000000) },
+    ] { assert (try count(index, Query { clauses: [c.clone()] })) is .Err(.Invalid) }
+}
+
+test "fast intervals use typed parsing and retain boosts and lenient boundaries" {
+    let batch = fast_range_batch()
+    let index = in_memory_typed(batch)?
+    defer close(move index)
+    let options = ParseOptions { extended_operators: true, field_boosts: [FieldBoost { field: "n", boost: 2.0 }] }
+    let text = "+n:FAST_RANGE( {-5 TO 5} )^3 ip:FAST_RANGE([::2 TO ::2])"
+    let q = parse_index(index, text, options)?
+    assert std.json.encode(q) == std.json.encode(parse_typed(batch.schema, text, options)?)
+    assert q.clauses.len() == 2 && q.clauses[0].occur == "must" && q.ranges.is_empty()
+    assert search(index, q)?.hits[0].score == 7.0
+    check_count_ids(index, parse_index(index, "n:FAST_RANGE(>5)", options)?, ["c"])?
+    check_count_ids(index, parse_index(index, "n:FAST_RANGE([* TO -5})", options)?, ["c"])?
+    assert (try parse_index(index, text, ParseOptions {})) is .Err(.Invalid)
+    assert (try parse_with_options(text, options)) is .Err(.Invalid)
+    for bad in ["n:[0 TO 1]", "n:FAST_RANGE([* TO *])", "n:FAST_RANGE({* TO 5])", "n:FAST_RANGE(5)",
+                "flag:FAST_RANGE([false TO true])", "ip:FAST_RANGE([::2 TO ::1])", "x:FAST_RANGE(>1)"] {
+        assert (try parse_index(index, bad, options)) is .Err(.Invalid)
+        let recovered = parse_index_lenient(index, "fox $bad cat", options)?
+        assert recovered.warnings.len() == 1 && recovered.warnings[0].offset == 4
+        assert recovered.query.clauses.len() == 2 && recovered.query.clauses[1].text == "cat"
+    }
+}
+
+test "fast ranges retain millisecond precision, unsigned extremes and a single zero key" {
+    let schema = Schema { fields: [
+        SchemaField { name: "x", kind: .F64, indexed: false, fast: .Some(true) },
+        SchemaField { name: "when", kind: .Date, indexed: false, fast: .Some(true) },
+        SchemaField { name: "u", kind: .U64, indexed: false, fast: .Some(true) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        typed_json_document(schema, "a", r#"{"x":-0.0,"when":-1,"u":0}"#)?,
+        typed_json_document(schema, "b", r#"{"x":0.0,"when":1,"u":18446744073709551615}"#)?,
+    ] })?
+    defer close(move index)
+    assert clause_ids(index, typed_fast_range(schema, "x", .Some(.F64(0.0)), .Some(.F64(-0.0)), true, true)?)? == ["a", "b"]
+    assert clause_ids(index, typed_fast_range(schema, "u", .Some(.U64(std.u64.MAX)), .None, true, true)?)? == ["b"]
+    let q = parse_index(index, "when:FAST_RANGE(<1970-01-01T00:00:00Z)", ParseOptions { extended_operators: true })?
+    check_count_ids(index, q, ["a"])?
+}
+
+test "fast range filters reduce on the same column domain despite different indexed capabilities" {
+    let a = in_memory_typed(fast_range_batch())?
+    defer close(move a)
+    let s = Schema { fields: [SchemaField { name: "n", kind: .I64 }] }
+    let b = in_memory_typed(TypedBatch { schema: s.clone(), analyzer: Analyzer { language: "en" } })?
+    defer close(move b)
+    let q = Query { clauses: [typed_fast_range(s, "n", .Some(.I64(0)), .None, true, true)?] }
+    assert !identity_rejected(a, b, Query {}, identity_filter(q))?
+    s.fields[0].kind = .U64
+    let c = in_memory_typed(TypedBatch { schema: s.clone() })?
+    defer close(move c)
+    assert identity_rejected(a, c, Query {}, identity_filter(q))?
+    let missing = Query { clauses: [Clause { kind: "fast_number_range", field: "unknown", high: .Some(1) }] }
+    assert (try count(b, missing)) is .Err(.Invalid)
+}
+
+test "fast-only range sees current live rows in pinned, pending and compacted readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        let batch = fast_range_batch()
+        let c = typed_fast_range(batch.schema, "n", .Some(.I64(0)), .Some(.I64(0)), true, true)?
+        let q = Query { clauses: [c.clone()] }
+        assert commit_typed(root, batch)? == 1
+        let first = open_index(root)?
+        defer close(move first)
+        let writer = open_typed_writer(root, Analyzer {}, batch.schema)?
+        upsert_typed(mut writer, fast_range_doc("a", [0], []))?
+        upsert_typed(mut writer, fast_range_doc("b", [3], []))?
+        assert delete_query_pending(mut writer, q)? is .Some(1)
+        upsert_typed(mut writer, fast_range_doc("d", [0, 0], ["::2"]))?
+        assert commit_writer(mut writer)? is .Some(2)
+        assert compact(root)? == 3
+        let current = open_index(root)?
+        defer close(move current)
+        verify(current)?
+        assert clause_ids(first, c)? == ["b"]
+        assert clause_ids(current, c)? == ["d"]
+        assert get_typed(current, "d")?.fields.is_empty()
+        assert clause_ids(current, typed_fast_range(batch.schema, "ip", .Some(.Ip("::2")), .Some(.Ip("::2")), true, true)?)? == ["d"]
+    }
+}

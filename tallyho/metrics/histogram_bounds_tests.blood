@@ -155,3 +155,162 @@ test "filter roots charge extensions against both global and nested budgets" {
     request.nested = .Some(move nested)
     assert (try filter_buckets(index, Query {}, request)) is .Err(.Limit)
 }
+
+test "fractional histogram preserves adjacent edges and matches standalone binary rounding" {
+    let schema = Schema { fields: [SchemaField { name: "x", kind: .F64 }] }
+    let docs: Vec<TypedDocument> = []
+    let xs: Vec<f64> = [1.0, std.f64.from_bits(0x3ff0_0000_0000_0001), 0.3, 0.1 * 3.0, -0.3, -0.0]
+    for x in xs {
+        let id = "${docs.len()}"
+        docs.push(TypedDocument { id: move id, fields: [TypedField { name: "x", value: .F64(x) }] })
+    }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+    defer close(move index)
+    let level = Level { kind: "histogram", field: "x", interval_f64: .Some(0.1) }
+    let rows = aggregate(index, Query {}, Aggregation { levels: [level.clone()] })?
+    let expected = numeric_buckets(index, Query {}, NumericBuckets { field: "x", interval: .Some(0.1) })?
+    assert rows.len() == expected.len()
+    for i in 0..rows.len() {
+        let .F64(edge) = expected[i].key else { fail Error.Invalid }
+        assert std.num.parse_f64(rows[i].path[0])? == edge && rows[i].count == expected[i].count
+    }
+    level.interval_f64 = .Some(xs[1] - xs[0])
+    let adjacent = aggregate(index, Query { allowed_ids: .Some(["1", "0"]) }, Aggregation { levels: [level.clone()] })?
+    assert adjacent.len() == 2
+    assert std.num.parse_f64(adjacent[0].path[0])? == xs[0] && std.num.parse_f64(adjacent[1].path[0])? == xs[1]
+}
+
+test "fractional histogram deduplicates per parent and fills only after reduction" {
+    let schema = Schema { fields: [
+        SchemaField { name: "x", kind: .F64, multiple: true },
+        SchemaField { name: "n", kind: .I64 },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "a", fields: [
+            TypedField { name: "n", value: .I64(4) },
+            TypedField { name: "x", value: .F64(0.625) },
+            TypedField { name: "x", value: .F64(-0.375) },
+            TypedField { name: "x", value: .F64(0.875) },
+            TypedField { name: "x", value: .F64(std.f64.from_bits(0x7fef_ffff_ffff_ffff)) },
+        ] },
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "n", value: .I64(5) },
+            TypedField { name: "x", value: .F64(0.625) },
+        ] },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "histogram", field: "n", interval: 10 },
+        Level { kind: "histogram", field: "x", interval_f64: .Some(0.5), offset_f64: .Some(0.125),
+            hard_bounds_f64: .Some(NumericBounds { min: -0.3, max: 0.8 }) },
+        Level { kind: "sum", field: "n" },
+    ] }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "groups", level: request.levels[0].clone() },
+        AggSpec { name: "bins", parent: .Some(0), level: request.levels[1].clone() },
+        AggSpec { name: "total", parent: .Some(1), level: request.levels[2].clone() },
+    ] }
+    let left = Query { allowed_ids: .Some(["a"]) }
+    let right = Query { allowed_ids: .Some(["b"]) }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(index, left, request)?, aggregate_shard(index, right, request)?]
+    let trees: Vec<ShardAggregationTree> = [aggregate_tree_shard(index, right, tree)?, aggregate_tree_shard(index, left, tree)?]
+    request.levels[1].min_doc_count = .Some(0)
+    request.levels[1].extended_bounds_f64 = .Some(NumericBounds { min: -10.0, max: 10.0 })
+    tree.specs[1].level = request.levels[1].clone()
+    let copy = std.json.decode<Aggregation>(std.json.encode(request))?
+    let rows = reduce_aggregations(shards, copy)?
+    assert rows.len() == 6 && rows[0].count == 2
+    assert std.num.parse_f64(rows[1].path[1])? == -0.375 && rows[2].sum == 4.0
+    assert std.num.parse_f64(rows[3].path[1])? == 0.125 && rows[3].count == 0
+    assert std.num.parse_f64(rows[4].path[1])? == 0.625 && rows[4].count == 2 && rows[5].sum == 9.0
+    assert std.json.encode(rows) == std.json.encode(aggregate(index, Query {}, request)?)
+    let named = reduce_aggregation_trees(trees, tree)?
+    assert std.json.encode(named) == std.json.encode(aggregate_tree(index, Query {}, tree)?)
+    assert named.len() == 6 && named[3].count == 0 && named[5].sum == 9.0
+    let multi = MultiRequest { query: Query { limit: 0 }, max_buckets: 12, tree: .Some(tree.clone()),
+        aggregations: [NamedAggregation { name: "linear", aggregation: request.clone() }] }
+    let result = multi_collect(index, multi)?
+    let .Some(branch) = result.tree else { fail Error.Invalid }
+    assert std.json.encode(branch) == std.json.encode(named)
+    assert std.json.encode(result.aggregations[0].buckets) == std.json.encode(rows)
+    multi.max_buckets = 11
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+    request.levels[1].extended_bounds_f64 = .None
+    request.levels[1].min_doc_count = .Some(2)
+    assert reduce_aggregations(shards, request)?.len() == 3
+    request.levels[1].hard_bounds_f64 = .Some(NumericBounds { min: -0.375, max: 0.625 })
+    assert reduce_aggregations(shards, request)?.len() == 3
+    request.levels[1].hard_bounds_f64 = .None
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    tree.specs[1].level.interval_f64 = .Some(0.25)
+    assert (try reduce_aggregation_trees(trees, tree)) is .Err(.Invalid)
+    tree.specs[1].level.interval_f64 = .Some(0.5)
+    tree.specs[1].level.offset_f64 = .Some(0.625)
+    assert (try reduce_aggregation_trees(trees, tree)) is .Err(.Invalid)
+}
+
+test "fractional histogram clips before filling unvisited tree branches" {
+    let level = Level { kind: "histogram", field: "x", interval_f64: .Some(0.5), min_doc_count: .Some(0),
+        extended_bounds_f64: .Some(NumericBounds { min: -1000000000000.0, max: 1000000000000.0 }) }
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Limit)
+    level.hard_bounds_f64 = .Some(NumericBounds { min: -0.5, max: 0.0 })
+    let tree = AggregationTree { max_buckets: 6, specs: [
+        AggSpec { name: "outer", level: level.clone() },
+        AggSpec { name: "inner", parent: .Some(0), level: level.clone() },
+    ] }
+    let rows = reduce_aggregation_trees([], tree)?
+    assert rows.len() == 6 && rows[5].count == 0
+    assert std.num.parse_f64(rows[5].path[1])? == 0.0 && std.num.parse_f64(rows[5].path[3])? == 0.0
+    tree.max_buckets = 5
+    assert (try reduce_aggregation_trees([], tree)) is .Err(.Limit)
+    level.extended_bounds_f64 = .Some(NumericBounds { min: 1.0, max: 2.0 })
+    assert reduce_aggregations([], Aggregation { levels: [level.clone()] })?.is_empty()
+    level.hard_bounds_f64 = .None
+    level.interval_f64 = .Some(std.f64.from_bits(1))
+    assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Limit)
+}
+
+test "fractional histogram rejects misplaced options and malformed grids before matching" {
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000)
+    let width: Option<f64> = .Some(0.5)
+    let bounds = NumericBounds { min: 0.0, max: 2.0 }
+    for level in [
+        Level { kind: "histogram", field: "x", interval_f64: .Some(0.0) },
+        Level { kind: "histogram", field: "x", interval_f64: .Some(-1.0) },
+        Level { kind: "histogram", field: "x", interval_f64: .Some(inf) },
+        Level { kind: "histogram", field: "x", interval_f64: width, offset_f64: .Some(inf) },
+        Level { kind: "histogram", field: "x", interval_f64: width, interval: 2 },
+        Level { kind: "histogram", field: "x", interval_f64: width, offset: .Some(0) },
+        Level { kind: "histogram", field: "x", interval_f64: width, numeric_type: "u64" },
+        Level { kind: "histogram", field: "x", interval_f64: width, hard_bounds: .Some(HistogramBounds { min: 0, max: 1 }) },
+        Level { kind: "histogram", field: "x", interval_f64: width, extended_bounds_f64: .Some(bounds) },
+        Level { kind: "histogram", field: "x", interval_f64: width, hard_bounds_f64: .Some(NumericBounds { min: 2.0, max: 1.0 }) },
+        Level { kind: "histogram", field: "x", interval_f64: width, hard_bounds_f64: .Some(NumericBounds { min: 0.0, max: inf }) },
+        Level { kind: "histogram", field: "x", offset_f64: .Some(0.0) },
+        Level { kind: "histogram", field: "x", hard_bounds_f64: .Some(bounds) },
+        Level { kind: "date_histogram", field: "x", interval_f64: width },
+        Level { kind: "terms", field: "x", interval_f64: width },
+        Level { kind: "sum", field: "x", offset_f64: .Some(0.0) },
+    ] {
+        assert (try reduce_aggregations([], Aggregation { levels: [level.clone()] })) is .Err(.Invalid)
+    }
+    for level in [
+        Level { kind: "top_hits", interval_f64: width },
+        Level { kind: "top_hits", offset_f64: .Some(0.0) },
+        Level { kind: "top_hits", hard_bounds_f64: .Some(bounds) },
+        Level { kind: "top_hits", extended_bounds_f64: .Some(bounds) },
+    ] {
+        let tree = AggregationTree { specs: [AggSpec { name: "hits", level: level.clone() }] }
+        assert (try reduce_aggregation_trees([], tree)) is .Err(.Invalid)
+    }
+}
+
+test "fractional histogram detects conflicting labels during collection and filling" {
+    let level = Level { kind: "histogram", field: "x", numeric_type: "f64", interval_f64: .Some(0.5),
+        min_doc_count: .Some(0), extended_bounds_f64: .Some(NumericBounds { min: 0.0, max: 0.5 }) }
+    let state = new_collector(Aggregation { levels: [level.clone()] })
+    let key = histogram_label(0, level)?
+    let _ = ensure_group(mut state, 0, key, 1)?
+    assert (try ensure_group(mut state, 0, key, 0)) is .Err(.Limit)
+    assert (try fill_histogram(mut state, 0, level)) is .Err(.Limit)
+}

@@ -162,7 +162,7 @@ the touched rows in each 4,096-row window, including rows with score zero.
 Top-k can skip windows with a losing upper bound. Highly skewed list sizes
 use [MaxScore](../search/execution.md#block-max-maxscore) with the same resolved
 lists and weights. Exact counts still include losing rows. Updates can
-reuse this ordered base and [merge winners](../../tallyho/writer/ordered_merge.blood)
+reuse this ordered base and [merge winners](../../tallyho/writer/merge.blood)
 with newer rows by score and stable ID. A tie across segments can require
 temporary numbered IDs. The heap retains row addresses even for a deep
 offset, and only the returned hits keep owned IDs.

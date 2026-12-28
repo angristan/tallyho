@@ -1,0 +1,349 @@
+namespace tallyho
+
+priv fn check_terms_summary(row: Bucket, path: Vec<str>, other: u64) {
+    assert row.path == path && row.count == 0
+    assert row.sum_other_doc_count == .Some(other)
+    assert row.doc_count_error_upper_bound == .Some(0)
+}
+
+test "terms metadata counts omitted memberships including duplicates across keys and missing" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("a", 1, ["a", "a", "b", "sum_other_doc_count"]),
+        analytics_doc("b", 2, ["a", "b"]), Document { id: "c" },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic", missing: .Some("sum_other_doc_count"), size: 1 },
+    ] }
+    let plain = aggregate(index, Query {}, request)?
+    assert !std.json.encode(request).contains("terms_metadata")
+    assert plain.len() == 1 && plain[0].path == ["a"] && plain[0].count == 2
+    assert !std.json.encode(plain).contains("sum_other_doc_count")
+    assert !std.json.encode(plain).contains("doc_count_error_upper_bound")
+    request.levels[0].terms_metadata = .Some(true)
+    let rows = aggregate(index, Query {}, request)?
+    check_terms_summary(rows[0], [], 4)
+    assert rows.len() == 2 && std.json.encode(rows[1]) == std.json.encode(plain[0])
+    request.levels[0].order = "key_desc"
+    let reversed = aggregate(index, Query {}, request)?
+    assert reversed[1].path == ["sum_other_doc_count"] && reversed[1].count == 2
+    assert reversed[1].sum_other_doc_count.is_none()
+    request.levels[0].size = 0
+    check_terms_summary(aggregate(index, Query {}, request)?[0], [], 0)
+    request.levels[0].min_doc_count = .Some(3)
+    let filtered = aggregate(index, Query {}, request)?
+    assert filtered.len() == 1
+    check_terms_summary(filtered[0], [], 6)
+}
+
+test "typed JSON terms summarize each retained linear and named parent in multi collect" {
+    let index = in_memory_typed(TypedBatch { schema: json_agg_schema(), documents: [
+        json_agg_doc("a", r#"{"a.b":["x",10,2,2]}"#),
+        json_agg_doc("b", r#"{"a.b":["x",10]}"#), json_agg_doc("c", r#"{"a.b":["y"]}"#),
+    ] })?
+    defer close(move index)
+    let outer = json_agg_level("terms", .Text)
+    let inner = json_agg_level("terms", .I64)
+    inner.terms_metadata = .Some(true)
+    inner.size = 1
+    inner.order = "key_asc"
+    let linear = Aggregation { levels: [outer.clone(), inner.clone()] }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "tags", level: outer.clone() },
+        AggSpec { name: "nums", parent: .Some(0), level: inner.clone() },
+    ] }
+    let request = MultiRequest { query: Query { limit: 0 }, tree: .Some(tree.clone()),
+        aggregations: [NamedAggregation { name: "linear", aggregation: linear.clone() }] }
+    let decoded = std.json.decode<MultiRequest>(std.json.encode(request))?
+    let result = std.json.decode<MultiResult>(std.json.encode(multi_collect(index, decoded)?))?
+    let rows = result.aggregations[0].buckets
+    assert rows.len() == 5 && rows[0].path == ["x"] && rows[2].path == ["x", "2"]
+    check_terms_summary(rows[1], ["x"], 2)
+    check_terms_summary(rows[4], ["y"], 0)
+    let named = result.tree ?? []
+    assert named.len() == 5 && named[2].path == ["tags", "x", "nums", "2"]
+    check_terms_summary(named[1], ["tags", "x", "nums"], 2)
+    check_terms_summary(named[4], ["tags", "y", "nums"], 0)
+    assert std.json.encode(named) == std.json.encode(aggregate_tree(index, Query {}, tree)?)
+    assert std.json.encode(rows) == std.json.encode(typed_aggregate(index, json_agg_schema(), Query {}, linear)?)
+}
+
+test "terms summaries use global minima and final metric order after merging shards" {
+    let shards = Vec.new_linear<Index>()
+    defer shards.drain_with { move index => close(move index) }
+    shards.push_linear(in_memory(Batch { documents: [
+        analytics_doc("a", 8, ["a"]), analytics_doc("b", 100, ["rare"]), analytics_doc("c", 1, ["b"]),
+    ] })?)
+    shards.push_linear(in_memory(Batch { documents: [
+        analytics_doc("d", 8, ["a"]), analytics_doc("e", 1, ["b"]), analytics_doc("f", 1, ["b"]),
+    ] })?)
+    let tree = metric_tree("sum")
+    let linear = Aggregation { levels: [tree.specs[0].level.clone()] }
+    let local: Vec<ShardAggregation> = []
+    let named: Vec<ShardAggregationTree> = []
+    for index in shards {
+        local.push(aggregate_shard(index, Query {}, linear)?)
+        named.push(aggregate_tree_shard(index, Query {}, tree)?)
+    }
+    linear.levels[0].terms_metadata = .Some(true)
+    linear.levels[0].min_doc_count = .Some(2)
+    linear.levels[0].size = 1
+    let rows = reduce_aggregations(local, linear)?
+    check_terms_summary(rows[0], [], 3)
+    assert rows.len() == 2 && rows[1].path == ["b"]
+    tree.specs[0].level = linear.levels[0].clone()
+    let merged = reduce_aggregation_trees(named, tree)?
+    check_terms_summary(merged[0], ["topics"], 4)
+    assert merged.len() == 3 && merged[1].path == ["topics", "a"] && merged[2].sum == 16.0
+    assert std.json.encode(merged) == std.json.encode(aggregate_tree_combined(shards, Query {}, tree)?)
+}
+
+test "empty terms summaries honor shared budgets and reject non terms levels" {
+    let index = in_memory(Batch {})?
+    defer close(move index)
+    let level = Level { kind: "terms", field: "topic", terms_metadata: .Some(true) }
+    let linear = Aggregation { levels: [level.clone()] }
+    let tree = AggregationTree { specs: [AggSpec { name: "empty", level: level.clone() }] }
+    check_terms_summary(reduce_aggregations([], linear)?[0], [], 0)
+    check_terms_summary(reduce_aggregation_trees([], tree)?[0], ["empty"], 0)
+    let multi = MultiRequest { query: Query {}, max_buckets: 1, tree: .Some(tree.clone()),
+        aggregations: [NamedAggregation { name: "linear", aggregation: linear.clone() }] }
+    assert (try multi_collect(index, multi)) is .Err(.Limit)
+    multi.max_buckets = 2
+    assert multi_collect(index, multi)?.aggregations[0].buckets.len() == 1
+    linear.levels[0].kind = "facet"
+    assert (try aggregate(index, Query {}, linear)) is .Err(.Invalid)
+    tree.specs[0].level = Level { kind: "top_hits", terms_metadata: .Some(true) }
+    assert (try aggregate_tree(index, Query {}, tree)) is .Err(.Invalid)
+}
+
+test "typed terms reserve a summary slot per filter even when all buckets are omitted" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .I64 }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [TypedField { name: "n", value: .I64(10) }] },
+    ] })?
+    defer close(move index)
+    let level = std.json.decode<Level>(r#"{"kind":"terms","field":"n","terms_metadata":true,"min_doc_count":2}"#)?
+    let request = FilterBuckets { filters: [
+        NamedFilter { name: "a", query: Query {} }, NamedFilter { name: "b", query: Query {} },
+    ], nested: .Some(Aggregation { levels: [level.clone()] }), max_buckets: 5 }
+    assert (try filter_buckets(index, Query {}, request)) is .Err(.Limit)
+    request.max_buckets = 6
+    let rows = filter_buckets(index, Query {}, request)?
+    for row in rows { check_terms_summary(row.buckets[0], [], 1) }
+}
+
+test "numeric terms merge substitutions with repeated values and visit children once" {
+    let schema = Schema { fields: [
+        SchemaField { name: "u", kind: .U64, multiple: true },
+        SchemaField { name: "n", kind: .I64 },
+    ] }
+    let left = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "a", fields: [TypedField { name: "n", value: .I64(4) }] },
+    ] })?
+    defer close(move left)
+    let right = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "b", fields: [
+            TypedField { name: "u", value: .U64(std.u64.MAX) },
+            TypedField { name: "u", value: .U64(0) },
+            TypedField { name: "u", value: .U64(std.u64.MAX - 1) },
+            TypedField { name: "u", value: .U64(std.u64.MAX) },
+            TypedField { name: "n", value: .I64(5) },
+        ] },
+    ] })?
+    defer close(move right)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "u", missing: .Some("18446744073709551615") },
+        Level { kind: "sum", field: "n" },
+    ] }
+    let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, request)?]
+    let rows = reduce_aggregations(shards, request)?
+    assert rows.len() == 6 && rows[0].path == ["18446744073709551615"] && rows[0].count == 2
+    assert rows[1].sum == 9.0 && rows[2].path == ["0"] && rows[4].path == ["18446744073709551614"]
+    request.levels[0].order = "key_asc"
+    request.levels[0].size = 1
+    let trimmed = reduce_aggregations(shards, request)?
+    assert trimmed[0].path == ["0"]
+    request.max_buckets = 5
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+}
+
+test "numeric terms sort dates and booleans and normalize float zero" {
+    let schema = Schema { fields: [
+        SchemaField { name: "d", kind: .Date },
+        SchemaField { name: "b", kind: .Bool },
+        SchemaField { name: "x", kind: .F64 },
+    ] }
+    let docs: Vec<TypedDocument> = [TypedDocument { id: "empty" }]
+    let values: Vec<f64> = [2.5, -0.0, -10.5, 0.0, std.f64.from_bits(0x4004_0000_0000_0001)]
+    let dates: Vec<i64> = [10, 2, -2, -10, 10]
+    for i in 0..values.len() {
+        docs.push(TypedDocument { id: "$i", fields: [
+            TypedField { name: "x", value: .F64(values[i]) },
+            TypedField { name: "d", value: .Date(dates[i]) },
+            TypedField { name: "b", value: .Bool(i == 0) },
+        ] })
+    }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: move docs })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "terms", field: "x", order: "key_asc", missing: .Some("-0.0") }] }
+    let rows = aggregate(index, Query {}, request)?
+    assert rows.len() == 4 && rows[1].count == 3
+    assert std.num.parse_f64(rows[0].path[0])? == -10.5
+    assert std.num.parse_f64(rows[2].path[0])? == 2.5
+    assert std.num.parse_f64(rows[3].path[0])? == values[4]
+    request.levels[0] = Level { kind: "terms", field: "d", missing: .Some("-10") }
+    for order in ["", "key_desc", "count_asc", "key_asc"] {
+        request.levels[0].order = order.clone()
+        let keys: Vec<str> = []
+        for bucket in aggregate(index, Query {}, request)? { keys.push(bucket.path[0].clone()) }
+        match order {
+            "key_desc" => { assert keys == ["10", "2", "-2", "-10"] },
+            "count_asc" => { assert keys == ["-2", "2", "-10", "10"] },
+            "key_asc" => { assert keys == ["-10", "-2", "2", "10"] },
+            _ => { assert keys == ["-10", "10", "-2", "2"] },
+        }
+    }
+    let tree = AggregationTree { specs: [
+        AggSpec { name: "flags", level: Level { kind: "terms", field: "b", missing: .Some("true"), order: "key_asc" } },
+        AggSpec { name: "dates", parent: .Some(0), level: Level { kind: "count", field: "d" } },
+    ] }
+    let flags = aggregate_tree(index, Query {}, tree)?
+    assert flags.len() == 4 && flags[0].path == ["flags", "false"] && flags[0].count == 4
+    assert flags[2].path == ["flags", "true"] && flags[2].count == 2 && flags[3].count == 1
+}
+
+test "schemaless terms require explicit numeric keys and reject incompatible reductions" {
+    let index = in_memory(Batch { documents: [Document { id: "a", numbers: [Number { name: "n", value: std.i64.MIN }] }] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "terms", field: "n" }] }
+    let keyword = aggregate_shard(index, Query {}, request)?
+    assert aggregate(index, Query {}, request)?.is_empty()
+    request.levels[0].numeric_type = "i64"
+    let signed = aggregate_shard(index, Query {}, request)?
+    let rows = aggregate(index, Query {}, request)?
+    assert rows[0].path == ["-9223372036854775808"]
+    assert (try reduce_aggregations([move keyword], request)) is .Err(.Invalid)
+    request.levels[0].numeric_type = ""
+    assert (try reduce_aggregations([move signed], request)) is .Err(.Invalid)
+    for number in ["bool", "f64"] {
+        request.levels[0].numeric_type = number.clone()
+        assert (try aggregate(index, Query {}, request)) is .Err(.Invalid)
+    }
+}
+
+test "numeric terms validate missing literals before collection" {
+    for level in [
+        Level { kind: "terms", field: "n", numeric_type: "bool", missing: .Some("1") },
+        Level { kind: "terms", field: "n", numeric_type: "f64", missing: .Some("NaN") },
+        Level { kind: "terms", field: "n", numeric_type: "u64", missing: .Some("18446744073709551616") },
+        Level { kind: "terms", field: "n", numeric_type: "i64", missing: .Some("1.2") },
+    ] {
+        let request = Aggregation { levels: [level.clone()] }
+        assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    }
+}
+
+test "terms and facets order siblings by key or count and break count ties by ascending key" {
+    let index = in_memory(Batch { documents: [
+        analytics_doc("1", 1, ["/c", "/a", "/d", "/b", "/b"]),
+        analytics_doc("2", 2, ["/d", "/b"]),
+        analytics_doc("3", 3, ["/b"]),
+    ] })?
+    defer close(move index)
+    for kind in ["terms", "facet"] {
+        let request = Aggregation { levels: [Level { kind: kind.clone(), field: "topic" }] }
+        let shards: Vec<ShardAggregation> = [aggregate_shard(index, Query {}, request)?]
+        for order in ["", "count_desc", "count_asc", "key_asc", "key_desc"] {
+            request.levels[0].order = order.clone()
+            let keys: Vec<str> = []
+            for bucket in reduce_aggregations(shards, request)? { keys.push(bucket.path[0].clone()) }
+            match order {
+                "count_asc" => { assert keys == ["/a", "/c", "/d", "/b"] },
+                "key_asc" => { assert keys == ["/a", "/b", "/c", "/d"] },
+                "key_desc" => { assert keys == ["/d", "/c", "/b", "/a"] },
+                _ => { assert keys == ["/b", "/d", "/a", "/c"] },
+            }
+        }
+        request.levels[0].order = "count_asc"
+        request.levels[0].min_doc_count = .Some(2)
+        request.levels[0].size = 1
+        let rows = aggregate(index, Query {}, request)?
+        assert rows.len() == 1 && rows[0].path[0] == "/d"
+    }
+}
+
+test "missing terms merge with real keys before trimming and retain nested metrics" {
+    let left = in_memory(Batch { documents: [analytics_doc("1", 4, [])] })?
+    defer close(move left)
+    let right = in_memory(Batch { documents: [
+        analytics_doc("2", 5, ["z", "z", "a"]),
+        analytics_doc("3", 6, [""]),
+        analytics_doc("4", 7, []),
+    ] })?
+    defer close(move right)
+    let request = Aggregation { levels: [
+        Level { kind: "terms", field: "topic", missing: .Some("z"), order: "key_asc", min_doc_count: .Some(3), size: 1 },
+        Level { kind: "stats", field: "n" },
+    ] }
+    let copy = std.json.decode<Aggregation>(std.json.encode(request))?
+    let shards: Vec<ShardAggregation> = [aggregate_shard(left, Query {}, request)?, aggregate_shard(right, Query {}, copy)?]
+    assert aggregate(right, Query {}, request)?.is_empty()
+    let rows = reduce_aggregations(shards, copy)?
+    assert rows.len() == 2 && rows[0].path == ["z"] && rows[0].count == 3
+    assert rows[1].path == ["z", "n"] && rows[1].sum == 16.0 && rows[1].count == 3
+    request.max_buckets = 5
+    assert (try reduce_aggregations(shards, request)) is .Err(.Limit)
+    request.max_buckets = 6
+    request.levels[0].missing = .None
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[0].missing = .Some("")
+    assert (try reduce_aggregations(shards, request)) is .Err(.Invalid)
+    request.levels[0].min_doc_count = .Some(2)
+    let empty = aggregate(right, Query {}, request)?
+    assert empty.len() == 2 && empty[0].path == [""] && empty[1].sum == 13.0
+}
+
+test "typed substitution accepts only Keyword and charges each synthetic key" {
+    let schema = Schema { fields: [SchemaField { name: "tag", kind: .Keyword }] }
+    let index = in_memory_typed(TypedBatch { schema: schema.clone(), documents: [
+        TypedDocument { id: "1", fields: [] },
+        TypedDocument { id: "2", fields: [TypedField { name: "tag", value: .Keyword("") }] },
+    ] })?
+    defer close(move index)
+    let request = Aggregation { levels: [Level { kind: "terms", field: "tag", missing: .Some("") }] }
+    let shard = aggregate_shard(index, Query {}, request)?
+    assert shard.state.work == AGG_WORK - 4 && shard.state.bytes == AGG_BYTES - 6
+    let rows = reduce_aggregations([move shard], request)?
+    assert rows.len() == 1 && rows[0].count == 2 && rows[0].path == [""]
+    request.levels[0].missing = .Some("other")
+    let counted = aggregate_shard(index, Query {}, request)?
+    assert counted.state.bytes == AGG_BYTES - 11 && counted.state.output == 16_777_216 - 5
+    let kinds: Vec<FieldKind> = [.Facet, .Ip, .Bytes]
+    for kind in kinds {
+        schema.fields[0].kind = kind
+        assert (try typed_aggregation(schema, request)) is .Err(.Invalid)
+        request.levels[0].missing = .None
+        let _ = typed_aggregation(schema, request)?
+        request.levels[0].missing = .Some("other")
+    }
+}
+
+test "zero shards validate terms options without synthesizing buckets" {
+    let request = Aggregation { levels: [Level { kind: "terms", field: "topic" }] }
+    let encoded = std.json.encode(request)
+    assert !encoded.contains("missing") && !encoded.contains("min_doc_count") && !encoded.contains("order")
+    request.levels[0].missing = .Some(std.text.repeat("x", 65536))
+    assert reduce_aggregations([], request)?.is_empty()
+    request.levels[0].missing = .Some(std.text.repeat("x", 65537))
+    assert (try reduce_aggregations([], request)) is .Err(.Limit)
+    request.levels[0] = Level { kind: "facet", field: "topic", missing: .Some("") }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0] = Level { kind: "terms", field: "topic", order: "asc" }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0] = Level { kind: "stats", field: "n", order: "count_desc" }
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+    request.levels[0].order = ""
+    request.levels[0].min_doc_count = .Some(1)
+    assert (try reduce_aggregations([], request)) is .Err(.Invalid)
+}

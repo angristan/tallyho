@@ -202,6 +202,16 @@ priv fn score_tf(weight: Weight, frequency: u64) -> f64 {
     if weight.basic { 1.0 } else { frequency.to_f64() }
 }
 
+// Return the decoded length for Tantivy's one-byte fieldnorm.
+priv fn tantivy_norm(tokens: u64) -> u64 {
+    if tokens <= 40 { return tokens }
+    if tokens >= 2013265944 { return 2013265944 }
+    // After 24 literal entries, keep four significant bits of the remainder.
+    let value = tokens - 24
+    let shift = 60 - value.leading_zeros()
+    24 + ((value >> shift) << shift)
+}
+
 @inline
 priv fn score_length(weight: Weight, length: u64) -> u64 {
     if weight.no_norms { return 1 }

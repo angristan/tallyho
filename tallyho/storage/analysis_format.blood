@@ -199,3 +199,81 @@ priv fn read_declarations(bytes: [u8], mut r: bind.Reader, mut analyzer: Analyze
     if filtered != found || extended != chain { fail .Corrupt }
     move declarations
 }
+
+// Ordered stages followed by multi-token aliases. The tags belong to this
+// layout and are independent of both JSON and the TokenFilter enum order.
+priv fn pack_chain(a: Analyzer, mut out: Vec<u8>) fails { Error } {
+    if a.filters.len() > 16 || a.phrase_synonyms.len() > 256 { fail .Limit }
+    bind.Pack.pack(a.filters.len(), mut out.items)
+    let remaining: u64 = 1024
+    for step in a.filters {
+        match step {
+            .Lowercase => out.push(0),
+            .AsciiFold => out.push(1),
+            .AlphaNumOnly => out.push(2),
+            .RemoveLong(limit) => {
+                out.push(3)
+                bind.Pack.pack(limit, mut out.items)
+            },
+            .StopWords(words) => {
+                charge_budget(mut remaining, words.len())?
+                for word in words { if word.len() > 256 { fail .Limit } }
+                out.push(4)
+                bind.Pack.pack(words, mut out.items)
+            },
+            .Stem(language) => {
+                if language == "simple" || !supported_language(language) { fail .Invalid }
+                out.push(5)
+                bind.Pack.pack(language, mut out.items)
+            },
+        }
+    }
+    bind.Pack.pack(a.phrase_synonyms.len(), mut out.items)
+    for rule in a.phrase_synonyms {
+        if rule.words.len() < 2 || rule.value.is_empty() { fail .Invalid }
+        if rule.words.len() > 8 || rule.value.len() > 256 { fail .Limit }
+        for word in rule.words {
+            if word.is_empty() { fail .Invalid }
+            if word.len() > 256 { fail .Limit }
+        }
+        bind.Pack.pack(rule.words, mut out.items)
+        bind.Pack.pack(rule.value, mut out.items)
+    }
+}
+
+priv fn read_chain(bytes: [u8], mut r: bind.Reader, mut a: Analyzer) fails { Error } {
+    let count = json_row_count(bytes, mut r, 16, 1)?
+    let remaining: u64 = 1024
+    for _ in 0..count {
+        let step: TokenFilter = match read_varint(bytes, mut r, 5)? {
+            0 => .Lowercase,
+            1 => .AsciiFold,
+            2 => .AlphaNumOnly,
+            3 => .RemoveLong(read_varint(bytes, mut r, std.u64.MAX)?),
+            4 => {
+                let n = json_row_count(bytes, mut r, remaining, 1)?
+                remaining -= n
+                let words: Vec<str> = []
+                for _ in 0..n { words.push(json_row_text(bytes, mut r, 256)?) }
+                .StopWords(move words)
+            },
+            5 => .Stem(json_row_text(bytes, mut r, 256)?),
+            _ => fail .Corrupt,
+        }
+        a.filters.push(move step)
+    }
+    let rules = json_row_count(bytes, mut r, 256, 7)?
+    for _ in 0..rules {
+        let n = json_row_count(bytes, mut r, 8, 2)?
+        if n < 2 { fail .Corrupt }
+        let words: Vec<str> = []
+        for _ in 0..n {
+            let word = json_row_text(bytes, mut r, 256)?
+            if word.is_empty() { fail .Corrupt }
+            words.push(move word)
+        }
+        let value = json_row_text(bytes, mut r, 256)?
+        if value.is_empty() { fail .Corrupt }
+        a.phrase_synonyms.push(PhraseSynonym { words: move words, value: move value })
+    }
+}

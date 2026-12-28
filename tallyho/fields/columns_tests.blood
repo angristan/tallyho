@@ -1,0 +1,224 @@
+namespace tallyho
+
+test "packed numeric spans retain duplicates, sparse pages and signed extremes" {
+    let col = pack_numbers([(0, 4), (63, 5), (128, 9), (128, std.i64.MIN),
+        (128, 9), (131, 0), (191, std.i64.MAX), (191, -2), (192, 7), (192, 7), (193, 7)])
+    assert col.pages.len() == 3 && col.pages[1] == 2
+    assert !col.blocks[0].multiple && col.blocks[1].offset == 2
+    assert col.data[0] == 0 && col.data[1] == 1
+    assert numeric_at(col, numeric_span(col, 63), 0) == 5
+    assert numeric_span(col, 64).len == 0 && numeric_span(col, 129).len == 0
+    let a = numeric_span(col, 128)
+    assert a.len == 3 && numeric_at(col, a, 0) == 9
+    assert numeric_at(col, a, 1) == std.i64.MIN && numeric_at(col, a, 2) == 9
+    let b = numeric_span(col, 131)
+    assert b.len == 1 && numeric_at(col, b, 0) == 0
+    let c = numeric_span(col, 191)
+    assert c.len == 2 && numeric_at(col, c, 0) == std.i64.MAX && numeric_at(col, c, 1) == -2
+    let d = numeric_span(col, 192)
+    assert d.width == 0 && d.len == 2 && numeric_at(col, d, 1) == 7
+    assert numeric_span(col, 193).len == 1
+}
+
+test "numeric reads, sorts and ranges use the appropriate values within one row" {
+    let columns = build_columns([Row { id: "x", lengths: [], tags: [], offset: 0, length: 0,
+        compressed: false, numbers: [Number { name: "n", value: 5 }, Number { name: "other", value: 2 },
+            Number { name: "n", value: -1 }, Number { name: "n", value: 5 }, Number { name: "n", value: 9 }] }])
+    assert column_number(columns, 0, "n") == .Some(5)
+    assert column_sort_number(columns, 0, "n", true) == .Some(-1)
+    assert column_sort_number(columns, 0, "n", false) == .Some(9)
+    assert column_sort_number(columns, 1, "n", true).is_none()
+    assert column_in_range(columns, 0, "n", -1, -1)
+    assert !column_in_range(columns, 0, "n", 0, 4)
+    assert !column_in_range(columns, 0, "absent", 0, 10)
+    assert column_accepts(columns, 0, Query { ranges: [Range { name: "n", low: 9, high: 10 }] })
+    let values: Vec<TypedValue> = []
+    let plan = FastPlan { name: "n", kind: .I64, numeric: true }
+    read_fast(columns, 0, plan, mut values)?
+    assert values.len() == 4 && values[0] is .I64(5) && values[1] is .I64(-1)
+    assert values[2] is .I64(5) && values[3] is .I64(9)
+    read_fast(columns, 1, plan, mut values)?
+    assert values.is_empty()
+}
+
+test "fast numeric scans count duplicate values and missing rows separately" {
+    let schema = Schema { fields: [SchemaField { name: "n", kind: .I64, multiple: true }] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [TypedField { name: "n", value: .I64(5) },
+            TypedField { name: "n", value: .I64(-1) }, TypedField { name: "n", value: .I64(5) }] },
+        TypedDocument { id: "y", fields: [] }] })?
+    defer close(move index)
+    assert fast_number(index, "x", "n")? == .Some(5)
+    let out = fast_values(index, "x", .Typed("n"))?
+    assert out.len() == 3 && out[0] is .I64(5) && out[1] is .I64(-1) && out[2] is .I64(5)
+    let visited = visit_fast(index, Query {}, .Number("n")) { id, values =>
+        if id == "x" { assert values.len() == 3 } else { assert values.is_empty() }
+        true
+    }?
+    assert visited == 2
+    let stats = fast_stats(index, .Typed("n"))?
+    assert stats.documents == 2 && stats.missing == 1 && stats.count == 3
+    assert stats.max_per_document == 3 && stats.cardinality == 2
+    assert stats.min is .Some(.I64(-1)) && stats.max is .Some(.I64(5))
+}
+
+priv fn row_matches_ranges(row: Row, query: Query) -> bool {
+    for r in query.ranges {
+        let found = false
+        for n in row.numbers {
+            if n.name == r.name && r.low <= n.value && n.value <= r.high {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+test "packed numeric lookups and ranges agree with a scan of the original rows" {
+    let rows: Vec<Row> = []
+    for i in 0..384 {
+        let values: Vec<i64> = []
+        if i == 0 {
+            values = [5, std.i64.MAX, 5, std.i64.MIN]
+        } else if i == 63 {
+            values = [std.i64.MIN, std.i64.MIN, std.i64.MAX]
+        } else if i >= 128 && i < 192 {
+            // A constant page has zero-width deltas even when rows repeat.
+            for _ in 0..(i % 5) { values.push(-7) }
+        } else if i >= 192 && i < 256 {
+            values.push(i.to_i64() - 230)
+        } else if i == 256 {
+            // Cross the one-byte offset boundary before the next occupied row.
+            for j in 0..300 { values.push((j % 7).to_i64()) }
+        } else if i == 319 {
+            values = [9, -9, 9]
+        } else if i >= 320 {
+            for j in 0..(1 + i % 9) {
+                values.push(((i * 37 + j * 13) % 101).to_i64() - 50)
+            }
+        }
+        let numbers: Vec<Number> = []
+        for v in values {
+            numbers.push(Number { name: "n", value: v })
+            numbers.push(Number { name: "other", value: 0 })
+        }
+        if i % 3 == 0 { numbers.push(Number { name: "other", value: -1 }) }
+        rows.push(Row { id: "$i", numbers: move numbers, lengths: [], tags: [],
+            offset: 0, length: 0, compressed: false })
+    }
+    let columns = build_columns(rows)
+    let queries = [
+        Query { ranges: [Range { name: "n", low: std.i64.MIN, high: std.i64.MAX }] },
+        Query { ranges: [Range { name: "n", low: std.i64.MIN, high: std.i64.MIN }] },
+        Query { ranges: [Range { name: "n", low: std.i64.MAX, high: std.i64.MAX }] },
+        Query { ranges: [Range { name: "n", low: -7, high: -7 }] },
+        Query { ranges: [Range { name: "n", low: -1, high: 1 }] },
+        Query { ranges: [Range { name: "n", low: -9, high: -2 },
+                         Range { name: "n", low: 2, high: 9 }] },
+        Query { ranges: [Range { name: "n", low: 5, high: 5 },
+                         Range { name: "other", low: -1, high: -1 }] },
+        Query { ranges: [Range { name: "absent", low: -1, high: 1 }] },
+    ]
+    for i in 0..rows.len() {
+        for name in ["n", "other", "absent"] {
+            let first: Option<i64> = .None
+            let low = std.i64.MAX
+            let high = std.i64.MIN
+            for n in rows[i].numbers {
+                if n.name != name { continue }
+                if first.is_none() { first = .Some(n.value) }
+                low = std.num.min(low, n.value)
+                high = std.num.max(high, n.value)
+            }
+            assert column_number(columns, i, name) == first
+            let asc = column_sort_number(columns, i, name, true)
+            let desc = column_sort_number(columns, i, name, false)
+            if first.is_none() {
+                assert asc.is_none() && desc.is_none()
+            } else {
+                assert asc == .Some(low) && desc == .Some(high)
+            }
+        }
+        for query in queries {
+            assert column_accepts(columns, i, query) == row_matches_ranges(rows[i], query)
+        }
+    }
+}
+
+priv fn stream_test_row(i: u64) -> Row {
+    Row { id: "$i", numbers: [], tags: [], lengths: [], offset: 0, length: 0, compressed: false }
+}
+
+test "dense and sparse values stay independent as fields are added" {
+    let rows: Vec<Row> = []
+    for i in 0..257 {
+        let row = stream_test_row(i)
+        row.numbers.push(Number { name: "dense", value: i.to_i64() - 128 })
+        let field = i % 160
+        if field < 96 {
+            row.numbers.push(Number { name: "n$field", value: i.to_i64() })
+        }
+        rows.push(move row)
+    }
+    let columns = build_columns(rows)
+    assert columns.numbers.len() == 97
+    for i in 0..257 {
+        assert column_number(columns, i, "dense") == .Some(i.to_i64() - 128)
+    }
+    for field in 0..96 {
+        let name = "n$field"
+        assert column_number(columns, field, name) == .Some(field.to_i64())
+        assert column_number(columns, field + 1, name).is_none()
+        assert column_number(columns, field + 64, name).is_none()
+        assert column_number(columns, field + 160, name) == .Some(field.to_i64() + 160)
+    }
+}
+
+test "streamed pages retain all repeated values at row boundaries and on final flush" {
+    let rows: Vec<Row> = []
+    for i in 0..129 {
+        let row = stream_test_row(i)
+        if i == 63 || i == 128 {
+            for j in 0..300 {
+                row.numbers.push(Number { name: "n", value: j.to_i64() })
+            }
+            row.numbers.push(Number { name: "n", value: std.i64.MIN })
+            row.numbers.push(Number { name: "n", value: std.i64.MAX })
+        } else {
+            row.numbers.push(Number { name: "n", value: -7 })
+            row.numbers.push(Number { name: "n", value: -7 })
+        }
+        rows.push(move row)
+    }
+    let columns = build_columns(rows)
+    let .Some(col) = columns.numbers.get_view("n") else { fail Error.Missing }
+    for i in 0..rows.len() {
+        let span = numeric_span(col, i)
+        assert span.len == rows[i].numbers.len()
+        for j in 0..span.len {
+            assert numeric_at(col, span, j) == rows[i].numbers[j].value
+        }
+    }
+}
+
+test "empty columns and tag-only rows preserve first-seen ordinals and row deduplication" {
+    let empty = build_columns([])
+    assert empty.numbers.len() == 0 && empty.tags.len() == 0
+    assert numeric_span(pack_numbers([]), 0).len == 0
+    let rows: Vec<Row> = [stream_test_row(0), stream_test_row(1), stream_test_row(2)]
+    rows[0].tags = [Field { name: "t", value: "b" }, Field { name: "t", value: "a" },
+        Field { name: "t", value: "b" }]
+    rows[2].tags = [Field { name: "t", value: "a" }, Field { name: "t", value: "b" }]
+    let columns = build_columns(rows)
+    assert columns.numbers.len() == 0
+    let .Some(col) = columns.tags.get_view("t") else { fail Error.Missing }
+    assert col.dictionary.len() == 2
+    assert col.dictionary.keys_view()[0] == "b" && col.dictionary.keys_view()[1] == "a"
+    let a = tag_ordinals(col, 0)
+    assert a.len() == 2 && a[0] == 0 && a[1] == 1
+    assert tag_ordinals(col, 1).len() == 0
+    let b = tag_ordinals(col, 2)
+    assert b.len() == 2 && b[0] == 1 && b[1] == 0
+}

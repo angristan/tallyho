@@ -56,3 +56,35 @@ pub fn refresh_writer(mut writer: Writer) -> u64 needs { std.sys.Fs } fails { Er
     adopt_base(mut writer, move base, [])
     last_id(writer.base)
 }
+
+// Opening a writer may create the directory and its lock. Reloading must
+// use the original directory, even when the writer has no committed base.
+priv fn reload_writer_base(writer: Writer) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.lstat(directory_name(writer.root)) catch {
+        e => {
+            if e.kind is .NotFound { fail .Missing }
+            fail .Io
+        }
+    }
+    if !(st.kind is .Dir) { fail .Invalid }
+    let lock = lease(writer.root, .Shared)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let prior = last_id(writer.base)
+    let (fresh, _) = write_base(writer.root, writer.base.analyzer, writer.base.schema, prior == 0)?
+    let current = last_id(fresh)
+    if current < prior || (current == prior && !same_publication(fresh, writer.base)) { fail .Corrupt }
+    if !same_analysis(writer.base.analyzer, fresh.analyzer) || !same_schema(writer.base.schema, fresh.schema) {
+        fail .Invalid
+    }
+    if current == 0 { preflight_manifest(fresh, 0, 1, .None)? }
+    move fresh
+}
+
+/// Discard pending changes and adopt a compatible base and checkpoint, retaining
+/// the typed projection. Return the base generation. Failure leaves the writer unchanged.
+pub fn rollback_and_reload(mut writer: Writer) -> u64 needs { std.sys.Fs } fails { Error } {
+    let base = reload_writer_base(writer)?
+    rollback(mut writer)
+    adopt_base(mut writer, move base, [])
+    last_id(writer.base)
+}

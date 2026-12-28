@@ -1,0 +1,236 @@
+namespace tallyho
+
+@inline
+priv fn segment_bytes(seg: Segment) -> [u8] {
+    if seg.start == 0 { return seg.data.view_of() }
+    seg.map.view_of()[seg.start..seg.start + seg.size]
+}
+
+priv fn term_bytes(seg: Segment, ordinal: u64) -> [u8] fails { Error } {
+    if ordinal >= term_count(seg) { fail .Corrupt }
+    list_bytes(seg, term_info(seg, ordinal)?)?
+}
+
+priv fn list_bytes(seg: Segment, t: TermInfo) -> [u8] fails { Error } {
+    let data = segment_bytes(seg)
+    if t.offset > data.len() || t.length > data.len() - t.offset { fail .Corrupt }
+    if t.length >= 65536 && seg.meta.paged { normal_read_ahead(seg) }
+    let bytes = data[t.offset..t.offset + t.length]
+    if seg.version >= 2 && seg.start != 0 && std.hash.crc32(bytes) != t.crc { fail .Corrupt }
+    if seg.version >= 2 && !seg.meta.patterns && pattern_list(bytes) { fail .Corrupt }
+    bytes
+}
+
+priv fn fst_bytes(seg: Segment) -> [u8] {
+    let bytes = segment_bytes(seg)
+    bytes[bytes.len() - seg.meta.fst_length..bytes.len]
+}
+
+priv fn lookup_terms(seg: Segment, field: str, word: str, kind: str) -> Vec<u64> fails { Error } {
+    if term_count(seg) == 0 { return [] }
+    if kind == "regex" { return regex_terms(seg, field, word, std.u64.MAX)? }
+    if seg.version == 1 { return expand(seg.meta.terms, field, word, kind) }
+    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, std.u64.MAX, seg.flat.field, seg.flat.words, seg.table.bands)?
+}
+
+priv fn bounded_lookup(seg: Segment, field: str, word: str, kind: str, maximum: u64)
+    -> Vec<u64> fails { Error } {
+    if maximum == std.u64.MAX { return lookup_terms(seg, field, word, kind)? }
+    if term_count(seg) == 0 { return [] }
+    if kind == "regex" { return regex_terms(seg, field, word, maximum)? }
+    if seg.version == 1 { return bounded_legacy(seg.meta.terms, field, word, kind, maximum)? }
+    fst_expand(fst_bytes(seg), seg.meta.terms, field, word, kind, maximum, seg.flat.field, seg.flat.words, seg.table.bands)?
+}
+
+// Matcher.matches consumes a whole term. Keep only leading letters and
+// digits followed by end, a dollar anchor, a dot or a class. A quantifier
+// could erase the last atom. Reject alternatives, flags and lookarounds
+// anywhere, even when their markers might be escaped or inside a class.
+priv fn regex_prefix(pattern: str) -> str {
+    if pattern.contains("|") || pattern.contains("(?") { return "" }
+    let start: u64 = if pattern.starts_with("^") { 1 } else { 0 }
+    let end = start
+    while end < pattern.len() {
+        let next = std.text.decode_char_bounded(pattern, end, pattern.len())
+        if !std.text.is_alphanumeric(next.c) {
+            if next.c == '.' || next.c == '[' || next.c == '$' { break }
+            return ""
+        }
+        end += next.len
+    }
+    pattern[start..end].clone()
+}
+
+priv fn regex_terms(seg: Segment, field: str, word: str, maximum: u64) -> Vec<u64> fails { Error } {
+    let matcher = regex.Matcher.compile(word, regex.CompileOptions { budget: .Runtime }) catch { e => fail .Invalid }
+    let prefix = regex_prefix(word)
+    // Each field has its own budget. A literal prefix bounds candidates
+    // before matching; only confirmed matches consume the budget.
+    let hits: Vec<u64> = []
+    let start = term_bound(seg, field, "", false)?
+    while start < term_count(seg) {
+        let name = term_field(seg, start)
+        if !field.is_empty() && name != field { break }
+        let end = field_end(seg, start, name)
+        let first = if prefix.is_empty() { start } else { term_bound(seg, name, prefix, false)? }
+        let remaining = maximum
+        for i in first..end {
+            let key = candidate_word(seg, i)?
+            if !key.starts_with(prefix) { break }
+            if !regex.matches_bytes(matcher, key) { continue }
+            check_word(seg, i, key)?
+            if remaining == 0 { fail .Limit }
+            remaining -= 1
+            hits.push(i)
+        }
+        if !field.is_empty() { break }
+        start = end
+    }
+    move hits
+}
+
+priv fn bounded_legacy(terms: Vec<Term>, field: str, word: str, kind: str, maximum: u64)
+    -> Vec<u64> fails { Error } {
+    if kind == "prefix" {
+        return matching_terms(terms, field, maximum) { key => key.starts_with(word) }?
+    }
+    return matching_terms(terms, field, maximum) { key =>
+        within_one_edit(word, key, kind == "fuzzy_prefix")
+    }?
+}
+
+// Dictionary scans for regex and legacy segments share the FST's per-field limit.
+priv fn matching_terms(terms: Vec<Term>, field: str, maximum: u64, matches: str -> bool)
+    -> Vec<u64> fails { Error } {
+    let hits: Vec<u64> = []
+    let remaining = maximum
+    let start = if field.is_empty() { 0u64 } else {
+        terms.view_of().partition_point { t => std.text.cmp(t.field, field) is .Less }
+    }
+    for i in start..terms.len() {
+        if !field.is_empty() && field != terms[i].field { break }
+        if i > 0 && terms[i - 1].field != terms[i].field { remaining = maximum }
+        if !matches(terms[i].word) { continue }
+        if remaining == 0 { fail .Limit }
+        remaining -= 1
+        hits.push(i)
+    }
+    move hits
+}
+
+priv fn postings(seg: Segment, term: u64) -> Vec<Posting> fails { Error } {
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
+    let items = if seg.version == 1 { decode_postings(data, row_count(seg))? }
+        else { decode_blocks(data, row_count(seg))? }
+    if items.len() != info.df { fail .Corrupt }
+    for item in items {
+        if item.positions.is_empty() { fail .Corrupt }
+        check_last(seg, item.row, term_field(seg, term), item.positions[item.positions.len() - 1], item.positions.len())?
+    }
+    move items
+}
+
+priv fn check_last(seg: Segment, row: u64, field: str, pos: u64, count: u64) fails { Error } {
+    let _ = checked_length(seg, row, field, pos, count)?
+}
+
+priv fn checked_length(seg: Segment, row: u64, field: str, pos: u64, count: u64) -> u64 fails { Error } {
+    if row >= row_count(seg) { fail .Corrupt }
+    if cached_lengths(seg) && term_count(seg) != 0 && field == term_field(seg, 0) {
+        let n = cached_length(seg, row)
+        if pos >= n { fail .Corrupt }
+        return n
+    }
+    if seg.version >= POSITION_FORMAT {
+        let lengths = seg.meta.rows[row].lengths
+        for i in 0..lengths.len() {
+            if lengths[i].name != field { continue }
+            // Stopwords and value boundaries create positions without tokens.
+            let extent = seg.meta.extents[row][i]
+            if lengths[i].value <= 0 || count > lengths[i].value.to_u64() || pos >= extent { fail .Corrupt }
+            // A shingle must end inside the field as well as start inside it.
+            if extent - pos < 4 && seg.version >= ANALYSIS_FORMAT {
+                let width = seg.shingle_widths.lookup(field) ?? (seg.meta.analyzer.shingle_width ?? 1)
+                if width > extent - pos { fail .Corrupt }
+            }
+            return lengths[i].value.to_u64()
+        }
+        fail .Corrupt
+    }
+    let .Some(n) = field_length(seg, row, field) else { fail .Corrupt }
+    if n <= 0 || pos >= n.to_u64() { fail .Corrupt }
+    n.to_u64()
+}
+
+priv fn frequencies(seg: Segment, term: u64) -> Vec<Frequency> fails { Error } {
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
+    let counts: Vec<Frequency> = []
+    if seg.version == 1 {
+        let _ = read_posting_list(data, row_count(seg), .Counts, mut counts)?
+    } else {
+        counts = block_counts_mode(data, row_count(seg), term_mode(seg, term))?
+    }
+    if counts.len() != info.df { fail .Corrupt }
+    for item in counts { check_last(seg, item.row, term_field(seg, term), item.last, item.count)? }
+    counts
+}
+
+@derive(Copy)
+priv struct CheckedFrequency { row: u64, count: u64, length: u64 }
+
+// Validate a complete frequency block before handing it to a caller. A
+// single-row lookup uses the skip directory after checking the list CRC.
+// Present the legacy list as one frame so the compiler can specialize
+// each callback at a single call site.
+@inline
+priv fn scan_until(seg: Segment, term: u64, only: Option<u64>, stop: std.sync.WaitFlag,
+                   visit: CheckedFrequency -> bool fails E) -> bool fails { Error, E } {
+    if stop.is_set() { return false }
+    let legacy = if seg.version == 1 { frequencies(seg, term)? } else { [] }
+    let lengths: [u64; 128] = [0; 128]
+    let info = term_info(seg, term)?
+    let data = list_bytes(seg, info)?
+    let items: [Frequency; 128] = [Frequency { row: 0, count: 0, last: 0 }; 128]
+    let table = if seg.version == 1 {
+        BlockTable { df: legacy.len(), rows: row_count(seg), blocks: 1, groups: 0, headers: 0, payload: 0 }
+    } else { open_blocks_mode(data, row_count(seg), term_mode(seg, term))? }
+    if table.df != info.df { fail .Corrupt }
+    let field = term_field(seg, term)
+    let norms = if seg.table.records.is_empty() { seg.lengths.view_of()[0..0] } else {
+        let .Some(col) = seg.table.norms.get_view(field) else { fail .Corrupt }
+        col.values.view_of()
+    }
+    let start = if only is .Some(row) && seg.version != 1 { seek_block(data, table, row)? } else { 0u64 }
+    for b in start..table.blocks {
+        if stop.is_set() { return false }
+        let n = legacy.len()
+        if seg.version != 1 {
+            let frame = block_frame(data, table, b)?
+            if only is .Some(row) && frame.bound.first > row { break }
+            frame_counts(data, frame, mut items)?
+            n = frame.n
+            for i in 0..n {
+                if norms.len != 0 {
+                    let length = norms[items[i].row].to_u64()
+                    if items[i].last >= length { fail .Corrupt }
+                    lengths[i] = length
+                } else {
+                    lengths[i] = checked_length(seg, items[i].row, field, items[i].last, items[i].count)?
+                }
+            }
+        }
+        for i in 0..n {
+            if seg.version == 1 && i % 2048 == 0 && stop.is_set() { return false }
+            let item = if seg.version == 1 { legacy[i] } else { items[i] }
+            if only is .Some(row) && item.row != row { continue }
+            let length = if seg.version == 1 {
+                checked_length(seg, item.row, field, item.last, item.count)?
+            } else { lengths[i] }
+            if !visit(CheckedFrequency { row: item.row, count: item.count, length })? { return false }
+        }
+        if only.is_some() { break }
+    }
+    true
+}

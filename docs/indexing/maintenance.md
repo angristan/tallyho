@@ -21,7 +21,7 @@ the rewrite saves no segments, or a concurrent commit wins.
 `with_maintenance(root) { ... }` runs that policy in a scoped task while
 the caller works. It joins the task before returning the caller's result
 and a separate maintenance result.
-The [native test](../../tallyho/writer/maintenance_tests.blood) shows the required
+The [native test](../../tallyho/writer/merge_tests.blood) shows the required
 task and filesystem services.
 
 Eight 9 MiB documents can compress enough to qualify, yet

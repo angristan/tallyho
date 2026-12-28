@@ -195,7 +195,6 @@ two commits. It compares ordered IDs and duplicate projections. The
 [bucket comparison](../testing/aggregation-conformance.md#check-paginated-hits-and-sibling-metrics-together) adds overlapping
 terms buckets, missing values and sibling metrics.
 
-The fixtures give each document a unique final numeric key. They do
-not cover ties, keyword or JSON sorting, scores or resource limits.
-See the native [page tests](../../tallyho/aggregation/agg_hit_pages_tests.blood) and
-[JSON tests](../../tallyho/aggregation/agg_hit_json_tests.blood) for those contracts.
+The comparison fixtures give each document a unique final numeric key.
+The [native tests](../../tallyho/aggregation/agg_hit_pages_tests.blood) cover
+ties, keyword and JSON sorting, scores and resource limits.

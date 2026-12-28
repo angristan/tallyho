@@ -90,3 +90,136 @@ test "inspection streams across block boundaries and rejects over-budget lists" 
     let counts = TermStatistics { term: "bar" }
     assert (try inspect_counts(index.segments[0], 0, mut budget, mut counts)) is .Err(.Limit)
 }
+
+test "prefix ranking merges before limiting and breaks cutoff ties lexically" {
+    let index = finish_index(inspection_segments()?)?
+    defer close(move index)
+    let query = TermQuery { field: "title", prefix: "ca", limit: 2 }
+    let top = terms_with_prefix(index, query, .None)?
+    assert top.len() == 2 && top[0].term == "cat" && top[1].term == "car"
+    assert top[0].documents == 2 && top[0].occurrences == 3
+    let filter = Query { clauses: [Clause { field: "title", text: "dog" }], limit: 0, offset: 10 }
+    let page = terms_with_prefix(index, query, .Some(move filter))?
+    assert page.len() == 2 && page[0].term == "cart" && page[1].term == "cat"
+    assert page[1].documents == 1 && page[1].occurrences == 1
+    query.after = .Some("car")
+    let tail = terms_with_prefix(index, query, .Some(Query { allowed_ids: .Some(["a"]) }))?
+    assert tail.len() == 1 && tail[0].term == "cat" && tail[0].occurrences == 2
+    assert terms_with_prefix(index, query, .Some(Query { allowed_ids: .Some([]) }))?.is_empty()
+    query.limit = 0
+    assert terms_with_prefix(index, query, .None)?.is_empty()
+    assert (try terms_with_prefix(index, query, .Some(Query { ascending: true }))) is .Err(.Invalid)
+    query.limit = 10001
+    assert (try terms_with_prefix(index, query, .None)) is .Err(.Limit)
+}
+
+test "physical dictionaries count replaced and deleted rows until filtered" {
+    let index = finish_index(inspection_segments()?)?
+    defer close(move index)
+    let query = TermQuery { field: "title", prefix: "ca", physical: true, limit: 2 }
+    let top = terms_with_prefix(index, query, .None)?
+    assert top.len() == 2 && top[0].term == "cat" && top[1].term == "cab"
+    assert top[0].documents == 3 && top[0].occurrences == 4
+    let page = terms(index, query)?
+    assert page.len() == 2 && page[0].term == "cab" && page[1].term == "can"
+    assert page[1].documents == 1 && page[1].occurrences == 1
+    let live = terms_with_prefix(index, query, .Some(Query {}))?
+    assert live.len() == 2 && live[0].term == "cat" && live[1].term == "car"
+    assert live[0].documents == 2 && live[0].occurrences == 3
+    assert terms_with_prefix(index, query, .Some(Query { allowed_ids: .Some(["gone"]) }))?.is_empty()
+    query.after = .Some("cart")
+    let tail = terms(index, query)?
+    assert tail.len() == 1 && tail[0].term == "cat"
+    assert tail[0].documents == 3 && tail[0].occurrences == 4
+    query.limit = 0
+    assert terms(index, query)?.is_empty() && terms_with_prefix(index, query, .None)?.is_empty()
+    query.limit = 10001
+    assert (try terms(index, query)) is .Err(.Limit)
+    assert (try terms_with_prefix(index, query, .None)) is .Err(.Limit)
+}
+
+test "ranking counts documents across blocks and checks late lists beyond the cutoff" {
+    let docs: Vec<Document> = [search_doc("first", "aa aa aa aa zz")]
+    for i in 0..130 { docs.push(search_doc("id$i", "zz zz")) }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let query = TermQuery { field: "title", limit: 1 }
+    let top = terms_with_prefix(index, query, .None)?
+    assert top.len() == 1 && top[0].term == "zz" && top[0].documents == 131 && top[0].occurrences == 261
+    index.segments[0].meta.terms[1].df = 1
+    assert terms(index, query)?[0].term == "aa"
+    assert (try terms_with_prefix(index, query, .Some(Query { allowed_ids: .Some([]) }))) is .Err(.Corrupt)
+    query.physical = true
+    assert (try terms_with_prefix(index, query, .None)) is .Err(.Corrupt)
+    query.after = .Some("aa")
+    assert (try terms(index, query)) is .Err(.Corrupt)
+    query.after = .None
+    index.segments[0].meta.terms[1].length = POSTING_BYTES
+    assert (try terms_with_prefix(index, query, .None)) is .Err(.Limit)
+    query.physical = false
+    assert (try terms_with_prefix(index, query, .None)) is .Err(.Limit)
+}
+
+test "bulk numeric lookup preserves caller order, first values, missing rows and typed keys" {
+    let schema = Schema { fields: [
+        SchemaField { name: "n", kind: .I64, multiple: true, indexed: false, fast: .Some(true) },
+        SchemaField { name: "u", kind: .U64 },
+        SchemaField { name: "f", kind: .F64 },
+        SchemaField { name: "b", kind: .Bool },
+        SchemaField { name: "tag", kind: .Keyword },
+        SchemaField { name: "hidden", kind: .I64, fast: .Some(false) },
+    ] }
+    let index = in_memory_typed(TypedBatch { schema: move schema, documents: [
+        TypedDocument { id: "x", fields: [
+            TypedField { name: "n", value: .I64(7) }, TypedField { name: "n", value: .I64(1) },
+            TypedField { name: "u", value: .U64(std.u64.MAX) }, TypedField { name: "f", value: .F64(-2.5) },
+            TypedField { name: "b", value: .Bool(false) },
+        ] }, TypedDocument { id: "y" },
+        TypedDocument { id: "z", fields: [TypedField { name: "n", value: .I64(0) }] }
+    ] })?
+    defer close(move index)
+    let batch = fast_field_values(index, "n", ["y", "x", "z", "x"])?
+    assert batch.len() == 4 && batch[0].is_none() && batch[1] is .Some(.I64(7))
+    assert batch[2] is .Some(.I64(0)) && batch[3] is .Some(.I64(7))
+    assert fast_field_values(index, "u", ["x"])?[0] is .Some(.U64(n)) && n == std.u64.MAX
+    assert fast_field_values(index, "f", ["x"])?[0] is .Some(.F64(f)) && f == -2.5
+    assert fast_field_values(index, "b", ["x"])?[0] is .Some(.Bool(false))
+    for name in ["hidden", "tag", "unknown"] {
+        assert (try fast_field_values(index, name, [])) is .Err(.Invalid)
+    }
+    assert (try fast_field_values(index, "n", ["x", "absent"])) is .Err(.Missing)
+    assert (try terms_with_prefix(index, TermQuery { field: "n" }, .None)) is .Err(.Invalid)
+}
+
+test "ranked terms respect posting detail and count documents ahead of occurrences" {
+    let index = in_memory_typed(TypedBatch { schema: detail_schema(), documents: [
+        detail_doc("a", "aa aa aa zz"), detail_doc("b", "zz"),
+    ] })?
+    defer close(move index)
+    for name in ["b", "f", "p"] {
+        let page = terms_with_prefix(index, TermQuery { field: name.clone() }, .None)?
+        assert page.len() == 2 && page[0].term == "zz" && page[0].documents == 2
+        assert page[1].term == "aa" && page[1].documents == 1
+        assert page[1].occurrences == (if name == "b" { 1u64 } else { 3u64 })
+        let query = TermQuery { field: name.clone(), physical: true }
+        assert terms(index, query)?[0].occurrences == page[1].occurrences
+        assert terms_with_prefix(index, query, .None)?[1].occurrences == page[1].occurrences
+    }
+}
+
+test "inspection uses live rows across legacy and current segments regardless of sort" {
+    let index = collector_index()?
+    defer close(move index)
+    let query = collector_query()
+    query.limit = 1
+    let terms = terms_with_prefix(index, TermQuery { field: "body" }, .Some(move query))?
+    assert terms.len() == 2 && terms[0].term == "fox" && terms[0].documents == 6
+    let values = fast_field_values(index, "key", ["missing", "new", "b"])?
+    assert values[0].is_none()
+    assert values[1] is .Some(.I64(a)) && a == -2
+    assert values[2] is .Some(.I64(b)) && b == -1
+    assert (try fast_field_values(index, "key", ["gone"])) is .Err(.Missing)
+    let ids: Vec<str> = []
+    for _i in 0..=AGG_BUCKET_LIMIT { ids.push("b") }
+    assert (try fast_field_values(index, "key", ids)) is .Err(.Limit)
+}

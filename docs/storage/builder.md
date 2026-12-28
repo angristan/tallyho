@@ -31,7 +31,7 @@ input order.
 For simple analysis without synonyms or a custom tokenizer, the
 [default collector](../../tallyho/analysis/lexicon.blood) can write positions straight
 to the word map. It borrows words already in lowercase and reuses a
-buffer when a word needs case conversion. The [collection tests](../../tallyho/analysis/token_collection_tests.blood)
+buffer when a word needs case conversion. The [collection tests](../../tallyho/analysis/lexicon_tests.blood)
 compare the positions with ordinary analysis across rows and Unicode
 boundaries.
 
@@ -59,8 +59,7 @@ segment, including one used to evaluate a pending delete, keeps the full
 query columns and live-row information.
 
 The row-based `builder_field` and `builder_dictionary` helpers remain available.
-[Builder tests](../../tallyho/postings/build_performance_tests.blood) compare their dictionary
+[Builder tests](../../tallyho/postings/position_encoder_tests.blood) compare their dictionary
 entries and posting bytes with the segment writer across the 128-row boundary.
-The [position](../../tallyho/postings/position_encoder_tests.blood) and
-[reduced](../../tallyho/postings/reduced_tests.blood) tests also compare bytes directly
-with the reference codecs. See the [commit and memory measurements](../benchmarks/methods/text.md#direct-encoding-results).
+These tests and the [reduced posting tests](../../tallyho/postings/reduced_tests.blood)
+also compare bytes directly with the reference codecs. See the [commit and memory measurements](../benchmarks/methods/text.md#direct-encoding-results).

@@ -64,3 +64,107 @@ test "similarity validates controls and bounds external work before filtering te
     for i in 0..4097 { text[0].value.push(" w$i") }
     assert (try more_like_this_text(index, text, Similarity { min_tf: 2 })) is .Err(.Limit)
 }
+
+// Python tantivy 0.26.2, one stored default text field, single commit.
+// Both seed APIs, min_doc_frequency=1 and min_term_frequency=1.
+test "Tantivy similarity normalizes seed TF times IDF and uses basic target TF" {
+    let index = in_memory(Batch { documents: [
+        example_text("seed", "café oak oak ash ash ash"), example_text("a", "café"),
+        example_text("b", "oak"), example_text("c", "ash"), example_text("d", "ash"),
+        example_text("e", "ash"), example_text("f", "ash"), example_text("g", "ash"),
+        example_text("h", "other"), example_text("i", "other")
+    ] })?
+    defer close(move index)
+    let options: Similarity = std.json.decode("{\"tantivy_mlt\":true,\"min_df\":1}")?
+    let text: Vec<Field> = [Field { name: "title", value: "café oak oak ash ash ash" }]
+    let queries = [more_like_this(index, "seed", options)?, more_like_this_text(index, text, options)?]
+    for q in queries {
+        assert q.tantivy_stats && q.tantivy_norms
+        assert q.clauses.len() == 3 && q.clauses[0].text == "oak" && q.clauses[0].boost == 1.0
+        let page = search(index, q)?
+        assert page.total == 8
+        assert page.hits[0].id == "b" && page.hits[1].id == "seed" && page.hits[2].id == "a"
+        let scores: Vec<f64> = [1.715542, 1.123624, 0.857771, 0.3244541]
+        for i in 0..scores.len() {
+            assert std.f64.abs(page.hits[i].score - scores[i]) < 0.000002
+            assert std.f64.abs(explain(index, q, page.hits[i].id)?.score - scores[i]) < 0.000002
+        }
+    }
+    options.min_word_len = 5
+    options.boost = 2.0
+    let filtered = more_like_this(index, "seed", options)?
+    assert filtered.clauses.len() == 1 && filtered.clauses[0].text == "café"
+    assert std.f64.abs(search(index, filtered)?.hits[0].score - 3.4310839) < 0.000002
+}
+
+test "Tantivy similarity ignores absent words and applies thresholds before normalization" {
+    let index = in_memory(Batch { documents: [
+        example_text("a", "café oak"), example_text("b", "oak"), example_text("c", "ash")
+    ] })?
+    defer close(move index)
+    let text: Vec<Field> = [Field { name: "title", value: "café oak absent absent absent" },
+                           Field { name: "title", value: "oak" }]
+    let options = Similarity { tantivy_mlt: true, min_df: 1, max_word_len: 4, min_tf: 2 }
+    let q = more_like_this_text(index, text, options)?
+    assert q.clauses.len() == 1 && q.clauses[0].text == "oak" && q.clauses[0].boost == 1.0
+    options.boost = 0.0
+    let page = search(index, more_like_this_text(index, text, options)?)?
+    assert page.total == 2 && page.hits[0].score == 0.0
+    options.exclude_terms = ["oak"]
+    assert search(index, more_like_this_text(index, text, options)?)?.total == 0
+    assert search(index, more_like_this(index, "a", options)?)?.total == 0
+}
+
+test "Tantivy similarity shares a peak across sparse fields and counts all rows" {
+    let seed = example_text("a", "oak oak")
+    seed.text.push(Field { name: "body", value: "ash" })
+    let docs: Vec<Document> = [move seed, example_text("b", "oak")]
+    for id in ["c", "d", "e", "f"] {
+        let value = if id == "c" { "ash" } else { "other" }
+        docs.push(Document { id: id.clone(), text: [Field { name: "body", value }] })
+    }
+    let index = in_memory(Batch { documents: move docs })?
+    defer close(move index)
+    let options = Similarity { tantivy_mlt: true }
+    let q = more_like_this(index, "a", options)?
+    assert q.clauses.len() == 2 && q.clauses[1].field == "body" && q.clauses[1].boost == 0.5
+    let page = search(index, q)?
+    assert page.total == 3
+    let scores: Vec<f64> = [0.93815267, 0.73069769, 0.47587454]
+    for i in 0..scores.len() { assert std.f64.abs(page.hits[i].score - scores[i]) < 0.000002 }
+    options.max_terms = 1
+    let limited = more_like_this(index, "a", options)?
+    assert limited.clauses.len() == 1 && search(index, limited)?.total == 2
+}
+
+test "Tantivy similarity selects with live N and physical DF after deletes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "index")?
+        assert commit(root, Batch { documents: [
+            example_text("seed", "rare oak common"), example_text("a", "common"),
+            example_text("b", "common"), example_text("c", "oak common")
+        ] })? == 1
+        assert commit(root, Batch { deletes: ["c"] })? == 2
+        let index = open_index(root)?
+        defer close(move index)
+        let opts = Similarity { tantivy_mlt: true, min_df: 1 }
+        let q = more_like_this(index, "seed", opts)?
+        assert q.clauses.len() == 3 && q.clauses[0].text == "rare"
+        let peak = std.f64.ln(4.0 / 1.5)
+        assert q.clauses[1].text == "oak"
+        assert std.f64.abs(q.clauses[1].boost - std.f64.ln(4.0 / 2.5) / peak) < 0.000001
+        // Physical DF 4 > 3 live rows: keep a finite weight and the original DF filter.
+        assert q.clauses[2].text == "common"
+        assert std.f64.abs(q.clauses[2].boost - std.f64.ln(4.0 / 3.5) / peak) < 0.000001
+        assert search(index, q)?.total == 3
+        opts.min_df = 4
+        let only = more_like_this(index, "seed", opts)?
+        assert only.clauses.len() == 1 && only.clauses[0].text == "common"
+        let page = search(index, only)?
+        assert page.total == 3
+        let expected = std.f64.ln(5.0 / 4.5) * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 4.0 / 7.0))
+        assert std.f64.abs(page.hits[0].score - expected) < 0.000001
+    }
+}
