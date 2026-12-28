@@ -7,9 +7,20 @@ permissions:
 
 jobs:
   linux:
-    name: Tests and static CLI (Linux x86-64)
+    name: ${{ matrix.name }} (Linux x86-64)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: tests
+            name: Blood tests
+          - target: integration
+            name: Checks, release builds and integration
+    env:
+      # SHA-256 of `nix-store --export` for blood.unwrapped on x86_64-linux.
+      BLOOD_EXPORT_SHA256: f362de8b1d328d97eae1daf5266f6e19fdfcfbedc4a6e397e03aef3990686636
     steps:
       - name: Set up Nix 2.36.1
         shell: bash
@@ -37,7 +48,78 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test Tallyho, the quickstart and the CLI
+      - name: Prepare the Blood cache
+        id: cache
+        continue-on-error: true
+        shell: bash
+        run: |
+          # actions/cache runs tar -P. Give restore a private PATH so archive
+          # names never become destinations. Verify the entire stream below.
+          tools=$(mktemp -d "$RUNNER_TEMP/restore.XXXXXXXX")
+          cd "$tools"
+          cat > tar <<'EOF'
+          #!/bin/sh
+          exec /usr/bin/tar --to-stdout "$@" > "$RUNNER_TEMP/blood.export"
+          EOF
+          chmod +x tar
+          ln -s "$(command -v zstd)" "$(command -v unzstd)" .
+          echo "path=$PWD" >> "$GITHUB_OUTPUT"
+          echo "key=blood-v1-${{ hashFiles('pkgs.nix', 'nix/blood.nix') }}-$BLOOD_EXPORT_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Blood and its sealed standard library
+        if: steps.cache.outputs.key != ''
+        id: blood
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          PATH: ${{ steps.cache.outputs.path }}
+        with:
+          path: ${{ runner.temp }}/blood.export
+          key: ${{ steps.cache.outputs.key }}
+
+      - name: Verify and import the compiler
+        if: steps.blood.outputs.cache-hit == 'true'
         env:
           NIX_REMOTE: daemon
-        run: nix-build checks.nix --no-out-link --option allow-import-from-derivation false --cores 4
+        run: |
+          # Fetch the compiler's runtime libraries from Nix's signed cache.
+          # The runner reads the verified export; only nix-store needs root.
+          # shellcheck disable=SC2024
+          if ! echo "$BLOOD_EXPORT_SHA256  $RUNNER_TEMP/blood.export" | sha256sum --check --strict ||
+             ! nix-build pkgs.nix -A stdenv.cc.cc.lib --no-out-link --option allow-import-from-derivation false ||
+             ! sudo -n /nix/var/nix/profiles/default/bin/nix-store --import < "$RUNNER_TEMP/blood.export"; then
+            echo "::warning::Could not restore Blood. Nix will build it from the pinned inputs."
+          fi
+
+      - name: Run ${{ matrix.target }}
+        env:
+          NIX_REMOTE: daemon
+        run: nix-build checks.nix -A ${{ matrix.target }} --no-out-link --option allow-import-from-derivation false --cores 4
+
+      - name: Export the compiler after a successful build
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          matrix.target == 'integration' && steps.cache.outputs.key != '' &&
+          steps.blood.outputs.cache-hit != 'true'
+        id: export
+        shell: bash
+        env:
+          NIX_REMOTE: daemon
+        run: |
+          if ! blood=$(nix-build pkgs.nix -A blood.unwrapped --no-out-link --option allow-import-from-derivation false --cores 4) ||
+             ! nix-store --export "$blood" > "$RUNNER_TEMP/blood.export"; then
+            echo "::warning::Could not export Blood. Skipping the cache update."
+          elif echo "$BLOOD_EXPORT_SHA256  $RUNNER_TEMP/blood.export" | sha256sum --check --strict; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            sha256sum "$RUNNER_TEMP/blood.export"
+            echo "::warning::Review the new Blood export hash before caching it."
+          fi
+
+      - name: Cache the verified compiler
+        if: steps.export.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood.export
+          key: ${{ steps.cache.outputs.key }}
