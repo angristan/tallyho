@@ -50,12 +50,17 @@ memory. Old mappings can hold disk space until readers close.
 ## Development and testing
 
 From the repository root, `nix-build --no-out-link` runs the library tests
-and builds `th`. [CI](../.github/workflows/ci.yml) runs
-`nix-build checks.nix --no-out-link` on Linux x86-64 for pushes and pull
-requests. It also checks the benchmark driver and CLI and builds the
-[quickstart](../examples/quickstart/default.nix) against a local Git mirror
-of the proposed library. The example must print the expected results and
-remove its temporary index.
+and builds `th`. Run `nix-build checks.nix --no-out-link` for the full suite.
+[CI](../.github/workflows/ci.yml) splits it across two Linux x86-64 runners
+on pushes and pull requests. To repeat one job locally:
+
+- `nix-build checks.nix -A tests --no-out-link` runs the library and benchmark
+  tests.
+- `nix-build checks.nix -A integration --no-out-link` runs `blood check` and
+  `blood lint`, builds the static CLI and benchmark driver in release mode,
+  and runs the CLI integration tests. It also builds the standalone
+  [quickstart](../examples/quickstart/default.nix) from a local Git mirror
+  of the proposed library and checks its output and cleanup.
 
 With Blood 0.0.25, run `blood pkg fetch` from the repository root. To work
 offline with Nix, run these tests inside the [temporary workspace setup](benchmarks/methods/search.md#run-blood-directly)
@@ -73,6 +78,24 @@ shows which sources each build includes.
 
 When changing the Blood pin, update [the workspace](../workspace.blood)
 and [Nix recipe](../nix/blood.nix) together and run `blood pkg update`.
+CI caches Blood and its sealed standard library together. Both jobs verify
+the export before importing it. If the cache is missing or fails verification,
+Nix builds Blood from the pinned inputs. Only the integration job on a push
+to `main` can save a verified export.
+
+After a toolchain change, set `BLOOD_EXPORT_SHA256` in the
+[workflow](../.github/workflows/ci.yml) to the digest from a clean Linux
+x86-64-v3 build:
+
+```sh
+blood=$(nix-build pkgs.nix -A blood.unwrapped --no-out-link --cores 4)
+nix-store --export "$blood" | sha256sum
+```
+
+GitHub caches are immutable. If an entry fails verification with unchanged
+inputs, investigate the mismatch and bump the `blood-v1-` key prefix to
+rebuild the cache. Keep the verified digest pinned.
+
 Keep compiler workarounds beside the affected code, with the upstream
 issue, any fix and the check that allows removal. Find them with
 `rg 'anomalyco/blood/(issues|pull)|view_escapes' tallyho bench nix tests`
