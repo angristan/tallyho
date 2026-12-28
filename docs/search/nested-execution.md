@@ -1,7 +1,7 @@
 # Nested query execution
 
 Queries with nodes use the [general matcher](execution.md), including
-for `top_k`, `count` and `visit_ids`. The [tree evaluator](../../tallyho/nodes.blood)
+for `top_k`, `count` and `visit_ids`. The [tree evaluator](../../tallyho/query/nodes.blood)
 accepts up to 256 clauses and 1,024 nodes. Every clause must be a
 `should` clause referenced by at least one leaf. Children precede their
 parent and each non-root node has one parent. Separate leaves can name
@@ -27,7 +27,7 @@ after the threshold check. If physical rows times clauses exceeds
 ## Sparse ranking
 
 When `search`, `search_cancellable` or `top_k` needs ranked hits, the
-[sparse matcher](../../tallyho/sparse_nested.blood) can skip the per-row
+[sparse matcher](../../tallyho/search/sparse_nested.blood) can skip the per-row
 match array on segments of at least 256 rows. It tries trees outside
 the single-group shortcut that start with an exact
 term in clause order. Other leaves can use single-word terms, prefixes,
@@ -73,7 +73,7 @@ to the per-row accumulator.
 ## Several leaves, one posting list
 
 An exact term and its fuzzy prefix can resolve to the same term in a
-segment. The [shared-list collector](../../tallyho/shared_list.blood) scans
+segment. The [shared-list collector](../../tallyho/search/shared_list.blood) scans
 the list once when every nonempty expansion selects that one ordinal
 and no `tag_contains` key matches. The same query can use different
 plans on other segments.

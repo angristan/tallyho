@@ -24,7 +24,7 @@ All four request fields are required. The result is:
 
 The equivalent Blood call is
 `fast_json(index, "a", "meta", ["price"], .U64)?`. It returns
-[`JsonFastValues`](../../tallyho/json_fast.blood) with two booleans and a
+[`JsonFastValues`](../../tallyho/json/json_fast.blood) with two booleans and a
 `Vec<TypedValue>`. In Blood, set `fast: .Some(true)` on the `SchemaField`.
 
 The example uses a fast-only field. It keeps decoded strings with empty
@@ -166,7 +166,7 @@ shards, and charges the total JSON work already spent on the shards.
 
 ## Stream live matches
 
-Use the same [selector](../../tallyho/json_fast.blood) for streaming and
+Use the same [selector](../../tallyho/json/json_fast.blood) for streaming and
 statistics. The three fields are required, including `kind` for root reads.
 
 ```blood
@@ -191,9 +191,9 @@ documents match.
 
 ## Summarize the snapshot
 
-[`fast_json_stats`](../../tallyho/json_fast_collect.blood) covers all live
+[`fast_json_stats`](../../tallyho/json/json_fast_collect.blood) covers all live
 documents in the snapshot. Its `JsonFastStats` result has two document
-counts and a nested [`FastStats`](../../tallyho/fast_fields.blood):
+counts and a nested [`FastStats`](../../tallyho/fields/fast_fields.blood):
 
 | Field | Meaning |
 | --- | --- |

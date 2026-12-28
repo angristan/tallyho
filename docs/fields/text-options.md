@@ -96,7 +96,7 @@ but changes schema identity and selects the [format extension](../storage/format
 preserve the previous format selection. Rebuild to change declarations;
 compaction preserves them.
 
-[Native tests](../../tallyho/text_options_tests.blood) cover validation,
+[Native tests](../../tallyho/fields/text_options_tests.blood) cover validation,
 inspection, parser recovery, ranking, combined snapshots and explanations.
 See [Tantivy comparisons](../testing/conformance.md#text-record-options) for the
 optional command and differences in phrase-prefix parsing and scoring.

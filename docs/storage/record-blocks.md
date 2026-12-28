@@ -1,7 +1,7 @@
 # Stored-record blocks
 
 Readers accept standalone records and gzip blocks in the same segment.
-The [writer](../../tallyho/builder.blood) tries 16 KiB blocks on
+The [writer](../../tallyho/index/builder.blood) tries 16 KiB blocks on
 [packed multi-field segments](packed.md). Other general layouts default
 to `WRITE_RECORD_BLOCKS = false`. On [short documents](../benchmarks/methods/storage.md#record-block-experiment),
 blocks saved 29% of index bytes but made random gets about 12 times
@@ -22,7 +22,7 @@ the target writer. Confirm that the target reader supports the remaining
 
 `CURRENT` carries the guard in its frame version only. The JSON is
 unchanged. This protects against older writers that read only `CURRENT`
-before appending. [Publication](../../tallyho/transaction.blood) sets the
+before appending. [Publication](../../tallyho/writer/transaction.blood) sets the
 guard if any new segment contains blocks and preserves an existing guard
 whenever any old segment survives. A partial merge can therefore leave
 the guard set after replacing the last block. A full rewrite derives it
@@ -42,7 +42,7 @@ even if the manifest bit is already clear.
 
 ## Directory and data
 
-In a segment with `RECORD_FORMAT`, the [row directory](../../tallyho/directory.blood)
+In a segment with `RECORD_FORMAT`, the [row directory](../../tallyho/storage/directory.blood)
 contains at least one block. Insert this descriptor immediately before
 the first member's record length, after its ID in a row directory or
 after its ID length in a [rectangular directory](packed.md#directory-and-tag-stripes):

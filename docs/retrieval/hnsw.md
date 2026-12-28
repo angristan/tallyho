@@ -74,7 +74,7 @@ their old scores cannot be used for eviction.
 `hnsw_delete` returns false for a missing or previously deleted ID.
 Retired slots retain IDs, coordinates and routing links until reuse or
 pruning. When at least a quarter of the slots are retired, deletion
-synchronously [prunes the graph](../../tallyho/hnsw_prune.blood).
+synchronously [prunes the graph](../../tallyho/vectors/hnsw_prune.blood).
 Survivors fill holes, preferring the same promotion height. The pass
 remaps links, tries one live neighbor of each removed base-layer node
 as a bridge, adds a deterministic base-layer link across the graph
@@ -116,7 +116,7 @@ require memory for the graph and the contiguous frame.
 
 ## Scale checks
 
-The [large-window test](../../tallyho/hnsw_tests.blood) builds 12,000
+The [large-window test](../../tallyho/vectors/hnsw_tests.blood) builds 12,000
 deterministic 128D rows, reloads the graph and requests 10,000 hits
 with `ef = 10000`. The [ANN benchmark](../benchmarks/methods/ann.md) measures recall
 against exact cosine on 48D data through 100,000 documents, including

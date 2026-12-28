@@ -3,7 +3,7 @@
 `search` returns a page with an exact live total. `top_k` returns the same
 ranked hits and can skip work needed only for that total. Both try
 [posting intersection](#exact-intersection-for-ranked-must-queries) for two to eight required
-exact terms, then [competitive execution](../../tallyho/competitive.blood)
+exact terms, then [competitive execution](../../tallyho/search/competitive.blood)
 for eligible disjunctions. Otherwise both use the general page scan;
 `top_k` discards its total. Planning and decoding errors propagate.
 
@@ -23,7 +23,7 @@ opening, first queries and warm searches after updates.
 
 ## Snapshot and scoring
 
-When [opening a snapshot](../../tallyho/index.blood), the reader resolves
+When [opening a snapshot](../../tallyho/index/index.blood), the reader resolves
 mapped segments newest first. Tombstones and newer versions hide older
 rows with the same stable ID. A compact segment with every row visible
 can omit the live mask. In-memory builders supply their own masks.
@@ -50,17 +50,17 @@ It maps the remaining live IDs to their row addresses. Duplicate IDs
 within a segment still fail validation, even when a newer row hides them.
 
 A partially visible compact base (flat or rectangular) keeps one
-[hidden-row bitmap](../../tallyho/flat.blood), one bit per row rounded up to
+[hidden-row bitmap](../../tallyho/storage/flat.blood), one bit per row rounded up to
 whole 64-bit words. Point lookups, postings and statistics share it.
 Repeated replacements and tombstones hide a base row only once. Ordinary
 directories can keep a per-row live array as well.
 
 For each compact base field, the reader subtracts hidden lengths from
 the physical total when at most half the rows are hidden. Otherwise it
-sums surviving lengths. An [append refresh](../../tallyho/reader_delta.blood)
+sums surviving lengths. An [append refresh](../../tallyho/index/reader_delta.blood)
 subtracts newly hidden rows unless a segment loses its last live row.
 Then it recomputes totals, excluding retired segments even from physical
-statistics, and drops their bitmaps. See the [totals tests](../../tallyho/base_lengths_tests.blood).
+statistics, and drops their bitmaps. See the [totals tests](../../tallyho/index/base_lengths_tests.blood).
 
 Ordinary mapped v2 or v3 segments can cache a contiguous `u32` token
 count per physical row if they have live rows, at least 1,024 physical
@@ -78,7 +78,7 @@ term ordinal count once per segment. Filters leave these statistics alone.
 segments with any live rows. `tantivy_norms` independently rounds the row
 length for scoring. Neither option changes visibility.
 
-For [FST expansion](../../tallyho/fst.blood), exact terms and prefixes
+For [FST expansion](../../tallyho/postings/fst.blood), exact terms and prefixes
 track a byte offset into the query, comparing ASCII directly and decoding
 other UTF-8 characters as needed. Fuzzy searches keep an array of Unicode
 scalars for edits and transpositions.
@@ -127,7 +127,7 @@ nonnegative finite boosts and pagination are supported. Nodes, explicit
 sort or tie-break fields, allowed IDs (even an empty set), field weights,
 `tantivy_f32: true` and any nondefault decay setting rule out competitive disjunctions.
 
-The [ordered lexical scan](../../tallyho/ordered_query.blood) adds these
+The [ordered lexical scan](../../tallyho/search/ordered_query.blood) adds these
 requirements:
 
 - An untyped index of v2 or v3 segments, with disjoint ordered ID
@@ -136,7 +136,7 @@ requirements:
   a field, analyzes to one token and has a positive boost for which
   `boost * 1024` is finite. A clause with `index_option: "basic"`
   disables the ordered path, including parallel collection.
-- At least one live base segment with a [rectangular directory](../../tallyho/ordered_table.blood)
+- At least one live base segment with a [rectangular directory](../../tallyho/search/ordered_table.blood)
   or, for an unfiltered query on one field, cached field lengths.
 
 The rectangular path supports different fields, exact tags, grouped
@@ -149,7 +149,7 @@ or decay.
 The ordered collector computes one set of BM25 weights across the base
 and newer segments. It masks superseded base rows before counting or
 comparing scores. Base hits stay as `(range, row)` pairs. When an edit
-can enter the page, the [merge](../../tallyho/ordered_merge.blood) reuses
+can enter the page, the [merge](../../tallyho/writer/ordered_merge.blood) reuses
 the heap's storage and compares tied rows by their IDs in the snapshot.
 Both phases share the same `offset + limit` budget. Comparing ties
 can temporarily reconstruct numbered IDs. Only returned hits retain
@@ -160,10 +160,10 @@ skewed disjunctions on a fully visible base table.
 
 ## Parallel counted OR
 
-[`search_parallel(index, query)`](../../tallyho/parallel_query.blood) returns
+[`search_parallel(index, query)`](../../tallyho/search/parallel_query.blood) returns
 a `Page` with the exact total. `top_k_parallel(index, query)` returns
 `Vec<Hit>` and keeps ranking, the running cutoff and block pruning on the
-caller. Both need `std.tasks.Tasks`. The [planner](../../tallyho/ordered_query.blood)
+caller. Both need `std.tasks.Tasks`. The [planner](../../tallyho/search/ordered_query.blood)
 decides separately whether to split posting checks and counted ranking.
 
 Both phases require an unfiltered, single-field [ordered query](#competitive-eligibility),
@@ -208,11 +208,11 @@ when posting checks stayed serial. It requires:
 Workers count their ranges and keep up to `k` hits each. The caller sums
 counts, merges by score and stable ID, then handles overlapping edits
 serially before paging. See [cancellation](../results/collectors.md#cancel-a-search)
-and the [parallel query tests](../../tallyho/parallel_query_tests.blood).
+and the [parallel query tests](../../tallyho/search/parallel_query_tests.blood).
 
 ## Sparse counted OR
 
-The serial [ordered union](../../tallyho/ordered_search.blood) can count
+The serial [ordered union](../../tallyho/search/ordered_search.blood) can count
 each live row once and score only rows matching multiple clauses.
 It uses this shortcut on paged segments of at most 65,536 rows when
 summed dictionary frequencies are at least 256 and between `rows / 128`
@@ -232,7 +232,7 @@ hidden rows and subtract hidden matches in the others. For widely spaced
 postings it decodes the block instead of scanning more visibility words
 than postings.
 
-The reader also keeps up to 64 [live counts](../../tallyho/ordered_visibility.blood)
+The reader also keeps up to 64 [live counts](../../tallyho/index/ordered_visibility.blood)
 per eligible segment. Each eight-byte atomic slot holds a term ordinal,
 a live count (24 bits for paged lists, 17 for rectangular tables)
 and optional length bounds. A collision
@@ -245,12 +245,12 @@ For a paged list where every frequency is one, a complete scan can record
 the shortest **visible** field length. When a later search reaches that
 list with a full heap, it scores that length using the current statistics,
 norms and boost. If the score cannot beat the heap's worst hit, the
-[single-list collector](../../tallyho/ordered_search.blood) can skip the
+[single-list collector](../../tallyho/search/ordered_search.blood) can skip the
 range and still add its exact live count. A tie loses because all earlier
 base ranges precede it in ID order. Overlapping edits still compete by ID.
 Scans that omit blocks cannot establish a minimum.
 
-An unfiltered [rectangular table](../../tallyho/ordered_table.blood) with
+An unfiltered [rectangular table](../../tallyho/search/ordered_table.blood) with
 one active list can record the shortest field length per frequency
 (1–4), capped at 63. Higher frequencies disable this bound. Hidden rows
 can loosen the bound but never enter the live count. If every bound
@@ -261,7 +261,7 @@ decoding the list after checking its CRC and still use the exact count.
 
 Opening a posting cursor checks the entire mapped list CRC. The
 live-frequency pass can supply that check within the same query.
-For a single unfiltered term, an [impact summary](../../tallyho/impact.blood)
+For a single unfiltered term, an [impact summary](../../tallyho/postings/impact.blood)
 keeps up to 32 rows per term frequency. The reader can use a complete
 summary at any depth. The current writer requires at least 4,096 matches
 and keeps at most 64 × 32 rows, so at least one group is truncated.
@@ -288,7 +288,7 @@ paths decline the query. Tags, tag filters and ranges can use the ordered
 table path when eligible. Filtered queries never reach these scans.
 
 A segment can contain deleted or superseded rows. The
-[collector](../../tallyho/dense.blood) chooses by the
+[collector](../../tallyho/search/dense.blood) chooses by the
 number of cursors opened in that segment. Missing terms add no cursor;
 repeated clauses can open the same list more than once.
 
@@ -384,7 +384,7 @@ pages, the filter collector, sparse nested queries and the single-phrase
 scan. All three methods can use the direct and bitmap scans below.
 
 For a filter-only query with ordinary ranking, the
-[filter collector](../../tallyho/filters.blood) can count matching bits
+[filter collector](../../tallyho/query/filters.blood) can count matching bits
 and return IDs in ascending order. On disjoint ordered segments it
 skips complete bitmap words before the requested offset. On overlapping
 segments it compares IDs in a heap. With an ordered base, only its first
@@ -392,7 +392,7 @@ segments it compares IDs in a heap. With an ordered base, only its first
 An explicit allow-list of at most
 one eighth of the live rows can probe the ID directory directly.
 
-[Exhaustive search](../../tallyho/search.blood) can avoid a match record per
+[Exhaustive search](../../tallyho/search/search.blood) can avoid a match record per
 row for a single required or optional clause without nodes. It chooses
 per segment, so different segments can take different paths.
 
@@ -401,7 +401,7 @@ per segment, so different segments can take different paths.
   the collector checks visibility and filters on each posting and uses
   its checked field length and frequency for BM25 when scoring. Multiple
   lists require the general matcher.
-- **[Bitmap union](../../tallyho/term_union.blood).** A nonlexical clause
+- **[Bitmap union](../../tallyho/search/term_union.blood).** A nonlexical clause
   with a named field and no field variants can use this path for planned
   `prefix`, `fuzzy`, `fuzzy_prefix`, `regex`, `term_set` and `text_range`.
   The first list allocates one bit per physical row, rounded up to whole

@@ -42,7 +42,7 @@ interleaves 64 additional exchanges per source, for 2,483 in total.
 Both lengths use the same questions and judgments. A correct **source**
 can still cite the wrong exchange. **With second** credits the first
 citation or a second one from the same source when available. Set
-[`second_match: true`](../../tallyho/passage_search.blood) to request
+[`second_match: true`](../../tallyho/retrieval/passage_search.blood) to request
 it. The benchmark did so and `Support` returned a second citation for
 139 of the 140 original questions. **With context** credits the first
 citation or an adjacent exchange. Both measures include the first-reply

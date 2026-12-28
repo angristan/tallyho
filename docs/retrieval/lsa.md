@@ -1,7 +1,7 @@
 # Train a local text encoder
 
 Use `train-model` when your corpus contains terms that occur in similar
-contexts. The resulting [latent semantic analysis](../../tallyho/lsa.blood)
+contexts. The resulting [latent semantic analysis](../../tallyho/vectors/lsa.blood)
 (LSA) model maps short texts to dense vectors. It runs in Blood on the
 CPU. It learns associations only from the examples you supply. For a
 pretrained encoder, use [external embeddings](hybrid.md) instead.
@@ -159,7 +159,7 @@ combination of individually valid parameters before iteration.
 ## Reuse and compatibility
 
 `save_text_model` and `load_text_model` work on files. `encode_text_model`
-and `decode_text_model` work on the same bytes. The [v1 format](../../tallyho/model.blood)
+and `decode_text_model` work on the same bytes. The [v1 format](../../tallyho/vectors/model.blood)
 starts with `THL` and version byte 1. It stores the canonical analyzer JSON,
 vocabulary size, rank, ordered vocabulary with IDF, and the basis in axis
 order. Strings and counts use unsigned `bind` varints; weights are
@@ -179,7 +179,7 @@ orthogonality. Unknown versions fail with `Unsupported`.
 ## Try a lexical sketch
 
 To use local vectors without training an LSA projection, fit a
-[`SketchModel`](../../tallyho/sketch.blood) on a sample of documents.
+[`SketchModel`](../../tallyho/vectors/sketch.blood) on a sample of documents.
 Use the same model for documents and queries. It needs no external
 encoder. It measures shared stems and prefixes; unrelated words can
 collide and translations may share no features. Pass the training texts

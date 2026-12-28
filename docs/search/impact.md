@@ -93,7 +93,7 @@ boost and, where needed, the heap from earlier ranges.
 With direct ID lookup and all segments fully live with cached lengths,
 `search` and `top_k` can answer from the summary alone for `k ≤ 32`.
 Otherwise they check the primary CRC even on a summary hit. The
-[frequency pass](../../tallyho/ordered_visibility.blood) checks the CRC
+[frequency pass](../../tallyho/index/ordered_visibility.blood) checks the CRC
 before consulting live counts or prior position checks. Ranking can
 reuse that check within the same query.
 
@@ -115,6 +115,6 @@ or `verify`.
 
 See [deep page timings](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/parity-015.md#deep-pages)
 and the [earlier timings after edits](https://github.com/angristan/tallyho/blob/79c36b69fab23940203d404da1a4b03eee1b3f93/docs/benchmarks/parity-014.md#final-comparison).
-The [impact tests](../../tallyho/impact_tests.blood) and
-[deep page tests](../../tallyho/ordered_hints_tests.blood) cover cross-segment
+The [impact tests](../../tallyho/postings/impact_tests.blood) and
+[deep page tests](../../tallyho/search/ordered_hints_tests.blood) cover cross-segment
 cutoffs, norm collisions, overflow, hidden rows and damaged lists.

@@ -102,7 +102,7 @@ whitespace-delimited tokens, set `kind: "whitespace", lowercase: false`.
 | Stage | Effect on the current spelling |
 | --- | --- |
 | `.Lowercase` | Lowercase each scalar; `İ` expands to `i` plus U+0307. |
-| `.AsciiFold` | Apply [Tantivy-style mappings](../../tallyho/ascii_token.blood), including `Œ` → `OE` and `１２３` → `123`. Unlisted scalars, including combining marks, survive. |
+| `.AsciiFold` | Apply [Tantivy-style mappings](../../tallyho/analysis/ascii_token.blood), including `Œ` → `OE` and `１２３` → `123`. Unlisted scalars, including combining marks, survive. |
 | `.AlphaNumOnly` | Keep a token if every byte is an ASCII letter or digit. The empty raw token passes. |
 | `.RemoveLong(n)` | Keep fewer than `n` UTF-8 bytes. Zero removes everything. |
 | `.StopWords(words)` | Drop exact matches. Entries are literal, including case and accents. |

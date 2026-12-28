@@ -103,7 +103,7 @@ second string increased it to 3. These checks use the default Tantivy
 analyzer. Duplicate keys are covered locally only.
 
 For positive [Tantivy slop](../search/phrases.md#tantivy-phrase-slop), the [reference index](../../tests/conformance.py)
-uses compatible ordinary text cases. The [local JSON tests](../../tallyho/json_positions_tests.blood)
+uses compatible ordinary text cases. The [local JSON tests](../../tallyho/json/json_positions_tests.blood)
 compare single-string frequencies with Tallyho's ordinary text matcher,
 with and without cached JSON postings. The [JSON compatibility driver](../fields/json-compatibility.md#positive-phrase-slop)
 also compares JSON hits with a repeated Tantivy text field. The independent

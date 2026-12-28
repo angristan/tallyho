@@ -275,7 +275,7 @@ An application that sorts the page again by score loses this preference.
   of at most 0.15 if both have vector scores, otherwise a shared lexical
   score at least half the stronger one. Conflicting cues are neutral.
 - `Auto` (default when `evidence` is present) infers one of these intents
-  using [English and French words](../../tallyho/evidence.blood). Ambiguous
+  using [English and French words](../../tallyho/retrieval/evidence.blood). Ambiguous
   questions use `Literal`. With an inferred time preference, a close
   second hit can win if it alone supplies the requested kind of value
   and its status is at least as favorable and free of conflict. A bare
@@ -325,7 +325,7 @@ let query = tallyho.Query { clauses: move clauses, allowed_ids: .Some(allowed) }
 let page = tallyho.search_notes(index, query, tallyho.EvidenceQuery { text }, 5, 100)?
 ```
 
-Use the field's analyzer. [`question_clauses`](../../tallyho/question.blood)
+Use the field's analyzer. [`question_clauses`](../../tallyho/retrieval/question.blood)
 is optional. It keeps each original token once, gives function words
 and common question cues less weight, then adds simple English stems
 or plural variants. It accepts 1–256 analyzed tokens of up to 1,024
@@ -366,7 +366,7 @@ let evidence = tallyho.EvidenceQuery { text, intent: .Support }
 let page = tallyho.search_notes(index, query, evidence, 5, 100)?
 ```
 
-[`support_clauses`](../../tallyho/support_clauses.blood) starts with
+[`support_clauses`](../../tallyho/retrieval/support_clauses.blood) starts with
 `question_clauses`, downweights more conversational words and adds up
 to eight optional ordered pairs (`raw_phrase`, slop 2, boost 0.25) and
 16 English or French variants (boost 0.35). Use 1–256 nonempty tokens.
@@ -375,7 +375,7 @@ builder emits at most 256 clauses **total**. Use a field with positions.
 For a field without positions, keep `question_clauses`. Either builder
 works with either intent. Extra forms can also match unrelated words.
 
-With [`Support`](../../tallyho/support.blood), a requested code and value
+With [`Support`](../../tallyho/retrieval/support.blood), a requested code and value
 must occur in the same sentence of one stored text value. For example,
 “R8-4 is packed. R8-5 holds six cases.” cannot establish a count for
 R8-4. The check counts distinct subject stems in a sliding window of
@@ -435,7 +435,7 @@ leaves their order, scores and count intact. Without the option,
 `HybridPage.answer` is `.None` and the JSON field is absent. Treat a
 missing decision as unassessed, including with [older readers](../compatibility.md).
 
-The [check](../../tallyho/answer.blood) runs after any preference and
+The [check](../../tallyho/retrieval/answer.blood) runs after any preference and
 before trimming to `k`. Only the eligible branch windows participate.
 An ANN miss, a small `window` or a vector cutoff can hide a competitor.
 
@@ -493,7 +493,7 @@ at or above `min_cosine + min_gap` needs half the usual lead.
 With the defaults this means a lead of **0.015 at 0.75 or higher**,
 and 0.03 from 0.72 up to 0.75. The floor, direct evidence exceptions
 and requirement for a rival to measure a lead still apply. The
-[value checks](../../tallyho/note_value.blood) distinguish dates from
+[value checks](../../tallyho/retrieval/note_value.blood) distinguish dates from
 quantities and check units, prices and rates. A recognized code in
 a confirmation question or one with at least three topical stems
 also needs a matching topical stem. `Terms` uses the text checks

@@ -214,7 +214,7 @@ there is no schema to compare.
   locally. Reduction preserves those scores, so the order can differ
   from a search over a combined index.
 - For every selection and, when ranked, the base query, shards compare
-  the [field and analyzer dependencies](../../tallyho/agg_identity.blood)
+  the [field and analyzer dependencies](../../tallyho/aggregation/agg_identity.blood)
   of the predicates. Without ranking, callers must ensure the base
   queries select the intended population themselves.
 

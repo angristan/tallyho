@@ -31,7 +31,7 @@ comparisons in addition to the projection:
 
 ### Repeated numeric values
 
-[Tallyho counts each document once per bucket by default](../../tallyho/multi_aggregate_tests.blood).
+[Tallyho counts each document once per bucket by default](../../tallyho/aggregation/multi_aggregate_tests.blood).
 The first three generations put at most one value per document in each
 range and bin. A fourth generation adds two comparisons with
 `Level.count_values=true` on the range and histogram levels to match
@@ -183,7 +183,7 @@ These observations apply to the 0.26.2 binding and synthetic fixtures:
   The comparison makes no claim about keyword order, scores or final ties.
 
 See [Tallyho's page contract](../aggregation/top-hits.md#paging-hits-within-each-bucket) and
-[the native tests](../../tallyho/agg_hit_pages_tests.blood) for per-bucket
+[the native tests](../../tallyho/aggregation/agg_hit_pages_tests.blood) for per-bucket
 pages, explicit shard reduction, combined indexes and limits. This CLI
 comparison checks the final page across commits; it does not inspect
 Tallyho's intermediate shard state.

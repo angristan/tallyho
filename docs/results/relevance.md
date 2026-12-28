@@ -157,7 +157,7 @@ initial indexing, replacement with deletions and compaction. The reference
 rebuilds from live documents for the last stage. Both seed APIs matched
 on all 120 pages with a maximum absolute score difference below 0.000001.
 
-The [native tests](../../tallyho/similarity_compat_tests.blood) compare scores
+The [native tests](../../tallyho/results/similarity_compat_tests.blood) compare scores
 with Python Tantivy 0.26.2 on small text indexes, including sparse fields.
 Scores can differ through rounding and analyzer choices. Tallyho keeps its
 deterministic tie order and strict `max_terms` cap. With `max_query_terms=1`,
@@ -223,7 +223,7 @@ grades. Include every query in the chosen evaluation split and the full
 document collection. The benchmark cannot detect omissions upstream.
 
 ```sh
-blood test --release tallyho/spelling_tests.blood bench/relevance*_tests.blood
+blood test --release tallyho/results/spelling_tests.blood bench/relevance*_tests.blood
 blood build --release --opt 3 measure.main -o ./bench-th
 ./bench-th --relevance < collection.json > report.json
 ```

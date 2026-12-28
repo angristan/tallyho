@@ -45,7 +45,7 @@ any caller with the index can recover omitted tags.
 | `original_header(index, id)?` | Restores omitted tags for one live ID. On a regular reader, follows `header`, including typed visibility rules. |
 | `hit_headers(index, hits)?` | Complete headers in hit order, including duplicates. Groups projected reads by segment and row to inflate each needed tag block at most once per call. |
 
-[Header reads](../../tallyho/index.blood) skip stored text. A missing ID
+[Header reads](../../tallyho/index/index.blood) skip stored text. A missing ID
 returns `.Missing`, including when any ID in `hit_headers` is missing.
 
 For a source refresh, `visit_required_tags(index, ["path", "marker"])`
@@ -55,7 +55,7 @@ Supply a nonempty list using the same name rules as `open_projected`.
 Each requested field must appear exactly once on every visited row:
 absence returns `.Missing` and repetition returns `.Invalid`. An empty
 value is valid. Returning `false` stops the scan and counts that visit.
-The [scanner](../../tallyho/tag_scan.blood) buffers one deferred block per
+The [scanner](../../tallyho/results/tag_scan.blood) buffers one deferred block per
 requested stripe. A later block can fail after earlier callbacks ran.
 Wait for the complete scan before inferring deletions.
 
@@ -97,7 +97,7 @@ The caller releases the lease before decoding and owns the mappings while
 workers borrow segment bytes. Slow filesystem operations can still delay
 any open.
 
-The [decoder](../../tallyho/open_parallel.blood) considers parallel work for
+The [decoder](../../tallyho/index/open_parallel.blood) considers parallel work for
 2–1,024 segments with at least two maps of 256 KiB or more. It uses up
 to 12 workers, limited by task width. Other inputs and single-worker
 execution stay serial. Asking for task width can start native workers.
@@ -128,7 +128,7 @@ A missing ID fails with `.Missing` when reached. Read and callback errors
 propagate; earlier callback effects remain.
 
 To check a batch before writing, pass complete untyped documents to
-[`matching_documents(index, docs)?`](../../tallyho/matching.blood). It returns
+[`matching_documents(index, docs)?`](../../tallyho/index/matching.blood). It returns
 one boolean per input in order, even for repeated IDs. Missing IDs give
 `false`; typed indexes return `.Invalid`. The comparison includes omitted
 tags, numbers, text and the stored string. Field order and repetitions
@@ -138,7 +138,7 @@ header already differs.
 ### Count a tag or show recent hits
 
 With one exact tag and no clauses, nodes, allowed IDs, `tag_filters` or ranges,
-[`count`](../../tallyho/collect.blood) uses the internal `count_tag` shortcut.
+[`count`](../../tallyho/results/collect.blood) uses the internal `count_tag` shortcut.
 It counts each live matching row once, even for repeated values. On an
 all-live segment with one dictionary value, the ordinal count gives the
 answer for that value. An omitted tag always gives zero.
@@ -146,7 +146,7 @@ answer for that value. An omitted tag always gives zero.
 For a newest-first page, use `Query { tie_break: "stamp", limit: 20 }`
 with an optional exact tag. You can also add [grouped tag filters and
 numeric ranges](../search/syntax.md#global-filters). After validation, `search`, `top_k` and
-`search_cancellable` can use the [recent-page scan](../../tallyho/recent.blood)
+`search_cancellable` can use the [recent-page scan](../../tallyho/results/recent.blood)
 with any numeric `tie_break`. Clauses (even `all`), nodes, an explicit
 `sort`, an allowed-ID list, multiple exact `tags`, `weight_by_field` or
 decay select other plans. Ranges on a live set of at most 64 documents
@@ -182,7 +182,7 @@ the merger rejects projected input to avoid dropping omitted tags.
 
 ## How the writer chooses a layout
 
-[Packed output](../../tallyho/packed_storage.blood) requires an untyped disk
+[Packed output](../../tallyho/storage/packed_storage.blood) requires an untyped disk
 chunk with the default `Analyzer {}`, at least 64 documents and at least
 two text fields per document. Empty text counts. UTF-8 IDs may vary in
 length and order. In-memory indexes keep the ordinary layout. A chunk
@@ -190,7 +190,7 @@ outside these conditions uses the general writer or, when eligible, the
 [flat single-field layout](flat.md).
 
 The writer packs a gzip-compressed [layout 3 directory](format.md)
-unless the chunk qualifies for the [rectangular directory](../../tallyho/column_directory.blood).
+unless the chunk qualifies for the [rectangular directory](../../tallyho/storage/column_directory.blood).
 That variant requires all of the following:
 
 - 512–65,536 documents, no deletes and at most 1,048,576 field/term pairs.
@@ -209,13 +209,13 @@ the writer retries with a gzip core. Omit `path` on one row, repeat
 packed row directory. A missing second text field rules out both
 packed layouts.
 
-For packed chunks of at least 1,024 documents, the [builder](../../tallyho/builder.blood)
+For packed chunks of at least 1,024 documents, the [builder](../../tallyho/index/builder.blood)
 also tries [position dictionaries](postings.md#position-dictionaries) on full
 blocks of long positional lists. This choice is independent of the directory
 layout and record compression. Short lists and unprofitable blocks keep
 their ordinary encoding.
 
-The [writer](../../tallyho/transaction.blood) targets 16 MiB of input per
+The [writer](../../tallyho/writer/transaction.blood) targets 16 MiB of input per
 chunk. The expanded directory has a separate 16 MiB ceiling, including
 tag stripes, block headers and the stripe count and footer. Both the
 stored and expanded directories must fit alongside the data and 16 bytes
@@ -227,7 +227,7 @@ have a 16 MiB limit.
 
 ## Wire format and compatibility
 
-The [frame version](../../tallyho/analysis_format.blood) uses base 3 with
+The [frame version](../../tallyho/storage/analysis_format.blood) uses base 3 with
 these required bits. No other extensions are valid on a packed segment.
 
 | Guard | Meaning on a segment |
@@ -275,7 +275,7 @@ lengths, document frequencies, CRCs and concatenated vocabulary. The
 reader retains compact tables and builds owned fields on demand.
 
 In both rectangular layouts a one-byte tag count follows the core.
-Each [tag stripe](../../tallyho/tag_storage.blood)
+Each [tag stripe](../../tallyho/storage/tag_storage.blood)
 starts with a length-prefixed name and a one-byte dictionary count.
 A final u32 gives the offset of the tag count from the directory start.
 
@@ -297,7 +297,7 @@ validation. Only rectangular storage can skip tag block inflation.
 
 ### Mapped rectangular core
 
-The [mapped layout](../../tallyho/mapped_table.blood) keeps the record
+The [mapped layout](../../tallyho/storage/mapped_table.blood) keeps the record
 addresses, field lengths and numeric pages in the same order as the
 gzip rectangular layout. A fresh reader can use the mapped ID bytes
 and term dictionary directly. Byte offsets below start immediately
@@ -338,7 +338,7 @@ spelling order within each field and agreement with the FST.
 
 ### Stored records and integrity
 
-Both packed layouts try [record blocks](../../tallyho/record_blocks.blood)
+Both packed layouts try [record blocks](../../tallyho/storage/record_blocks.blood)
 of 2–8,192 whole records totaling 512 bytes to 16 KiB before compression.
 The writer keeps a block only if it beats standalone storage after
 overhead. Oversized records, singletons and unprofitable runs stay
@@ -355,8 +355,8 @@ Run `verify(index)?` to check all postings, records, the canonical FST and
 even skipped tag blocks. A damaged gzip payload behind a valid frame CRC
 can otherwise surface only when a complete header needs that group.
 
-See the [packed](../../tallyho/packed_tests.blood),
-[rectangular](../../tallyho/column_directory_tests.blood),
-[mapped](../../tallyho/mapped_table_tests.blood) and
-[projection](../../tallyho/tag_storage_tests.blood) tests for mixed layouts,
+See the [packed](../../tallyho/postings/packed_tests.blood),
+[rectangular](../../tallyho/storage/column_directory_tests.blood),
+[mapped](../../tallyho/storage/mapped_table_tests.blood) and
+[projection](../../tallyho/storage/tag_storage_tests.blood) tests for mixed layouts,
 reader parity, reloads and corruption cases.

@@ -353,14 +353,14 @@ The comparator builds raw clauses directly. For application input, use
 [`typed_fast_range`](../search/parse-operators.md#fast-ranges), `th typed-fast-range`
 or [`FAST_RANGE`](../search/parse-operators.md). The [CLI tests](../../tests/cli_tools.py)
 compare the converter and parser on fast-only I64 and IP fields.
-[Native tests](../../tallyho/fast_range_tests.blood) also check invalid bounds,
+[Native tests](../../tallyho/fields/fast_range_tests.blood) also check invalid bounds,
 boosts and visibility across pending writes and compaction.
 
 The raw `fast_number_range` clause takes `low` and `high` as signed keys.
 I64 and epoch milliseconds pass through unchanged. U64 subtracts 2⁶³;
 F64 uses the bits of the absolute value, negated for negative inputs.
 `fast_tag_range` takes `lower` and `upper` as the IP version digit followed
-by lowercase hex octets. These follow [Tallyho's schema encoding](../../tallyho/schema.blood).
+by lowercase hex octets. These follow [Tallyho's schema encoding](../../tallyho/fields/schema.blood).
 The test omits the unbounded key and passes both inclusion flags explicitly.
 
 ### Binding-only observations

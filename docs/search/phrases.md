@@ -164,7 +164,7 @@ wrapper also serves as a reference for differential tests.
 
 ### Dense exact pairs
 
-For two distinct words at zero slop, the [matcher](../../tallyho/phrase.blood)
+For two distinct words at zero slop, the [matcher](../../tallyho/phrase/phrase.blood)
 tries a 64-bit position mask per row when both lists cover at least half
 the segment, the field has cached lengths, the distance is below 64 and
 the segment has at most 262,144 rows (2 MiB of masks). It stores the first

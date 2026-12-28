@@ -197,5 +197,5 @@ terms buckets, missing values and sibling metrics.
 
 The fixtures give each document a unique final numeric key. They do
 not cover ties, keyword or JSON sorting, scores or resource limits.
-See the native [page tests](../../tallyho/agg_hit_pages_tests.blood) and
-[JSON tests](../../tallyho/agg_hit_json_tests.blood) for those contracts.
+See the native [page tests](../../tallyho/aggregation/agg_hit_pages_tests.blood) and
+[JSON tests](../../tallyho/aggregation/agg_hit_json_tests.blood) for those contracts.

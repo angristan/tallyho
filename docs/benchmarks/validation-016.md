@@ -74,7 +74,7 @@ The [test data](validation-016.json) list counts by category.
 
 The final focused release suite passed 71 tests with one worker and
 again with eight. The multiworker runs required the
-[parallel paths](../../tallyho/parallel_query_tests.blood)
+[parallel paths](../../tallyho/search/parallel_query_tests.blood)
 to dispatch. The final host also passed 21 resource and concurrency
 checks at each of one, two, four, eight and twelve workers. Five
 optional release tests covered [hard limits](../../tests/hard_cap_tests.blood),
@@ -257,7 +257,10 @@ from Tallyho `9370287f268723f5e12c0dacc5030b76aecc0f81` before
 evaluating `pkgs.nix`. That selects the matching compiler, sealed
 standard library and package sources. See the [static build recipes](../compatibility.md#build-targets)
 for the native and ARM64 CLIs. Keep the compiler cache outside the tree.
-Run these commands from the workspace root:
+The commands below use the original flat source layout at the
+[measured revisions](#which-code-ran). In the current checkout, use
+[package or directory selection](../README.md#development-and-testing)
+instead of the flat glob and file list.
 
 ```bash
 set -euo pipefail

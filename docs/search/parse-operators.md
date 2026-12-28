@@ -145,7 +145,7 @@ Write each path component as a JSON string. The optional second argument
 | `meta:FAST_EXISTS([])` | Nothing: the object root itself cannot be a scalar |
 
 For structural presence, indexed `meta:["p"]@exists` also matches
-`{"p":null}`. See the [synthetic cases](../../tallyho/json_fast_exists_tests.blood)
+`{"p":null}`. See the [synthetic cases](../../tallyho/json/json_fast_exists_tests.blood)
 for repeated objects, literal dots and empty keys.
 
 ### Field validation

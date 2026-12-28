@@ -199,7 +199,7 @@ direction and size across collection and reduction.
 
 The planner rejects a direction without `order_by`, a simultaneous
 `level.order`, and references to other roots, grandchildren or non-scalar
-children, even when reducing zero shards. The [ordering tests](../../tallyho/agg_order_tests.blood)
+children, even when reducing zero shards. The [ordering tests](../../tallyho/aggregation/agg_order_tests.blood)
 cover shard merging, missing values and ties. The optional
 [Tantivy comparison](../testing/aggregation-conformance.md) checks both directions
 for child sums and the ordered hit IDs within each returned bucket.

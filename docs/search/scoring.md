@@ -57,7 +57,7 @@ phrase order, computes `(idf * 2.2) * (tf / (tf + norm))`, and rounds
 each addition in query order. An IDF can round to zero on a very common
 term. Membership still includes that term's hits.
 
-Only `tantivy_f32` uses [`idf_log`](../../tallyho/scoring.blood) for IDF.
+Only `tantivy_f32` uses [`idf_log`](../../tallyho/search/scoring.blood) for IDF.
 It targets the rounding of the [Arm `logf` algorithm](../../THIRD_PARTY_NOTICES.md#arm-optimized-routines)
 used on some Linux systems. It reduces the input to one of 16 intervals,
 evaluates a polynomial in double precision and rounds to `f32`. Earlier
@@ -75,7 +75,7 @@ varies statistics and precision separately. Matching both reduced
 strict reversals, but the collectors still chose different IDs at ties.
 
 For an unfiltered union of optional terms in named fields, the
-[single-precision collector](../../tallyho/precision_union.blood) visits
+[single-precision collector](../../tallyho/search/precision_union.blood) visits
 every posting. It can reuse complete BM25 contributions for common
 lengths and frequencies. Multiple terms need a score and one membership
 bit per row in the current segment. A single term goes straight to the
@@ -221,7 +221,7 @@ also apply.
 ### Reproduce the comparison
 
 ```sh
-blood test tallyho/exact_score_tests.blood --engine native --release
+blood test tallyho/query/exact_score_tests.blood --engine native --release
 blood build --release --opt 3 th.main -o ./th
 python3 -ISB tests/exact_score_conformance.py ./th --binding "$TANTIVY_PATH"
 ```
@@ -285,7 +285,7 @@ matches, since equal base scores can have different weights.
 ### Checking compatibility
 
 ```sh
-blood test tallyho/weight_tests.blood --engine native --release
+blood test tallyho/search/weight_tests.blood --engine native --release
 blood build --release --opt 3 th.main -o ./th
 python3 -ISB tests/weight_conformance.py ./th --binding "$TANTIVY_PATH"
 ```

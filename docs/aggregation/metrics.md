@@ -58,7 +58,7 @@ to `"other"` raises the keyword count to 4. By default, with no values,
   field name and each matching value; JSON also uses the JSON work budget.
   `multi_collect` shares limits across requests and counts before pagination.
 
-See [native tests](../../tallyho/value_count_tests.blood).
+See [native tests](../../tallyho/metrics/value_count_tests.blood).
 
 ## Extended statistics
 
@@ -91,7 +91,7 @@ bounds after merging the counts, totals and scaled moments.
 
 With no samples, `extended_stats` emits no row. With one sample, population
 variance and deviation are zero, population bounds equal the sample and
-sample statistics and bounds are null. The [native tests](../../tallyho/extended_stats_tests.blood)
+sample statistics and bounds are null. The [native tests](../../tallyho/metrics/extended_stats_tests.blood)
 exercise sums at the largest finite value and the smallest subnormal,
 directly and after merging shards.
 
@@ -187,8 +187,8 @@ column. If an entire segment lacks the path, the pinned binding can infer
 a numeric column from `"7"` and count the substitute. Tallyho always uses
 the requested JSON domain, including on such segments.
 
-See [default tests](../../tallyho/metric_missing_tests.blood) and
-[compatibility tests](../../tallyho/tantivy_metric_tests.blood).
+See [default tests](../../tallyho/metrics/metric_missing_tests.blood) and
+[compatibility tests](../../tallyho/metrics/tantivy_metric_tests.blood).
 
 ### Value count observations
 

@@ -53,11 +53,11 @@ From the repository root, `nix-build --no-out-link` runs the library tests
 and builds `th`. `nix-build checks.nix --no-out-link` also checks the
 standalone example’s output and cleanup, the benchmark driver and the CLI.
 For a focused test, [prepare a Blood workspace](benchmarks/methods/search.md#run-blood-directly)
-and select one or more `*_tests.blood` files:
+and select a directory or a `*_tests.blood` file:
 
 ```sh
-blood test tallyho/phrase_tests.blood
-blood test tallyho/idf_tests.blood
+blood test tallyho/phrase/
+blood test tallyho/search/idf_tests.blood
 ```
 
 The [library](../tallyho/) is one Blood package. Keep tests beside the code
@@ -65,13 +65,13 @@ they cover. For a change that spans directories, run `blood test tallyho/ bench/
 and `blood check tallyho cli bench`. The [Nix workspace](../nix/workspace.nix)
 shows which sources each build includes.
 
-| Topic | Follow the implementation |
+| Start in | Follow the implementation |
 | --- | --- |
-| Fields, analysis, JSON | [Building a segment](storage/builder.md) |
-| Writers, snapshots, storage | [Manifest and segment formats](storage/format.md), [flat](storage/flat.md) and [packed](storage/packed.md) layouts |
-| Planning, postings, phrases, search | [Query execution](search/execution.md), [nested queries](search/nested-execution.md), [cached impacts](search/impact.md) |
-| Results, aggregations, metrics | [Combined collection](aggregation/multi-collect.md) and [shard reduction](aggregation/trees.md#combining-shards) |
-| Vectors, answer retrieval | [Standalone graph](retrieval/hnsw.md) and [evidence selection](retrieval/conversations.md#read-the-evidence) |
+| [Fields](../tallyho/fields/), [analysis](../tallyho/analysis/), [JSON](../tallyho/json/) | [Building a segment](storage/builder.md) |
+| [Writers](../tallyho/writer/), [snapshots](../tallyho/index/), [storage](../tallyho/storage/) | [Manifest and segment formats](storage/format.md), [flat](storage/flat.md) and [packed](storage/packed.md) layouts |
+| [Planning](../tallyho/query/), [postings](../tallyho/postings/), [phrases](../tallyho/phrase/), [search](../tallyho/search/) | [Query execution](search/execution.md), [nested queries](search/nested-execution.md), [cached impacts](search/impact.md) |
+| [Results](../tallyho/results/), [aggregations](../tallyho/aggregation/), [metrics](../tallyho/metrics/) | [Combined collection](aggregation/multi-collect.md) and [shard reduction](aggregation/trees.md#combining-shards) |
+| [Vectors](../tallyho/vectors/), [answer retrieval](../tallyho/retrieval/) | [Standalone graph](retrieval/hnsw.md) and [evidence selection](retrieval/conversations.md#read-the-evidence) |
 
 Use [synthetic comparisons](testing/conformance.md) to check agreement with Tantivy
 and [stress tests](testing/stress.md) for publication and recovery. The [drivers](../bench/)

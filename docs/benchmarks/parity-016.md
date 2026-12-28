@@ -581,7 +581,7 @@ allocations and completed work. Neither is a process memory benchmark.
   233,168 bytes. With five workers on a twelve-thread pool they fell
   from 463,536 to 233,704. The first worker now transfers its vector
   to the caller. The other workers hold portions of at most 256 bases
-  at a time. The [merge test](../../tallyho/parallel_query_tests.blood)
+  at a time. The [merge test](../../tallyho/search/parallel_query_tests.blood)
   also checks that merging into the reserved vector makes no allocation.
 - **Failed open.** We committed 24 copies of `mapped_fixture(6144)`
   and damaged the newest map's first byte. At width two the earlier
@@ -590,7 +590,7 @@ allocations and completed work. Neither is a process memory benchmark.
   from 22 to a median of 10 (range 4–16). Each successful directory
   decode charged 726,672 bytes. The workers check for a newer failure
   between maps. Scheduling affects how much work has already started.
-  The [error-order tests](../../tallyho/open_parallel_tests.blood)
+  The [error-order tests](../../tallyho/index/open_parallel_tests.blood)
   exercise both possible failure orders.
 
 The probes measured `std.perf.heap_bytes()` around each

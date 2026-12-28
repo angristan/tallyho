@@ -329,7 +329,7 @@ The example prints `2 vectors`. In a helper, declare
 The CLI uses this opener for saved graphs. A scheduler width of one
 (`BLOOD_THREADS=1` with native `PoolTasks`) or a sidecar under 16 MiB
 uses the serial path. An application can always use `open_ann` directly.
-For a large graph, the [parallel opener](../../tallyho/ann_parallel.blood)
+For a large graph, the [parallel opener](../../tallyho/vectors/ann_parallel.blood)
 validates it while opening the pinned snapshot. It uses up to 12 workers
 per batch to decode segments and, for plausible receipts, compute segment
 hashes. This batching requires 4–1,024 segments and at least 1 MiB across

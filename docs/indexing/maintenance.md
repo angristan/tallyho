@@ -21,7 +21,7 @@ the rewrite saves no segments, or a concurrent commit wins.
 `with_maintenance(root) { ... }` runs that policy in a scoped task while
 the caller works. It joins the task before returning the caller's result
 and a separate maintenance result.
-The [native test](../../tallyho/maintenance_tests.blood) shows the required
+The [native test](../../tallyho/writer/maintenance_tests.blood) shows the required
 task and filesystem services.
 
 Eight 9 MiB documents can compress enough to qualify, yet
@@ -99,7 +99,7 @@ changes stay on the original base. Resolve conflicts explicitly before
 reapplying changes. Only the three functions above signal this worker.
 Other writers can still publish during the scope. Independent scopes can
 stage the same merge, but only one can publish from a given generation.
-See the [concurrency and failure tests](../../tallyho/automatic_tests.blood).
+See the [concurrency and failure tests](../../tallyho/writer/automatic_tests.blood).
 
 ## Collect unreferenced segments
 

@@ -2,7 +2,7 @@
 
 ## Stopword lists
 
-The language presets in [stopwords.blood](tallyho/stopwords.blood) use the
+The language presets in [stopwords.blood](tallyho/analysis/stopwords.blood) use the
 [Snowball lists distributed with Tantivy 0.26.2](https://github.com/quickwit-oss/tantivy/blob/0.26.2/src/tokenizer/stop_word_filter/stopwords.rs),
 sorted and deduplicated. The [English preset](https://github.com/quickwit-oss/tantivy/blob/0.26.2/src/tokenizer/stop_word_filter/mod.rs)
 uses the same 33 words as Tantivy's English filter.
@@ -98,7 +98,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## Arm optimized-routines
 
-`idf_log` in [scoring.blood](tallyho/scoring.blood) adapts the range
+`idf_log` in [scoring.blood](tallyho/search/scoring.blood) adapts the range
 reduction and polynomial from Arm's
 [logf.c](https://github.com/ARM-software/optimized-routines/blob/6af9c3ffa027a5095cea10cc920a969bffd93ba2/math/scalar/ha/logf.c) and
 [logf_data.c](https://github.com/ARM-software/optimized-routines/blob/6af9c3ffa027a5095cea10cc920a969bffd93ba2/math/scalar/ha/logf_data.c).

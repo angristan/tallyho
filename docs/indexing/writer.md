@@ -114,7 +114,7 @@ Each setting is independent. Zero or a value above its maximum returns
 copy. The settings stay with the writer across rollback, publication and
 reload. They are never saved in the index.
 
-The [writer](../../tallyho/writer.blood) releases the previous charge for an
+The [writer](../../tallyho/writer/writer.blood) releases the previous charge for an
 ID before charging its replacement. Typed writes charge the
 logical projection, including any retained source. The 16 MiB document
 limit still applies. Exceeding either buffer limit returns `Limit` and
@@ -204,7 +204,7 @@ Success leaves changes pending. `commit_writer` checks the generation
 again, so a concurrent publication can still make the commit stale.
 Reconsider the entire sequence against the latest base before retrying.
 
-Each [query step](../../tallyho/ordered_delete.blood) puts temporary
+Each [query step](../../tallyho/writer/ordered_delete.blood) puts temporary
 in-memory upserts ahead of the pinned segments before resolving visibility.
 Replacements can hide compact base rows through the same
 [bitmap](../search/execution.md#snapshot-and-scoring) used by readers. The visitor

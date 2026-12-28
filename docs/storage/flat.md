@@ -22,7 +22,7 @@ map first, then the still-visible base rows. A full rewrite with up to
 stream. Larger edits use the ordinary segment traversal. A suffix merge
 still preserves deletes needed to hide older documents.
 
-During an ordered rewrite, the [compactor](../../tallyho/compaction.blood)
+During an ordered rewrite, the [compactor](../../tallyho/writer/compaction.blood)
 can use stored word codes directly when each spelling is already one
 normalized token. It checks the stored record just as a point read does,
 reconstructs postings and positions from the codes, then translates
@@ -71,7 +71,7 @@ The reader also packs hidden rows into 64-bit words. An append refresh
 sets the newly hidden bits. This lets [live-frequency scans](../search/execution.md#competitive-eligibility)
 and column filters skip work on unaffected rows.
 
-The [paged header](../../tallyho/pages.blood) follows the common codes and
+The [paged header](../../tallyho/storage/pages.blood) follows the common codes and
 IDs. It contains, in order:
 
 1. A u32 byte count for the metadata stored after the records, then one
@@ -162,13 +162,13 @@ the touched rows in each 4,096-row window, including rows with score zero.
 Top-k can skip windows with a losing upper bound. Highly skewed list sizes
 use [MaxScore](../search/execution.md#block-max-maxscore) with the same resolved
 lists and weights. Exact counts still include losing rows. Updates can
-reuse this ordered base and [merge winners](../../tallyho/ordered_merge.blood)
+reuse this ordered base and [merge winners](../../tallyho/writer/ordered_merge.blood)
 with newer rows by score and stable ID. A tie across segments can require
 temporary numbered IDs. The heap retains row addresses even for a deep
 offset, and only the returned hits keep owned IDs.
 
 For a constant-score union such as a fuzzy prefix, the
-[bitmap collector](../../tallyho/term_union.blood) can mark rows directly
+[bitmap collector](../../tallyho/search/term_union.blood) can mark rows directly
 from paged postings. It handles full frames of 128 single occurrences
 with gap widths below eight bits and one-byte positions. It checks row
 and position bounds, the canonical width and padding. Other frames use

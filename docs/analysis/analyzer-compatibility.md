@@ -20,11 +20,11 @@ original byte span and position.
 
 | Language | `language` or `.Stem` argument |
 | --- | --- |
-| [English](../../tallyho/english_snowball.blood) | `en_snowball` |
-| [French](../../tallyho/french_snowball.blood) | `fr_snowball` |
-| [German](../../tallyho/german_snowball.blood) | `de_snowball` |
-| [Spanish](../../tallyho/spanish_snowball.blood) | `es_snowball` |
-| [Italian](../../tallyho/italian_snowball.blood) | `it_snowball` |
+| [English](../../tallyho/analysis/english_snowball.blood) | `en_snowball` |
+| [French](../../tallyho/analysis/french_snowball.blood) | `fr_snowball` |
+| [German](../../tallyho/analysis/german_snowball.blood) | `de_snowball` |
+| [Spanish](../../tallyho/analysis/spanish_snowball.blood) | `es_snowball` |
+| [Italian](../../tallyho/analysis/italian_snowball.blood) | `it_snowball` |
 
 ### German analysis
 
@@ -75,7 +75,7 @@ let french = with_stopwords(config, "fr")?
 let analyzer = Analyzer { tokenizer: .Some(move french) }
 ```
 
-The [presets](../../tallyho/stopwords.blood) contain these distinct entries
+The [presets](../../tallyho/analysis/stopwords.blood) contain these distinct entries
 before folding or adding custom words:
 
 | Code | Language | Words |
@@ -120,7 +120,7 @@ Use the same analyzer for every batch. Writers compare the default analyzer and 
 Preserve the distinction between an inherited analyzer and an explicit
 declaration. With the [extensions that select a tokenizer](analysis.md#analysis-order),
 omission and `Tokenizer {}` are equivalent. Otherwise omission selects legacy analysis.
-[Compatibility checks](../../tallyho/index.blood) compare tokenizer kind,
+[Compatibility checks](../../tallyho/index/index.blood) compare tokenizer kind,
 effective language, lowercase and folding flags, byte cutoff, regex pattern,
 normalized stopword and compound sets, analyzed synonym mappings and
 exact shingle width. Order and duplicates in either set are immaterial.

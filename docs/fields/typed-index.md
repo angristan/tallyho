@@ -86,7 +86,7 @@ the whole typed input, including that string, in the record. The raw
 | 9–11, retention | All fields in ordinary groups and application string | Original typed input |
 
 `get_typed` always returns the application string in `TypedDocument.stored`.
-In formats 9–11, [raw retrieval](../../tallyho/selective.blood) puts stored
+In formats 9–11, [raw retrieval](../../tallyho/fields/selective.blood) puts stored
 text and JSON object strings in `text`, literal keys in `tags` and encoded
 numeric keys in `numbers`. The private record envelope stays internal.
 

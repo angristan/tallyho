@@ -16,7 +16,7 @@ schema, analyzer, segment IDs and framing all count toward the separate
 
 ## Rebuild from a source scan
 
-Use [`commit_rebuild(root, batch, checkpoint)`](../../tallyho/rebuild.blood)
+Use [`commit_rebuild(root, batch, checkpoint)`](../../tallyho/writer/rebuild.blood)
 for an untyped rescan that can replace most or all of an index. **Omitted
 IDs survive.** List confirmed removals in `batch.deletes`. For example,
 given live IDs `a` and `b`:
@@ -150,11 +150,11 @@ durable publication can the writer unlink superseded files. Open readers
 keep their pinned mappings and owned frames.
 
 For [segment frames](../storage/format.md#framing) larger than 64 KiB, the
-[writer](../../tallyho/storage.blood) sends the prefix, directory, data and
+[writer](../../tallyho/storage/storage.blood) sends the prefix, directory, data and
 checksum directly to the same temporary file. This avoids allocating a
 second buffer the size of the segment. The checksum still covers the
 prefix and directory. A failed write aborts the temporary file. The
-[boundary tests](../../tallyho/writer_boundary_tests.blood) inject a failure at
+[boundary tests](../../tallyho/writer/writer_boundary_tests.blood) inject a failure at
 each write and at file sync, then compare the retry with the single-buffer
 encoding.
 

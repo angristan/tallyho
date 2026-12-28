@@ -102,7 +102,7 @@ sort last in either direction.
 ## Reproduce the comparison
 
 ```sh
-blood test tallyho/agg_compatibility_tests.blood
+blood test tallyho/aggregation/agg_compatibility_tests.blood
 blood build --release --opt 3 th.main -o ./th
 python3 -ISB tests/aggregation_compatibility.py ./th --binding "$TANTIVY_PATH"
 ```
@@ -111,5 +111,5 @@ The [comparison](../../tests/aggregation_compatibility.py) imports the trusted
 Tantivy 0.26.2 binding in a separate worker. It uses synthetic ordinary and
 JSON fields. The binding returns NaN for undefined percentiles; the worker
 verifies this before converting them to JSON nulls. The
-[native tests](../../tallyho/agg_compatibility_tests.blood) also check shard
+[native tests](../../tallyho/aggregation/agg_compatibility_tests.blood) also check shard
 reuse, nested buckets, invalid requests, budgets and JSON round trips.

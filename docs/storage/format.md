@@ -16,8 +16,8 @@ files, run [`th verify INDEX`](#verification).
 ## Compatibility
 
 Readers accept legacy formats 1 and 2. For new writes, choose the highest
-applicable row from 3 onward. The [manifest writer](../../tallyho/storage.blood)
-uses the declarations; the [segment writer](../../tallyho/directory.blood)
+applicable row from 3 onward. The [manifest writer](../../tallyho/storage/storage.blood)
+uses the declarations; the [segment writer](../../tallyho/storage/directory.blood)
 uses the metadata needed to represent them. Where the segment column
 says **3 or 4**, an explicit default tokenizer selects 4.
 
@@ -45,7 +45,7 @@ on indexed paths. [Schemaless JSON](../fields/json-fields.md) uses ordinary fiel
 
 ### Extension bits
 
-The [frame version](../../tallyho/analysis_format.blood) is the base ORed
+The [frame version](../../tallyho/storage/analysis_format.blood) is the base ORed
 with the applicable extension bits. For example, `0x308` combines
 `FILTER_FORMAT` and `RECORD_FORMAT` on base 8.
 
@@ -85,7 +85,7 @@ documents. See [compatibility and upgrades](../compatibility.md).
 
 The manifest guards for record blocks, JSON paths, position dictionaries and alternate
 directories protect against older writers that read only `CURRENT` before
-appending. The guards live in the frame version. [Publication](../../tallyho/transaction.blood)
+appending. The guards live in the frame version. [Publication](../../tallyho/writer/transaction.blood)
 adds the bits for every new segment and retains the old bits if any old
 segment survives. A partial merge can therefore leave a guard set after
 the last use of that encoding. A full rewrite derives the guards from
@@ -110,7 +110,7 @@ typed indexes. The last ID is the generation, or zero for an empty list.
 
 ### Inline frames and packs
 
-Since 0.11, the [writer](../../tallyho/inline.blood) sets `TAIL_FORMAT` exactly
+Since 0.11, the [writer](../../tallyho/storage/inline.blood) sets `TAIL_FORMAT` exactly
 when the manifest embeds frames or references a pack. The JSON is
 unchanged. After it come the following fields, with all integers
 little-endian:
@@ -140,7 +140,7 @@ Single frames, descriptors and packs always use their original layout.
 Each range covers 1–24 consecutive IDs. Ranges are ordered and disjoint.
 Packs precede the inline range. Standalone files can precede, separate or
 follow ranges, so the inline run need not end at the current generation.
-The [reader](../../tallyho/inline_reader.blood) resolves any uncovered ID
+The [reader](../../tallyho/storage/inline_reader.blood) resolves any uncovered ID
 to its own `seg-<id>.th`. The limit of 26,213 descriptors leaves room
 for the three initial counts and the longer digest in a separate 1 MiB
 allowance. `CURRENT` can occupy at most 2,240 KiB in total.
@@ -202,11 +202,11 @@ full size before taking the publication lock. The variable area follows:
    The declaration count (at most 1,024) precedes unchanged tuples of
    field name, language, synonyms and optional tokenizer. Names must be
    valid, unique and at most 1,024 bytes. With `0x100`, append one
-   [filter record](../../tallyho/analysis_format.blood) for the default,
+   [filter record](../../tallyho/storage/analysis_format.blood) for the default,
    then one per tuple in order, including unfiltered analyzers. Each
    record packs a count (0–1,024), that many nonempty dictionary strings
    (up to 256 bytes each) and a width (0 for off, otherwise 2–4).
-   With `0x1000`, append one [chain record](../../tallyho/chain_format.blood)
+   With `0x1000`, append one [chain record](../../tallyho/storage/chain_format.blood)
    for each analyzer in the same order, after all `0x100` records if present.
    Each chain begins with a count (0–16) of ordered filters. Tags 0, 1
    and 2 mean lowercase, ASCII folding and alphanumeric-only. Tag 3 carries
@@ -221,9 +221,9 @@ full size before taking the publication lock. The variable area follows:
    dictionary entries; `0` keeps the default rule. At least one flag must
    be `1`. The manifest derives this bit from analyzer declarations even
    when no row uses the analyzer.
-   Formats 9–11 then pack the [field layout](../../tallyho/capabilities.blood),
+   Formats 9–11 then pack the [field layout](../../tallyho/fields/capabilities.blood),
    preserving explicit flags separately from omissions. With `0x400`,
-   [indexed text flags](../../tallyho/text_options.blood) use bits 9–10 for
+   [indexed text flags](../../tallyho/fields/text_options.blood) use bits 9–10 for
    `index_option` (0 omitted, 1 basic, 2 freq, 3 position) and bits 11–12
    for `fieldnorms` (0 omitted, 1 false, 2 true). Bits 0–8 are unchanged.
    The frame bit must agree with the presence of these declarations.
@@ -244,7 +244,7 @@ full size before taking the publication lock. The variable area follows:
    When repeated text is enabled, each row's value order follows its extents.
 7. Formats 10 and 11 append the optional [path dictionary](#json-path-dictionary),
    then a packed vector of
-   [JSON projections](../../tallyho/json_projection.blood) per row, prefixed
+   [JSON projections](../../tallyho/json/json_projection.blood) per row, prefixed
    by its byte length as a varint. Rows without projected JSON have an
    empty vector.
 
@@ -268,7 +268,7 @@ varint ID. All other fields keep their inline encodings. IDs follow first
 use across rows, fields and groups. Groups within each field still sort
 by encoded path. IDs have no meaning outside their segment.
 
-The [writer](../../tallyho/json_path_table.blood) considers segments with
+The [writer](../../tallyho/json/json_path_table.blood) considers segments with
 at least eight rows. It falls back to inline paths if the table exceeds
 16,384 entries or 1 MiB of length-prefixed strings, or if replacing paths
 would save less than 64 bytes after allowing for the table and a three-byte
@@ -321,7 +321,7 @@ and any [prepared transaction](../indexing/writer.md).
 
 - **Postings.** Positional blocks separate frequencies and final positions
   from position deltas for up to 128 rows. `decode_blocks` reads positions
-  too. The [codec tests](../../tallyho/blocks_tests.blood) use `encode_blocks`
+  too. The [codec tests](../../tallyho/postings/blocks_tests.blood) use `encode_blocks`
   for the directory layout and `encode_list` to allow compact headers.
   `block_counts` reads frequencies and final positions, `skip_blocks` selects
   a half-open row range and `block_bounds` exposes the first row, last row
@@ -367,9 +367,9 @@ checks retained typed source against the indexed fields. From format 4
 it also reanalyzes text and compares token counts and position extents.
 It does not rebuild every posting from source.
 
-For formats 10 and 11, open checks [JSON structure](../../tallyho/json_directory.blood),
+For formats 10 and 11, open checks [JSON structure](../../tallyho/json/json_directory.blood),
 including required projected roots and the absence of tokens on fast-only
-strings. `get`, `get_typed` and live merges [replay](../../tallyho/json_index.blood)
+strings. `get`, `get_typed` and live merges [replay](../../tallyho/json/json_index.blood)
 each selected row from source. `verify` replays every row, including
 superseded ones. Replay uses the pinned analyzers for indexed strings
 and compares the packed projection byte for byte. A mismatch gives

@@ -249,7 +249,7 @@ array roots, trailing data and malformed escapes.
 | true | true | Both operations share one analyzed projection |
 | false | false | Stored only; enable `stored` explicitly or set `retain_source`. No projection |
 
-Each [projected field](../../tallyho/json_projection.blood) has a root count
+Each [projected field](../../tallyho/json/json_projection.blood) has a root count
 and sorted path groups with presence, nulls, scalar keys and decoded strings
 in source order. `typed_fast_exists(schema, "meta")` tests a fast root.
 [Missing buckets](../aggregation/selections.md#missing-fields) count absent indexed or fast roots. Ordinary
@@ -268,13 +268,13 @@ and number spelling. `get` places them in `text`. `retain_source: true`
 keeps the full typed document and requires every field to be stored.
 With retention off, `stored: .Some(false)` hides a field from both fetches,
 but **private records still contain every JSON object**. Both fetches,
-live merges and `verify` [replay the source](../../tallyho/json_index.blood)
+live merges and `verify` [replay the source](../../tallyho/json/json_index.blood)
 and compare the packed projection, using pinned analyzers for indexed
 strings. A mismatch gives `Error.Corrupt`. Verification includes superseded rows.
 
 ### Limits
 
-[Projection budgets](../../tallyho/json_projection.blood) apply across all
+[Projection budgets](../../tallyho/json/json_projection.blood) apply across all
 JSON fields and repeated roots in one document. Exceeding a budget gives
 `Error.Limit`.
 

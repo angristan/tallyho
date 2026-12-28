@@ -153,14 +153,14 @@ Deleted and superseded rows contribute to statistics but cannot appear
 as hits. Compaction can change scores when you reload the snapshot.
 
 The [Tantivy comparison](../testing/json-conformance.md#compare-json-string-scores-with-tantivy) covers terms and
-both adjacent and gapped exact phrases. The [local scoring tests](../../tallyho/json_scoring_tests.blood)
+both adjacent and gapped exact phrases. The [local scoring tests](../../tallyho/json/json_scoring_tests.blood)
 also check ordered slop, boosts, explanations and projection fallback.
-See the [position tests](../../tallyho/json_positions_tests.blood) for
+See the [position tests](../../tallyho/json/json_positions_tests.blood) for
 explicit offsets and opt-in slop.
 
 ## Snapshot postings
 
-When opening a snapshot, Tallyho tries to build [in-memory postings](../../tallyho/json_postings.blood)
+When opening a snapshot, Tallyho tries to build [in-memory postings](../../tallyho/json/json_postings.blood)
 for indexed JSON in formats 10 and 11. Fast-only fields have no tokens.
 Each field, path and token identifies a list of live rows with occurrence
 counts, plus a physical document frequency for [score comparisons](#statistics).
@@ -169,7 +169,7 @@ counts, plus a physical document frequency for [score comparisons](#statistics).
 - For longer phrases, a missing word rules out the segment. Otherwise
   Tallyho visits the shortest live list and checks positions in each
   candidate's projected strings, even for a repeated word like `red red`.
-- A [term set](../../tallyho/json_set.blood) merges the lists for distinct
+- A [term set](../../tallyho/json/json_set.blood) merges the lists for distinct
   analyzed spellings. A heap holds one pending row per nonempty list.
   Overlapping lists emit a row only once, in segment row order. For
   `explain`, Tallyho seeks the requested row in each list until one matches.
@@ -192,9 +192,9 @@ for them before matching rows.
 
 Statistics, BM25 weights, lookups, seeks, hit visits and scans share the [10 million
 work units](json-fields.md#limits) across clauses and segments.
-A [weight calculation](../../tallyho/json_scoring.blood) costs one unit plus
+A [weight calculation](../../tallyho/json/json_scoring.blood) costs one unit plus
 the UTF-8 byte length of each analyzed word, charged per occurrence in
-the clause, once across all segments. For example, the [budget test](../../tallyho/json_posting_budget_tests.blood)
+the clause, once across all segments. For example, the [budget test](../../tallyho/json/json_posting_budget_tests.blood)
 for `red red`, `red fox` and `red` charges two document frequency lookups
 and 20 units for five three-byte words, even though `red fox` has no hits.
 
@@ -202,7 +202,7 @@ A set merge charges each heap step, including duplicate rows. During a
 token scan each string costs one unit and each token costs one plus its
 UTF-8 byte length, multiplied by one plus the pattern byte length for
 regexes, by `2 × distance + 1` for fuzzy matches, by two for ranges, or by
-the binary search cost for sets. [Phrase scans](../../tallyho/json_query.blood)
+the binary search cost for sets. [Phrase scans](../../tallyho/json/json_query.blood)
 charge separately for string visits, temporary slots, token comparisons
 and positional checks. Preparing the slop merge order and merging positions
 consume the same budget. With shared positions, every string visit is

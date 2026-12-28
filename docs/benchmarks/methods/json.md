@@ -121,15 +121,15 @@ Fixed key, hidden fields. Add 16 framing bytes per segment to the totals.
 
 - **Records:** 161 bytes/row for JSON versus 27 for flat. The JSON
   [record](../../storage/format.md#data) keeps the original object for replay.
-  [`get_typed`](../../../tallyho/typed_index.blood) checks the projection
+  [`get_typed`](../../../tallyho/fields/typed_index.blood) checks the projection
   against that object even when `stored` is false. Changing visibility
   here only changes manifest lengths (`false` versus `true`).
 - **Paths:** switching from one description key to 16 of equal length
   left JSON sizes unchanged. Shortening it by 22 bytes saved 22 record
-  bytes and 44 header bytes per indexed row. [Path encoding](../../../tallyho/json_fields.blood)
+  bytes and 44 header bytes per indexed row. [Path encoding](../../../tallyho/json/json_fields.blood)
   writes `_` and two hex digits per key byte. Fast-only rows also saved
   one byte in the packed row length when it fell below 128.
-- **Projection:** from the [packed layout](../../../tallyho/json_directory.blood),
+- **Projection:** from the [packed layout](../../../tallyho/json/json_directory.blood),
   a fixed fast row costs 139 bytes: 2 for row length, 8 for vector and
   field metadata, 60 for the two length-prefixed paths, 12 for flags and
   sequence counts, 11 for numeric keys and 46 for the string (42 bytes
@@ -138,7 +138,7 @@ Fixed key, hidden fields. Add 16 framing bytes per segment to the totals.
   unsigned key. Both domains preserve the same integer.
 - **Tokens:** enabling indexing added exactly 204800 header bytes, or
   50 per row: 36 analyzed text bytes plus seven lengths and seven
-  positions, alongside the decoded string. JSON [term lookups](../../../tallyho/json_postings.blood)
+  positions, alongside the decoded string. JSON [term lookups](../../../tallyho/json/json_postings.blood)
   can use a snapshot cache built from the projection. No ordinary
   posting or FST bytes were written for JSON in these cases.
 

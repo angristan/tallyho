@@ -37,7 +37,7 @@ Compaction can change the order. Use [search](../search/syntax.md) for ranked re
   with one distinct value, the dictionary and ordinal count suffice.
   With [grouped tags or numeric ranges](../search/syntax.md#global-filters), at most
   one exact `tags` entry and no `allowed_ids`, `count` can intersect
-  [column masks](../../tallyho/filters.blood) with visibility and count set
+  [column masks](../../tallyho/query/filters.blood) with visibility and count set
   bits. Other filter combinations and `visit_ids` check matching rows
   individually.
 - A single required or optional clause without nodes can scan directly
@@ -274,10 +274,10 @@ With `std.tasks.Tasks`, `search_parallel_cancellable` can split
 Workers share the flag and all join before return. Completed errors
 survive cancellation in storage order for posting checks and base
 range order for ranking. Use `search_cancellable` without a task pool.
-[`top_k_parallel`](../../tallyho/parallel_query.blood) takes no stop flag.
+[`top_k_parallel`](../../tallyho/search/parallel_query.blood) takes no stop flag.
 For cancellable hits, use a counted call and take `page.hits` on success.
 
-Both [custom collectors](../../tallyho/custom.blood) may have called your
+Both [custom collectors](../../tallyho/results/custom.blood) may have called your
 callback before cancellation. Keep results local and publish them only
 on `.Some`. Returning `.None` from the scoring callback rejects just that
 match; `.None` from the search cancels the whole result.

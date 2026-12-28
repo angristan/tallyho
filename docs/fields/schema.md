@@ -304,7 +304,7 @@ With the trusted Python binding's `site-packages` directory in
 `TANTIVY_PATH`, run the [synthetic comparison](../../tests/ip_conformance.py):
 
 ```sh
-blood test tallyho/ip_mapped_tests.blood
+blood test tallyho/fields/ip_mapped_tests.blood
 blood build --release --opt 3 th.main -o ./th
 python3 -ISB tests/ip_conformance.py ./th --binding "$TANTIVY_PATH"
 ```

@@ -188,7 +188,7 @@ with `max_values: 150000` cannot each retain 110,000 distinct keys.
 Zero and unsupported level kinds return `Invalid`. Exceeding a limit
 returns `Limit` without partial results. The engine keeps exact keys and
 samples, so larger limits may cost more memory. The other [limits](#limits)
-still apply. [Capacity tests](../../tallyho/exact_capacity_tests.blood)
+still apply. [Capacity tests](../../tallyho/metrics/exact_capacity_tests.blood)
 
 ## Typed numeric fields
 
@@ -328,7 +328,7 @@ expanded input and 16 MiB of planned output. In a tree or
 [multi-collect](multi-collect.md) request, the base query and all tree
 selections share these limits per index.
 
-See the [typed aggregation tests](../../tallyho/typed_aggregate_tests.blood)
+See the [typed aggregation tests](../../tallyho/aggregation/typed_aggregate_tests.blood)
 for numeric edge cases and shard compatibility. The optional
 [Tantivy comparison](../testing/aggregation-conformance.md) covers shared cases.
 Use `count_values: true` to match Tantivy's range and histogram counts

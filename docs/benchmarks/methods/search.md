@@ -274,7 +274,7 @@ and `cached_impacts` with `parallel_top` (`Invalid`). Choose independently
 for each collector. Both parallel collectors can run in the same trial.
 See [flag tests](../../../bench/main_tests.blood) and [query eligibility](../../search/execution.md#parallel-counted-or).
 
-[`parallel_open`](../../../tallyho/open_parallel.blood) works with any valid
+[`parallel_open`](../../../tallyho/index/open_parallel.blood) works with any valid
 combination. It needs 2–1,024 maps, at least two of 256 KiB or more,
 and a pool width of at least two to split decoding. Otherwise opening
 stays serial. Decoding uses up to 12 workers.

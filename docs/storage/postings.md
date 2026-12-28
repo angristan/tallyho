@@ -62,7 +62,7 @@ The dictionary supplies the physical document frequency, length and
 CRC32 of each list. On mapped segments, `term_bytes` checks the whole
 list CRC before a scan or seek. In-memory segments skip this CRC.
 Version 3 introduced a compact alternative to the version 2 directory.
-Both use the same [block payload](../../tallyho/blocks.blood), including
+Both use the same [block payload](../../tallyho/postings/blocks.blood), including
 in later segment formats. See [format 1](#positional-postings-format-1) for legacy lists.
 
 ### Posting detail
@@ -186,13 +186,13 @@ with row IDs that fit in u32. After the packed gaps, read:
    the absolute position and the rest are positive deltas. Every
    reconstructed position must precede the stored last position.
 
-The [encoder](../../tallyho/position_encoder.blood) tries each block
+The [encoder](../../tallyho/postings/position_encoder.blood) tries each block
 independently when `patterns` is enabled (default `false`). It keeps a
 dictionary only if it saves at least 32 bytes against the minimum
 ordinary size after the gaps (`128 + occurrences` bytes). Any miss,
 including a short tail, leaves that block ordinary.
 
-Even a count scan [checks](../../tallyho/position_patterns.blood) dictionary
+Even a count scan [checks](../../tallyho/postings/position_patterns.blood) dictionary
 deltas, exact stream lengths, code bounds and first-use order. Every
 entry must be used. The header maximum and occurrence total reflect
 all 128 rows, counting repeated codes each time. Phrase cursors and full
