@@ -15,18 +15,24 @@ let
   '' + ''
     blood test tallyho/ ${pkgs.lib.optionalString withBench "bench/"}
   '';
-  binaries = ''
+  checks = ''
     blood check ${packages}
     blood lint ${packages}
-    ${build "th.main" "$out/bin/th"}
-    ${pkgs.lib.optionalString withBench ''
-      blood build --release --opt 3 measure.main -o "$TMPDIR/bench-th"
-    ''}
+  '';
+  cli = build "th.main" "$out/bin/th";
+  benchmark = pkgs.lib.optionalString withBench ''
+    blood build --release --opt 3 measure.main -o "$TMPDIR/bench-th"
+  '';
+  binaries = checks + ''
+    ${cli}
+    ${benchmark}
   '';
   run = name: commands: pkgs.runCommand name pkgs.bloodBuild (prepare + commands);
 in
-# One workspace locally; CI can run the same commands on two runners.
+# Local builds share one workspace. CI can build the CLI and benchmark driver independently.
 (run "tallyho" (tests + binaries)) // {
   tests = run "tallyho-tests" tests;
   binaries = run "tallyho-binaries" binaries;
+  cli = run "tallyho-cli" cli;
+  checks = run "tallyho-checks" (checks + benchmark);
 }

@@ -51,16 +51,20 @@ memory. Old mappings can hold disk space until readers close.
 
 From the repository root, `nix-build --no-out-link` runs the library tests
 and builds `th`. Run `nix-build checks.nix --no-out-link` for the full suite.
-[CI](../.github/workflows/ci.yml) splits it across two Linux x86-64 runners
-on pushes and pull requests. To repeat one job locally:
+[CI](../.github/workflows/ci.yml) runs three jobs in parallel on Linux x86-64
+for pushes and pull requests. To repeat one job locally:
 
-- `nix-build checks.nix -A tests --no-out-link` runs the library and benchmark
+- `nix-build checks.nix -A ci.tests --no-out-link` runs the library and benchmark
   tests.
-- `nix-build checks.nix -A integration --no-out-link` runs `blood check` and
-  `blood lint`, builds the static CLI and benchmark driver in release mode,
-  and runs the CLI integration tests. It also builds the standalone
+- `nix-build checks.nix -A ci.integration --no-out-link` builds the static CLI
+  in release mode and runs the CLI integration tests. It also builds the standalone
   [quickstart](../examples/quickstart/default.nix) from a local Git mirror
   of the proposed library and checks its output and cleanup.
+- `nix-build checks.nix -A ci.checks --no-out-link` runs `blood check` and
+  `blood lint` on all three packages and builds the benchmark driver in release mode.
+
+The original `-A tests` and `-A integration` targets still work. The latter
+combines `ci.integration` and `ci.checks` in one build.
 
 With Blood 0.0.25, run `blood pkg fetch` from the repository root. To work
 offline with Nix, run these tests inside the [temporary workspace setup](benchmarks/methods/search.md#run-blood-directly)
@@ -78,7 +82,7 @@ shows which sources each build includes.
 
 When changing the Blood pin, update [the workspace](../workspace.blood)
 and [Nix recipe](../nix/blood.nix) together and run `blood pkg update`.
-CI caches Blood and its sealed standard library together. Both jobs verify
+CI caches Blood and its sealed standard library together. Each job verifies
 the export before importing it. If the cache is missing or fails verification,
 Nix builds Blood from the pinned inputs. Only the integration job on a push
 to `main` can save a verified export.

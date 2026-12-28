@@ -17,7 +17,9 @@ jobs:
           - target: tests
             name: Blood tests
           - target: integration
-            name: Checks, release builds and integration
+            name: Static CLI and quickstart integration
+          - target: checks
+            name: Type check, lint and benchmark build
     env:
       # SHA-256 of `nix-store --export` for blood.unwrapped on x86_64-linux.
       BLOOD_EXPORT_SHA256: f362de8b1d328d97eae1daf5266f6e19fdfcfbedc4a6e397e03aef3990686636
@@ -94,7 +96,7 @@ jobs:
       - name: Run ${{ matrix.target }}
         env:
           NIX_REMOTE: daemon
-        run: nix-build checks.nix -A ${{ matrix.target }} --no-out-link --option allow-import-from-derivation false --cores 4
+        run: nix-build checks.nix -A ci.${{ matrix.target }} --no-out-link --option allow-import-from-derivation false --cores 4
 
       - name: Export the compiler after a successful build
         if: >-

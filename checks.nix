@@ -20,4 +20,10 @@ in
 (check app) // {
   inherit (app) tests;
   integration = check app.binaries;
+
+  # Only the CLI is needed by the integration tests.
+  ci = {
+    inherit (app) tests checks;
+    integration = check app.cli;
+  };
 }
