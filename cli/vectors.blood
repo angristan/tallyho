@@ -24,7 +24,7 @@ priv fn check_dimension(mut dimensions: Map<str, u64>, embedding: tallyho.Embedd
     if dimensions.values_view()[slot] != embedding.values.len() { fail tallyho.Error.Invalid }
 }
 
-priv fn commit_vectors(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+priv fn commit_vectors(root: str) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
     let input = request<VectorBatch>()?
     let batch = tallyho.TypedBatch {
         schema: move input.schema, analyzer: move input.analyzer, deletes: move input.deletes
@@ -52,5 +52,5 @@ priv fn commit_vectors(root: str) -> str needs { std.sys.Stdio, std.sys.Fs } fai
         }
         batch.documents.push(move doc)
     }
-    std.json.encode(Receipt { generation: tallyho.commit_typed(root, batch)? })
+    tallyho.commit_typed(root, batch)?
 }

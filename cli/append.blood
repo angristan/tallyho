@@ -16,7 +16,7 @@ priv struct AppendReceipt { generation: u64, ids: Vec<str> }
 priv struct StaleAppend {}
 
 // Keep generated IDs private until the same writer has published the batch.
-priv fn append(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
+priv fn append(root: str) -> AppendReceipt needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
     let batch = request<AppendRequest>()?
     if batch.documents.is_empty() { fail tallyho.Error.Invalid }
     let writer = if batch.schema is .Some(schema) {
@@ -30,5 +30,5 @@ priv fn append(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Er
         tallyho.commit_checkpoint(mut writer, payload)?
     } else { tallyho.commit_writer(mut writer)? }
     let .Some(generation) = result else { fail StaleAppend {} }
-    line(std.json.encode(AppendReceipt { generation, ids: move ids }))?
+    AppendReceipt { generation, ids: move ids }
 }

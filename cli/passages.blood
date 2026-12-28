@@ -32,10 +32,11 @@ priv fn bound_vectors(plan: tallyho.PassagePlan, mut item: PassageCommit)
     vectors
 }
 
-priv fn commit_passages(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
+priv fn commit_passages(root: str) -> tallyho.PassageReceipt
+    needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
     let item = request<PassageCommit>()?
     let .Some(update) = tallyho.plan_passages(root, item.batch)? else { fail StaleAppend {} }
     let vectors = bound_vectors(tallyho.passage_plan(update), mut item)?
     let .Some(receipt) = tallyho.publish_passages(move update, vectors)? else { fail StaleAppend {} }
-    line(std.json.encode(receipt))?
+    receipt
 }

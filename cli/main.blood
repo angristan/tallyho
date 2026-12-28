@@ -3,6 +3,9 @@ namespace th
 @derive(Copy, std.Json)
 priv struct Receipt { generation: u64 }
 
+@derive(Copy)
+priv struct ReceiptError { generation: u64 }
+
 @derive(std.Json)
 priv struct Checkpoint { batch: tallyho.Batch, payload: str }
 
@@ -54,6 +57,16 @@ priv fn line(value: str) needs { std.sys.Stdio } fails { tallyho.Error } {
     std.sys.Stdio.write_out_no_sigpipe("$value\n") catch { _ => fail .Io }
 }
 
+// Only stdout can fail here. Keep the generation returned by this operation
+// even if another writer publishes before we report the error.
+priv fn write_receipt<T: std.Json>(generation: u64, value: T) needs { std.sys.Stdio } fails { ReceiptError } {
+    line(std.json.encode(value)) catch { _ => fail ReceiptError { generation } }
+}
+
+priv fn write_generation(generation: u64) needs { std.sys.Stdio } fails { ReceiptError } {
+    write_receipt(generation, Receipt { generation })?
+}
+
 priv fn command_arity(op: str) -> u64 fails { tallyho.Error } {
     match op {
         "help" | "--help" | "-h" | "typed-document" | "typed-clause" | "typed-range" | "typed-fast-range" | "typed-filter" => 1,
@@ -83,13 +96,52 @@ priv fn command_arity(op: str) -> u64 fails { tallyho.Error } {
     }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error, StaleAppend } {
+priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { tallyho.Error, StaleAppend, ReceiptError } {
     if args.is_empty() { fail tallyho.Error.Invalid }
     let op = args[0].replace("_", "-")
     if args.len() != command_arity(op)? { fail tallyho.Error.Invalid }
     match op {
         "help" | "--help" | "-h" => line(help())?,
-        "append" => append(args[1])?,
+        "append" => {
+            let receipt = append(args[1])?
+            write_receipt(receipt.generation, receipt)?
+        },
+        "commit" => {
+            let batch = request<tallyho.Batch>()?
+            write_generation(tallyho.commit(args[1], batch)?)?
+        },
+        "commit-typed" => {
+            let batch = request<tallyho.TypedBatch>()?
+            write_generation(tallyho.commit_typed(args[1], batch)?)?
+        },
+        "import-json" => {
+            let batch = request<tallyho.JsonBatch>()?
+            write_generation(tallyho.commit_json(args[1], batch)?)?
+        },
+        "import-json-with-payload" => {
+            let item = request<JsonCheckpoint>()?
+            write_generation(tallyho.commit_json_with_payload(args[1], item.batch, item.payload)?)?
+        },
+        "commit-with-payload" => {
+            let item = request<Checkpoint>()?
+            write_generation(tallyho.commit_with_payload(args[1], item.batch, item.payload)?)?
+        },
+        "commit-typed-with-payload" => {
+            let item = request<TypedCheckpoint>()?
+            write_generation(tallyho.commit_typed_with_payload(args[1], item.batch, item.payload)?)?
+        },
+        "commit-text" => {
+            let receipt = commit_text(args[1], args[2])?
+            write_receipt(receipt.generation, receipt)?
+        },
+        "commit-vectors" => write_generation(commit_vectors(args[1])?)?,
+        "compact" => write_generation(tallyho.compact(args[1])?)?,
+        "maintain" => {
+            let result = tallyho.maintain(args[1])?
+            if result is .Some(generation) { write_receipt(generation, result)? }
+            else { line(std.json.encode(result))? }
+        },
         "split-passages" => {
             let item = request<SplitRequest>()?
             line(std.json.encode(tallyho.split_passages(item.messages, item.options)?))?
@@ -98,7 +150,10 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
             let .Some(update) = tallyho.plan_passages(args[1], request<tallyho.PassageBatch>()?)? else { fail StaleAppend {} }
             line(std.json.encode(tallyho.passage_plan(update)))?
         },
-        "commit-passages" => commit_passages(args[1])?,
+        "commit-passages" => {
+            let receipt = commit_passages(args[1])?
+            write_receipt(receipt.generation, receipt)?
+        },
         "build-ann" | "sync-ann" | "ann-knn" | "ann-hybrid" | "ann-passages" => line(ann_command(op, args[1], args[2])?)?,
         "encode-facet" => line(std.json.encode(tallyho.encode_facet_components(request<Vec<str>>()?)?))?,
         "decode-facet" => line(std.json.encode(tallyho.decode_facet_components(request<str>()?)?))?,
@@ -117,38 +172,7 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
     let root = args[1]
     if op == "search-notes" { return note_search(root)? }
     if op == "train-model" || op == "encode-text" || op == "model-info" { return model_command(op, root)? }
-    if op == "commit-text" { return commit_text(root, args[2])? }
-    if op == "commit-vectors" { return commit_vectors(root)? }
-    if op == "commit" {
-        let batch = request<tallyho.Batch>()?
-        return std.json.encode(Receipt { generation: tallyho.commit(root, batch)? })
-    }
-    if op == "commit-typed" {
-        let batch = request<tallyho.TypedBatch>()?
-        return std.json.encode(Receipt { generation: tallyho.commit_typed(root, batch)? })
-    }
-    if op == "import-json" {
-        let batch = request<tallyho.JsonBatch>()?
-        return std.json.encode(Receipt { generation: tallyho.commit_json(root, batch)? })
-    }
-    if op == "import-json-with-payload" {
-        let item = request<JsonCheckpoint>()?
-        let generation = tallyho.commit_json_with_payload(root, item.batch, item.payload)?
-        return std.json.encode(Receipt { generation })
-    }
-    if op == "commit-with-payload" {
-        let item = request<Checkpoint>()?
-        let generation = tallyho.commit_with_payload(root, item.batch, item.payload)?
-        return std.json.encode(Receipt { generation: generation })
-    }
-    if op == "commit-typed-with-payload" {
-        let item = request<TypedCheckpoint>()?
-        let generation = tallyho.commit_typed_with_payload(root, item.batch, item.payload)?
-        return std.json.encode(Receipt { generation: generation })
-    }
     if op == "gc" { return std.json.encode(tallyho.garbage_collect_files(root)?) }
-    if op == "compact" { return std.json.encode(Receipt { generation: tallyho.compact(root)? }) }
-    if op == "maintain" { return std.json.encode(tallyho.maintain(root)?) }
     let index = tallyho.open_index(root)?
     defer tallyho.close(move index)
     match op {
@@ -284,7 +308,12 @@ priv fn report_error(reason: str) needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        run(std.os.args()) catch {
+        let args = std.os.args()
+        run(args) catch {
+            ReceiptError { generation } => {
+                report_error("${args[0]} succeeded at generation $generation but could not write the receipt to stdout")
+                return 1
+            }
             StaleAppend { .. } => {
                 report_error("stale writer; check the current generation and payload before retrying")
                 return 1

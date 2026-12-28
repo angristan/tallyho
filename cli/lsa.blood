@@ -28,10 +28,10 @@ priv fn model_command(op: str, path: str) -> str needs { std.sys.Stdio, std.sys.
     std.json.encode(tallyho.embed_text(model, item.field, item.text)?)
 }
 
-priv fn commit_text(root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
+priv fn commit_text(root: str, path: str) -> TextReceipt needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
     let model = tallyho.load_text_model(path)?
     let input = request<TextBatch>()?
     let (batch, embedded) = tallyho.embed_batch(model, move input.batch, input.source, input.field)?
     let generation = tallyho.commit_typed(root, batch)?
-    std.json.encode(TextReceipt { generation, embedded, model: tallyho.model_info(model).model })
+    TextReceipt { generation, embedded, model: tallyho.model_info(model).model }
 }

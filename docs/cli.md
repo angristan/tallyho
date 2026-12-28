@@ -6,6 +6,8 @@ one JSON value from stdin. They write one JSON value to stdout, except for
 which stream JSON Lines.
 Check the exit status before using a stream: an error can leave partial output. Errors go
 to stderr and return status 1. Input is limited to 256 MiB.
+For index writes, [a missing receipt](#recover-a-missing-write-receipt)
+can mean the write succeeded.
 
 Use hyphens or underscores in command names. For example, `field_stats`
 and `field-stats` are equivalent. Each index read opens a fresh snapshot,
@@ -473,7 +475,7 @@ with `mode: "first"`, `"min"` or `"max"` and `missing_first: true`.
 `commit-with-payload`, `commit-typed-with-payload` and `import-json-with-payload`
 publish a batch and a string checkpoint atomically. Set `batch` to a
 `Batch`, `TypedBatch` or [JsonBatch](fields/import-json.md), respectively.
-All commit commands return the new `generation`.
+The receipt includes the resulting `generation`.
 
 ```sh
 th commit-typed-with-payload "$typed" <<'JSON'
@@ -517,9 +519,31 @@ JSON
 
 Omitting `payload` preserves the previous checkpoint. Use the optional
 `expected_generation` to protect a read-modify-write operation. A stale
-generation or a competing commit aborts the batch. After an interrupted
-response, check the checkpoint before retrying to avoid duplicate records.
+generation or a competing commit aborts the batch.
 See [generated IDs and writer limits](indexing/writer.md#append-independent-documents).
+
+## Recover a missing write receipt
+
+`th` writes the receipt after the index operation succeeds. If stdout
+fails at that point, `th` exits with status 1 and reports the operation's
+generation on stderr. For example:
+
+```text
+th: append succeeded at generation 1 but could not write the receipt to stdout
+```
+
+The append is already committed. **Do not resend it to recover the IDs.**
+An unguarded retry can create another set of documents with new IDs.
+The same diagnostic applies to `commit` and its variants, `import-json`
+with or without a payload, `compact` and a `maintain` that published a
+merge. An unchanged `commit-passages` can report the existing generation.
+
+If publication was [uncertain](indexing/transactions.md#publication-and-recovery)
+or the process stopped without a diagnostic, check `th stats INDEX` and
+`th payload INDEX` against your source checkpoint before retrying. Other
+writers can advance the generation between reads. For `append`, keep the
+original `expected_generation` on a retry so it fails if the index has
+advanced. A stale result alone doesn't tell you which writer committed.
 
 ## Clean up after an interrupted commit
 

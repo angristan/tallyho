@@ -561,6 +561,54 @@ def check(index):
     invoke("get", index, "a", reject=True)
 
 
+def check_write_receipts(root):
+    events = root + "/lost-receipt"
+    event = dict(Plain=dict(document=dict(id="", stored="opened")))
+    request = dict(documents=[event], expected_generation=0, payload="offset:1")
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as out:
+        def closed(command, index, data):
+            result = subprocess.run([sys.argv[1], command, index], input=json.dumps(data), text=True,
+                                    stdout=out, stderr=subprocess.PIPE, timeout=10)
+            assert result.returncode == 1, result
+            return result.stderr
+
+        assert closed("append", events, request) == (
+            "th: append succeeded at generation 1 but could not write the receipt to stdout\n")
+        snapshot = value("verify", events)
+        assert (snapshot["generation"], snapshot["documents"], value("payload", events)) == (1, 1, "offset:1")
+        header, = value("headers", events)
+        assert value("get", events, header["id"])["stored"] == "opened"
+        # A caller that resends the original guard cannot append the event twice.
+        assert closed("append", events, request).startswith("th: stale writer;")
+        assert value("verify", events) == snapshot
+        assert closed("commit-with-payload", events, dict(batch=dict(deletes=["other"]), payload="offset:2")) == (
+            "th: commit-with-payload succeeded at generation 2 but could not write the receipt to stdout\n")
+        assert value("payload", events) == "offset:2"
+
+        # A skipped merge has no publication to acknowledge.
+        assert value("maintain", events) is None
+        assert closed("maintain", events, None) == "th: I/O failure\n"
+        for i in range(6):
+            value("commit", events, documents=[dict(id=f"doc{i}")])
+        assert closed("maintain", events, None) == (
+            "th: maintain succeeded at generation 9 but could not write the receipt to stdout\n")
+        merged = value("verify", events)
+        assert (merged["generation"], merged["segments"], merged["documents"]) == (9, 1, 7)
+
+        passages = root + "/lost-passages"
+        batch = dict(scope="chat", model="v1", dimensions=2, sources=[
+            dict(id="a", messages=[dict(id="m1", role="user", text="tea")])])
+        vector = dict(source="a", ordinal=0, text="tea", values=[1, 0])
+        # The second request reuses the same generation without publishing again.
+        for data in (dict(batch=batch, vectors=[vector]), dict(batch=batch)):
+            assert closed("commit-passages", passages, data) == (
+                "th: commit-passages succeeded at generation 1 but could not write the receipt to stdout\n")
+            assert value("verify", passages)["generation"] == 1
+
+
 def check_append(root):
     plain = root + "/events"
     event = dict(Plain=dict(document=dict(id="", stored="one")))
@@ -824,6 +872,7 @@ with TemporaryDirectory() as root:
     check_passages(root)
     check_semantic(root)
     check_append(root)
+    check_write_receipts(root)
     check_stdio()
     check_text()
     check_filters()
