@@ -35,7 +35,9 @@ segment. Exit status 2 indicates invalid arguments; 1 indicates a run failure.
   unique term matches one row. The others match every row.
 - Point reads sample `(7919 × j) mod DOCUMENTS`, starting at zero. Each fast
   price lookup precedes a typed fetch of the same ID. Validation runs outside
-  the timers. Timings are nanoseconds. Sizes are logical file lengths:
+  the timers. Timings are in nanoseconds. Searches and point reads use
+  nearest-rank p50: for an even number of repeats, the lower of the two
+  middle samples. Sizes are logical file lengths:
   `bytes = manifest + 16 + header + postings + records + fst`, using the
   [segment framing](../../storage/format.md) to split the file after timing.
 

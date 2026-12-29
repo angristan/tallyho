@@ -133,8 +133,12 @@ directory to `sys.path`, so `tests/tantivy.py` cannot shadow the package.
 
 ## In-memory search
 
-Run `./bench-th 10000` or `./bench-th 100000` for the [single-segment
-workload](../../../bench/main.blood). Each document has a two-word title and
+Run `./bench-th` for the [single-segment workload](../../../bench/main.blood)
+with 10,000 documents. You can pass one count from 100 to 100,000, as in
+`./bench-th 100000`. The driver exits with status 2 before timing if the
+count is invalid or you pass extra arguments.
+
+Each document has a two-word title and
 a four-word body with a distinct `componentN` token. Every tenth title
 contains `migration`; the others contain `release`.
 

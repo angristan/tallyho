@@ -73,6 +73,11 @@ priv fn projection_search(index: tallyho.Index, clause: tallyho.Clause, repeats:
     timing.p50_ns
 }
 
+priv fn point_read_p50(move samples: Vec<u64>) -> u64 {
+    samples.sort()
+    nearest_rank(samples, 50)
+}
+
 priv fn projection_reads(index: tallyho.Index, batch: tallyho.TypedBatch, json: bool, stored: bool, repeats: u64)
     -> (u64, u64) fails { tallyho.Error } {
     let fast: Vec<u64> = []
@@ -101,9 +106,7 @@ priv fn projection_reads(index: tallyho.Index, batch: tallyho.TypedBatch, json: 
             }
         }
     }
-    fast.sort()
-    get.sort()
-    (fast[repeats / 2], get[repeats / 2])
+    (point_read_p50(move fast), point_read_p50(move get))
 }
 
 priv fn projection_run(layout: str, keys: str, access: str, stored: bool, n: u64, repeats: u64)
