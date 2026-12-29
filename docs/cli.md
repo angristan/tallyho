@@ -21,7 +21,8 @@ as an answer. The ranked list remains available after abstention.
 To try [local support](retrieval/hybrid.md#check-for-local-support), use
 `th support-clauses` on a field with positions. Both builders take
 `text` (up to 8,192 UTF-8 bytes), optional `field` (default `body`) and
-optional `analyzer`. Match the index analyzer. For example:
+optional `analyzer`. Use the [field's analyzer](#preview-tokens-and-queries).
+For example:
 
 ```sh
 echo '{"text":"How many canvas bags?"}' | th support-clauses
@@ -66,8 +67,11 @@ echo '{"text":"fox bad~3"}' | th parse-lenient
 
 `tokenize` and `analyze-tokens` return arrays of tokens with text, byte
 offsets (`start` inclusive, `end` exclusive), `position` and `position_length`.
-Omit `tokenizer` or `analyzer` for the defaults. To reproduce an index's
-analysis, pass the output of `th analyzer INDEX` as `analyzer`.
+Omit `tokenizer` or `analyzer` for the defaults. `th analyzer INDEX` returns
+the index default. For an indexed `Text` or `Json` field, check its entry
+in `th schema INDEX` first. If it has an `analyzer`, pass that object to
+`analyze-tokens` as `analyzer`. The [field override](analysis/field-analysis.md)
+replaces the entire default. Otherwise, pass the output of `th analyzer INDEX`.
 
 To split compound words and then build adjacent pairs:
 

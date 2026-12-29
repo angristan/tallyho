@@ -68,6 +68,9 @@ def check_text():
                "best-passage", "parse-typed-lenient",
                "similar-text", "aggregate-tree", "parse-index", "parse-index-lenient", "query-index", "gc INDEX"):
         assert op in help_text
+    search_text, = (line for line in help_text.splitlines() if line.strip().startswith("search-text "))
+    for option in ("fusion?", "evidence?", "answer?"):
+        assert option in search_text
     for parts, path in [([], "/"), (["a/b", "%", "%2F", "海\\島"], "/a%2Fb/%25/%252F/海\\島")]:
         assert json.loads(invoke("encode-facet", data=parts)) == path
         assert json.loads(invoke("decode-facet", data=json.dumps(path))) == parts
@@ -121,6 +124,21 @@ def check_filters():
     invoke("shingles", data=dict(tokens=parts, width=5), reject=True)
     invoke("split-compounds", data=dict(request, text="wrong", tokens=tokens), reject=True)
     invoke("split-compounds", data=dict(request, dictionary=[]), reject=True)
+
+
+def check_field_preview(index):
+    text = "Red the Fox"
+    raw = dict(tokenizer=dict(kind="raw", lowercase=False))
+    schema = dict(fields=[dict(name="title", kind="Text"), dict(name="code", kind="Text", analyzer=raw)])
+    value("import-json", index, schema=schema, analyzer=dict(tokenizer=dict(stopwords=["the"])),
+          documents=[dict(id="a", source=json.dumps(dict(title=text, code=text)))])
+    default = value("analyzer", index)
+    expected = {"title": ["red", "fox"], "code": [text]}
+    for field in value("schema", index)["fields"]:
+        tokens = value("analyze-tokens", text=text, analyzer=field.get("analyzer", default))
+        words = [token["text"] for token in tokens]
+        assert words == expected[field["name"]]
+        assert sorted(words) == [row["term"] for row in value("terms", index, field=field["name"])]
 
 
 def check_index_parse(index):
@@ -895,6 +913,9 @@ def check_semantic(root):
     invoke("commit-text", index, model, data=dict(batch=dict(schema=schema, documents=docs + [dict(id="bad")])),
            reject=True)
     assert value("verify", index)["generation"] == 1
+    assessed = value("search-text", index, model, text="skateboard", fusion="Relative", evidence="Support", answer={})
+    assert assessed["answer"] == "NoVector" and assessed["hits"][0]["id"] == "skateboard"
+    invoke("search-text", index, model, data=dict(text="skateboard", answer={}), reject=True)
     for generation in (1, 2):
         hits = value("search-text", index, model, text="bicycle", k=1)["hits"]
         assert len(hits) == 1 and hits[0]["id"] == "cycling" and hits[0]["vector"]["score"] > .99
@@ -930,6 +951,7 @@ with TemporaryDirectory() as root:
     check_fast_json(root + "/json")
     check_multiple(root + "/multiple")
     check_tree(root + "/tree")
+    check_field_preview(root + "/preview")
     check_index_parse(root + "/index_parse")
     check_collectors(root + "/collectors")
     check_text_options(root + "/text_options")
