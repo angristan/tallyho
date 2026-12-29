@@ -12,16 +12,33 @@ priv struct AnnHybridRequest { query: tallyho.HybridQuery, search: tallyho.AnnSe
 @derive(std.Json)
 priv struct AnnPassageRequest { query: tallyho.PassageQuery, search: tallyho.AnnSearch = tallyho.AnnSearch {} }
 
-// Every invocation pins the authoritative snapshot. Only explicit build
-// and sync commands replace a sidecar, never a read-only query.
-priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+priv fn open_graph(op: str, root: str, path: str) -> tallyho.Ann
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
     if !path.ends_with(".ann") { fail .Invalid }
-    let reader = if op == "build-ann" {
+    if op == "build-ann" {
         let options = request<tallyho.HnswOptions>()?
-        tallyho.build_ann(tallyho.open_index(root)?, options)?
-    } else {
-        tallyho.open_ann_parallel(root, path)?
+        return tallyho.build_ann(tallyho.open_index(root)?, options)?
     }
+    tallyho.open_ann_parallel(root, path)?
+}
+
+// Only build and sync replace the sidecar. The generation belongs to
+// the pinned index snapshot, even if another writer has since committed.
+priv fn save_graph(op: str, root: str, path: str) -> AnnReceipt
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error, FileWriteError } {
+    let reader = open_graph(op, root, path)?
+    defer tallyho.close_ann(move reader)
+    tallyho.save_ann(path, reader) catch {
+        tallyho.Error.Uncertain => fail FileWriteError.GraphSync,
+        _ => ?
+    }
+    AnnReceipt { generation: tallyho.stats(tallyho.ann_index(reader)).generation,
+                 vectors: tallyho.ann_count(reader), changes: tallyho.ann_changes(reader) }
+}
+
+priv fn ann_query(op: str, root: str, path: str) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    let reader = open_graph(op, root, path)?
     defer tallyho.close_ann(move reader)
     if op == "ann-knn" {
         let input = request<AnnRequest>()?
@@ -31,11 +48,6 @@ priv fn ann_command(op: str, root: str, path: str) -> str needs { std.sys.Stdio,
         let input = request<AnnHybridRequest>()?
         return std.json.encode(tallyho.ann_hybrid(reader, input.query, input.search)?)
     }
-    if op == "ann-passages" {
-        let input = request<AnnPassageRequest>()?
-        return std.json.encode(tallyho.ann_passages(reader, input.query, input.search)?)
-    }
-    tallyho.save_ann(path, reader)?
-    std.json.encode(AnnReceipt { generation: tallyho.stats(tallyho.ann_index(reader)).generation,
-                                 vectors: tallyho.ann_count(reader), changes: tallyho.ann_changes(reader) })
+    let input = request<AnnPassageRequest>()?
+    std.json.encode(tallyho.ann_passages(reader, input.query, input.search)?)
 }

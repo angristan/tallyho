@@ -15,13 +15,18 @@ priv struct TextBatch { batch: tallyho.TypedBatch, source: str = "body", field: 
 @derive(std.Json)
 priv struct TextReceipt { generation: u64, embedded: u64, model: str }
 
-priv fn model_command(op: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
-    if op == "train-model" {
-        let fit = request<FitRequest>()?
-        let model = tallyho.train_text_model(fit.documents, fit.options)?
-        tallyho.save_text_model(path, model)?
-        return std.json.encode(tallyho.model_info(model))
+priv fn train_model(path: str) -> tallyho.ModelInfo needs { std.sys.Stdio, std.sys.Fs }
+    fails { tallyho.Error, FileWriteError } {
+    let fit = request<FitRequest>()?
+    let model = tallyho.train_text_model(fit.documents, fit.options)?
+    tallyho.save_text_model(path, model) catch {
+        tallyho.Error.Uncertain => fail FileWriteError.ModelSync,
+        _ => ?
     }
+    tallyho.model_info(model)
+}
+
+priv fn model_command(op: str, path: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error } {
     let model = tallyho.load_text_model(path)?
     if op == "model-info" { return std.json.encode(tallyho.model_info(model)) }
     let item = request<EncodeRequest>()?

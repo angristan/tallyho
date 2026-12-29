@@ -561,6 +561,52 @@ def check(index):
     invoke("get", index, "a", reject=True)
 
 
+def check_file_receipts(root, closed):
+    model = root + "/lost.thl"
+    training = dict(documents=["blue", "green"])
+    diagnostic = closed("train-model", model, data=training)
+    identity = value("model-info", model)["model"]
+    assert diagnostic == f"th: train-model saved model {identity} but could not write the receipt to stdout\n"
+    assert closed("model-info", model) == "th: I/O failure\n"
+    assert closed("train-model", root + "/missing/model.thl", data=training) == "th: I/O failure\n"
+
+    index, graph = root + "/vectors-for-graph", root + "/lost.ann"
+    schema = dict(fields=[dict(name="dense", kind="Bytes", indexed=False, stored=True, fast=True)])
+    space = dict(field="dense", model="v1")
+    vector = dict(space, values=[1, 0])
+    options = dict(space, dimensions=2)
+    value("commit-vectors", index, schema=schema, documents=[dict(id="a", embeddings=[vector])])
+    assert closed("build-ann", index, graph, data=options) == (
+        "th: build-ann saved the graph for index generation 1 but could not write the receipt to stdout\n")
+    assert closed("ann-knn", index, graph, data=dict(query=dict(embedding=vector))) == "th: I/O failure\n"
+    assert closed("build-ann", index, root + "/missing/graph.ann", data=options) == "th: I/O failure\n"
+    value("commit-vectors", index, schema=schema, documents=[dict(id="b", embeddings=[vector])])
+    assert closed("sync-ann", index, graph) == (
+        "th: sync-ann saved the graph for index generation 2 but could not write the receipt to stdout\n")
+    # A query would refresh a stale graph in memory. A second sync proves the first persisted both vectors.
+    assert value("sync-ann", index, graph) == dict(
+        generation=2, vectors=2, changes=dict(upserts=0, deletes=0, unchanged=2))
+    assert value("verify", index)["generation"] == 2
+
+    # Allow staging and rename, but deny the read-only directory open for fsync.
+    directory = root + "/unsynced"
+    os.mkdir(directory)
+    model, graph = directory + "/topics.thl", directory + "/graph.ann"
+    try:
+        os.chmod(directory, 0o300)
+        if os.access(directory, os.R_OK):  # Privileged callers can bypass the mode bits.
+            return
+        assert closed("train-model", model, data=training) == (
+            "th: model replaced but directory sync failed; check the model ID with th model-info\n")
+        diagnostic = "th: graph replaced but directory sync failed; sync or rebuild the graph from the index\n"
+        assert closed("build-ann", index, graph, data=options) == diagnostic
+        assert closed("sync-ann", index, graph) == diagnostic
+    finally:
+        os.chmod(directory, 0o700)
+    assert value("model-info", model)["model"] == identity
+    assert value("sync-ann", index, graph)["changes"]["unchanged"] == 2
+
+
 def check_write_receipts(root):
     events = root + "/lost-receipt"
     event = dict(Plain=dict(document=dict(id="", stored="opened")))
@@ -569,31 +615,32 @@ def check_write_receipts(root):
     reader, writer = os.pipe()
     os.close(reader)
     with os.fdopen(writer, "wb") as out:
-        def closed(command, index, data):
-            result = subprocess.run([sys.argv[1], command, index], input=json.dumps(data), text=True,
+        def closed(*args, data=None):
+            raw = "" if data is None else json.dumps(data)
+            result = subprocess.run([sys.argv[1], *args], input=raw, text=True,
                                     stdout=out, stderr=subprocess.PIPE, timeout=10)
             assert result.returncode == 1, result
             return result.stderr
 
-        assert closed("append", events, request) == (
+        assert closed("append", events, data=request) == (
             "th: append succeeded at generation 1 but could not write the receipt to stdout\n")
         snapshot = value("verify", events)
         assert (snapshot["generation"], snapshot["documents"], value("payload", events)) == (1, 1, "offset:1")
         header, = value("headers", events)
         assert value("get", events, header["id"])["stored"] == "opened"
         # A caller that resends the original guard cannot append the event twice.
-        assert closed("append", events, request).startswith("th: stale writer;")
+        assert closed("append", events, data=request).startswith("th: stale writer;")
         assert value("verify", events) == snapshot
-        assert closed("commit-with-payload", events, dict(batch=dict(deletes=["other"]), payload="offset:2")) == (
+        assert closed("commit-with-payload", events, data=dict(batch=dict(deletes=["other"]), payload="offset:2")) == (
             "th: commit-with-payload succeeded at generation 2 but could not write the receipt to stdout\n")
         assert value("payload", events) == "offset:2"
 
         # A skipped merge has no publication to acknowledge.
         assert value("maintain", events) is None
-        assert closed("maintain", events, None) == "th: I/O failure\n"
+        assert closed("maintain", events) == "th: I/O failure\n"
         for i in range(6):
             value("commit", events, documents=[dict(id=f"doc{i}")])
-        assert closed("maintain", events, None) == (
+        assert closed("maintain", events) == (
             "th: maintain succeeded at generation 9 but could not write the receipt to stdout\n")
         merged = value("verify", events)
         assert (merged["generation"], merged["segments"], merged["documents"]) == (9, 1, 7)
@@ -604,9 +651,11 @@ def check_write_receipts(root):
         vector = dict(source="a", ordinal=0, text="tea", values=[1, 0])
         # The second request reuses the same generation without publishing again.
         for data in (dict(batch=batch, vectors=[vector]), dict(batch=batch)):
-            assert closed("commit-passages", passages, data) == (
+            assert closed("commit-passages", passages, data=data) == (
                 "th: commit-passages succeeded at generation 1 but could not write the receipt to stdout\n")
             assert value("verify", passages)["generation"] == 1
+
+        check_file_receipts(root, closed)
 
 
 def check_append(root):

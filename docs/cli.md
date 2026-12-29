@@ -6,8 +6,7 @@ one JSON value from stdin. They write one JSON value to stdout, except for
 which stream JSON Lines.
 Check the exit status before using a stream: an error can leave partial output. Errors go
 to stderr and return status 1. Input is limited to 256 MiB.
-For index writes, [a missing receipt](#recover-a-missing-write-receipt)
-can mean the write succeeded.
+A write can succeed even if [its receipt is missing](#recover-a-missing-write-receipt).
 
 Use hyphens or underscores in command names. For example, `field_stats`
 and `field-stats` are equivalent. Each index read opens a fresh snapshot,
@@ -544,6 +543,19 @@ or the process stopped without a diagnostic, check `th stats INDEX` and
 writers can advance the generation between reads. For `append`, keep the
 original `expected_generation` on a retry so it fails if the index has
 advanced. A stale result alone doesn't tell you which writer committed.
+
+### Model and graph files
+
+If stdout fails after a file save, `th` exits with status 1. For `train-model`,
+stderr gives the saved model ID. Compare it with `th model-info MODEL`.
+For `build-ann` and `sync-ann`, stderr gives the index generation used to
+build the graph. Saving the graph leaves the index generation unchanged.
+
+If `th` reports a **directory sync failure**, it replaced the file but the
+replacement might not survive a crash. Check the model ID before using
+the file. For a graph, run `th sync-ann INDEX GRAPH.ann` to save a fresh
+copy. If the file is missing or unreadable, [rebuild it](retrieval/ann.md#try-the-cli)
+from the index with the original options.
 
 ## Clean up after an interrupted commit
 
