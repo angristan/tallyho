@@ -33,7 +33,7 @@ To try the example, copy the [app directory](app/) outside this repository
 and run them there.
 
 ```sh
-rev=36f6574326f485001f9780c98febb8a1f3001303
+rev=4e1b936bad702ad83d8dbddd86af46dcaa042ed4
 blood pkg add "github:angristan/tallyho@$rev" --path tallyho --caps Fs,Scheduler
 blood --frozen check
 ```

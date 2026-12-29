@@ -10,6 +10,11 @@ let
         pkgs.b3sum
       ];
       passthru.tests.output = pkgs.runCommand "tallyho-quickstart-check" { } ''
+        # Both copyable examples must pin the same full Git revision.
+        grep -Ex 'rev=[0-9a-f]{40}' ${../../README.md} > root.rev
+        grep -Ex 'rev=[0-9a-f]{40}' ${./README.md} > quickstart.rev
+        diff -u root.rev quickstart.rev
+
         export HOME=$TMPDIR/home
         mkdir -p "$HOME" "$TMPDIR/quickstart"
         TMPDIR="$TMPDIR/quickstart" ${finalAttrs.finalPackage}/bin/quickstart > quickstart.out
