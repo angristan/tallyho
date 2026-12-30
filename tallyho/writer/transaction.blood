@@ -5,18 +5,21 @@ priv const CHUNK_BYTES: u64 = 16_777_216
 priv fn write_chunk(path: str, batch: Batch, id: u64, schema: Option<Schema>) -> bool needs { std.sys.Fs } fails { Error } {
     let plans = compile_analysis(batch.analyzer, field_declarations(schema))?
     let sizes = builder_validate(batch, schema)?
-    write_chunk_range(path, batch, sizes, plans, 0, sizes.len() + batch.deletes.len(), id, schema, CHUNK_BYTES)? != 0
+    let end = sizes.len() + batch.deletes.len()
+    write_chunk_range(path, batch, sizes, plans, 0, end, id, schema, CHUNK_BYTES, .None) {}? != 0
 }
 
 priv fn write_chunk_range(path: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlans, start: u64, end: u64,
-                          id: u64, schema: Option<Schema>, target: u64, owner: Option<view std.os.Fd> = .None)
-    -> u32 needs { std.sys.Fs } fails { Error } {
+                          id: u64, schema: Option<Schema>, target: u64, owner: Option<view std.os.Fd>,
+                          before_write: () -> () fails E)
+    -> u32 needs { std.sys.Fs } fails { Error, E } {
     let a = std.num.min(start, sizes.len())
     let b = std.num.min(end, sizes.len())
     let seg = build_validated_segment(batch.analyzer, batch.documents.view_of()[a..b],
                                       batch.deletes.slice(start - a, end - b), sizes.view_of()[a..b],
                                       plans, 0, schema, .Some(target), true)?
     defer close_segment(move seg)
+    before_write()?
     write_segment(path, id, mut seg, owner)?
     directory_format(seg.meta) & SEGMENT_GUARDS
 }
@@ -29,18 +32,21 @@ priv fn batch_part(batch: Batch, start: u64, end: u64) -> Batch {
             deletes: batch.deletes.slice(start - a, end - b) }
 }
 
+// Give maintenance the last completed generation, even between two
+// outputs of the same split. Ordinary writes always proceed.
 priv fn stage_range(stage: Stage, batch: Batch, sizes: Vec<u64>, plans: AnalysisPlans, start: u64, end: u64, last: u64,
-                    schema: Option<Schema>, target: u64, mut guards: u32)
-    -> u64 needs { std.sys.Fs } fails { Error } {
+                    schema: Option<Schema>, target: u64, mut guards: u32, check: u64 -> () fails E)
+    -> u64 needs { std.sys.Fs } fails { Error, E } {
     if last == std.u64.MAX { fail .Limit }
     let bits = write_chunk_range(stage.path, batch, sizes, plans, start, end, last + 1, schema, target,
-                                 .Some(stage.owner)) catch {
-        e => {
-            if !(e is .Limit) || end - start < 2 { fail e }
+                                 .Some(stage.owner)) { check(last)? } catch {
+        Error.Limit => {
+            if end - start < 2 { fail Error.Limit }
             let mid = start + (end - start) / 2
-            let next = stage_range(stage, batch, sizes, plans, start, mid, last, schema, target, mut guards)?
-            return stage_range(stage, batch, sizes, plans, mid, end, next, schema, target, mut guards)?
-        }
+            let next = stage_range(stage, batch, sizes, plans, start, mid, last, schema, target, mut guards, check)?
+            return stage_range(stage, batch, sizes, plans, mid, end, next, schema, target, mut guards, check)?
+        },
+        _ => ?
     }
     guards |= bits
     last + 1
@@ -64,11 +70,11 @@ priv fn discard_chunks(move out: Chunks) needs { std.sys.Fs } {
     discard_stage(move stage)
 }
 
-priv fn flush_chunk(mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+priv fn flush_chunk(mut out: Chunks, check: u64 -> () fails E) needs { std.sys.Fs } fails { Error, E } {
     let plans = compile_analysis(out.batch.analyzer, field_declarations(out.base.schema))?
     let sizes = builder_validate(out.batch, out.base.schema)?
     out.last = stage_range(out.stage, out.batch, sizes, plans, 0, sizes.len() + out.batch.deletes.len(),
-                           out.last, out.base.schema, out.budget, mut out.guards)?
+                           out.last, out.base.schema, out.budget, mut out.guards, check)?
     out.batch.documents.clear()
     out.batch.deletes.clear()
     out.used = 0
@@ -79,9 +85,9 @@ priv fn needs_chunk_flush(used: u64, size: u64, target: u64) -> bool {
     used > 0 && (used >= target || size > target - used)
 }
 
-priv fn reserve_chunk(mut out: Chunks, size: u64) needs { std.sys.Fs } fails { Error } {
+priv fn reserve_chunk(mut out: Chunks, size: u64, check: u64 -> () fails E) needs { std.sys.Fs } fails { Error, E } {
     if needs_chunk_flush(out.used, size, out.budget) {
-        flush_chunk(mut out)?
+        flush_chunk(mut out, check)?
     }
     out.used += size
 }
@@ -250,13 +256,15 @@ priv fn stage_batch(root: str, batch: Batch, sizes: Vec<u64>, plans: AnalysisPla
     for i in 0..count {
         let size = if i < sizes.len() { sizes[i] } else { builder_json_size(batch.deletes[i - sizes.len()]) }
         if needs_chunk_flush(used, size, budget) {
-            out.last = stage_range(out.stage, batch, sizes, plans, start, i, out.last, schema, budget, mut out.guards)?
+            out.last = stage_range(out.stage, batch, sizes, plans, start, i, out.last, schema, budget,
+                                   mut out.guards) { _ => () }?
             start = i
             used = 0
         }
         used += size
     }
-    out.last = stage_range(out.stage, batch, sizes, plans, start, count, out.last, schema, budget, mut out.guards)?
+    out.last = stage_range(out.stage, batch, sizes, plans, start, count, out.last, schema, budget,
+                           mut out.guards) { _ => () }?
     install_chunks(root, out, replace, checkpoint)?
 }
 

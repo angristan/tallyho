@@ -142,14 +142,14 @@ priv fn prepare_writer_budget(writer: Writer, checkpoint: Option<str>, budget: u
     errdefer discard_chunks(move out)
     for i in 0..writer.changes.len() {
         let change = writer.changes.values_view()[i]
-        reserve_chunk(mut out, change.size)?
+        reserve_chunk(mut out, change.size) { _ => () }?
         if change.document is .Some(doc) {
             out.batch.documents.push(doc.clone())
         } else {
             out.batch.deletes.push(writer.changes.keys_view()[i].clone())
         }
     }
-    flush_chunk(mut out)?
+    flush_chunk(mut out) { _ => () }?
     if out.last != base + 1 { preflight_manifest(writer.base, replace, out.last, checkpoint)? }
     Prepared { root: writer.root.clone(), out: move out, replace, checkpoint: checkpoint.clone() }
 }

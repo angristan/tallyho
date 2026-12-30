@@ -92,13 +92,13 @@ priv fn compact_compatible(doc: Document, coded: bool, field: str, rows: Vec<Row
 }
 
 priv fn compact_add(doc: Document, coded: bool, mut words: CompactWords, mut lists: CompactLists,
-                    mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+                    mut out: Chunks, watch: Option<MergeWatch> = .None) needs { std.sys.Fs } fails { Error, MergeStale } {
     // Alphanumeric scalars and spaces need no JSON escaping. The document
     // envelope still accounts for escaped IDs, field names and payloads.
     let bytes = if coded { words.size } else { 0u64 }
     let field = if coded { words.field } else if doc.text.is_empty() { "" } else { doc.text[0].name }
     let size = builder_json_size(doc) + bytes + (if coded { words.field_size } else { 0 })
-    if needs_chunk_flush(out.used, size, out.budget) { compact_flush(mut lists, mut out)? }
+    if needs_chunk_flush(out.used, size, out.budget) { compact_flush(mut lists, mut out, watch)? }
     out.used += size
     // Let the normal builder report oversized rows at flush. This keeps
     // the same error order when the following stored record is corrupt.
@@ -241,8 +241,8 @@ priv fn compact_fallback(mut batch: Batch, move chunk: CompactLists) {
     }
 }
 
-priv fn compact_flush(mut lists: CompactLists, mut out: Chunks, capacity: u64 = BUILDER_SEGMENT_LIMIT)
-    needs { std.sys.Fs } fails { Error } {
+priv fn compact_flush(mut lists: CompactLists, mut out: Chunks, watch: Option<MergeWatch> = .None,
+                      capacity: u64 = BUILDER_SEGMENT_LIMIT) needs { std.sys.Fs } fails { Error, MergeStale } {
     let chunk = std.mem.replace(mut lists, CompactLists {})
     // Strict ID order proves uniqueness. Fall back for small tails, mixed
     // edits and construction limits that may need stage_range bisection.
@@ -251,12 +251,12 @@ priv fn compact_flush(mut lists: CompactLists, mut out: Chunks, capacity: u64 = 
             let (row, field) = move entry
             out.batch.documents[row].text = [move field]
         }
-        flush_chunk(mut out)?
+        flush_merge_chunk(mut out, watch)?
         return
     }
     if !flat_candidate(out.batch.analyzer, chunk.rows) {
         compact_fallback(mut out.batch, move chunk)
-        flush_chunk(mut out)?
+        flush_merge_chunk(mut out, watch)?
         return
     }
     if out.last == std.u64.MAX { fail .Limit }
@@ -270,11 +270,12 @@ priv fn compact_flush(mut lists: CompactLists, mut out: Chunks, capacity: u64 = 
         e => {
             if !(e is .Limit) { fail e }
             if !keys.is_empty() { compact_restore(mut out.batch, field, keys.view_of(), slots) }
-            flush_chunk(mut out)?
+            flush_merge_chunk(mut out, watch)?
             return
         }
     }
     defer close_segment(move seg)
+    check_merge(watch, out.last)?
     write_segment(out.stage.path, out.last + 1, mut seg, .Some(out.stage.owner))?
     out.guards |= directory_format(seg.meta) & SEGMENT_GUARDS
     out.last += 1

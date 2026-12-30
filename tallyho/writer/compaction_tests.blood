@@ -201,7 +201,7 @@ test "compaction restores code-only rows when the fast segment reaches its const
         assert flat_candidate(out.batch.analyzer, lists.rows) && lists.transcode
         // Lower only the provisional segment's capacity. The ordinary
         // stage_range retry still uses the real on-disk limits.
-        compact_flush(mut lists, mut out, 1024)?
+        compact_flush(mut lists, mut out, .None, 1024)?
         let _ = write_chunk(expected, reference, 1, .None)?
         assert std.sys.Fs.read("${out.stage.path}/seg-1.th")? == std.sys.Fs.read("$expected/seg-1.th")?
     }
@@ -307,5 +307,34 @@ test "compaction reports a corrupt following record before the pending chunk siz
         write_segment(root, 1, mut seg)?
         assert (try compact(root)) is .Err(.Corrupt)
         assert committed_generation(root)? == 1 && !std.sys.Fs.exists("$root/.txn-0")?
+    }
+}
+
+test "the ordered builder checks the watch before writing its completed segment" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ordered-watch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let watch = MergeWatch { root: root.clone(), current: .Some(std.sys.Fs.lstat("$root/CURRENT")?), generation: 8 }
+        let out = Chunks { stage: staging_dir(root)?, base: manifest(root)?, last: 8,
+                           budget: CHUNK_BYTES, batch: Batch {} }
+        defer discard_chunks(move out)
+        let words = CompactWords {}
+        let lists = CompactLists {}
+        let source = flat_fixture()
+        for doc in move source.documents {
+            compact_add(doc, false, mut words, mut lists, mut out)?
+            out.batch.documents.push(move doc)
+        }
+        assert flat_candidate(out.batch.analyzer, lists.rows) && !lists.fallback
+        assert commit_with_payload(root, tail_edit("new"), "winner")? == 9
+        let stopped = false
+        compact_flush(mut lists, mut out, .Some(watch)) catch {
+            MergeStale { last } => stopped = last == 8,
+            _ => ?
+        }
+        assert stopped && out.last == 8 && !std.sys.Fs.exists("${out.stage.path}/seg-9.th")?
+        assert manifest(root)?.payload == "winner"
     }
 }

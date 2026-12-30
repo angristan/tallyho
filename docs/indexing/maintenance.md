@@ -39,10 +39,11 @@ that was discarded. Only `Published` has a non-null `generation`.
 | `Published` | The shorter suffix is durable. |
 
 During a rewrite, maintenance checks for changes to `CURRENT` between
-segments, periodically within long scans and before the last chunk.
-A different generation lets it stop early. An individual segment build
-can still finish first. Every publication rechecks the full manifest
-under the exclusive lease.
+input segments, periodically within long scans and before building the
+last chunk. It checks again before writing each output. A different
+generation lets it stop early, even if a segment was already built in
+memory. A write in progress can still finish. Every publication rechecks
+the full manifest under the exclusive lease.
 
 `with_maintenance(root) { ... }` runs that policy in a scoped task while
 the caller works. It joins the task before returning the caller's result

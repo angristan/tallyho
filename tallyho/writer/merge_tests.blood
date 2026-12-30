@@ -117,7 +117,12 @@ test "a large hidden row cannot rule out a reduction and damaged singleton recor
 priv layer WinDuringMerge(move root: str): std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         std.sys.Fs.sync(fd, how)?
-        let result = try commit_with_payload(root, tail_edit("new"), "winner")
+        let list = manifest(root) catch { _ => fail std.sys.io(.Invalid, root) }
+        if last_id(list) == 9 { return }
+        let result = if list.schema is .Some(schema) {
+            let edit = TypedBatch { schema: schema.clone(), documents: [json_query_doc("hit", "{}")] }
+            try commit_typed_with_payload(root, edit, "winner")
+        } else { try commit_with_payload(root, tail_edit("new"), "winner") }
         if !(result is .Ok(9)) { fail std.sys.io(.Invalid, root) }
     }
     ..
@@ -145,6 +150,30 @@ test "policy stops after a stale chunk and still checks publication after the la
     }
 }
 
+test "maintenance stops between outputs of a split JSON chunk and counts only the completed half" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-split-merge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let input = TypedBatch { schema: json_query_schema(), documents: [json_query_doc("doc0", "{\"n\":1}")] }
+        for i in 0..8 {
+            input.documents[0].id = "doc$i"
+            assert commit_typed(root, input)? == i + 1
+        }
+        // Two rows fit exactly before the packed JSON paths force bisection.
+        let batch = typed_projection(input)?
+        let budget = 2 * builder_validate(batch, .Some(input.schema.clone()))?[0]
+        let report = provide { WinDuringMerge(root.clone()) } { maintain_budget(root, budget)? }
+        assert report.status == .Stale && report.staged == 1 && report.generation.is_none()
+        assert report.base_generation == 8 && report.selected == 8
+        assert !std.sys.Fs.exists("$root/.txn-0")?
+        let current = open_index(root)?
+        defer close(move current)
+        assert current.generation == 9 && payload(current) == "winner" && current.count == 9
+        verify(current)?
+    }
+}
+
 priv layer NoMergeStamp: std.sys.Fs needs { std.sys.Fs } {
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         if path.ends_with("/CURRENT") { fail std.sys.io(.Denied, path) }
@@ -159,6 +188,8 @@ test "missing advisory stamps still allow reductions and the final check rejects
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.join(temp, "idx")?
         tail_seed(root)?
+        let probe = provide { NoMergeStamp } { try std.sys.Fs.lstat("$root/CURRENT") }
+        assert probe is .Err(e) && e.kind is .Denied
         let lost = provide { NoMergeStamp, WinDuringMerge(root.clone()) } { maintain_report(root)? }
         assert lost.status == .Stale && lost.staged == 1
         let won = provide { NoMergeStamp } { maintain_report(root)? }

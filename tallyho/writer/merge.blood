@@ -32,6 +32,20 @@ priv fn obsolete(watch: Option<MergeWatch>) -> bool needs { std.sys.Fs } {
     generation != w.generation
 }
 
+// A large chunk can become obsolete while the builder is running. Before
+// writing it, report the last completed output, including any earlier
+// pieces of a chunk bisected by the builder.
+@derive(Copy)
+priv struct MergeStale { last: u64 }
+
+priv fn check_merge(watch: Option<MergeWatch>, last: u64) needs { std.sys.Fs } fails { MergeStale } {
+    if obsolete(watch) { fail MergeStale { last } }
+}
+
+priv fn flush_merge_chunk(mut out: Chunks, watch: Option<MergeWatch>) needs { std.sys.Fs } fails { Error, MergeStale } {
+    flush_chunk(mut out) { last => check_merge(watch, last)? }?
+}
+
 priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
     rewrite_segments(root, index, n, budget, .None)?.generation
@@ -39,12 +53,13 @@ priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
 
 // An ordered base is untyped. Merge a bounded vector of map slots into its
 // live ID stream; never collect or sort the base documents in memory.
-priv fn merge_edit(index: Index, slot: u64, mut lists: CompactLists, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+priv fn merge_edit(index: Index, slot: u64, mut lists: CompactLists, mut out: Chunks,
+                   watch: Option<MergeWatch>) needs { std.sys.Fs } fails { Error, MergeStale } {
     let at = index.locations.values_view()[slot]
     let cache = RecordCache {}
     let doc = cached_document(index.segments[at.segment], at.row, mut cache)?
     let words = CompactWords {}
-    compact_add(doc, false, mut words, mut lists, mut out)?
+    compact_add(doc, false, mut words, mut lists, mut out, watch)?
     out.batch.documents.push(move doc)
 }
 
@@ -55,7 +70,7 @@ priv fn direct_flat_ranges(index: Index) -> bool {
 }
 
 priv fn merge_ordered_base(index: Index, mut out: Chunks, watch: Option<MergeWatch>)
-    -> bool needs { std.sys.Fs } fails { Error } {
+    needs { std.sys.Fs } fails { Error, MergeStale } {
     // Only the default analyzer can reuse surface forms as positions.
     let simple = same_analysis(index.analyzer, Analyzer {}) && index.analyzer.synonyms.is_empty()
     let lists = CompactLists { fallback: !simple }
@@ -67,7 +82,7 @@ priv fn merge_ordered_base(index: Index, mut out: Chunks, watch: Option<MergeWat
     let order = if index.direct_ids { index.id_order.view_of() } else { index.base_order.view_of() }
     let count = if order.len == 0 { index.segments.len() } else { order.len }
     for p in 0..count {
-        if obsolete(watch) { return false }
+        check_merge(watch, out.last)?
         let s = if order.len == 0 { p } else { order[p] }
         let seg = index.segments[s]
         if !seg.has_live { continue }
@@ -78,28 +93,27 @@ priv fn merge_ordered_base(index: Index, mut out: Chunks, watch: Option<MergeWat
             words.dictionary = Vec.filled(std.num.min(32768u64, seg.flat.words), CompactWord {})
         }
         for r in 0..row_count(seg) {
-            if r != 0 && r % 4096 == 0 && obsolete(watch) { return false }
+            if r != 0 && r % 4096 == 0 { check_merge(watch, out.last)? }
             if !row_live(seg, r) { continue }
             let fast: Option<Document> = if words.dictionary.is_empty() || lists.fallback { .None }
                 else { compact_record(seg, r, mut words)? }
             let coded = fast.is_some()
             let doc = if move fast is .Some(value) { move value } else { cached_document(seg, r, mut cache)? }
             while next < edits.len() && keys[edits[next]].cmp(doc.id) is .Less {
-                if next % 4096 == 0 && obsolete(watch) { return false }
-                merge_edit(index, edits[next], mut lists, mut out)?
+                if next % 4096 == 0 { check_merge(watch, out.last)? }
+                merge_edit(index, edits[next], mut lists, mut out, watch)?
                 next += 1
             }
-            compact_add(doc, coded, mut words, mut lists, mut out)?
+            compact_add(doc, coded, mut words, mut lists, mut out, watch)?
             out.batch.documents.push(move doc)
         }
     }
     for i in next..edits.len() {
-        if i % 4096 == 0 && obsolete(watch) { return false }
-        merge_edit(index, edits[i], mut lists, mut out)?
+        if i % 4096 == 0 { check_merge(watch, out.last)? }
+        merge_edit(index, edits[i], mut lists, mut out, watch)?
     }
-    if obsolete(watch) { return false }
-    compact_flush(mut lists, mut out)?
-    true
+    check_merge(watch, out.last)?
+    compact_flush(mut lists, mut out, watch)?
 }
 
 // A gzip size trailer is a cheap filter, never proof. Check the live row
@@ -144,12 +158,17 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, watch: Op
     let out = Chunks { stage: staging_dir(root)?, last: index.generation, budget, base: move base,
                        batch: Batch { analyzer: index.analyzer.clone() } }
     defer discard_chunks(move out)
-    let complete = rewrite_live(index, n, projection, plans, mut out, watch)?
-    let staged = out.last - index.generation
-    let report = MaintenanceReport { status: .Stale, base_generation: index.generation, selected: n, staged }
-    if !complete { return report }
+    let report = MaintenanceReport { status: .Stale, base_generation: index.generation, selected: n }
+    rewrite_live(index, n, projection, plans, mut out, watch) catch {
+        MergeStale { last } => {
+            report.staged = last - index.generation
+            return report
+        },
+        _ => ?
+    }
+    report.staged = out.last - index.generation
     // Builder limits can split even a single logical chunk.
-    if watch.is_some() && staged >= n {
+    if watch.is_some() && report.staged >= n {
         report.status = .NoReduction
         return report
     }
@@ -161,7 +180,7 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, watch: Op
 }
 
 priv fn rewrite_live(index: Index, n: u64, projection: ProjectionPlan, plans: AnalysisPlans,
-                     mut out: Chunks, watch: Option<MergeWatch>) -> bool needs { std.sys.Fs } fails { Error } {
+                     mut out: Chunks, watch: Option<MergeWatch>) needs { std.sys.Fs } fails { Error, MergeStale } {
     let deleted = Set.new<str>()
     // Snapshots keep newest segments first. For disjoint ordered ranges,
     // carry ID order across chunk boundaries, including suffix rewrites.
@@ -173,10 +192,10 @@ priv fn rewrite_live(index: Index, n: u64, projection: ProjectionPlan, plans: An
     for pos in 0..ranges {
         let s = if order.len == 0 { pos } else { order[pos] }
         if s >= n { continue }
-        if obsolete(watch) { return false }
+        check_merge(watch, out.last)?
         let cache = RecordCache {}
         for r in 0..row_count(index.segments[s]) {
-            if r != 0 && r % 4096 == 0 && obsolete(watch) { return false }
+            if r != 0 && r % 4096 == 0 { check_merge(watch, out.last)? }
             if !row_live(index.segments[s], r) { continue }
             let doc = cached_document(index.segments[s], r, mut cache)?
             check_retained_source(index.schema, projection, doc)?
@@ -185,7 +204,7 @@ priv fn rewrite_live(index: Index, n: u64, projection: ProjectionPlan, plans: An
                 let .Some(schema) = index.schema else { fail .Corrupt }
                 replay_json_row(schema, projection, plans, index.segments[s].meta.json_rows[r], doc, size)?
             }
-            reserve_chunk(mut out, size)?
+            reserve_chunk(mut out, size) { last => check_merge(watch, last)? }?
             out.batch.documents.push(move doc)
         }
         // Only a suffix rewrite can expose older rows. A later reinsertion
@@ -193,19 +212,18 @@ priv fn rewrite_live(index: Index, n: u64, projection: ProjectionPlan, plans: An
         if n < index.segments.len() {
             let deletes = index.segments[s].meta.deletes.view_of()
             for i in 0..deletes.len {
-                if i != 0 && i % 4096 == 0 && obsolete(watch) { return false }
+                if i != 0 && i % 4096 == 0 { check_merge(watch, out.last)? }
                 let id = deletes[i]
                 if locate_id(index, id).is_none() && deleted.insert_str_view(id) {
-                    reserve_chunk(mut out, builder_json_size(id))?
+                    reserve_chunk(mut out, builder_json_size(id)) { last => check_merge(watch, last)? }?
                     out.batch.deletes.push(id.clone())
                 }
             }
         }
     }
     // Even an empty rewrite must advance the generation.
-    if obsolete(watch) { return false }
-    flush_chunk(mut out)?
-    true
+    check_merge(watch, out.last)?
+    flush_merge_chunk(mut out, watch)?
 }
 
 priv fn merge_snapshot(root: str, index: Index, n: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
