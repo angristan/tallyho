@@ -164,11 +164,13 @@ slot immediately. Never use the report as a deletion list.
 - `unmarked`: no `OWNER` file. This includes earlier writers and crashes
   during setup or final cleanup. Leave these in place.
 - `skipped`: ownership or contents could not be verified. Examples include
-  a damaged marker, a changed file, a link or an unexpected child.
+  a damaged marker, a changed file, a link or an unexpected child. A
+  writer can also finish and remove its directory or marker before the
+  collector opens it.
 - `unrecognized`: number of other `.txn-` names, such as `.txn-01`.
   The collector ignores them.
-- `failed`: an I/O operation failed. A slot may have disappeared during
-  the scan, or some of its files may already have been removed.
+- `failed`: an I/O operation failed, such as a denied read or unlink.
+  Some files in that slot may already have been removed.
 - `synced`: false if syncing the root after cleanup failed. Removed names
   might reappear after a crash. Check this and `failed` even on exit 0.
   A retry syncs the root even when it finds no slots.

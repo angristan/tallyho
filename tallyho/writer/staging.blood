@@ -19,7 +19,7 @@ priv fn stage_header(slot: u64, root: std.sys.Stat, dir: std.sys.Stat, owner: st
 priv fn claim_stage(root: str, path: str, slot: u64) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } {
     let owner = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path/OWNER"), .ReadWriteCreateNew, 384)?
     errdefer std.sys.Fs.close_quiet(move owner)
-    errdefer { let _ = try std.sys.Fs.remove("$path/OWNER") }
+    errdefer { let _ = (try std.sys.Fs.remove("$path/OWNER")).ok() }
     // A collector that sees the empty file first must leave it alone.
     std.sys.Fs.lock(owner, .Exclusive)?
     let header = stage_header(slot, std.sys.Fs.lstat(directory_name(root))?, std.sys.Fs.lstat(path)?,
@@ -49,7 +49,7 @@ priv fn staging_dir(root: str) -> Stage needs { std.sys.Fs } fails { Error } {
         }
         return claim_stage(root, path, slot) catch {
             _ => {
-                let _ = try std.sys.Fs.remove(path)
+                let _ = (try std.sys.Fs.remove(path)).ok()
                 fail .Io
             }
         }
@@ -88,7 +88,8 @@ priv fn register_segment(owner: std.os.Fd, file: std.sys.AtomicFile, id: u64, wi
     let before = std.sys.Fs.stat_fd(owner)?.len
     std.sys.Fs.write_all(owner, "${std.hash.crc32(line)} $line\n") catch {
         e => {
-            let _ = try std.sys.Fs.truncate(owner, before)
+            // If rollback also fails, the incomplete marker prevents collection.
+            let _ = (try std.sys.Fs.truncate(owner, before)).ok()
             fail e
         }
     }
@@ -97,5 +98,7 @@ priv fn register_segment(owner: std.os.Fd, file: std.sys.AtomicFile, id: u64, wi
 priv fn discard_stage(move stage: Stage) needs { std.sys.Fs } {
     let Stage { path, owner } = move stage
     defer std.sys.Fs.close_quiet(move owner)
-    let _ = try remove_owned_stage(path, owner, .None)
+    // Cleanup can follow a durable publication. Preserve its outcome even
+    // if a failed unlink leaves a marker for the next collection.
+    let _ = (try remove_owned_stage(path, owner, .None)).ok()
 }

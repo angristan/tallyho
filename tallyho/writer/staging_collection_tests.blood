@@ -141,11 +141,61 @@ test "a short second registration still cleans up the first segment" {
     }
 }
 
+priv layer FailMarkerRollback: std.sys.Fs needs { std.sys.Fs } {
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "OWNER")
+    }
+    ..
+}
+
+test "a failed registration rollback leaves the incomplete stage untouched across retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-rollback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let w = open_writer_with_limits(root, Analyzer {}, WriterLimits { target_segment_bytes: 1 })?
+        upsert(mut w, Document { id: "first" })?
+        upsert(mut w, Document { id: "second" })?
+        let result = provide { ShortRegistration, FailMarkerRollback } { try commit_writer(mut w) }
+        assert result is .Err(.Io) && writer_stats(w).pending_documents == 2
+        let first = std.sys.Fs.read("$root/.txn-0/seg-1.th")?
+        assert garbage_collect_staging(root)?.skipped == [0] && !std.sys.Fs.exists("$root/CURRENT")?
+        assert commit_writer(mut w)? == .Some(2)
+        assert garbage_collect_staging(root)?.skipped == [0] && std.sys.Fs.read("$root/.txn-0/seg-1.th")? == first
+        let index = open_index(root)?
+        defer close(move index)
+        assert stats(index).documents == 2
+        verify(index)?
+    }
+}
+
 priv layer FailStageRemoval: std.sys.Fs needs { std.sys.Fs } {
     fn remove(path: str) fails { std.sys.IoError } {
         if path.ends_with(".txn-0/OWNER") { fail std.sys.io(.Denied, path) }
         std.sys.Fs.remove(path)?
     }
+    ..
+}
+
+test "a failed marker unlink preserves the published checkpoint and releases the ownership lock" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-published")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let w = open_writer(root, Analyzer {})?
+        upsert(mut w, Document { id: "one" })?
+        let published = provide { FailStageRemoval } { commit_checkpoint(mut w, "offset:1")? }
+        assert published == .Some(1) && !writer_stats(w).dirty && writer_payload(w) == "offset:1"
+        assert std.sys.Fs.exists("$root/.txn-0/OWNER")?
+        assert garbage_collect_staging(root)?.removed == [0]
+        let index = open_index(root)?
+        defer close(move index)
+        assert payload(index) == "offset:1" && get(index, "one")?.id == "one"
+        verify(index)?
+    }
+}
+
+priv layer FailStageSync: std.sys.Fs needs { std.sys.Fs } {
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         fail std.sys.io(.Denied, dir.display_safe())
     }
@@ -160,14 +210,48 @@ test "a partial removal stays marked for retry and a failed final sync is report
         let writer = open_writer(root, Analyzer {})?
         upsert(mut writer, Document { id: "one" })?
         for _ in 0..2 { abandon_prepared(prepare(writer, .None)?) }
-        let report = provide { FailStageRemoval } { garbage_collect_staging(root)? }
+        let report = provide { FailStageRemoval, FailStageSync } { garbage_collect_staging(root)? }
         assert report.failed == [0] && report.removed == [1] && !report.synced
         assert std.sys.Fs.exists("$root/.txn-0/OWNER")? && !std.sys.Fs.exists("$root/.txn-0/seg-1.th")?
         assert garbage_collect_staging(root)?.removed == [0]
-        let empty = provide { FailStageRemoval } { garbage_collect_staging(root)? }
+        let empty = provide { FailStageSync } { garbage_collect_staging(root)? }
         assert empty.removed.is_empty() && empty.failed.is_empty() && !empty.synced
         assert garbage_collect_staging(root)?.synced
         assert !std.sys.Fs.exists("$root/CURRENT")?
+    }
+}
+
+// The builder can finish between listing the root and checking a slot,
+// or after the collector checks OWNER but before it opens the file.
+priv layer FinishDuringScan: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with("/.txn-0") {
+            std.sys.Fs.remove("$path/OWNER")?
+            std.sys.Fs.remove(path)?
+        }
+        if path.ends_with("/.txn-2") { fail std.sys.io(.Denied, path) }
+        let st = std.sys.Fs.stat(path)?
+        if path.ends_with("/.txn-1/OWNER") { std.sys.Fs.remove(path)? }
+        st
+    }
+    ..
+}
+
+test "a disappearing stage or marker is skipped but an access failure is reported" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-scan")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let _ = open_writer(root, Analyzer {})?
+        for _ in 0..3 {
+            let stage = staging_dir(root)?
+            let Stage { owner, .. } = move stage
+            std.sys.Fs.close_quiet(move owner)
+        }
+        let report = provide { FinishDuringScan } { garbage_collect_staging(root)? }
+        assert report.skipped == [0, 1] && report.failed == [2] && report.removed.is_empty()
+        let again = garbage_collect_staging(root)?
+        assert again.unmarked == [1] && again.removed == [2] && again.failed.is_empty()
     }
 }
 

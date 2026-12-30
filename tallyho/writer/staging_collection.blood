@@ -109,24 +109,37 @@ priv fn remove_owned_stage(path: str, owner: std.os.Fd, header: Option<str>)
     true
 }
 
+@derive(Copy)
 priv enum StageStatus { Removed, Busy, Unmarked, Skipped }
+
+// Builders can finish without holding the root lease. Only absence during
+// discovery is benign; an error during removal still goes in failed.
+priv fn stage_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail e
+        }
+    }
+    .Some(st)
+}
 
 priv fn collect_stage(root: str, parent: std.sys.Stat, slot: u64)
     -> StageStatus needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$root/.txn-$slot"
-    let dir = std.sys.Fs.lstat(path)?
+    let .Some(dir) = stage_stat(path)? else { return .Skipped }
     if !(dir.kind is .Dir) || dir.file_id().is_none() { return .Skipped }
     let marker = "$path/OWNER"
-    let before = std.sys.Fs.lstat(marker) catch {
-        e => {
-            if e.kind is .NotFound { return .Unmarked }
-            fail e
-        }
-    }
+    let .Some(before) = stage_stat(marker)? else { return .Unmarked }
     if !(before.kind is .File) || before.nlink != 1 || before.len == 0 || before.len > 64 * 1024 * 1024 {
         return .Skipped
     }
-    let owner = std.sys.Fs.open(marker, .ReadNonBlockNoFollow)?
+    let owner = std.sys.Fs.open(marker, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { return .Skipped }
+            fail e
+        }
+    }
     defer std.sys.Fs.close_quiet(move owner)
     // Never wait on a builder: it may itself be waiting for LOCK.
     std.sys.Fs.lock(owner, .ExclusiveNonBlocking) catch {
