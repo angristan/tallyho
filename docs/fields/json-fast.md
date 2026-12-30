@@ -78,10 +78,10 @@ Both range helpers return a `Clause` for queries, aggregation filters and
 deletes. They work even with `indexed: false` and `stored: .Some(false)`.
 
 ```blood
-let affordable = tallyho.typed_json_fast_number_range(schema, "meta", ["price"],
-    .Some(.U64(10)), .Some(.F64(12.5)), true, false)?
-let enabled = tallyho.typed_json_fast_range(schema, "meta", ["enabled"],
-    .Some(.Bool(true)), .None, true, true)?
+let affordable = tallyho.typed_json_fast_number_range_with_options(schema, "meta", ["price"],
+    .Some(.U64(10)), .Some(.F64(12.5)), tallyho.RangeOptions { include_upper: false })?
+let enabled = tallyho.typed_json_fast_range_with_options(schema, "meta", ["enabled"],
+    .Some(.Bool(true)), .None)?
 ```
 
 The first clause matches `10`, `10.0` and `12.25`. It skips `12.5`,

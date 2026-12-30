@@ -1,0 +1,43 @@
+namespace tallyho
+
+test "named range options preserve endpoint order and clause encodings" {
+    let s = Schema { fields: [
+        SchemaField { name: "n", kind: .I64, fast: .Some(true) },
+        SchemaField { name: "at", kind: .Date },
+        SchemaField { name: "meta", kind: .Json, fast: .Some(true) },
+    ] }
+    let lo: Option<TypedValue> = .Some(.I64(1))
+    let hi: Option<TypedValue> = .Some(.I64(3))
+    let start: Option<str> = .Some("2026-01-01T00:00:00Z")
+    let end: Option<str> = .Some("2026-01-02T00:00:00Z")
+    let keys: Vec<str> = ["price"]
+    let half = RangeOptions { include_upper: false }
+    let named: Vec<Clause> = [
+        typed_range_with_options(s, "n", lo, hi, half)?,
+        typed_fast_range_with_options(s, "n", lo, hi, half)?,
+        typed_rfc3339_range_with_options(s, "at", start, end, half)?,
+        json_range_with_options(keys, lo, hi, half)?,
+        typed_json_range_with_options(s, "meta", keys, lo, hi, half)?,
+        typed_json_number_range_with_options(s, "meta", keys, lo, hi, half)?,
+        typed_json_text_range_with_options(s, "meta", keys, .Some("a"), .Some("b"), half)?,
+        typed_json_fast_range_with_options(s, "meta", keys, lo, hi, half)?,
+        typed_json_fast_number_range_with_options(s, "meta", keys, lo, hi, half)?,
+    ]
+    let positional: Vec<Clause> = [
+        typed_range(s, "n", lo, hi, true, false)?,
+        typed_fast_range(s, "n", lo, hi, true, false)?,
+        typed_rfc3339_range(s, "at", start, end, true, false)?,
+        json_range(keys, lo, hi, true, false)?,
+        typed_json_range(s, "meta", keys, lo, hi, true, false)?,
+        typed_json_number_range(s, "meta", keys, lo, hi, true, false)?,
+        typed_json_text_range(s, "meta", keys, .Some("a"), .Some("b"), true, false)?,
+        typed_json_fast_range(s, "meta", keys, lo, hi, true, false)?,
+        typed_json_fast_number_range(s, "meta", keys, lo, hi, true, false)?,
+    ]
+    assert std.json.encode(named) == std.json.encode(positional)
+    let closed = typed_range_with_options(s, "n", lo, hi)?
+    assert closed.include_lower && closed.include_upper
+    let above = typed_range_with_options(s, "n", lo, .None, RangeOptions { include_lower: false })?
+    assert !above.include_lower && above.include_upper
+    assert (try typed_fast_range_with_options(s, "n", hi, lo)) is .Err(.Invalid)
+}

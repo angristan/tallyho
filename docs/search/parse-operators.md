@@ -36,8 +36,9 @@ range clauses. For example, to require both a network and a time window:
 
 ```blood
 let network = tallyho.typed_cidr(schema, "ip", "2001:Db8::1/64")?
-let window = tallyho.typed_rfc3339_range(schema, "at",
-    .Some("2026-01-01T00:00:00.0005Z"), .Some("2026-01-02T00:00:00Z"), true, false)?
+let window = tallyho.typed_rfc3339_range_with_options(schema, "at",
+    .Some("2026-01-01T00:00:00.0005Z"), .Some("2026-01-02T00:00:00Z"),
+    tallyho.RangeOptions { include_upper: false })?
 network.occur = "must"
 window.occur = "must"
 let query = tallyho.Query { clauses: [move network, move window] }

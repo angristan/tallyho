@@ -250,12 +250,13 @@ priv fn convert(op: str) -> str needs { std.sys.Stdio } fails { tallyho.Error } 
         },
         "typed-range" | "typed-fast-range" => {
             let item = request<ConvertRange>()?
-            if op == "typed-fast-range" {
-                return std.json.encode(tallyho.typed_fast_range(item.schema, item.field, item.lower, item.upper,
-                                                                item.include_lower, item.include_upper)?)
+            let options = tallyho.RangeOptions { include_lower: item.include_lower, include_upper: item.include_upper }
+            let clause = if op == "typed-fast-range" {
+                tallyho.typed_fast_range_with_options(item.schema, item.field, item.lower, item.upper, options)?
+            } else {
+                tallyho.typed_range_with_options(item.schema, item.field, item.lower, item.upper, options)?
             }
-            std.json.encode(tallyho.typed_range(item.schema, item.field, item.lower, item.upper,
-                                                item.include_lower, item.include_upper)?)
+            std.json.encode(clause)
         },
         _ => {
             let item = request<ConvertClause>()?

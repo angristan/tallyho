@@ -24,7 +24,8 @@ let input = tallyho.TypedDocument { id: "book-7", stored: "shelf 4", fields: [
 let doc = tallyho.typed_document(schema, input)?
 let index = tallyho.in_memory(tallyho.Batch { documents: [move doc] })?
 defer tallyho.close(move index)
-let price = tallyho.typed_range(schema, "price", .None, .Some(.U64(1000)), true, false)?
+let price = tallyho.typed_range_with_options(schema, "price", .None, .Some(.U64(1000)),
+    tallyho.RangeOptions { include_upper: false })?
 price.occur = "must"
 price.boost = 0.0
 let page = tallyho.search(index, tallyho.Query { clauses: [
@@ -245,6 +246,17 @@ and contributes 1 per matching document before boosts.
 
 Clauses and ranges use ordinary `Clause` defaults (`should`, boost 1).
 Set occurrence and boost before adding them to a query as needed.
+
+### Range endpoints
+
+The nine range constructors for typed fields, RFC 3339 dates and JSON
+paths have `_with_options` variants. They accept `RangeOptions` in place
+of the final two booleans. Omit the options for a closed interval. To
+match `[10, 20)`, pass `tallyho.RangeOptions { include_upper: false }`.
+Use `.None` for a missing bound and leave its inclusion flag at `true`.
+
+The original functions still accept `include_lower, include_upper` in
+that order. Both forms produce the same clause, including for fast fields.
 
 ## IPv4 and IPv6 compatibility
 
