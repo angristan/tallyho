@@ -3,6 +3,7 @@ namespace tallyho
 // Standalone records keep point reads cheap. Readers accept both encodings.
 priv const WRITE_RECORD_BLOCKS: bool = false
 priv const RECORD_BYTES: u64 = 4096
+priv const RECORD_GZIP_MIN: u64 = 512
 
 @derive(Copy, std.Json)
 priv struct RecordBlock {
@@ -35,18 +36,37 @@ priv fn read_record_block(bytes: [u8], mut r: bind.Reader, first: u64, remaining
     RecordBlock { first, count, offset, raw, stored, crc: directory_crc(bytes, mut r)? }
 }
 
-priv fn standalone_record(bytes: [u8], mut row: Row, mut data: Vec<u8>) fails { Error } {
-    let offset = data.len()
-    row.compressed = builder_store(mut data, bytes)?
-    row.offset = offset
-    row.length = data.len() - offset
-    row.crc = record_crc(row.id, data.view_of()[offset..data.len()])
+// One workspace per segment. Keep the candidate block intact while
+// comparing its size with independently compressed rows.
+priv struct RecordGzip {
+    scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+    block: Vec<u8> = []
+    row: Vec<u8> = []
+}
+
+priv fn compress_row(bytes: [u8], mut gzip: RecordGzip) -> u64 {
+    gzip.row.clear()
+    std.compress.gzip.compress_with_scratch_into(bytes, mut gzip.scratch, mut gzip.row)
+}
+
+priv fn append_record(bytes: [u8], mut row: Row, mut data: Vec<u8>) fails { Error } {
+    row.offset = data.len()
+    builder_append(mut data, bytes)?
+    row.length = bytes.len
+    row.crc = record_crc(row.id, bytes)
+}
+
+priv fn standalone_record(bytes: [u8], mut row: Row, mut data: Vec<u8>, mut gzip: RecordGzip) fails { Error } {
+    row.compressed = bytes.len >= RECORD_GZIP_MIN && compress_row(bytes, mut gzip) < bytes.len
+    let stored = if row.compressed { gzip.row.view_of() } else { bytes }
+    append_record(stored, mut row, mut data)?
 }
 
 // The marker, three bounded varints and checksum cost at most 11 bytes
 // for 4 KiB, or 12 when the raw length is exactly 16 KiB.
 // Only larger records could have saved space with standalone gzip.
-priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first: u64, end: u64) -> bool {
+priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first: u64, end: u64,
+                                 mut gzip: RecordGzip) -> bool {
     let overhead = if plain.len < 16384 { 11u64 } else { 12u64 }
     if packed + overhead >= plain.len { return false }
     let budget = plain.len - packed - overhead
@@ -61,7 +81,7 @@ priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first
     for i in first..end {
         let row = rows[i]
         if row.length < RECORD_GZIP_MIN { continue }
-        let size = std.compress.gzip.compress(plain[row.offset..row.offset + row.length]).len()
+        let size = compress_row(plain[row.offset..row.offset + row.length], mut gzip)
         if size < row.length {
             let saving = row.length - size + (if row.length < 8192 { 1u64 } else { 2u64 })
             if saving >= budget { return false }
@@ -75,13 +95,14 @@ priv fn record_block_saves_space(plain: [u8], packed: u64, rows: Vec<Row>, first
 }
 
 priv fn flush_records(plain: [u8], mut rows: Vec<Row>, first: u64, end: u64,
-                      mut blocks: Vec<RecordBlock>, mut data: Vec<u8>) fails { Error } {
+                      mut blocks: Vec<RecordBlock>, mut data: Vec<u8>, mut gzip: RecordGzip) fails { Error } {
     if end - first >= 2 && plain.len >= RECORD_GZIP_MIN {
-        let packed = std.compress.gzip.compress(plain)
-        if record_block_saves_space(plain, packed.len(), rows, first, end) {
+        gzip.block.clear()
+        let packed = std.compress.gzip.compress_with_scratch_into(plain, mut gzip.scratch, mut gzip.block)
+        if record_block_saves_space(plain, packed, rows, first, end, mut gzip) {
             blocks.push(RecordBlock { first, count: end - first, offset: data.len(),
-                stored: packed.len(), raw: plain.len, crc: std.hash.crc32(packed) })
-            builder_append(mut data, packed)?
+                stored: packed, raw: plain.len, crc: std.hash.crc32(gzip.block.view_of()) })
+            builder_append(mut data, gzip.block.view_of())?
             for i in first..end {
                 let start = rows[i].offset
                 let crc = record_crc(rows[i].id, plain[start..start + rows[i].length])
@@ -93,7 +114,7 @@ priv fn flush_records(plain: [u8], mut rows: Vec<Row>, first: u64, end: u64,
     for i in first..end {
         let start = rows[i].offset
         let stop = start + rows[i].length
-        standalone_record(plain[start..stop], mut rows[i], mut data)?
+        standalone_record(plain[start..stop], mut rows[i], mut data, mut gzip)?
     }
 }
 
@@ -110,18 +131,19 @@ priv fn store_sized_records(documents: [Document], selective: bool, shared: Set<
     // Keep tiny segments independently addressable. Larger segments
     // may still end with short runs or contain oversized singletons.
     let group = limit != 0 && rows.len() >= 4
+    let gzip = RecordGzip {}
     let first: u64 = 0
     for i in 0..rows.len() {
         if selective { encode_selective_record(documents[i], shared, mut scratch) }
         else { encode_record(documents[i], mut scratch) }
         if scratch.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
         if scratch.len() > limit - plain.len() && !plain.is_empty() {
-            flush_records(plain.view_of(), mut rows, first, i, mut blocks, mut data)?
+            flush_records(plain.view_of(), mut rows, first, i, mut blocks, mut data, mut gzip)?
             plain.clear()
             first = i
         }
         if !group || scratch.len() > limit {
-            standalone_record(scratch.view_of(), mut rows[i], mut data)?
+            standalone_record(scratch.view_of(), mut rows[i], mut data, mut gzip)?
             first = i + 1
         } else {
             rows[i].compressed = false
@@ -131,7 +153,7 @@ priv fn store_sized_records(documents: [Document], selective: bool, shared: Set<
         }
     }
     let end = rows.len()
-    if first < end { flush_records(plain.view_of(), mut rows, first, end, mut blocks, mut data)? }
+    if first < end { flush_records(plain.view_of(), mut rows, first, end, mut blocks, mut data, mut gzip)? }
     blocks
 }
 

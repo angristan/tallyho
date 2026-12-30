@@ -337,20 +337,74 @@ test "record block descriptor rejects every truncated prefix and bounds the avai
     }
 }
 
-test "incompressible bytes fall back to independent raw records with their original checksums" {
+priv fn record_noise(size: u64) -> Vec<u8> {
     let bytes: Vec<u8> = []
     let seed: u64 = 7
-    for _ in 0..1024 {
+    for _ in 0..size {
         seed = (seed * 1664525 + 1013904223) & 0xffff_ffff
         bytes.push((seed >> 24).to_u8())
     }
+    move bytes
+}
+
+test "standalone records match fresh gzip members across the cutoff and changing sizes" {
+    let batch = Batch {}
+    // The record tag and string length use three bytes at the 512-byte cutoff.
+    for size in [509u64, 508, 4093, 4094, 16381, 16382, 65536, 510, 508, 509] {
+        let id = "${batch.documents.len()}"
+        batch.documents.push(Document { id: move id, stored: std.text.repeat("x", size) })
+    }
+    let seg = build_segment(batch, 1)?
+    defer close_segment(move seg)
+    let plain: Vec<u8> = []
+    let offset: u64 = 0
+    for i in 0..batch.documents.len() {
+        let doc = batch.documents[i]
+        encode_record(doc, mut plain)
+        let row = seg.meta.rows[i]
+        assert row.compressed == (plain.len() >= 512)
+        let expected = if row.compressed { std.compress.gzip.compress(plain) } else { plain.clone() }
+        assert row.offset == offset && row.length == expected.len()
+        offset += row.length
+        assert seg.data.slice(row.offset, offset) == expected
+        assert row.crc == record_crc(doc.id, expected)
+        assert stored_document(seg, i)?.stored == doc.stored
+    }
+}
+
+test "a rejected block falls back to one raw row and one independent gzip member" {
+    let bytes = record_noise(2048)
+    for _ in 0..2048 { bytes.push(0) }
+    let plain = bytes.view_of()
+    // The block saves space over raw bytes, but loses to the two rows.
+    let tail = std.compress.gzip.compress(plain[2048..4096])
+    let packed = std.compress.gzip.compress(plain)
+    assert packed.len() + 11 < plain.len && packed.len() + 11 >= 2048 + tail.len()
+    let rows: Vec<Row> = []
+    for i in 0..2 {
+        rows.push(Row { id: "$i", lengths: [], tags: [], numbers: [], offset: i * 2048, length: 2048, compressed: false })
+    }
+    let blocks: Vec<RecordBlock> = []
+    let data: Vec<u8> = [42]
+    let gzip = RecordGzip {}
+    flush_records(plain, mut rows, 0, 2, mut blocks, mut data, mut gzip)?
+    assert blocks.is_empty() && data.len() == 2049 + tail.len() && data[0] == 42
+    assert !rows[0].compressed && rows[0].offset == 1 && rows[0].length == 2048
+    assert rows[1].compressed && rows[1].offset == 2049 && rows[1].length == tail.len()
+    assert data.slice(1, 2049) == bytes.slice(0, 2048) && data.slice(2049, data.len()) == tail
+    assert rows[0].crc == record_crc("0", plain[0..2048]) && rows[1].crc == record_crc("1", tail)
+}
+
+test "incompressible bytes fall back to independent raw records with their original checksums" {
+    let bytes = record_noise(1024)
     let rows: Vec<Row> = []
     for i in 0..4 {
         rows.push(Row { id: "$i", lengths: [], tags: [], numbers: [], offset: i * 256, length: 256, compressed: false })
     }
     let blocks: Vec<RecordBlock> = []
     let data: Vec<u8> = []
-    flush_records(bytes, mut rows, 0, 4, mut blocks, mut data)?
+    let gzip = RecordGzip {}
+    flush_records(bytes, mut rows, 0, 4, mut blocks, mut data, mut gzip)?
     assert blocks.is_empty() && data == bytes
     for row in rows {
         assert !row.compressed && row.length == 256
@@ -359,12 +413,7 @@ test "incompressible bytes fall back to independent raw records with their origi
 }
 
 test "record block trials preserve the standalone cutoff with a long compressible tail" {
-    let noise: Vec<u8> = []
-    let seed: u64 = 7
-    for _ in 0..4096 {
-        seed = (seed * 1664525 + 1013904223) & 0xffff_ffff
-        noise.push((seed >> 24).to_u8())
-    }
+    let noise = record_noise(4096)
     assert std.compress.gzip.compress(noise).len() >= noise.len()
     // Individually incompressible rows share a dictionary in the block.
     // The final row saves almost its entire length even on its own.
@@ -378,12 +427,13 @@ test "record block trials preserve the standalone cutoff with a long compressibl
     }
     let tail = std.compress.gzip.compress(plain.view_of()[8192..16384])
     let tie = 8192 + tail.len() - 2 - 12
-    assert !record_block_saves_space(plain, tie, rows, 0, 3)
-    assert record_block_saves_space(plain, tie - 1, rows, 0, 3)
+    let gzip = RecordGzip {}
+    assert !record_block_saves_space(plain, tie, rows, 0, 3, mut gzip)
+    assert record_block_saves_space(plain, tie - 1, rows, 0, 3, mut gzip)
 
     let blocks: Vec<RecordBlock> = []
     let data: Vec<u8> = []
-    flush_records(plain, mut rows, 0, 3, mut blocks, mut data)?
+    flush_records(plain, mut rows, 0, 3, mut blocks, mut data, mut gzip)?
     assert blocks.len() == 1 && data == std.compress.gzip.compress(plain)
     assert data.len() < tie && blocks[0].crc == std.hash.crc32(data)
     for row in rows {

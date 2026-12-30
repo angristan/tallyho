@@ -59,6 +59,7 @@ priv fn store_flat(documents: [Document], terms: Vec<Term>, mut common: Vec<u16>
     let codes = word_codes(terms, mut common)
     let scratch: Vec<u8> = []
     let plain: Vec<u8> = []
+    let gzip = RecordGzip {}
     for i in 0..rows.len() {
         let doc = documents[i]
         if encode_words(doc, codes, mut scratch) {
@@ -66,26 +67,17 @@ priv fn store_flat(documents: [Document], terms: Vec<Term>, mut common: Vec<u16>
             // large documents retain standalone gzip when it is smaller.
             if doc.text[0].value.len() + doc.stored.len() + 10 >= RECORD_GZIP_MIN {
                 encode_record(doc, mut plain)
-                if plain.len() >= RECORD_GZIP_MIN {
-                    let gzip = std.compress.gzip.compress(plain.view_of())
-                    if gzip.len() < scratch.len() {
-                        rows[i].compressed = true
-                        rows[i].offset = data.len()
-                        rows[i].length = gzip.len()
-                        rows[i].crc = record_crc(rows[i].id, gzip)
-                        builder_append(mut data, gzip)?
-                        continue
-                    }
+                if plain.len() >= RECORD_GZIP_MIN && compress_row(plain.view_of(), mut gzip) < scratch.len() {
+                    rows[i].compressed = true
+                    append_record(gzip.row.view_of(), mut rows[i], mut data)?
+                    continue
                 }
             }
-            rows[i].offset = data.len()
-            rows[i].length = scratch.len()
-            rows[i].crc = record_crc(rows[i].id, scratch.view_of())
-            builder_append(mut data, scratch.view_of())?
+            append_record(scratch.view_of(), mut rows[i], mut data)?
         } else {
             encode_record(doc, mut scratch)
             if scratch.len() > BUILDER_DOCUMENT_LIMIT { fail .Limit }
-            standalone_record(scratch.view_of(), mut rows[i], mut data)?
+            standalone_record(scratch.view_of(), mut rows[i], mut data, mut gzip)?
         }
     }
 }

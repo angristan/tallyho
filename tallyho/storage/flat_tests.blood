@@ -50,6 +50,44 @@ test "flat directories preserve text, stored fields, ranking and visibility" {
     }
 }
 
+priv fn check_flat_gzip(seg: Segment, batch: Batch) fails { Error } {
+    for i in 1..5 {
+        let doc = batch.documents[i]
+        let (_, start, stop, compressed) = checked_flat_record(seg, i)?
+        let stored = segment_bytes(seg)[start..stop]
+        assert compressed == (i == 1 || i == 3)
+        if compressed {
+            let plain: Vec<u8> = []
+            encode_record(doc, mut plain)
+            assert std.bytes.cmp(stored, std.compress.gzip.compress(plain)) is .Equal
+        } else { assert stored[0] == 3 }
+        let got = flat_document(seg, i)?
+        assert got.stored == doc.stored && got.text[0].value == doc.text[0].value
+    }
+}
+
+test "flat storage alternates word codes and independent gzip members across compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-flat-gzip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = flat_fixture()
+        batch.documents[1].stored = std.text.repeat("payload", 1024)
+        batch.documents[3].text[0].value = "x"
+        batch.documents[3].stored = std.text.repeat("b", 600)
+        let _ = commit(root, batch)?
+        let _ = commit(root, Batch { documents: [competitive_doc("id20000", "new row")] })?
+        let before = open_index(root)?
+        defer close(move before)
+        let _ = compact(root)?
+        let after = open_index(root)?
+        defer close(move after)
+        assert before.segments.len() == 2 && after.segments.len() == 1
+        check_flat_gzip(before.segments[1], batch)?
+        check_flat_gzip(after.segments[0], batch)?
+    }
+}
+
 test "flat ordering covers short and wide IDs, including prefix and suffix changes" {
     for width in [1u64, 7, 8, 9, 15, 16, 17, 256] {
         let ids = Vec.filled(width * 3, 97u8)

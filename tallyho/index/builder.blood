@@ -134,20 +134,6 @@ priv fn builder_packed_dictionary(move lists: Map<str, Map<str, Vec<u64>>>, mode
     terms
 }
 
-priv const RECORD_GZIP_MIN: u64 = 512
-
-priv fn builder_store(mut data: Vec<u8>, record: [u8]) -> bool fails { Error } {
-    if record.len() >= RECORD_GZIP_MIN {
-        let packed = std.compress.gzip.compress(record)
-        if packed.len() < record.len() {
-            builder_append(mut data, packed)?
-            return true
-        }
-    }
-    builder_append(mut data, record)?
-    false
-}
-
 priv fn build_segment(batch: Batch, generation: u64) -> Segment fails { Error } {
     build_configured_segment(batch, generation, .None, .None)?
 }
