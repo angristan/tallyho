@@ -110,12 +110,33 @@ priv fn count_tag(index: Index, tag: Field) -> u64 {
     total
 }
 
+// The reader owns every candidate's ID. Keep row addresses in the heap
+// and as the exclusive boundary. Only winners need their own strings.
+@derive(Copy)
+priv struct CursorRow {
+    at: SortRow
+    sort: Option<i64> = .None
+    tie: Option<i64> = .None
+}
+
+@inline
+priv fn compare_cursor(index: Index, a: CursorRow, b: CursorRow) -> Ordering {
+    let order = compare_ranking(a.sort, a.at.score, a.tie, b.sort, b.at.score, b.tie)
+    if !(order is .Equal) { return order }
+    // Disjoint ordered ranges can compare their first IDs across segments.
+    // These are always contiguous, including for numbered and mapped IDs.
+    if index.direct_ids && a.at.segment != b.at.segment {
+        return stored_id(index.segments[a.at.segment], 0).cmp(stored_id(index.segments[b.at.segment], 0))
+    }
+    compare_row_ids(index, a.at, b.at)
+}
+
 /// Own the snapshot and query so even independent indexes with identical
 /// generation numbers cannot exchange continuation keys.
 pub linear struct SearchCursor {
     priv index: Index
     priv query: Query
-    priv after: Option<Ranked> = .None
+    priv after: Option<CursorRow> = .None
     priv keys: Option<Vec<SortKey>> = .None
     priv boundary: SortBoundary = SortBoundary {}
     priv done: bool = false
@@ -154,38 +175,57 @@ pub fn search_after(mut cursor: SearchCursor) -> Page fails { Error } {
         cursor.boundary = move next
         return move page
     }
-    let plan = plan_index(cursor.index, cursor.query, cursor.index.count)?
+    let (page, next) = collect_ranked(cursor.index, cursor.query, cursor.after)?
+    cursor.total = page.total
+    cursor.done = next.is_none()
+    cursor.after = next
+    move page
+}
+
+priv fn collect_ranked(index: Index, query: Query, after: Option<CursorRow>)
+    -> (Page, Option<CursorRow>) fails { Error } {
+    let plan = plan_index(index, query, index.count)?
     let json_work = JSON_QUERY_WORK
-    let fields = ranking_stats(cursor.index, plan, mut json_work)?
-    let heap: std.BinaryHeap<Ranked> = std.BinaryHeap.new()
+    let fields = ranking_stats(index, plan, mut json_work)?
+    let plain = plain_rank(query)
+    let heap: Vec<CursorRow> = []
     let total: u64 = 0
     let remaining: u64 = 0
-    for seg in cursor.index.segments {
-        let rows = match_rows(seg, cursor.query, plan, fields, mut json_work)?
+    for s in 0..index.segments.len() {
+        let seg = index.segments[s]
+        let rows = match_rows(seg, query, plan, fields, mut json_work)?
         for i in 0..rows.len() {
             if rows[i].blocked { continue }
             total += 1
             if plan.k == 0 { continue }
-            let .Some(key) = cursor.after else {
-                remaining += 1
-                offer_row(mut heap, plan, seg, i, cursor.query, rows[i].score)?
-                continue
+            let item = CursorRow { at: SortRow { segment: s, row: i, score: rows[i].score, slot: 0 } }
+            if plain {
+                if !item.at.score.is_finite() { fail .Invalid }
+                if after is .Some(key) && item.at.score > key.at.score { continue }
+                // A lower score than the last retained row must follow
+                // the boundary too. Count it without comparing IDs.
+                if heap.len() == plan.k && item.at.score < heap[0].at.score {
+                    remaining += 1
+                    continue
+                }
+            } else {
+                let (sort, tie) = rank_keys(seg, i, query)
+                item.sort = sort
+                item.tie = tie
+                item.at.score = score_with_tie(seg, i, query, plan, rows[i].score, tie)?
             }
-            let score = checked_score(seg, i, cursor.query, plan, rows[i].score)?
-            let item = ranked_row(seg, i, cursor.query, score)
-            if !(item.cmp(key) is .Greater) { continue }
+            if after is .Some(key) && !(compare_cursor(index, item, key) is .Greater) { continue }
             remaining += 1
-            if heap.len() < plan.k {
-                heap.push(move item)
-            } else if heap.peek_view() is .Some(worst) && item.cmp(worst) is .Less {
-                let _ = heap.replace_top(move item)
-            }
+            let _ = retain_best(mut heap, plan.k, item) { a, b => compare_cursor(index, a, b) }
         }
     }
-    cursor.total = total
-    cursor.done = remaining == heap.len()
-    if !cursor.done && heap.peek_view() is .Some(last) { cursor.after = .Some(last.to_owned()) }
-    Page { generation, total, hits: page_hits(move heap, 0) }
+    heap.sort_unstable_by { a, b => compare_cursor(index, a, b) }
+    let next: Option<CursorRow> = if remaining > heap.len() { .Some(heap[heap.len() - 1]) } else { .None }
+    let hits = Vec.with_capacity<Hit>(heap.len())
+    for item in heap {
+        hits.push(Hit { id: row_id(index.segments[item.at.segment], item.at.row), score: item.at.score })
+    }
+    (Page { generation: index.generation, total, hits: move hits }, next)
 }
 
 pub enum CollapseBy { Keyword(str), Number(str) }

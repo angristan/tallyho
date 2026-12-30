@@ -137,12 +137,46 @@ Each `Page` includes the full match count and generation. Limit zero returns
 an empty page with the count. After exhaustion, further calls return empty
 pages. A failed scan leaves the cursor in place.
 
-Each active page scans the snapshot again. The default limit is 10. The cursor
-retains up to `limit` hits and uses the previous page's last sort value, score
-including decay, numeric tie breaker and stable ID as an exclusive boundary.
-Memory for retained hits therefore depends on page size and ID lengths,
-independent of page depth. The cursor pages through individual documents;
-collapse uses offset and limit.
+Each active page scans the snapshot again. The default limit is 10.
+Ranked pages keep up to `limit` row addresses, scores and numeric keys
+during the scan. The last row of the previous page sets the exclusive
+boundary, including its stable ID as the final tie-break. The reader can
+compare IDs in place and the page owns strings for the returned hits.
+The retained set stays bounded by page size regardless of page depth.
+The cursor pages through individual documents; collapse uses offset and limit.
+
+### Continuing in another process
+
+For a consistent export, stream all pages from one `th search-after` or
+`th search-sorted-after` invocation. If a separate command reopens the
+index, even a merge that preserves the documents and checkpoint can
+change [physical scoring statistics](../search/scoring.md#tantivy-comparisons).
+Continuing at the old offset can repeat a hit or miss one.
+
+An application that controls index creation and writes can detect a
+change without keeping a process open:
+
+1. Assign each independent index a unique ID. Store it in the application
+   [checkpoint](../indexing/transactions.md) and preserve it on every write.
+   Assign a fresh ID before serving a restored, cloned or recreated index,
+   or after any recovery that could reuse a generation.
+2. Use `open_index` for every page. Switching to a different tag projection
+   can change matches and sort order at the same generation. Read the ID
+   with `payload(index)` and the generation with `stats(index)` on the
+   **same reader** used for the search. Save both with the next offset,
+   the complete query, sort keys and ranking version. Keep time inputs
+   such as `decay.now` fixed across requests.
+3. On continuation, open one reader, check both values on it and reuse the
+   saved ranking inputs and next offset. The page size can change. If the
+   identity or ranking inputs differ or cannot be verified, discard the
+   previous pages and restart at offset zero. Otherwise use this reader
+   for the page and any document lookups.
+
+Two indexes can have the same generation and even identical `CURRENT`
+bytes while their segment files differ. A path can also be reused.
+`committed_generation(root)` and a separate `th payload` call can observe a
+different publication from the search. If you cannot guarantee a unique
+index ID, keep the reader pinned or save the complete result set.
 
 ## Rank across snapshots
 

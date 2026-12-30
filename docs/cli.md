@@ -260,7 +260,9 @@ echo '{"query":{"limit":1},"keys":[{"kind":"keyword","field":"team"}]}' | th sea
   `limit` sets the page size (default 10).
   Zero matches or a zero limit produces one page with empty `hits`.
   Each page rescans the matches, so small pages can be expensive.
-  The cursor lasts for this invocation only.
+  The cursor lasts for this invocation only. A second command can see
+  different rankings even after a merge. See
+  [continuing in another process](results/collectors.md#continuing-in-another-process).
 
 ## Count matches in buckets
 

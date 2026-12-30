@@ -186,8 +186,26 @@ priv fn sift_rows<T: Copy>(mut heap: Vec<T>, root: u64, compare: (T, T) -> Order
     heap[at] = item
 }
 
-priv fn sift_sorted(index: Index, keys: Vec<SortKey>, values: Vec<JsonSortValue>, mut heap: Vec<SortRow>, root: u64) {
-    sift_rows(mut heap, root) { a, b => compare_sorted(index, keys, values, a, b) }
+// Fill first and heapify once. Return the row whose scratch slot can be
+// reused, or None when a growing heap kept every row.
+@inline
+priv fn retain_best<T: Copy>(mut heap: Vec<T>, k: u64, item: T, compare: (T, T) -> Ordering) -> Option<T> {
+    if heap.len() < k {
+        heap.push(item.clone())
+        if heap.len() == k {
+            let parent = k / 2
+            while parent > 0 {
+                parent -= 1
+                sift_rows(mut heap, parent, compare)
+            }
+        }
+        return .None
+    }
+    if !(compare(item, heap[0]) is .Less) { return .Some(item.clone()) }
+    let evicted = heap[0].clone()
+    heap[0] = item.clone()
+    sift_rows(mut heap, 0, compare)
+    .Some(evicted)
 }
 
 /// Compare one to eight keys in order, then stable ID ascending.
@@ -229,21 +247,8 @@ priv fn collect_sorted(index: Index, query: Query, keys: Vec<SortKey>, after: So
                 continue
             }
             remaining += 1
-            if heap.len() < plan.k {
-                slot = values.len()
-                heap.push(item)
-                if heap.len() == plan.k {
-                    let parent = plan.k / 2
-                    while parent > 0 {
-                        parent -= 1
-                        sift_sorted(index, keys, values, mut heap, parent)
-                    }
-                }
-            } else if compare_sorted(index, keys, values, item, heap[0]) is .Less {
-                slot = heap[0].slot
-                heap[0] = item
-                sift_sorted(index, keys, values, mut heap, 0)
-            }
+            let released = retain_best(mut heap, plan.k, item) { a, b => compare_sorted(index, keys, values, a, b) }
+            slot = if released is .Some(row) { row.slot } else { values.len() }
         }
     }
     let hits: Vec<Hit> = []

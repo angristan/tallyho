@@ -89,6 +89,121 @@ test "cursor pages equal search across v1 and v3, ties, missing keys and deletes
     }
 }
 
+priv fn check_ranked_pages(move index: Index, query: Query) fails { Error } {
+    let cursor = pages(move index, query)
+    defer close(into_index(move cursor))
+    let all = query.clone()
+    all.limit = std.u64.MAX
+    let expected = search_exhaustive(cursor_index(cursor), all)?
+    let at: u64 = 0
+    while at < expected.total {
+        let page = search_after(mut cursor)?
+        assert page.generation == expected.generation && page.total == expected.total
+        assert page.hits.len() == std.num.min(query.limit, expected.total - at)
+        for hit in page.hits {
+            assert hit.id == expected.hits[at].id && hit.score.to_bits() == expected.hits[at].score.to_bits()
+            at += 1
+        }
+    }
+    let done = search_after(mut cursor)?
+    assert done.total == expected.total && done.generation == expected.generation && done.hits.is_empty()
+}
+
+test "ranked pages count lower scores after each page fills" {
+    let batch = Batch {}
+    for i in 0..9 {
+        let padding = std.text.repeat(" extra", i)
+        batch.documents.push(competitive_doc("row$i", "orchard$padding"))
+    }
+    let index = in_memory(batch)?
+    let query = Query { clauses: [Clause { field: "body", text: "orchard" }], limit: 9 }
+    let all = search_exhaustive(index, query) catch { e => { close(move index); fail e } }
+    assert all.hits.len() == 9
+    for i in 1..9 {
+        assert all.hits[i].id == "row$i" && all.hits[i].score < all.hits[i - 1].score
+    }
+    query.limit = 2
+    check_ranked_pages(move index, query)?
+}
+
+test "ranked pages compare mapped, numbered and stored IDs across disjoint ranges and edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-ranked")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = mapped_fixture(1024)
+        for i in 0..1024 { batch.documents[i].id = "record:référence:海:${10000 + i}" }
+        assert commit(root, flat_fixture())? == 1
+        assert commit(root, batch)? == 2
+        assert commit(root, Batch { documents: [Document { id: "a" }, Document { id: "b" }] })? == 3
+        let ordered = open_index(root)?
+        assert ordered.direct_ids && ordered.id_order == [0, 2, 1]
+        assert ordered.segments[2].flat.digits != 0 && ordered.segments[1].table.id_start != 0
+        check_ranked_pages(move ordered, Query { limit: 241 })?
+
+        // Interleave two mapped ranges with nested prefixes and a literal
+        // ID equal to the shorter prefix.
+        for i in 0..1024 { batch.documents[i].id = "record:référence:海:105-${1000 + i * 13 % 1024}" }
+        assert commit(root, batch)? == 4
+        assert commit(root, Batch { documents: [
+            Document { id: "record:référence:海:1" }, Document { id: "id10003" },
+            Document { id: "record:référence:海:10021" },
+        ], deletes: ["id10001"] })? == 5
+        let mixed = open_index(root)?
+        assert !mixed.direct_ids && mixed.segments[1].table.id_start != 0 && !mixed.segments[1].ordered_ids
+        check_ranked_pages(move mixed, Query { limit: 163 })?
+        check_ranked_pages(open_index(root)?, Query {
+            clauses: [Clause { text: "tea", field: "content" }], limit: 113,
+            sort: "price", ascending: true, tie_break: "constant",
+            decay: Decay { field: "price", now: 800, half_life: 50.0, amplitude: 0.5 },
+        })?
+    }
+}
+
+test "a failed continuation retries the same exclusive boundary" {
+    let cursor = pages(collector_index()?, Query { clauses: [Clause { kind: "phrase", text: "red fox" }], limit: 2 })
+    defer close(into_index(move cursor))
+    let first = search_after(mut cursor)?
+    assert first.hits[0].id == "a" && first.hits[1].id == "b"
+    let saved = cursor.index.segments[0].meta.terms[0].length
+    cursor.index.segments[0].meta.terms[0].length = std.u64.MAX
+    assert (try search_after(mut cursor)) is .Err(.Corrupt)
+    cursor.index.segments[0].meta.terms[0].length = saved
+    let second = search_after(mut cursor)?
+    assert second.hits[0].id == "c" && second.hits[1].id == "d"
+}
+
+test "a pinned ranked cursor survives physical score changes and segment retirement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-physical-pages")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let batch = Batch { documents: [
+            competitive_doc("a", "orchard"), competitive_doc("b", "orchard orchard one two three four five"),
+            competitive_doc("d", std.text.repeat("day ", 200)),
+        ] }
+        assert commit_with_payload(root, batch, "mark")? == 1
+        for _ in 0..7 { let _ = commit(root, Batch { documents: [competitive_doc("d", "night")] })? }
+        let query = Query { clauses: [Clause { field: "body", text: "orchard" }], limit: 1,
+                            tantivy_stats: true, tantivy_norms: true, tantivy_f32: .Some(true) }
+        let cursor = pages(open_index(root)?, query)
+        defer close(into_index(move cursor))
+        let first = search_after(mut cursor)?
+        assert first.generation == 8 && first.hits[0].id == "b"
+        assert maintain(root)? == .Some(9)
+        assert !std.sys.Fs.exists("$root/seg-1.th")?
+        let second = search_after(mut cursor)?
+        assert second.generation == 8 && second.hits[0].id == "a"
+        assert get(cursor_index(cursor), "a")?.id == "a" && search_after(mut cursor)?.hits.is_empty()
+        let fresh = open_index(root)?
+        defer close(move fresh)
+        assert payload(fresh) == "mark" && stats(fresh).generation == 9
+        assert search(fresh, query)?.hits[0].id == "a"
+        query.offset = 1
+        assert search(fresh, query)?.hits[0].id == "b"
+    }
+}
+
 test "collapse ranks global winners before slicing and counts unkeyed matches" {
     let index = collector_index()?
     defer close(move index)

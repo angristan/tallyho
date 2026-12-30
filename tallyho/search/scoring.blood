@@ -253,16 +253,17 @@ priv fn compare_keys(a: Option<i64>, b: Option<i64>) -> Ordering {
 }
 
 @inline
-priv fn compare_rank(key: Option<i64>, score: f64, tie: Option<i64>, other: Ranked) -> Ordering {
-    let order = compare_keys(key, other.sort)
+priv fn compare_ranking(key: Option<i64>, score: f64, tie: Option<i64>,
+                        other_key: Option<i64>, other_score: f64, other_tie: Option<i64>) -> Ordering {
+    let order = compare_keys(key, other_key)
     if !(order is .Equal) { return order }
-    if score > other.hit.score { return .Less }
-    if score < other.hit.score { return .Greater }
-    compare_keys(tie, other.tie)
+    if score > other_score { return .Less }
+    if score < other_score { return .Greater }
+    compare_keys(tie, other_tie)
 }
 
 priv fn compare_hit(key: Option<i64>, score: f64, tie: Option<i64>, id: str, other: Ranked) -> Ordering {
-    let order = compare_rank(key, score, tie, other)
+    let order = compare_ranking(key, score, tie, other.sort, other.hit.score, other.tie)
     if order is .Equal { id.cmp(other.hit.id) } else { order }
 }
 
@@ -300,7 +301,7 @@ priv fn retain_row(mut heap: std.BinaryHeap<Ranked>, k: u64, seg: Segment, row: 
     if k == 0 { return }
     // Compare a mapped ID in two pieces. Only assemble retained IDs.
     if heap.len() == k && heap.peek_view() is .Some(worst) {
-        let order = compare_rank(key, score, tie, worst)
+        let order = compare_ranking(key, score, tie, worst.sort, worst.hit.score, worst.tie)
         if order is .Greater { return }
         if order is .Equal {
             let other = worst.hit.id
@@ -391,12 +392,18 @@ priv fn ranked_row(seg: Segment, row: u64, query: Query, score: f64) -> Ranked {
     Ranked { sort: key, tie, hit: Hit { id: row_id(seg, row), score } }
 }
 
+@inline
+priv fn score_with_tie(seg: Segment, row: u64, query: Query, plan: SearchPlan,
+                       base: f64, tie: Option<i64>) -> f64 fails { Error } {
+    let decay = if query.decay.amplitude != 0.0 && query.tie_break == query.decay.field { decay_at(query, tie) }
+                else { decay_factor(seg, row, query) }
+    final_score(base, decay, weight_factor(seg, row, query, plan)?)?
+}
+
 priv fn offer_row(mut heap: std.BinaryHeap<Ranked>, plan: SearchPlan, seg: Segment, row: u64, query: Query,
                   base: f64) fails { Error } {
     let (key, tie) = rank_keys(seg, row, query)
-    let decay = if query.decay.amplitude != 0.0 && query.tie_break == query.decay.field { decay_at(query, tie) }
-                else { decay_factor(seg, row, query) }
-    let score = final_score(base, decay, weight_factor(seg, row, query, plan)?)?
+    let score = score_with_tie(seg, row, query, plan, base, tie)?
     retain_row(mut heap, plan.k, seg, row, key, tie, score)?
 }
 
