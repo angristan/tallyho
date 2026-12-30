@@ -89,11 +89,6 @@ shows which sources each build includes.
 After an edit, run `BLOOD_NO_VERDICT_CACHE=1 blood test tallyho/ bench/` in
 the same workspace to reuse compiled code while rerunning every test.
 
-The daily [Blood release check](../.github/workflows/blood-release.yml)
-fails when the pinned version differs from the latest stable release.
-Review the migration notes before changing the pin. The check has read-only
-access and runs separately from CI.
-
 When changing the Blood pin, update [the workspace](../workspace.blood)
 and [Nix recipe](../nix/blood.nix) together and run `blood pkg update`.
 CI caches Blood and its sealed standard library together. Each job verifies
