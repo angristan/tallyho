@@ -5,7 +5,8 @@
 | Reduce the number of small segments once | [`maintain` or `maintain_report`](#merge-small-segments) |
 | Check for merges as batches arrive | [`with_auto_merges`](#automatic-maintenance-during-batch-writes) |
 | Rewrite a suffix or the whole index | [`merge_latest` or `compact`](#rewrite-a-specific-range) |
-| Recover space after an interrupted write | [`th gc INDEX` or `garbage_collect_files`](#collect-unreferenced-segments) |
+| Reclaim interrupted builds under `.txn-*` | [`th gc-staging INDEX` or `garbage_collect_staging`](#collect-abandoned-staging-files) |
+| Reclaim unreferenced segments in the index root | [`th gc INDEX` or `garbage_collect_files`](#collect-unreferenced-segments) |
 
 Merges preserve the application checkpoint. Open readers keep their pinned
 snapshots until reload or close. Ordinary commits leave merge scheduling
@@ -133,6 +134,60 @@ reapplying changes. Only the three functions above signal this worker.
 Other writers can still publish during the scope. Independent scopes can
 stage the same merge, but only one can publish from a given generation.
 See the [concurrency and failure tests](../../tallyho/writer/automatic_tests.blood).
+
+## Collect abandoned staging files
+
+Run `th gc-staging INDEX` or call `tallyho.garbage_collect_staging(root)?`
+to reclaim abandoned builds. It can run with active writers and pinned
+readers, even before the first `CURRENT` exists. It requires an existing
+directory and `LOCK`. It leaves the manifest, checkpoint and root segment
+files alone. Use [segment collection](#collect-unreferenced-segments) for
+files that already reached the index root.
+
+Use a trusted, dedicated local index. Keep the root and `LOCK` stable and
+reserve `.txn-*` and its contents for the engine. Collection relies on
+stable file IDs, advisory locks and Unix unlink semantics. Checksums detect
+accidental damage. They cannot protect against someone forging markers
+or changing paths during collection.
+
+The CLI prints a `StagingCollection` report. The numbers are directory
+slots: `0` refers to `.txn-0` at collection time. A new build can reuse a
+slot immediately. Never use the report as a deletion list.
+
+```json
+{"removed":[0],"busy":[1],"unmarked":[2],"skipped":[3],"unrecognized":0,"failed":[],"synced":true}
+```
+
+- `removed`: verified and removed the whole directory.
+- `busy`: another process or a live `Prepared` transaction holds the
+  ownership lock. The collector skips these without waiting.
+- `unmarked`: no `OWNER` file. This includes earlier writers and crashes
+  during setup or final cleanup. Leave these in place.
+- `skipped`: ownership or contents could not be verified. Examples include
+  a damaged marker, a changed file, a link or an unexpected child.
+- `unrecognized`: number of other `.txn-` names, such as `.txn-01`.
+  The collector ignores them.
+- `failed`: an I/O operation failed. A slot may have disappeared during
+  the scan, or some of its files may already have been removed.
+- `synced`: false if syncing the root after cleanup failed. Removed names
+  might reappear after a crash. Check this and `failed` even on exit 0.
+  A retry syncs the root even when it finds no slots.
+
+The collector holds `LOCK` exclusively while checking the slots, which
+can delay new readers and publication. A writer also locks its own `OWNER`
+before writing a marker and keeps that descriptor until cleanup ends.
+The collector takes that lock without blocking, rechecks identities,
+and verifies the marker against the root, slot, directory and descriptor.
+For every remaining file it checks the recorded name, identity, size and
+contents before unlinking anything in that slot. It can recognize complete
+steps of a multipart write. An unregistered temporary file or a short write
+that cannot be verified keeps the entire slot. The marker is removed last.
+After a failure, rerun the command to make a fresh check.
+
+More than 262,144 root entries or 4,096 canonical slots returns `Limit`
+before collection starts. A slot with more than 262,144 entries or a
+marker larger than 64 MiB is skipped. Listings are materialized before
+these checks. File verification reads at most 1 MiB at a time.
 
 ## Collect unreferenced segments
 

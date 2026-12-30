@@ -137,14 +137,13 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, watch: Op
     let plans = if projection.json {
         compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
     } else { AnalysisPlans { plans: [] } }
-    let path = staging_dir(root)?
-    defer discard_stage(path)
     let ids = Vec.with_capacity<u64>(index.segments.len())
     for i in 0..index.segments.len() { ids.push(index.segments[index.segments.len() - 1 - i].meta.generation) }
     let base = Manifest { tail: index.tail.clone(), segments: move ids, guards: index.guards, payload: index.payload.clone(),
                           schema: index.schema.clone(), analyzer: index.analyzer.clone() }
-    let out = Chunks { path: path.clone(), last: index.generation, budget, base: move base,
+    let out = Chunks { stage: staging_dir(root)?, last: index.generation, budget, base: move base,
                        batch: Batch { analyzer: index.analyzer.clone() } }
+    defer discard_chunks(move out)
     let complete = rewrite_live(index, n, projection, plans, mut out, watch)?
     let staged = out.last - index.generation
     let report = MaintenanceReport { status: .Stale, base_generation: index.generation, selected: n, staged }

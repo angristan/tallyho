@@ -123,9 +123,11 @@ It assigns the next ID under the lease. A split append first checks whether
 the manifest can fit even one more ID and the requested checkpoint.
 Split appends, buffered writes outside the inline path and merges stage
 files under `.txn-*` in the index directory. Each builder claims a new
-directory atomically and cleans up only its own files. Existing staging
-directories can belong to active writers. Leave them in place while
-writers are running.
+directory atomically and locks its `OWNER` file for the lifetime of the
+build. Before writing a segment, it records the temporary and final names,
+file identity, size and checksums. The marker is private staging metadata;
+the format of published files is unchanged. For interrupted builds use
+[staging collection](maintenance.md#collect-abandoned-staging-files).
 
 At installation the writer reads the current manifest under the exclusive
 lease. For staged files it checks the base generation before comparing

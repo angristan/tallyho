@@ -1,0 +1,101 @@
+namespace tallyho
+
+// A Prepared value can live indefinitely without holding the publication
+// lock. Keep a separate descriptor locked from before the first ownership
+// record until after the last removal, including abort and failure paths.
+priv linear struct Stage {
+    path: str
+    owner: std.os.Fd
+}
+
+priv fn stage_identity(st: std.sys.Stat) -> str {
+    "${st.dev}:${st.inode}:${st.inode_hi}"
+}
+
+priv fn stage_header(slot: u64, root: std.sys.Stat, dir: std.sys.Stat, owner: std.sys.Stat) -> str {
+    "Tallyho stage 1 $slot ${stage_identity(root)} ${stage_identity(dir)} ${stage_identity(owner)}\n"
+}
+
+priv fn claim_stage(root: str, path: str, slot: u64) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owner = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path/OWNER"), .ReadWriteCreateNew, 384)?
+    errdefer std.sys.Fs.close_quiet(move owner)
+    errdefer { let _ = try std.sys.Fs.remove("$path/OWNER") }
+    // A collector that sees the empty file first must leave it alone.
+    std.sys.Fs.lock(owner, .Exclusive)?
+    let header = stage_header(slot, std.sys.Fs.lstat(directory_name(root))?, std.sys.Fs.lstat(path)?,
+                              std.sys.Fs.stat_fd(owner)?)
+    std.sys.Fs.write_all(owner, header)?
+    Stage { path: path.clone(), owner: move owner }
+}
+
+priv fn staging_dir(root: str) -> Stage needs { std.sys.Fs } fails { Error } {
+    let occupied = Set.new<str>()
+    for slot in 0..std.u64.MAX {
+        // Skip a backlog in one scan. Only mkdir can claim a free name.
+        if slot == 8 {
+            let entries = std.sys.Fs.list(root) catch { _ => fail .Io }
+            for entry in entries {
+                if entry.name.starts_with(".txn-") { let _ = occupied.insert_str_view(entry.name) }
+            }
+        }
+        let name = ".txn-$slot"
+        if occupied.contains(name) { continue }
+        let path = "$root/$name"
+        std.sys.Fs.create_dir_mode(path, 448) catch {
+            e => {
+                if e.kind is .Exists { continue }
+                fail .Io
+            }
+        }
+        return claim_stage(root, path, slot) catch {
+            _ => {
+                let _ = try std.sys.Fs.remove(path)
+                fail .Io
+            }
+        }
+    }
+    fail .Limit
+}
+
+// Record both names of the same inode before writing the frame. A kill
+// during write or sync can leave the temporary name, and a partial install
+// can already have moved some of the recorded files out of this directory.
+@derive(std.Json)
+priv struct StageFile {
+    id: u64
+    temporary: str
+    identity: str
+    size: u64
+    wire: u32
+    directory: u64
+    header_crc: u32
+    data_crc: u32
+}
+
+priv fn register_segment(owner: std.os.Fd, file: std.sys.AtomicFile, id: u64, wire: u32, directory: [u8], data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = file.temp_path()
+    let .Some(leaf) = tmp.file_name() else { fail std.sys.io(.Invalid, "") }
+    let name = std.text.from_utf8_slice(leaf) catch { _ => fail std.sys.io(.Invalid, "") }
+    let prefix = frame_prefix(SEG_MAGIC, wire, directory.len, 12)
+    let record = StageFile { id, temporary: move name, identity: stage_identity(std.sys.Fs.stat_os(tmp)?),
+                             size: 16 + directory.len + data.len, wire, directory: directory.len,
+                             header_crc: std.hash.crc32_from(std.hash.crc32(prefix.view_of()), directory),
+                             data_crc: std.hash.crc32(data) }
+    let line = std.json.encode(record)
+    // On a short append the caller aborts this temporary file. Preserve
+    // the complete earlier registrations so abort can still reclaim them.
+    let before = std.sys.Fs.stat_fd(owner)?.len
+    std.sys.Fs.write_all(owner, "${std.hash.crc32(line)} $line\n") catch {
+        e => {
+            let _ = try std.sys.Fs.truncate(owner, before)
+            fail e
+        }
+    }
+}
+
+priv fn discard_stage(move stage: Stage) needs { std.sys.Fs } {
+    let Stage { path, owner } = move stage
+    defer std.sys.Fs.close_quiet(move owner)
+    let _ = try remove_owned_stage(path, owner, .None)
+}

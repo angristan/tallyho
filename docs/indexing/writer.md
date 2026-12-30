@@ -289,7 +289,10 @@ Consume it exactly once with `publish_prepared(move tx)` or
 the prepared copy intact. Publication leaves the source writer unchanged;
 after success, open a fresh writer or refresh a clean one. If the source
 still holds the published batch, check for later edits before using
-`rollback`. No lease spans the two calls.
+`rollback`. The prepared copy holds its private staging lock until
+publication or abort. It releases the index lease between calls, so other
+writers can publish and [staging collection](maintenance.md#collect-abandoned-staging-files)
+can skip the live copy.
 
 - A generation mismatch returns `None` without installing the staged files.
   This includes concurrent merges. Reopen the writer and reconsider the

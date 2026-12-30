@@ -90,7 +90,7 @@ priv fn command_arity(op: str) -> u64 fails { tallyho.Error } {
         "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
         "commit-with-payload" | "commit-typed-with-payload" |
         "schema" | "analyzer" | "payload" | "typed-aggregate" | "aggregate-tree" |
-        "commit" | "compact" | "gc" | "maintain" | "maintain-report" | "stats" | "headers" | "verify" |
+        "commit" | "compact" | "gc" | "gc-staging" | "maintain" | "maintain-report" | "stats" | "headers" | "verify" |
         "search" | "top" | "aggregate" | "snippet" | "field-stats" | "term-stats" |
         "terms" | "terms-with-prefix" | "fast-field-values" | "postings" |
         "visit-postings" | "term-vector" | "document-similarity" |
@@ -189,6 +189,7 @@ priv fn single(op: str, args: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Fs
     if op == "search-notes" { return note_search(root)? }
     if op == "encode-text" || op == "model-info" { return model_command(op, root)? }
     if op == "gc" { return std.json.encode(tallyho.garbage_collect_files(root)?) }
+    if op == "gc-staging" { return std.json.encode(tallyho.garbage_collect_staging(root)?) }
     let index = tallyho.open_index(root)?
     defer tallyho.close(move index)
     match op {

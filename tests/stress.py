@@ -267,6 +267,7 @@ def interrupt_compaction(root, live):
         nonlocal published
         if published is None:
             if (root / ".txn-0" / "seg-3.th").exists():
+                assert run(root, "gc-staging") == staging_report(busy=[0])
                 assert run(root, COMMIT, winner) == dict(generation=3)
                 published = current.read_bytes()
             return False
@@ -276,12 +277,148 @@ def interrupt_compaction(root, live):
     apply(live, winner)
 
 
+def staging_report(**slots):
+    return {"removed": [], "busy": [], "unmarked": [], "skipped": [], "unrecognized": 0,
+            "failed": [], "synced": True} | slots
+
+
+def interrupt_staging(tmp):
+    # Keep one large uncompressed column to force a multipart frame.
+    doc = shipment("item", 1, 0)
+    doc["tags"].append({"name": "route", "value": "r" * 70000})
+    for point in ("mkdir", "empty", "marker", "unregistered", "prefix", "short", "directory",
+                  "data", "complete", "cleanup", "unmarked"):
+        staging_stop(tmp / f"stage-{point}", doc, point)
+    print("Passed: live owner, interrupted staging, multipart writes and interrupted cleanup", flush=True)
+
+
+def staging_stop(root, doc, point):
+    assert run(root, COMMIT, batch([doc], "saved")) == {"generation": 1}
+    current = (root / "CURRENT").read_bytes()
+    stage = root / ".txn-0"
+    marker = stage / "OWNER"
+    output = stage / "seg-2.th"
+
+    def reached():
+        if point == "mkdir":
+            return stage.exists()
+        if not marker.exists():
+            return False
+        if point == "empty":
+            return not marker.stat().st_size
+        if point == "marker":
+            return bool(marker.stat().st_size)
+        if point in ("cleanup", "unmarked"):
+            return output.exists()
+        part = next(stage.glob(".seg-2.th.blood-tmp-*"), None)
+        if part is None:
+            return False
+        size = part.stat().st_size
+        if point == "unregistered":
+            return size == 0
+        if size < 12:
+            return False
+        with part.open("rb") as stream:
+            start = 12 + struct.unpack_from("<I", stream.read(12), 8)[0]
+        record = json.loads(marker.read_bytes().splitlines()[1].split(b" ", 1)[1])
+        boundary = {"prefix": 12, "directory": start, "data": record["size"] - 4, "complete": record["size"]}
+        return size == boundary["directory" if point == "short" else point]
+
+    def collect_while_live():
+        if not reached():
+            return False
+        if point not in ("mkdir", "empty"):
+            assert run(root, "gc-staging") == staging_report(busy=[0]), point
+        return True
+
+    crash(root, "compact", None, collect_while_live)
+    if point == "short":
+        # Model a short write on the registered inode, between known boundaries.
+        part = next(stage.glob(".seg-2.th.blood-tmp-*"))
+        with part.open("r+b") as stream:
+            stream.truncate(part.stat().st_size - 1)
+    if point in ("cleanup", "unmarked"):
+        crash(root, "gc-staging", None, lambda: not (marker if point == "unmarked" else output).exists())
+    before = {p: p.read_bytes() for p in stage.iterdir()}
+    if point in ("mkdir", "unmarked"):
+        expected = staging_report(unmarked=[0])
+    elif point in ("empty", "unregistered", "short"):
+        expected = staging_report(skipped=[0])
+    else:
+        expected = staging_report(removed=[0])
+    assert run(root, "gc-staging") == expected, point
+    if expected["removed"]:
+        assert not stage.exists() and run(root, "gc-staging") == staging_report()
+    else:
+        assert {p: p.read_bytes() for p in stage.iterdir()} == before
+    assert (root / "CURRENT").read_bytes() == current
+    assert run(root, "compact") == {"generation": 2}
+    assert run(root, "verify")["generation"] == 2 and run(root, "payload") == "saved"
+    assert run(root, "get", None, "item") == doc
+
+
+def interrupt_maintenance(root):
+    live = {}
+    for i in range(8):
+        request = batch([shipment(f"route-{i}-{j}", i, j) for j in range(40)], f"checkpoint:{i}")
+        assert run(root, COMMIT, request) == {"generation": i + 1}
+        apply(live, request)
+    before = (root / "CURRENT").read_bytes()
+    slots = [root / f".txn-{i}" for i in range(4)]
+    for stage in slots:
+        crash(root, "maintain-report", None, (stage / "seg-9.th").exists)
+        assert (root / "CURRENT").read_bytes() == before
+
+    # None of these names may authorize removal of the rest of the slot.
+    alias = root / "alias"
+    alias.hardlink_to(slots[0] / "seg-9.th")
+    owner = root / "link"
+    owner.hardlink_to(slots[1] / "OWNER")
+    foreign = slots[2] / os.fsdecode(b"\xff")
+    foreign.write_bytes(b"keep")
+    unknown = root / os.fsdecode(b".txn-\xff")
+    unknown.mkdir()
+    preserved = [(p, p.read_bytes()) for slot in slots[:3] for p in slot.iterdir()]
+
+    def concurrent():
+        if not (root / ".txn-4" / "seg-9.th").exists():
+            return False
+        assert run(root, "gc-staging") == staging_report(
+            removed=[3], busy=[4], skipped=[0, 1, 2], unrecognized=1)
+        return True
+
+    crash(root, "maintain", None, concurrent)
+    assert all(p.read_bytes() == raw for p, raw in preserved)
+    assert unknown.is_dir() and not slots[3].exists()
+    alias.unlink()
+    owner.unlink()
+    foreign.unlink()
+    unknown.rmdir()
+    assert run(root, "gc-staging") == staging_report(removed=[0, 1, 2, 4])
+    assert not list(root.glob(".txn-*")) and (root / "CURRENT").read_bytes() == before
+    verify(root, 8, live, "checkpoint:7")
+    assert run(root, "maintain-report") == {
+        "status": "Published", "base_generation": 8, "selected": 8, "staged": 1, "generation": 9}
+    verify(root, 9, live, "checkpoint:7")
+    print("Passed: repeated interrupted maintenance, active owner, links and non-UTF-8 names", flush=True)
+
+
 def interruptions(tmp):
     # Force a two-segment transaction with synthetic scan histories >16 MiB.
     docs = [shipment(f"load-{i}", 2, i) for i in range(68)]
     for doc in docs:
         doc["stored"] *= (256 * 1024 // len(doc["stored"])) + 1
     split = batch(docs, "new", ["obsolete"])
+    first = tmp / "first"
+    crash(first, COMMIT, split, (first / ".txn-0" / "seg-2.th").exists)
+    assert not (first / "CURRENT").exists()
+    assert run(first, "gc-staging") == staging_report(removed=[0])
+    assert not (first / "CURRENT").exists() and not list(first.glob(".txn-*"))
+    recovered = shipment("recovered", 1, 0)
+    assert run(first, COMMIT, batch([recovered], "retry")) == {"generation": 1}
+    verify(first, 1, {"recovered": recovered}, "retry")
+    print("Passed: interrupted first publication, recovery and retry", flush=True)
+
     for point in ("staged", "partial", "published", "compact", "direct"):
         root = tmp / point
         live = {}
@@ -295,7 +432,13 @@ def interruptions(tmp):
         stage = root / ".txn-0"
         gen, payload, removed = 2, "old", []
         if point == "staged":
-            crash(root, COMMIT, split, lambda: (stage / segment.name).exists())
+            def paused(root=root, output=stage / segment.name):
+                if not output.exists():
+                    return False
+                assert run(root, "gc-staging") == staging_report(busy=[0])
+                return True
+
+            crash(root, COMMIT, split, paused)
         elif point == "partial":
             crash(root, COMMIT, split, segment.exists)
             assert (stage / "seg-4.th").exists() and not (root / "seg-4.th").exists()
@@ -322,6 +465,10 @@ def interruptions(tmp):
         assert current.read_bytes() == manifest
         assert all(p.read_bytes() == data for p, data in staged.items())
         assert all(not (root / f"seg-{i}.th").exists() for i in removed)
+        expected = staging_report(removed=[] if point == "direct" else [0])
+        assert run(root, "gc-staging") == expected, point
+        assert not stage.exists() and current.read_bytes() == manifest
+        assert run(root, "gc-staging") == staging_report()
         follow = batch([shipment("recovered", 5, 1)], "next")
         assert run(root, COMMIT, follow) == dict(generation=gen + 1)
         apply(live, follow)
@@ -365,6 +512,7 @@ def interrupt_ordered(root):
         assert struct.unpack_from("<I", raw, 4)[0] & 0x01000000
         assert run(root, "gc") == dict(generation=gen, removed=removed, skipped=[], failed=[], synced=True)
         assert all(not (root / f"seg-{i}.th").exists() for i in removed)
+        assert run(root, "gc-staging") == staging_report(removed=[0])
         check_ordered(gen)
 
     # The first record is the replacement. Its CRC is checked lazily.
@@ -484,6 +632,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tallyho-stress-") as directory:
         tmp = Path(directory)
         # Complete all fork/trace work before starting Python threads.
+        interrupt_staging(tmp)
+        interrupt_maintenance(tmp / "maintenance")
         interruptions(tmp)
         interrupt_ordered(tmp / "ordered")
         interrupt_small_commits(tmp)

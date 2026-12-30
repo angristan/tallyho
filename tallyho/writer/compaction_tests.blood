@@ -120,8 +120,9 @@ test "compaction restores a coded row on a field-only or ID-width mismatch and d
         let words = CompactWords { dictionary: [CompactWord { text: "orange" }, CompactWord { text: "lime" }],
                                    codes: [0, 1], size: 11 }
         let lists = CompactLists {}
-        let out = Chunks { path: root.clone(), base: Manifest { segments: [] }, last: 0,
+        let out = Chunks { stage: staging_dir(root)?, base: Manifest { segments: [] }, last: 0,
                            budget: CHUNK_BYTES, batch: Batch {} }
+        defer discard_chunks(move out)
         for field_only in [true, false] {
             compact_field(mut words, "body")
             let first = Document { id: "abc" }
@@ -143,7 +144,7 @@ test "compaction restores a coded row on a field-only or ID-width mismatch and d
             compact_flush(mut lists, mut out)?
             let id = out.last
             let _ = write_chunk(expected, reference, id, .None)?
-            assert std.sys.Fs.read("$root/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
+            assert std.sys.Fs.read("${out.stage.path}/seg-$id.th")? == std.sys.Fs.read("$expected/seg-$id.th")?
             assert !lists.fallback && lists.pending.is_none()
         }
     }
@@ -187,8 +188,9 @@ test "compaction restores code-only rows when the fast segment reaches its const
         let words = CompactWords { dictionary: [CompactWord { text: "berry" }], codes: [0, 0], size: 11 }
         compact_field(mut words, "body")
         let lists = CompactLists {}
-        let out = Chunks { path: root.clone(), base: Manifest { segments: [] }, last: 0,
+        let out = Chunks { stage: staging_dir(root)?, base: Manifest { segments: [] }, last: 0,
                            budget: CHUNK_BYTES, batch: Batch {} }
+        defer discard_chunks(move out)
         let reference = Batch {}
         for i in 10000u64..14096 {
             let doc = Document { id: "id$i" }
@@ -201,7 +203,7 @@ test "compaction restores code-only rows when the fast segment reaches its const
         // stage_range retry still uses the real on-disk limits.
         compact_flush(mut lists, mut out, 1024)?
         let _ = write_chunk(expected, reference, 1, .None)?
-        assert std.sys.Fs.read("$root/seg-1.th")? == std.sys.Fs.read("$expected/seg-1.th")?
+        assert std.sys.Fs.read("${out.stage.path}/seg-1.th")? == std.sys.Fs.read("$expected/seg-1.th")?
     }
 }
 

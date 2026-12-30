@@ -75,6 +75,20 @@ crash. Linux `ptrace` stops that child at syscall boundaries. The parent
 checks the filesystem while the child is stopped and sends `SIGKILL` at
 the first matching boundary. No sleep interval selects the outcome.
 
+The [staging checks](../indexing/maintenance.md#collect-abandoned-staging-files)
+stop builds during directory creation, marker initialization, file
+registration and each part of a large segment write. A second process
+runs `gc-staging` while the writer holds its lock, then again after the
+kill. It must leave the live build alone, preserve unmarked or incomplete
+claims, and recover the verified writes. A truncated directory models
+a short write. The interrupted first split commit also exercises recovery
+and retry before `CURRENT` exists. Two more stops interrupt the
+collector itself, before and after it removes `OWNER`. A fresh compaction
+must preserve the document and checkpoint in every case. A separate
+test kills four maintenance attempts at the same generation. It runs
+collection with a fifth attempt paused, checking that the live slot,
+hard-linked files and unexpected non-UTF-8 names survive.
+
 | Observed boundary on a generation 2 index | Expected result after reopening |
 | --- | --- |
 | First split segment in `.txn-0` | Generation 2; GC leaves the staged file alone |
@@ -88,8 +102,10 @@ with 68 synthetic scan histories. During compaction the harness pauses
 the child after staging segment 3, commits a replacement and an insertion
 as generation 3, then resumes the compactor. It must rebuild from the
 winning generation. Each case checks the recovered contents,
-checkpoint and [collection report](../indexing/maintenance.md#collect-unreferenced-segments), then commits
-another batch and verifies the reopened index again.
+checkpoint and [collection report](../indexing/maintenance.md#collect-unreferenced-segments).
+It checks that `gc` leaves staged files in place and that `gc-staging`
+can then reclaim the abandoned directory. Finally it commits another batch
+and verifies the reopened index again.
 
 Two stops exercise compaction of an [ordered base](../storage/flat.md) with 4,096
 rows. A second commit replaces the first row, deletes the last and adds

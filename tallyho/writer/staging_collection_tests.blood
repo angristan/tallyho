@@ -1,0 +1,218 @@
+namespace tallyho
+
+// Simulate process exit without the caller's defer. The process-crash
+// harness also kills real writers during staging and installation.
+priv fn abandon_prepared(move tx: Prepared) needs { std.sys.Fs } {
+    let Prepared { out, .. } = move tx
+    let Chunks { stage, .. } = move out
+    let Stage { owner, .. } = move stage
+    std.sys.Fs.close_quiet(move owner)
+}
+
+test "staging collection protects prepared copies with the same IDs and works before CURRENT exists" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        assert (try garbage_collect_staging(root)) is .Err(.Missing)
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "a" })?
+        upsert(mut writer, Document { id: "b" })?
+        abandon_prepared(prepare_writer_budget(writer, .Some("dead"), 1)?)
+        let tx = prepare_writer_budget(writer, .Some("first"), 1)?
+        let report = garbage_collect_staging(root) catch {
+            e => { abort_prepared(move tx); fail e }
+        }
+        let missing = try std.sys.Fs.exists("$root/CURRENT")
+        assert publish_prepared(move tx)? is .Some(2)
+        assert missing is .Ok(false)
+        assert report.removed == [0] && report.busy == [1] && report.synced
+        assert report.skipped.is_empty() && report.failed.is_empty() && report.unmarked.is_empty()
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/.txn-1")?
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        assert payload(pinned) == "first" && get(pinned, "b")?.id == "b"
+
+        let update = open_writer(root, Analyzer {})?
+        delete_all(mut update)
+        upsert(mut update, Document { id: "next" })?
+        abandon_prepared(prepare(update, .None)?)
+        let held = prepare(update, .Some("last"))?
+        let cleaned = garbage_collect_staging(root) catch {
+            e => { abort_prepared(move held); fail e }
+        }
+        assert publish_prepared(move held)? is .Some(3)
+        assert cleaned.removed == [0] && cleaned.busy == [1]
+        assert get(pinned, "a")?.id == "a" && payload(pinned) == "first"
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "last" && get(current, "next")?.id == "next"
+        assert (try get(current, "a")) is .Err(.Missing)
+        verify(current)?
+        let again = garbage_collect_staging(root)?
+        assert again.synced && again.removed.is_empty() && again.busy.is_empty()
+    }
+}
+
+test "unmarked, copied, damaged and foreign staging entries never authorize deletion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-claims")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "a" })?
+        for i in 0..5 { abandon_prepared(prepare(writer, .None)?) }
+        let original = std.sys.Fs.read("$root/.txn-0/seg-1.th")?
+        let marker = std.sys.Fs.read("$root/.txn-0/OWNER")?
+        std.sys.Fs.write("$root/.txn-0/notes", original)?
+        std.sys.Fs.write("$root/.txn-1/OWNER", marker)?
+        std.sys.Fs.write("$root/.txn-2/OWNER", marker.slice(0, marker.len() - 3))?
+        std.sys.Fs.rename("$root/.txn-3/seg-1.th", "$root/keep")?
+        std.sys.Fs.write("$root/.txn-3/seg-1.th", original)?
+        std.sys.Fs.symlink("../keep", "$root/.txn-4/seg-2.th")?
+        std.sys.Fs.make_dir_all("$root/.txn-5")?
+        std.sys.Fs.write("$root/.txn-5/seg-1.th", original)?
+        std.sys.Fs.symlink(".txn-0", "$root/.txn-6")?
+        std.sys.Fs.make_dir_all("$root/.txn-7")?
+        std.sys.Fs.symlink("../.txn-0/OWNER", "$root/.txn-7/OWNER")?
+        std.sys.Fs.make_dir_all("$root/.txn-08")?
+        let report = garbage_collect_staging(root)?
+        assert report.skipped == [0, 1, 2, 3, 4, 6, 7] && report.unmarked == [5]
+        assert report.removed.is_empty() && report.failed.is_empty() && report.unrecognized == 1
+        for i in 0..6 { assert std.sys.Fs.read("$root/.txn-$i/seg-1.th")? == original }
+        assert std.sys.Fs.read("$root/.txn-0/notes")? == original && std.sys.Fs.exists("$root/.txn-08")?
+        std.sys.Fs.remove("$root/.txn-0/notes")?
+        std.sys.Fs.remove("$root/.txn-4/seg-2.th")?
+        let next = garbage_collect_staging(root)?
+        assert next.removed == [0, 4] && next.failed.is_empty()
+        assert std.sys.Fs.read("$root/keep")? == original
+    }
+}
+
+test "a damaged file or incomplete record leaves the entire stage alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-damage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "a" })?
+        upsert(mut writer, Document { id: "b" })?
+        abandon_prepared(prepare_writer_budget(writer, .None, 1)?)
+        let path = "$root/.txn-0"
+        let first = std.sys.Fs.read("$path/seg-1.th")?
+        for name in ["seg-2.th", "OWNER"] {
+            let original = std.sys.Fs.read("$path/$name")?
+            let bad = original.clone()
+            bad[bad.len() - 5] ^= 1
+            let fd = std.sys.Fs.open("$path/$name", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, 0, bad.view_of())? == bad.len()
+            assert garbage_collect_staging(root)?.skipped == [0]
+            assert std.sys.Fs.read("$path/seg-1.th")? == first && std.sys.Fs.read("$path/$name")? == bad
+            assert std.sys.Fs.write_at(fd, 0, original.view_of())? == original.len()
+        }
+        assert garbage_collect_staging(root)?.removed == [0]
+    }
+}
+
+priv layer ShortRegistration: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.bytes.find(bytes, 0, bytes.len, ".seg-2.th.blood-tmp-") < bytes.len {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len / 2])?
+            fail std.sys.io(.Other { code: 28 }, "OWNER")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a short second registration still cleans up the first segment" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-full")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let w = open_writer_with_limits(root, Analyzer {}, WriterLimits { target_segment_bytes: 1 })?
+        upsert(mut w, Document { id: "first" })?
+        upsert(mut w, Document { id: "second" })?
+        let result = provide { ShortRegistration } { try commit_writer(mut w) }
+        assert result is .Err(.Io) && writer_stats(w).pending_documents == 2
+        assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/CURRENT")?
+        assert commit_writer(mut w)? == .Some(2)
+    }
+}
+
+priv layer FailStageRemoval: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with(".txn-0/OWNER") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, dir.display_safe())
+    }
+    ..
+}
+
+test "a partial removal stays marked for retry and a failed final sync is reported" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "one" })?
+        for _ in 0..2 { abandon_prepared(prepare(writer, .None)?) }
+        let report = provide { FailStageRemoval } { garbage_collect_staging(root)? }
+        assert report.failed == [0] && report.removed == [1] && !report.synced
+        assert std.sys.Fs.exists("$root/.txn-0/OWNER")? && !std.sys.Fs.exists("$root/.txn-0/seg-1.th")?
+        assert garbage_collect_staging(root)?.removed == [0]
+        let empty = provide { FailStageRemoval } { garbage_collect_staging(root)? }
+        assert empty.removed.is_empty() && empty.failed.is_empty() && !empty.synced
+        assert garbage_collect_staging(root)?.synced
+        assert !std.sys.Fs.exists("$root/CURRENT")?
+    }
+}
+
+// Model two builders between the collector opening OWNER and locking
+// that descriptor. The old and replacement slots each have a valid marker.
+priv layer ReuseStageSlot(move root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .ExclusiveNonBlocking {
+            std.sys.Fs.rename("$root/.txn-0", "$root/moved")?
+            let next = staging_dir(root) catch { _ => fail std.sys.io(.Invalid, root) }
+            let Stage { owner, .. } = move next
+            std.sys.Fs.close_quiet(move owner)
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "locking a prior owner never authorizes removal of a reused slot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-reuse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "one" })?
+        abandon_prepared(prepare(writer, .None)?)
+        let report = provide { ReuseStageSlot(root.clone()) } { garbage_collect_staging(root)? }
+        assert report.skipped == [0] && report.removed.is_empty()
+        assert std.sys.Fs.exists("$root/moved/seg-1.th")? && std.sys.Fs.exists("$root/.txn-0/OWNER")?
+        assert garbage_collect_staging(root)?.removed == [0]
+    }
+}
+
+test "a live abort never recursively removes a foreign file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stage-foreign")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let writer = open_writer(root, Analyzer {})?
+        upsert(mut writer, Document { id: "a" })?
+        let tx = prepare(writer, .None)?
+        let made = try std.sys.Fs.make_dir_all("$root/.txn-0/extra/data")
+        abort_prepared(move tx)
+        assert made.is_ok() && std.sys.Fs.exists("$root/.txn-0/extra/data")?
+        assert garbage_collect_staging(root)?.skipped == [0]
+        assert std.sys.Fs.exists("$root/.txn-0/seg-1.th")?
+    }
+}

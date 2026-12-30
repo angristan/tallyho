@@ -65,6 +65,7 @@ def exercise(th, root):
     run("stats", reject="index or document not found")
     run("compact", reject="index or document not found")
     run("gc", reject="index or document not found")
+    run("gc-staging", reject="index or document not found")
     assert not root.exists()
     target_dir = root.with_name("target")
     target_dir.mkdir()
@@ -193,6 +194,9 @@ def exercise(th, root):
     assert not abandoned.exists() and link.is_symlink()
     assert staged.read_bytes() == original_orphan and current.read_bytes() == before
     assert run("gc")["removed"] == []
+    assert run("gc-staging") == {
+        "removed": [], "busy": [], "unmarked": [0], "skipped": [], "unrecognized": 0, "failed": [], "synced": True}
+    assert staged.read_bytes() == original_orphan and current.read_bytes() == before
     link.unlink()
     staged.unlink()
     scratch.rmdir()
@@ -236,11 +240,14 @@ def exercise(th, root):
         for i in range(18):
             writes.append(pool.submit(mutate, i))
             reads.append(pool.submit(read_during_merge))
+            reads.append(pool.submit(run, "gc-staging"))
         collections = [pool.submit(run, "gc") for _ in range(4)]
         generations = [job.result()["generation"] for job in writes]
         assert sorted(generations) == list(range(20, 38))
         for job in reads:
-            job.result()
+            report = job.result()
+            if report is not None:
+                assert not report["removed"] and report["synced"]
         for job in collections:
             report = job.result()
             assert 19 <= report["generation"] <= 37
@@ -250,6 +257,7 @@ def exercise(th, root):
     assert [p.name for p in root.glob("seg-*.th")] == ["seg-39.th"]
     assert run("query", "common")["total"] == 18
     assert run("verify")["documents"] == 18
+    assert not list(root.glob(".txn-*"))
     print("Recovery: framing, invalid offsets, orphan collection and replacement, concurrent readers and writers passed")
 
 

@@ -137,10 +137,9 @@ priv fn prepare_writer_budget(writer: Writer, checkpoint: Option<str>, budget: u
     if base == std.u64.MAX { fail .Limit }
     let replace = if writer.reset { writer.base.segments.len() } else { 0 }
     preflight_manifest(writer.base, replace, base + 1, checkpoint)?
-    let path = staging_dir(writer.root)?
-    errdefer discard_stage(path)
-    let out = Chunks { path: path.clone(), create: true, last: base, budget, base: writer.base.clone(),
+    let out = Chunks { stage: staging_dir(writer.root)?, create: true, last: base, budget, base: writer.base.clone(),
                        batch: Batch { analyzer: writer.base.analyzer.clone() } }
+    errdefer discard_chunks(move out)
     for i in 0..writer.changes.len() {
         let change = writer.changes.values_view()[i]
         reserve_chunk(mut out, change.size)?
@@ -157,7 +156,7 @@ priv fn prepare_writer_budget(writer: Writer, checkpoint: Option<str>, budget: u
 
 pub fn abort_prepared(move tx: Prepared) needs { std.sys.Fs } {
     let Prepared { out, .. } = move tx
-    discard_stage(out.path)
+    discard_chunks(move out)
 }
 
 /// Consume the staged copy. A competing publication returns None.

@@ -65,7 +65,7 @@ def check_text():
                "fast-json", "fast-json-stats", "visit-fast-json", "typed-fast-range", "import-json",
                "split-compounds", "shingles", "filter-buckets", "missing-bucket", "multi-terms",
                "multi-collect", "collect-facets", "facet-filter", "encode-facet", "decode-facet",
-               "best-passage", "parse-typed-lenient", "maintain-report INDEX",
+               "best-passage", "parse-typed-lenient", "maintain-report INDEX", "gc-staging INDEX",
                "similar-text", "aggregate-tree", "parse-index", "parse-index-lenient", "query-index", "gc INDEX"):
         assert op in help_text
     search_text, = (line for line in help_text.splitlines() if line.strip().startswith("search-text "))

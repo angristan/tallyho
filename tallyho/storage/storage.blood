@@ -315,7 +315,8 @@ priv fn set_generation(id: u64, mut seg: Segment) fails { Error } {
     seg.directory.put_u64_le(0, id)
 }
 
-priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs } fails { Error } {
+priv fn write_segment(root: str, id: u64, mut seg: Segment, owner: Option<view std.os.Fd> = .None)
+    needs { std.sys.Fs } fails { Error } {
     set_generation(id, mut seg)?
     let path = "$root/seg-$id.th"
     let wire = directory_format(seg.meta)
@@ -323,13 +324,14 @@ priv fn write_segment(root: str, id: u64, mut seg: Segment) needs { std.sys.Fs }
     let data = segment_bytes(seg)
     let size = 16 + header.len() + data.len()
     if size > MAX_FILE { fail .Limit }
-    // A single write is cheaper for small segments.
-    if size <= 65536 {
-        let bytes = seal_version(SEG_MAGIC, wire, header, data, MAX_FILE)?
-        return publish(path, bytes.view_of(), false)?
-    }
+    let bytes = if size <= 65536 { seal_version(SEG_MAGIC, wire, header, data, MAX_FILE)? } else { [] }
     let file = std.sys.AtomicFile.create(path, 384) catch { _ => fail .Io }
-    write_frame_parts(file, wire, header, data) catch {
+    try {
+        if owner is .Some(fd) { register_segment(fd, file, id, wire, header, data)? }
+        // A single write is cheaper for small segments.
+        if bytes.is_empty() { write_frame_parts(file, wire, header, data)? }
+        else { file.write_all(bytes.view_of())? }
+    } catch {
         _ => { std.sys.AtomicFile.abort(move file); fail .Io }
     }
     commit_file(move file, false)?

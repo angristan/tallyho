@@ -116,14 +116,14 @@ test "uncertain publication needs a successful directory sync before retirement"
         assert commit_checkpoint(mut writer, "before")? is .Some(1)
         delete_all(mut writer)
         upsert(mut writer, Document { id: "new" })?
-        // As in writer_install_tests: fail the sync after CURRENT moves.
-        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 18, space: 0 })
+        // As in writer_failure_tests: fail the sync after CURRENT moves.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 22, space: 0 })
         assert (try commit_checkpoint(mut writer, "after")) is .Err(.Uncertain)
-        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 19, space: 0 })
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 23, space: 0 })
         assert (try garbage_collect_files(root)) is .Err(.Io)
         assert std.sys.Fs.exists("$root/seg-1.th")?
         // Allow the barrier but fail the post-unlink sync.
-        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 21, space: 0 })
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 25, space: 0 })
         let report = garbage_collect_files(root)?
         assert report.generation == 2 && !report.synced
         assert report.removed.len() == 1 && report.removed[0] == 1

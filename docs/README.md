@@ -38,8 +38,9 @@ to `LOCK`; writers need write access. Leave mapped files intact. Hidden
 fields can remain on disk. Tallyho provides neither encryption nor secure erasure.
 
 After `Uncertain`, [reopen and check the generation and checkpoint](indexing/transactions.md#publication-and-recovery)
-before retrying. [Maintenance](indexing/maintenance.md) covers compaction and
-`th gc INDEX` for unreferenced segments. Keep backups outside the index.
+before retrying. [Maintenance](indexing/maintenance.md) covers compaction,
+`th gc-staging INDEX` for abandoned builds and `th gc INDEX` for
+unreferenced segments. Keep backups outside the index.
 
 A projected document must fit in 16 MiB before compression. Each framed
 segment can occupy up to 256 MiB. The manifest header and framing must fit

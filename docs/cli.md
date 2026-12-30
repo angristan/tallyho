@@ -565,7 +565,11 @@ from the index with the original options.
 
 ## Clean up after an interrupted commit
 
-After checking the generation and checkpoint, use `th gc INDEX` on a
+After checking the generation and checkpoint, use `th gc-staging INDEX`
+for [abandoned builds](indexing/maintenance.md#collect-abandoned-staging-files).
+It skips active transactions and preserves unmarked or unrecognized files.
+
+For segments already in the index root, use `th gc INDEX` on a
 trusted, dedicated index. Collection verifies every referenced segment
 and each candidate under the exclusive lock. It leaves the generation
 unchanged. Check `skipped`, `failed` and `synced` in the
