@@ -51,11 +51,14 @@ memory. Old mappings can hold disk space until readers close.
 
 From the repository root, `nix-build --no-out-link` runs the library tests
 and builds `th`. Run `nix-build checks.nix --no-out-link` for the full suite.
-[CI](../.github/workflows/ci.yml) runs three jobs in parallel on Linux x86-64
-for pushes and pull requests. To repeat one job locally:
+[CI](../.github/workflows/ci.yml) runs three jobs on Linux x86-64 and
+repeats the static CLI integration tests on a native Linux ARM64 runner.
+Pushes and pull requests run all four jobs. The weekly and manual runs
+also [check migrations](compatibility.md#reproduce-the-migration-checks)
+against five earlier writers on x86-64. To repeat one job locally:
 
 - `nix-build checks.nix -A ci.tests --no-out-link` runs the library and benchmark
-  tests. On Linux x86-64, this job uses `BLOOD_QUERY_V2_COLD=1` so Blood 0.0.25
+  tests. On Linux x86-64, this job uses `BLOOD_QUERY_V2_COLD=1` so Blood 0.0.28
   links one test binary per package in the fresh workspace.
 - `nix-build checks.nix -A ci.integration --no-out-link` builds the static CLI
   in release mode and runs the CLI integration tests.
@@ -69,7 +72,7 @@ covers both `ci.integration` and `ci.checks`, with one workspace for both
 release builds. To check the quickstart on its own, run
 `nix-build examples/quickstart -A tests.output --no-out-link`.
 
-With Blood 0.0.25, run `blood pkg fetch` from the repository root. To work
+With Blood 0.0.28, run `blood pkg fetch` from the repository root. To work
 offline with Nix, run these tests inside the [temporary workspace setup](benchmarks/methods/search.md#run-blood-directly)
 before it removes the package cache. Select a directory or a `*_tests.blood` file:
 
@@ -85,6 +88,11 @@ shows which sources each build includes.
 
 After an edit, run `BLOOD_NO_VERDICT_CACHE=1 blood test tallyho/ bench/` in
 the same workspace to reuse compiled code while rerunning every test.
+
+The daily [Blood release check](../.github/workflows/blood-release.yml)
+fails when the pinned version differs from the latest stable release.
+Review the migration notes before changing the pin. The check has read-only
+access and runs separately from CI.
 
 When changing the Blood pin, update [the workspace](../workspace.blood)
 and [Nix recipe](../nix/blood.nix) together and run `blood pkg update`.

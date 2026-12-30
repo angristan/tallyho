@@ -1,0 +1,35 @@
+name: Blood release
+
+on:
+  schedule:
+    - cron: '13 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare the pinned compiler with the latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          pinned=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/nix/blood.nix?ref=$GITHUB_SHA" |
+            sed -nE 's/^assert blood\.version == "([0-9]+\.[0-9]+\.[0-9]+)";$/v\1/p')
+          latest=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
+          for version in "$pinned" "$latest"; do
+            if [[ ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Could not identify a single Blood version."
+              exit 1
+            fi
+          done
+          echo "Pinned: $pinned · [Latest: $latest](https://github.com/anomalyco/blood/releases/tag/$latest)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $pinned != "$latest" ]]; then
+            echo "::error::Blood $latest is available. Review the migration notes and update the $pinned pin in nix/blood.nix."
+            exit 1
+          fi

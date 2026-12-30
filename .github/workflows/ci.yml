@@ -1,14 +1,19 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * 1'
 
 permissions:
   contents: read
 
 jobs:
   linux:
-    name: ${{ matrix.name }} (Linux x86-64)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }} (Linux ${{ matrix.arch || 'x86-64' }})
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -18,29 +23,42 @@ jobs:
             name: Blood tests
           - target: integration
             name: Static CLI integration
+          - target: integration
+            name: Static CLI integration
+            runner: ubuntu-24.04-arm
+            arch: ARM64
           - target: checks
             name: Type check, lint, benchmark build and quickstart
     env:
       # SHA-256 of `nix-store --export` for blood.unwrapped on x86_64-linux.
-      BLOOD_EXPORT_SHA256: f362de8b1d328d97eae1daf5266f6e19fdfcfbedc4a6e397e03aef3990686636
+      BLOOD_EXPORT_SHA256: cbeb203c3756154e55b37fb670ca500684fc119bee24aff469365f2fa6fe655b
     steps:
-      - name: Set up Nix 2.36.1
+      - name: Set up Nix
         shell: bash
         run: |
-          # The compiler needs v3 even when building a generic executable.
-          /lib64/ld-linux-x86-64.so.2 --help | grep -F 'x86-64-v3 (supported'
-
+          case "$(uname -m)" in
+            x86_64)
+              # The compiler needs v3 even when building a generic executable.
+              /lib64/ld-linux-x86-64.so.2 --help | grep -F 'x86-64-v3 (supported'
+              version=2.36.1
+              sha=f2e2db957cdd61d1553e1080e984044413cf46c714ce06ba2e2cc9b84297e678
+              ;;
+            aarch64)
+              version=2.35.6
+              sha=1f177b572baadf8c09750028f047fe943a3615a34f3e4a43927367a1e0120801
+              ;;
+            *) exit 1 ;;
+          esac
+          archive="nix-$version-$(uname -m)-linux"
           tmp=$(mktemp -d "$RUNNER_TEMP/nix.XXXXXXXX")
           trap 'rm -rf -- "$tmp"' EXIT
           cd "$tmp"
           curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
-            https://releases.nixos.org/nix/nix-2.36.1/nix-2.36.1-x86_64-linux.tar.xz \
-            -o nix.tar.xz
-          echo 'f2e2db957cdd61d1553e1080e984044413cf46c714ce06ba2e2cc9b84297e678  nix.tar.xz' |
-            sha256sum --check --strict
+            "https://releases.nixos.org/nix/nix-$version/$archive.tar.xz" -o nix.tar.xz
+          echo "$sha  nix.tar.xz" | sha256sum --check --strict
           tar -xJf nix.tar.xz
           printf '%s\n' 'sandbox = true' 'sandbox-fallback = false' > nix.conf
-          ./nix-2.36.1-x86_64-linux/install --daemon --no-channel-add --yes \
+          "./$archive/install" --daemon --no-channel-add --yes \
             --daemon-user-count 4 --nix-extra-conf-file "$tmp/nix.conf"
           grep -Fxq 'sandbox = true' /etc/nix/nix.conf
           grep -Fxq 'sandbox-fallback = false' /etc/nix/nix.conf
@@ -49,8 +67,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.target == 'integration' && runner.arch == 'X64' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '0' || '1' }}
 
       - name: Prepare the Blood cache
+        if: runner.arch == 'X64'
         id: cache
         continue-on-error: true
         shell: bash
@@ -97,6 +117,14 @@ jobs:
         env:
           NIX_REMOTE: daemon
         run: nix-build checks.nix -A ci.${{ matrix.target }} --no-out-link --option allow-import-from-derivation false --cores 4
+
+      - name: Check index compatibility with five historical writers
+        if: >-
+          matrix.target == 'integration' && runner.arch == 'X64' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          NIX_REMOTE: daemon
+        run: bash tests/compatibility.sh --cores 4 --max-jobs 2
 
       - name: Export the compiler after a successful build
         if: >-

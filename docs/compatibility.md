@@ -285,14 +285,14 @@ neither Blood nor Nix at runtime.
 See the [0.16 platform checks](benchmarks/validation-016.md#linux-and-macos)
 and [earlier validation reports](benchmarks/README.md#historical-measurements).
 
-The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/ce933903670d402ed4b2dcd1040fa4c2501c8c09#platforms).
+The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/f4be4e1a9e4cd33d650528ee950029fcf42f47b3#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
-uses [blood-nix v0.6.0](https://github.com/grisetio/blood-nix/commit/ce933903670d402ed4b2dcd1040fa4c2501c8c09)
-and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
+uses [blood-nix](https://github.com/grisetio/blood-nix/commit/f4be4e1a9e4cd33d650528ee950029fcf42f47b3)
+and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
 Keep the compiler, sealed standard library and `pkgs.blood.source`
 packages together. Nix may need network access to populate its store.
 The Linux standard library reseal and application builds run offline with
-the local toolchain and the Blood daemon disabled.
+the local toolchain.
 
 On macOS, the [shared build settings](../pkgs.nix) select Apple's SDK
 15.5 from nixpkgs and a minimum deployment target of 15.0, including for
@@ -376,43 +376,27 @@ responsibility. A field hidden from retrieval can still exist in the index.
 
 ## Reproduce the migration checks
 
-The [migration driver](../tests/migration.py) reads and rewrites mixed
-legacy segments. The optional `--previous` argument checks the 0.1.0
-reader and writer against compatible typed indexes, automatic upgrades,
-extension rejection without file changes and a rewrite back to a
-compatible layout. `--ordered` checks an index created with the earlier
-flat writer before and after a full rewrite, including posting and column
-guards, checkpoint retention and safe refusal of old writes. The following
-commands require a full clone. They use revisions on `main` and leave the
-source checkout untouched. The [migration build](../tests/migration.nix)
-compiles each older CLI with the current Blood pin. It adapts nested map
-mutations to the compiler's borrow checks in the temporary source copy.
-It leaves the file formats, readers and writers unchanged. Use these debug
-binaries for compatibility checks only.
+With a full clone, run `bash tests/compatibility.sh` from the repository
+root. This is the same check CI runs weekly and on manual dispatch.
+The [script](../tests/compatibility.sh) extracts five pinned revisions
+from Git into a temporary directory. The [Nix check](../tests/compatibility.nix)
+builds the current static CLI and each older writer, then runs the migration
+and cross-platform drivers locally on the same architecture. For a test
+across architectures, use the [two-binary procedure](#supported-environment) above.
 
-```sh
-(
-set -eu
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
-build_old() {
-  mkdir "$tmp/$1"
-  git archive "$2" -o "$tmp/source.tar" -- tallyho cli
-  tar -xf "$tmp/source.tar" -C "$tmp/$1"
-  nix-build tests/migration.nix --no-out-link --arg src "$tmp/$1"
-}
-previous=$(build_old previous 7124eac16ca268ffd680fa86da44e7d3b03d2310)
-ordered=$(build_old ordered 419480d716037253065133b2c2348d3d4c06f6f2)
-v07=$(build_old v07 5941c50e62c11a654d7ed8784cc47e24a078e61c)
-v09=$(build_old v09 b7e2892890eaa3eea6bd3f674647a31c454d1408)
-v010=$(build_old v010 24b1dac0b150db1a98844a642a8bd817570979b2)
-current=$(nix-build --no-out-link)
-python3 -ISB tests/migration.py "$current/bin/th" \
-  --previous "$previous/bin/th" --ordered "$ordered/bin/th"
-python3 -ISB tests/cross_platform.py "$current/bin/th" "$current/bin/th" \
-  --previous-07 "$v07/bin/th" --previous-09 "$v09/bin/th" --previous-010 "$v010/bin/th"
-)
-```
+The [migration driver](../tests/migration.py) checks the 0.1.0 reader
+and writer against compatible typed indexes, automatic upgrades, extension
+rejection without file changes and a rewrite back to a compatible layout.
+It also checks an earlier flat writer before and after a full rewrite,
+including posting and column guards, checkpoint retention and safe refusal
+of old writes. The [second driver](../tests/cross_platform.py) exercises
+position dictionaries, passage catalogs, graphs and manifests with the
+0.7, 0.9 and 0.10 writers.
+
+The [migration build](../tests/migration.nix) compiles the older CLIs
+with the current Blood pin. It adapts nested map mutations to the compiler's
+borrow checks in the temporary source copy. It leaves file formats, readers
+and writers unchanged. Use these debug binaries for compatibility checks only.
 
 The format 1 and 2 writers predate the published history. If you have those
 executables, run `python3 -ISB tests/migration.py /path/to/v1 /path/to/v2 /path/to/th`

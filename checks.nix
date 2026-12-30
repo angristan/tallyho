@@ -38,7 +38,7 @@ withQuickstart {
     integration = withQuickstart { check = integration app.binaries; };
 
     ci = {
-      # CI starts with an empty workspace cache. Blood 0.0.25's cold mode links
+      # CI starts with an empty workspace cache. Blood 0.0.28's cold mode links
       # one test binary per package, avoiding repeated compilation per directory.
       tests = app.tests.overrideAttrs (
         pkgs.lib.optionalAttrs linuxX64 {

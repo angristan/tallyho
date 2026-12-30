@@ -1,11 +1,14 @@
 # Build the pre-0.11 CLIs from docs/compatibility.md with today's compiler.
-# Only adapt nested map mutations rejected by Blood 0.0.25's view checks.
+# Only adapt nested map mutations rejected by Blood 0.0.28's view checks.
 # Drop the substitutions when all unpatched writers build and pass migration
 # on the Blood pin: https://github.com/anomalyco/blood/issues/10742
 { src }:
 let
   pkgs = import ../pkgs.nix;
-  workspace = import ../nix/workspace.nix { inherit pkgs src; withBench = false; };
+  workspace = import ../nix/workspace.nix {
+    inherit pkgs src;
+    withBench = false;
+  };
 in
 pkgs.runCommand "tallyho-migration-writer" pkgs.bloodBuild ''
   ${workspace}

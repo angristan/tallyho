@@ -89,7 +89,7 @@ compiler=$(nix-build --no-out-link -E '(import ./pkgs.nix).blood')
 deps=$(nix-build nix/deps.nix --no-out-link)
 python=$(nix-build --no-out-link -E '(import ./pkgs.nix).python3')
 export PATH="$compiler/bin:$python/bin:$PATH"
-export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local BLOOD_DAEMON=0
+export BLOOD_CALLS=off BLOOD_DIRECT_LD=0 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local
 export BLOOD_CPU=generic BLOOD_LTO=off
 (
 set -eu

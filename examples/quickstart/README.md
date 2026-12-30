@@ -27,13 +27,13 @@ its temporary index on exit.
 
 ## Embed the library
 
-Use [Blood 0.0.25](../../docs/compatibility.md#build-targets) and Git.
+Use [Blood 0.0.28](../../docs/compatibility.md#build-targets) and Git.
 Run these commands in the directory containing your app’s `package.blood`.
 To try the example, copy the [app directory](app/) outside this repository
 and run them there.
 
 ```sh
-rev=4e1b936bad702ad83d8dbddd86af46dcaa042ed4
+rev=4299ece0f27e0a8278f4f59e7b1a30cb631d3b00
 blood pkg add "github:angristan/tallyho@$rev" --path tallyho --caps Fs,Scheduler
 blood --frozen check
 ```
