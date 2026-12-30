@@ -10,6 +10,9 @@ pub linear struct AutoCommits {
 pub struct MergeReport {
     pub attempts: u64 = 0
     pub published: u64 = 0
+    pub ineligible: u64 = 0
+    pub no_reduction: u64 = 0
+    pub stale: u64 = 0
     pub failures: u64 = 0
     pub first_error: Option<Error> = .None
 }
@@ -59,10 +62,13 @@ priv fn drain_merges(root: str, pending: std.sync.Channel<bool>) -> MergeReport 
     loop {
         if (try pending.recv()).is_err() { break }
         report.attempts += 1
-        match (try maintain(root)) {
-            .Ok(generation) => {
-                if generation.is_some() { report.published += 1 }
-            }
+        match (try maintain_report(root)) {
+            .Ok(outcome) => match outcome.status {
+                .Published => report.published += 1,
+                .Ineligible => report.ineligible += 1,
+                .NoReduction => report.no_reduction += 1,
+                .Stale => report.stale += 1,
+            },
             .Err(e) => {
                 report.failures += 1
                 if report.first_error.is_none() { report.first_error = .Some(e) }

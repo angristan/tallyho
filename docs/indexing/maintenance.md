@@ -2,7 +2,7 @@
 
 | Task | Operation |
 | --- | --- |
-| Reduce the number of small segments once | [`maintain` or `with_maintenance`](#merge-small-segments) |
+| Reduce the number of small segments once | [`maintain` or `maintain_report`](#merge-small-segments) |
 | Check for merges as batches arrive | [`with_auto_merges`](#automatic-maintenance-during-batch-writes) |
 | Rewrite a suffix or the whole index | [`merge_latest` or `compact`](#rewrite-a-specific-range) |
 | Recover space after an interrupted write | [`th gc INDEX` or `garbage_collect_files`](#collect-unreferenced-segments) |
@@ -16,18 +16,47 @@ to the application.
 `maintain(root)` considers a suffix of at least eight small segments using
 their sizes on disk. It returns `Some(generation)` only when it publishes
 fewer segments than it selected. It returns `None` if no suffix qualifies,
-the rewrite saves no segments, or a concurrent commit wins.
+the rewrite saves no segments, or a concurrent commit wins. `th maintain INDEX`
+prints the new generation or `null`.
+
+For the reason, run `maintain_report(root)?` or `th maintain-report INDEX`.
+This runs one attempt and can publish a merge. For example:
+
+```json
+{"status":"Published","base_generation":8,"selected":8,"staged":1,"generation":9}
+```
+
+`base_generation` identifies the snapshot considered. `selected` counts
+input segments. `staged` counts complete output segments, including work
+that was discarded. Only `Published` has a non-null `generation`.
+
+| Status | Meaning |
+| --- | --- |
+| `Ineligible` | No suffix met the count and size policy. |
+| `NoReduction` | The selected rows need at least as many segments as the input. |
+| `Stale` | A competing publication invalidated the attempt. |
+| `Published` | The shorter suffix is durable. |
+
+During a rewrite, maintenance checks for changes to `CURRENT` between
+segments, periodically within long scans and before the last chunk.
+A different generation lets it stop early. An individual segment build
+can still finish first. Every publication rechecks the full manifest
+under the exclusive lease.
 
 `with_maintenance(root) { ... }` runs that policy in a scoped task while
 the caller works. It joins the task before returning the caller's result
-and a separate maintenance result.
+and a separate maintenance result. `with_maintenance_report` does the
+same with a `Result<MaintenanceReport, Error>`.
 The [native test](../../tallyho/writer/merge_tests.blood) shows the required
 task and filesystem services.
 
 Eight 9 MiB documents can compress enough to qualify, yet
-each needs its own segment under the 16 MiB uncompressed target. Maintenance
-discards the staged files and leaves the generation and checkpoint unchanged.
-Calling it again can repeat the staging work.
+each needs its own segment under the 16 MiB uncompressed target. For
+schemaless segments with one live compressed record each, maintenance
+can check the decoded sizes first. If every record exceeds half the target,
+no two can share a chunk. This returns `NoReduction` with `staged: 0`.
+Other layouts can still require staging to determine the output count.
+Repeating a check reads the snapshot again.
 
 ## Rewrite a specific range
 
@@ -91,6 +120,8 @@ return.
 - `report.published` counts confirmed merge publications. A newer
   generation can invalidate a merge, and small or unsuitable segment
   sets can skip it. The worker waits for another request in either case.
+- `report.ineligible`, `report.no_reduction` and `report.stale` count
+  the three skip reasons above.
 - `report.failures` counts maintenance errors. `report.first_error`
   retains the first one. Check this separately from `writes`; a merge
   failure alone is no reason to replay a successful batch.

@@ -125,8 +125,10 @@ doesn't validate every data stream.
   Plain commits preserve it.
 - `compact(root)?` rewrites the full live set and retries conflicts.
   `merge_latest(root, n)?` tries the newest `n` segments once.
-  [Maintenance](indexing/maintenance.md) is opt-in. `maintain` can skip a rewrite;
-  `with_maintenance` runs one attempt alongside caller work and joins it.
+  [Maintenance](indexing/maintenance.md) is opt-in. `maintain_report` explains
+  the decision that `maintain` returns as a generation or `None`.
+  `with_maintenance` and `with_maintenance_report` run one attempt alongside
+  caller work and join it.
   [`with_auto_merges`](indexing/maintenance.md#automatic-maintenance-during-batch-writes) schedules checks after
   successful writes and returns a separate maintenance report.
 

@@ -65,7 +65,7 @@ def check_text():
                "fast-json", "fast-json-stats", "visit-fast-json", "typed-fast-range", "import-json",
                "split-compounds", "shingles", "filter-buckets", "missing-bucket", "multi-terms",
                "multi-collect", "collect-facets", "facet-filter", "encode-facet", "decode-facet",
-               "best-passage", "parse-typed-lenient",
+               "best-passage", "parse-typed-lenient", "maintain-report INDEX",
                "similar-text", "aggregate-tree", "parse-index", "parse-index-lenient", "query-index", "gc INDEX"):
         assert op in help_text
     search_text, = (line for line in help_text.splitlines() if line.strip().startswith("search-text "))
@@ -656,12 +656,25 @@ def check_write_receipts(root):
         # A skipped merge has no publication to acknowledge.
         assert value("maintain", events) is None
         assert closed("maintain", events) == "th: I/O failure\n"
+        assert value("maintain-report", events) == {
+            "status": "Ineligible", "base_generation": 2, "selected": 0, "staged": 0, "generation": None}
+        assert closed("maintain-report", events) == "th: I/O failure\n"
         for i in range(6):
             value("commit", events, documents=[dict(id=f"doc{i}")])
         assert closed("maintain", events) == (
             "th: maintain succeeded at generation 9 but could not write the receipt to stdout\n")
         merged = value("verify", events)
         assert (merged["generation"], merged["segments"], merged["documents"]) == (9, 1, 7)
+        for i in range(7):
+            value("commit", events, documents=[{"id": f"doc{i}"}])
+        assert value("maintain-report", events) == {
+            "status": "Published", "base_generation": 16, "selected": 8, "staged": 1, "generation": 17}
+        assert value("payload", events) == "offset:2"
+        for i in range(7):
+            value("commit", events, deletes=[f"doc{i}"])
+        assert closed("maintain-report", events) == (
+            "th: maintain-report succeeded at generation 25 but could not write the receipt to stdout\n")
+        assert value("verify", events)["generation"] == 25
 
         passages = root + "/lost-passages"
         batch = dict(scope="chat", model="v1", dimensions=2, sources=[

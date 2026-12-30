@@ -54,6 +54,7 @@ test "empty and rejected scopes never schedule; a foreground error still drains 
         assert bad is .Err(.Invalid) && skipped.attempts == 0
         let (ok, below) = with_auto_merges(root) { commits => try auto_sequence(commits, 7) }
         assert ok is .Ok(7) && below.attempts >= 1 && below.attempts <= 7
+        assert below.ineligible == below.attempts && below.no_reduction == 0 && below.stale == 0
         assert below.published == 0 && below.failures == 0
         let pinned = open_index(root)?
         defer close(move pinned)
@@ -104,6 +105,7 @@ test "a burst racing merges retains every append and the last checkpoint" {
         let last = result?
         assert report.published >= 1 && report.published <= report.attempts && report.attempts <= 40
         assert report.failures == 0 && report.first_error.is_none()
+        assert report.published + report.stale + report.ineligible == report.attempts && report.no_reduction == 0
         let current = open_index(root)?
         defer close(move current)
         let s = stats(current)

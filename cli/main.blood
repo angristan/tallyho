@@ -90,7 +90,7 @@ priv fn command_arity(op: str) -> u64 fails { tallyho.Error } {
         "append" | "commit-typed" | "import-json" | "import-json-with-payload" |
         "commit-with-payload" | "commit-typed-with-payload" |
         "schema" | "analyzer" | "payload" | "typed-aggregate" | "aggregate-tree" |
-        "commit" | "compact" | "gc" | "maintain" | "stats" | "headers" | "verify" |
+        "commit" | "compact" | "gc" | "maintain" | "maintain-report" | "stats" | "headers" | "verify" |
         "search" | "top" | "aggregate" | "snippet" | "field-stats" | "term-stats" |
         "terms" | "terms-with-prefix" | "fast-field-values" | "postings" |
         "visit-postings" | "term-vector" | "document-similarity" |
@@ -148,6 +148,11 @@ priv fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
             let result = tallyho.maintain(args[1])?
             if result is .Some(generation) { write_receipt(generation, result)? }
             else { line(std.json.encode(result))? }
+        },
+        "maintain-report" => {
+            let report = tallyho.maintain_report(args[1])?
+            if report.generation is .Some(id) { write_receipt(id, report)? }
+            else { line(std.json.encode(report))? }
         },
         "split-passages" => {
             let item = request<SplitRequest>()?

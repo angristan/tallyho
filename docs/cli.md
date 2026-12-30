@@ -538,8 +538,10 @@ th: append succeeded at generation 1 but could not write the receipt to stdout
 The append is already committed. **Do not resend it to recover the IDs.**
 An unguarded retry can create another set of documents with new IDs.
 The same diagnostic applies to `commit` and its variants, `import-json`
-with or without a payload, `compact` and a `maintain` that published a
-merge. An unchanged `commit-passages` can report the existing generation.
+with or without a payload, `compact` and a `maintain` or `maintain-report`
+that published a merge. An unchanged `commit-passages` can report the
+existing generation. See [maintenance outcomes](indexing/maintenance.md#merge-small-segments)
+for the selected and staged segment counts.
 
 If publication was [uncertain](indexing/transactions.md#publication-and-recovery)
 or the process stopped without a diagnostic, check `th stats INDEX` and

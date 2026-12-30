@@ -15,8 +15,11 @@ test "maintenance skips repeated equal or larger rewrites of compressible docume
         let pinned = open_index(root)?
         defer close(move pinned)
         assert merge_width(pinned) == 8
-        assert maintain_budget(root, budget)? is .None
-        assert maintain_budget(root, budget)? is .None
+        for _ in 0..2 {
+            let report = maintain_budget(root, budget)?
+            assert report.status == .NoReduction && report.generation.is_none()
+            assert report.base_generation == 8 && report.selected == 8 && report.staged == 0
+        }
         let current = open_index(root)?
         defer close(move current)
         assert stats(current).generation == 8 && stats(current).segments == 8
@@ -28,10 +31,30 @@ test "maintenance skips repeated equal or larger rewrites of compressible docume
             Document { id: "b", stored: stored.clone() },
         ] }
         assert commit(root, pair)? == 17
-        assert maintain_budget(root, budget)? is .None
+        let expanded = maintain_budget(root, budget)?
+        assert expanded.status == .NoReduction && expanded.selected == 9 && expanded.staged == 10
         assert pin_stats(root)?.generation == 17
-        assert maintain_budget(root, 2 * budget)? is .Some(21)
+        let reduced = maintain_budget(root, 2 * budget)?
+        assert reduced.status == .Published && reduced.generation is .Some(21)
+        assert reduced.base_generation == 17 && reduced.selected == 9 && reduced.staged == 4
         assert get(pinned, "doc0")?.stored == stored
+    }
+}
+
+test "compressed singletons exactly half the target can still be paired" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-half")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let doc = Document { id: "doc0", stored: std.text.repeat("x", 8192) }
+        let half = builder_json_size(doc)
+        for i in 0..8 {
+            doc.id = "doc$i"
+            let _ = commit(root, Batch { documents: [doc.clone()] })?
+        }
+        let report = maintain_budget(root, half * 2)?
+        assert report.status == .Published && report.generation == .Some(12)
+        assert report.staged == 4 && report.selected == 8
     }
 }
 
@@ -44,6 +67,9 @@ test "maintenance waits for eight small segments and joins the pool task" {
             let _ = commit(root, Batch { documents: [Document { id: "doc$i" }] })?
         }
         assert maintain(root)? is .None
+        let report = maintain_report(root)?
+        assert report.status == .Ineligible && report.base_generation == 7
+        assert report.selected == 0 && report.staged == 0 && report.generation.is_none()
         assert pin_stats(root)?.generation == 7
         assert commit(root, Batch { deletes: ["doc0"] })? == 8
         let reader = open_index(root)?
@@ -53,7 +79,115 @@ test "maintenance waits for eight small segments and joins the pool task" {
         assert outcome is .Ok(.Some(9))
         let after = pin_stats(root)?
         assert after.segments == 1 && after.generation == 9 && after.documents == count
+        let (again, skipped) = with_maintenance_report(root) { payload(reader) }
+        assert again.is_empty() && skipped is .Ok(noop) && noop.status == .Ineligible
         assert maintain(root)? is .None
+    }
+}
+
+test "a large hidden row cannot rule out a reduction and damaged singleton records still fail" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-proof")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let large = std.text.repeat("x", 9 * 1024)
+        for i in 0..8 {
+            let _ = commit(root, Batch { documents: [Document { id: "doc$i", stored: large.clone() }] })?
+        }
+        let original = std.sys.Fs.read("$root/seg-1.th")?
+        let damaged = original.clone()
+        damaged[damaged.len() - 10] ^= 1
+        std.sys.Fs.write("$root/seg-1.th", damaged)?
+        assert (try maintain_budget(root, 16384)) is .Err(.Corrupt)
+        assert committed_generation(root)? == 8 && !std.sys.Fs.exists("$root/.txn-0")?
+        std.sys.Fs.write("$root/seg-1.th", original)?
+        let next = Batch { documents: [Document { id: "doc0", stored: std.text.repeat("y", 9 * 1024) }] }
+        assert commit_with_payload(root, next, "edit")? == 9
+        let report = maintain_budget(root, 16384)?
+        assert report.status == .Published && report.selected == 9 && report.staged == 8
+        let current = open_index(root)?
+        defer close(move current)
+        assert payload(current) == "edit" && get(current, "doc0")?.stored == next.documents[0].stored
+        verify(current)?
+    }
+}
+
+// Publish from the underlying filesystem at a deterministic point in the
+// rewrite. For a one-chunk merge this is after the last advisory probe.
+priv layer WinDuringMerge(move root: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        let result = try commit_with_payload(root, tail_edit("new"), "winner")
+        if !(result is .Ok(9)) { fail std.sys.io(.Invalid, root) }
+    }
+    ..
+}
+
+test "policy stops after a stale chunk and still checks publication after the last probe" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-stale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for budget in [1u64, CHUNK_BYTES] {
+            let root = std.r#test.TempDir.join(temp, "idx-$budget")?
+            tail_seed(root)?
+            let old = open_index(root)?
+            defer close(move old)
+            let report = provide { WinDuringMerge(root.clone()) } { maintain_budget(root, budget)? }
+            assert report.status == .Stale && report.generation.is_none()
+            assert report.base_generation == 8 && report.selected == 8 && report.staged == 1
+            assert !std.sys.Fs.exists("$root/.txn-0")? && !std.sys.Fs.exists("$root/seg-9.th")?
+            let current = open_index(root)?
+            defer close(move current)
+            assert get(old, "base1")?.id == "base1" && get(current, "hit")?.stored == "new"
+            assert payload(current) == "winner" && current.generation == 9
+            verify(current)?
+        }
+    }
+}
+
+priv layer NoMergeStamp: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with("/CURRENT") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "missing advisory stamps still allow reductions and the final check rejects a competing commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-no-stamp")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let lost = provide { NoMergeStamp, WinDuringMerge(root.clone()) } { maintain_report(root)? }
+        assert lost.status == .Stale && lost.staged == 1
+        let won = provide { NoMergeStamp } { maintain_report(root)? }
+        assert won.status == .Published && won.generation is .Some(10)
+        let reader = open_index(root)?
+        defer close(move reader)
+        assert payload(reader) == "winner" && reader.segments.len() == 1
+        verify(reader)?
+    }
+}
+
+test "the first probe stops obsolete work but a changed checkpoint at the same generation fails publication" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("tallyho-early-stale")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        tail_seed(root)?
+        let pinned = open_index(root)?
+        defer close(move pinned)
+        let watch = MergeWatch { root: root.clone(), current: .Some(std.sys.Fs.lstat("$root/CURRENT")?), generation: 8 }
+        let changed = manifest(root)?
+        changed.payload = "surprise"
+        save_manifest(root, changed)?
+        assert (try rewrite_segments(root, pinned, 8, CHUNK_BYTES, .Some(watch.clone()))) is .Err(.Corrupt)
+        assert !std.sys.Fs.exists("$root/seg-9.th")? && manifest(root)?.payload == "surprise"
+        assert commit_with_payload(root, tail_edit("new"), "winner")? == 9
+        let skipped = rewrite_segments(root, pinned, 8, CHUNK_BYTES, .Some(move watch))?
+        assert skipped.status == .Stale && skipped.staged == 0 && skipped.base_generation == 8
+        assert !std.sys.Fs.exists("$root/.txn-0")? && manifest(root)?.payload == "winner"
     }
 }
 

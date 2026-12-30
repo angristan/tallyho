@@ -1,8 +1,40 @@
 namespace tallyho
 
+@derive(Copy, std.Eq, std.Json)
+pub enum MaintenanceStatus { Ineligible, NoReduction, Stale, Published }
+
+/// One policy decision. Only Published carries a new generation. Staged
+/// counts complete output segments, including any discarded on this call.
+@derive(Copy, std.Json)
+pub struct MaintenanceReport {
+    pub status: MaintenanceStatus
+    pub base_generation: u64
+    pub selected: u64 = 0
+    pub staged: u64 = 0
+    pub generation: Option<u64> = .None
+}
+
+priv struct MergeWatch {
+    root: str
+    current: Option<std.sys.Stat>
+    generation: u64
+}
+
+// CURRENT is atomically replaced. A metadata change is only a hint: confirm
+// a different generation before abandoning work. Missed changes and failed
+// probes still go through the full locked comparison in install_manifest.
+priv fn obsolete(watch: Option<MergeWatch>) -> bool needs { std.sys.Fs } {
+    let .Some(w) = watch else { return false }
+    let .Some(stamp) = w.current else { return false }
+    let current = std.sys.Fs.lstat("${w.root}/CURRENT") ?? stamp
+    if current == stamp { return false }
+    let generation = committed_generation(w.root) ?? w.generation
+    generation != w.generation
+}
+
 priv fn merge_budget(root: str, index: Index, n: u64, budget: u64)
     -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    rewrite_segments(root, index, n, budget, false)?
+    rewrite_segments(root, index, n, budget, .None)?.generation
 }
 
 // An ordered base is untyped. Merge a bounded vector of map slots into its
@@ -22,7 +54,8 @@ priv fn direct_flat_ranges(index: Index) -> bool {
     true
 }
 
-priv fn merge_ordered_base(index: Index, mut out: Chunks) needs { std.sys.Fs } fails { Error } {
+priv fn merge_ordered_base(index: Index, mut out: Chunks, watch: Option<MergeWatch>)
+    -> bool needs { std.sys.Fs } fails { Error } {
     // Only the default analyzer can reuse surface forms as positions.
     let simple = same_analysis(index.analyzer, Analyzer {}) && index.analyzer.synonyms.is_empty()
     let lists = CompactLists { fallback: !simple }
@@ -34,6 +67,7 @@ priv fn merge_ordered_base(index: Index, mut out: Chunks) needs { std.sys.Fs } f
     let order = if index.direct_ids { index.id_order.view_of() } else { index.base_order.view_of() }
     let count = if order.len == 0 { index.segments.len() } else { order.len }
     for p in 0..count {
+        if obsolete(watch) { return false }
         let s = if order.len == 0 { p } else { order[p] }
         let seg = index.segments[s]
         if !seg.has_live { continue }
@@ -44,12 +78,14 @@ priv fn merge_ordered_base(index: Index, mut out: Chunks) needs { std.sys.Fs } f
             words.dictionary = Vec.filled(std.num.min(32768u64, seg.flat.words), CompactWord {})
         }
         for r in 0..row_count(seg) {
+            if r != 0 && r % 4096 == 0 && obsolete(watch) { return false }
             if !row_live(seg, r) { continue }
             let fast: Option<Document> = if words.dictionary.is_empty() || lists.fallback { .None }
                 else { compact_record(seg, r, mut words)? }
             let coded = fast.is_some()
             let doc = if move fast is .Some(value) { move value } else { cached_document(seg, r, mut cache)? }
             while next < edits.len() && keys[edits[next]].cmp(doc.id) is .Less {
+                if next % 4096 == 0 && obsolete(watch) { return false }
                 merge_edit(index, edits[next], mut lists, mut out)?
                 next += 1
             }
@@ -57,13 +93,46 @@ priv fn merge_ordered_base(index: Index, mut out: Chunks) needs { std.sys.Fs } f
             out.batch.documents.push(move doc)
         }
     }
-    for i in next..edits.len() { merge_edit(index, edits[i], mut lists, mut out)? }
+    for i in next..edits.len() {
+        if i % 4096 == 0 && obsolete(watch) { return false }
+        merge_edit(index, edits[i], mut lists, mut out)?
+    }
+    if obsolete(watch) { return false }
     compact_flush(mut lists, mut out)?
+    true
 }
 
-priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportunistic: bool)
-    -> Option<u64> needs { std.sys.Fs } fails { Error } {
+// A gzip size trailer is a cheap filter, never proof. Check the live row
+// and decode its checksummed record before counting its actual JSON bytes.
+// If each input contributes a row larger than half the target, no two of
+// those rows can share a chunk, in any output order.
+priv fn check_singletons(index: Index, n: u64, budget: u64, watch: Option<MergeWatch>)
+    -> Option<MaintenanceStatus> needs { std.sys.Fs } fails { Error } {
+    if index.schema.is_some() || n > std.u64.MAX - index.generation { return .None }
+    for i in 0..n {
+        let seg = index.segments[i]
+        if seg.meta.rows.len() != 1 || !row_live(seg, 0) { return .None }
+        let row = seg.meta.rows[0]
+        let data = segment_bytes(seg)
+        if !row.compressed || row.length < 4 || row.offset > data.len || row.length > data.len - row.offset ||
+           std.bytes.load_u32_le(data, row.offset + row.length - 4).to_u64() <= budget / 2 { return .None }
+    }
+    for i in 0..n {
+        if obsolete(watch) { return .Some(.Stale) }
+        let doc = stored_document(index.segments[i], 0)?
+        let size = builder_json_size(doc)
+        if size > BUILDER_DOCUMENT_LIMIT { fail .Limit }
+        if size <= budget / 2 { return .None }
+    }
+    .Some(.NoReduction)
+}
+
+priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, watch: Option<MergeWatch>)
+    -> MaintenanceReport needs { std.sys.Fs } fails { Error } {
     if n > index.segments.len() || index.selected_tags.is_some() { fail .Invalid }
+    if watch.is_some() && check_singletons(index, n, budget, watch)? is .Some(status) {
+        return MaintenanceReport { status, base_generation: index.generation, selected: n }
+    }
     let projection = snapshot_projection(index.schema)?
     let plans = if projection.json {
         compile_analysis(index.analyzer, field_declarations(index.schema)) catch { _ => fail .Corrupt }
@@ -76,6 +145,24 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
                           schema: index.schema.clone(), analyzer: index.analyzer.clone() }
     let out = Chunks { path: path.clone(), last: index.generation, budget, base: move base,
                        batch: Batch { analyzer: index.analyzer.clone() } }
+    let complete = rewrite_live(index, n, projection, plans, mut out, watch)?
+    let staged = out.last - index.generation
+    let report = MaintenanceReport { status: .Stale, base_generation: index.generation, selected: n, staged }
+    if !complete { return report }
+    // Builder limits can split even a single logical chunk.
+    if watch.is_some() && staged >= n {
+        report.status = .NoReduction
+        return report
+    }
+    if install_chunks(root, out, n, .None)? is .Some(id) {
+        report.status = .Published
+        report.generation = .Some(id)
+    }
+    report
+}
+
+priv fn rewrite_live(index: Index, n: u64, projection: ProjectionPlan, plans: AnalysisPlans,
+                     mut out: Chunks, watch: Option<MergeWatch>) -> bool needs { std.sys.Fs } fails { Error } {
     let deleted = Set.new<str>()
     // Snapshots keep newest segments first. For disjoint ordered ranges,
     // carry ID order across chunk boundaries, including suffix rewrites.
@@ -83,15 +170,14 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
     let ranges = if order.len == 0 { n } else { order.len }
     let ordered = n == index.segments.len() && index.schema.is_none() && index.locations.len() <= 262144 &&
                   (!index.base_order.is_empty() || direct_flat_ranges(index))
-    if ordered {
-        merge_ordered_base(index, mut out)?
-        ranges = 0
-    }
+    if ordered { return merge_ordered_base(index, mut out, watch)? }
     for pos in 0..ranges {
         let s = if order.len == 0 { pos } else { order[pos] }
         if s >= n { continue }
+        if obsolete(watch) { return false }
         let cache = RecordCache {}
         for r in 0..row_count(index.segments[s]) {
+            if r != 0 && r % 4096 == 0 && obsolete(watch) { return false }
             if !row_live(index.segments[s], r) { continue }
             let doc = cached_document(index.segments[s], r, mut cache)?
             check_retained_source(index.schema, projection, doc)?
@@ -106,7 +192,10 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
         // Only a suffix rewrite can expose older rows. A later reinsertion
         // is already represented by its live row in this snapshot.
         if n < index.segments.len() {
-            for id in index.segments[s].meta.deletes {
+            let deletes = index.segments[s].meta.deletes.view_of()
+            for i in 0..deletes.len {
+                if i != 0 && i % 4096 == 0 && obsolete(watch) { return false }
+                let id = deletes[i]
                 if locate_id(index, id).is_none() && deleted.insert_str_view(id) {
                     reserve_chunk(mut out, builder_json_size(id))?
                     out.batch.deletes.push(id.clone())
@@ -115,11 +204,9 @@ priv fn rewrite_segments(root: str, index: Index, n: u64, budget: u64, opportuni
         }
     }
     // Even an empty rewrite must advance the generation.
-    if !ordered { flush_chunk(mut out)? }
-    // Selection measures disk bytes. Count actual staged segments after
-    // uncompressed chunking and any further splits at builder limits.
-    if opportunistic && out.last - index.generation >= n { return .None }
-    install_chunks(root, out, n, .None)?
+    if obsolete(watch) { return false }
+    flush_chunk(mut out)?
+    true
 }
 
 priv fn merge_snapshot(root: str, index: Index, n: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
@@ -152,28 +239,48 @@ priv fn merge_width(index: Index) -> u64 {
 
 /// Publish only if the selected suffix shrinks. A newer commit also returns None.
 pub fn maintain(root: str) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    maintain_report(root)?.generation
+}
+
+/// Run the same policy as maintain and distinguish why a merge was skipped.
+pub fn maintain_report(root: str) -> MaintenanceReport needs { std.sys.Fs } fails { Error } {
     maintain_budget(root, CHUNK_BYTES)?
 }
 
-priv fn maintain_budget(root: str, budget: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    {
+priv fn maintain_budget(root: str, budget: u64) -> MaintenanceReport needs { std.sys.Fs } fails { Error } {
+    let (pinned, watch) = {
         let lock = lease(root, .Shared)?
         defer std.sys.Fs.close_quiet(move lock)
-        if manifest(root)?.segments.len() < 8 { return .None }
+        let list = manifest(root)?
+        let generation = last_id(list)
+        if list.segments.len() < 8 { return MaintenanceReport { status: .Ineligible, base_generation: generation } }
+        let current = (try std.sys.Fs.lstat("$root/CURRENT")).ok()
+        (pin_manifest(root, lock, move list)?, MergeWatch { root: root.clone(), current, generation })
     }
-    let index = open_index(root)?
+    let index = finish_index(snapshot(move pinned)?)?
     defer close(move index)
     let n = merge_width(index)
-    if n == 0 { return .None }
-    rewrite_segments(root, index, n, budget, true)?
+    if n == 0 { return MaintenanceReport { status: .Ineligible, base_generation: index.generation } }
+    rewrite_segments(root, index, n, budget, .Some(move watch))?
 }
 
 /// Schedule automatic maintenance concurrently with a caller's work.
 /// Join before returning so no file descriptors or workers escape the scope.
 pub fn with_maintenance<T>(root: str, work: || -> T from { work })
     -> (T, Result<Option<u64>, Error>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let (result, outcome) = with_maintenance_report(root, work)
+    let generation: Result<Option<u64>, Error> = match outcome {
+        .Ok(report) => .Ok(report.generation),
+        .Err(e) => .Err(e),
+    }
+    (move result, generation)
+}
+
+/// Join one maintenance attempt and return its decision alongside the work.
+pub fn with_maintenance_report<T>(root: str, work: || -> T from { work })
+    -> (T, Result<MaintenanceReport, Error>) needs { std.sys.Fs, std.tasks.Tasks } {
     scope {
-        let task = fork { try maintain(root) }
+        let task = fork { try maintain_report(root) }
         let result = work()
         let outcome = task.join_ok()
         (move result, move outcome)
