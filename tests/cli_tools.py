@@ -521,6 +521,8 @@ def check(index):
     keys = [dict(kind="keyword", field="team"), dict(kind="id", field="")]
     assert [h["id"] for h in value("search-sorted", index, keys=keys)["hits"]] == ["b", "a", "c"]
     invoke("fast-values", index, data=dict(field="price", kind="number"), reject=True)
+    invoke("fast-values", index, data=dict(field="team", kind="invalid", id="a"), reject=True)
+    invoke("fast-stats", index, data=dict(field="price", kind="number", id="a"), reject=True)
     invoke("fast-stats", index, data=dict(field="price"), reject=True)
     full = value("search-sorted", index, keys=keys)
     assert stream("search-sorted-after", index, keys=keys) == [full]
@@ -561,6 +563,8 @@ def check(index):
     for kind, field in [("keyword", "team"), ("number", "price")]:
         result = value("collapse", index, kind=kind, field=field)
         assert result["total"] == 3 and result["groups"] == len(result["hits"]) == 1
+        filtered = value("collapse", index, kind=kind, field=field, query=dict(allowed_ids=["a"]))
+        assert filtered["total"] == 1 and [hit["id"] for hit in filtered["hits"]] == ["a"]
     pages = stream("search-after", index, limit=1)
     assert len(pages) == 3 and all(p["total"] == 3 for p in pages)
     assert [p["hits"][0] for p in pages] == value("search", index)["hits"]

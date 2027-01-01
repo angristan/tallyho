@@ -166,31 +166,33 @@ priv fn stream_fast_json(root: str) needs { std.sys.Stdio, std.sys.Fs } fails { 
     if failed { fail tallyho.Error.Io }
 }
 
-priv fn fast(index: tallyho.Index, op: str, item: FastRequest) -> str fails { tallyho.Error } {
-    let field: tallyho.FastField = match item.kind {
-        "typed" => .Typed(item.field.clone()),
-        "number" => .Number(item.field.clone()),
-        "keyword" => .Keyword(item.field.clone()),
+priv fn fast(index: tallyho.Index, op: str, move item: FastRequest) -> str fails { tallyho.Error } {
+    let FastRequest { field, kind, id } = move item
+    let selector: tallyho.FastField = match kind {
+        "typed" => .Typed(move field),
+        "number" => .Number(move field),
+        "keyword" => .Keyword(move field),
         _ => fail tallyho.Error.Invalid,
     }
     if op == "fast-stats" {
-        if item.id.is_some() { fail tallyho.Error.Invalid }
-        return std.json.encode(tallyho.fast_stats(index, field)?)
+        if id.is_some() { fail tallyho.Error.Invalid }
+        return std.json.encode(tallyho.fast_stats(index, selector)?)
     }
-    let .Some(id) = item.id else { fail tallyho.Error.Invalid }
-    std.json.encode(tallyho.fast_values(index, id, field)?)
+    let .Some(key) = id else { fail tallyho.Error.Invalid }
+    std.json.encode(tallyho.fast_values(index, key, selector)?)
 }
 
 @derive(std.Json)
 priv struct Groups { generation: u64, total: u64, groups: u64, hits: Vec<tallyho.Hit> }
 
-priv fn collapsed(index: tallyho.Index, group: Collapse) -> str fails { tallyho.Error } {
-    let by: tallyho.CollapseBy = match group.kind {
-        "keyword" => .Keyword(group.field.clone()),
-        "number" => .Number(group.field.clone()),
+priv fn collapsed(index: tallyho.Index, move group: Collapse) -> str fails { tallyho.Error } {
+    let Collapse { query, field, kind } = move group
+    let by: tallyho.CollapseBy = match kind {
+        "keyword" => .Keyword(move field),
+        "number" => .Number(move field),
         _ => fail tallyho.Error.Invalid,
     }
-    let page = tallyho.collapse(index, group.query, by)?
+    let page = tallyho.collapse(index, query, by)?
     std.json.encode(Groups {
         generation: page.generation, total: page.total, groups: page.groups, hits: move page.hits
     })
