@@ -31,7 +31,7 @@ jobs:
             name: Type check, lint, benchmark build and quickstart
     env:
       # SHA-256 of `nix-store --export` for blood.unwrapped on x86_64-linux.
-      BLOOD_EXPORT_SHA256: cbeb203c3756154e55b37fb670ca500684fc119bee24aff469365f2fa6fe655b
+      BLOOD_EXPORT_SHA256: 7d07543ce8a8e53f665271dab848c5e9c55ef94bc9b511f01317fd6002491d98
     steps:
       - name: Set up Nix
         shell: bash
@@ -112,6 +112,22 @@ jobs:
              ! sudo -n /nix/var/nix/profiles/default/bin/nix-store --import < "$RUNNER_TEMP/blood.export"; then
             echo "::warning::Could not restore Blood. Nix will build it from the pinned inputs."
           fi
+
+      - name: Verify the ARM64 compiler and runtime
+        if: runner.arch == 'ARM64'
+        env:
+          NIX_REMOTE: daemon
+        shell: bash
+        run: |
+          sealed=$(nix-build --no-out-link --option allow-import-from-derivation false pkgs.nix -A blood.unwrapped)
+          nix-store --query --requisites "$sealed"
+          cd "$sealed/libexec/blood"
+          sha256sum --check --strict "$GITHUB_WORKSPACE/nix/blood-arm64.sha256"
+          nix --extra-experimental-features nix-command hash path std-store
+          mapfile -t libs < <(find std-store -name '*.so')
+          test "${#libs[@]}" -eq 1
+          readelf -hdW "${libs[0]}" | tee "$RUNNER_TEMP/runtime.elf"
+          grep -Eq 'Machine:.*AArch64' "$RUNNER_TEMP/runtime.elf"
 
       - name: Run ${{ matrix.target }}
         env:

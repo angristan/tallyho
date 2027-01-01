@@ -14,7 +14,7 @@ vector per conversation with one per exchange.
 ## Run a fixture
 
 Use the [benchmark workspace](search.md#prepare-the-workspace) with
-Blood 0.0.28 and the matching standard library. Start a fresh Bash
+Blood 0.0.30 and the matching standard library. Start a fresh Bash
 shell in the disposable checkout containing `bench-th`. Exit it after
 the last replay to remove the working files. The verifier
 uses only Python's standard library (3.12+ for `--check-cosine`). Keep

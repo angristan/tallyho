@@ -136,9 +136,9 @@ SOFTWARE.
 ## Blood
 
 The CLI uses Blood’s standard library and regular expression package.
-The Nix build includes Blood’s [MIT license](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/LICENSE),
-[third-party notices](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/THIRD-PARTY-NOTICES.md)
-and [Unicode license](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/UNICODE-LICENSE.txt)
+The Nix build includes Blood’s [MIT license](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/LICENSE),
+[third-party notices](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/THIRD-PARTY-NOTICES.md)
+and [Unicode license](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/UNICODE-LICENSE.txt)
 under `share/doc/tallyho/blood/`.
 
 ## Static Linux builds

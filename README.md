@@ -75,10 +75,10 @@ out=$(nix-build examples/quickstart --no-out-link) && "$out/bin/quickstart"
 
 ### Embed the library
 
-With Blood 0.0.28, run this beside your app’s `package.blood`:
+With Blood 0.0.30, run this beside your app’s `package.blood`:
 
 ```sh
-rev=4299ece0f27e0a8278f4f59e7b1a30cb631d3b00
+rev=c37412448eb77f560b69fa47fcd801a088f7ef3b
 blood pkg add "github:angristan/tallyho@$rev" --path tallyho --caps Fs,Scheduler
 ```
 

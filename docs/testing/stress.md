@@ -147,7 +147,7 @@ storage hardware behavior or coverage of every possible interleaving.
 ## Automatic merges when Linux denies worker creation
 
 Run this separate probe as an unprivileged user on Linux with glibc.
-From the checkout root, use Blood 0.0.28 with the locked `regex` package
+From the checkout root, use Blood 0.0.30 with the locked `regex` package
 already cached and a temporary filesystem that allows execution:
 
 ```sh

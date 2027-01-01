@@ -15,7 +15,7 @@ pkgs
 // {
   inherit blood;
   # Apply the same toolchain and CPU baseline to tests, native helpers
-  # and the target executable. Blood 0.0.28 needs macOS 15 or newer.
+  # and the target executable. Blood 0.0.30 needs macOS 15 or newer.
   bloodBuild = {
     nativeBuildInputs = [ blood ];
     BLOOD_CALLS = "off";

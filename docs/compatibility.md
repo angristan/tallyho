@@ -285,14 +285,20 @@ neither Blood nor Nix at runtime.
 See the [0.16 platform checks](benchmarks/validation-016.md#linux-and-macos)
 and [earlier validation reports](benchmarks/README.md#historical-measurements).
 
-The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/f4be4e1a9e4cd33d650528ee950029fcf42f47b3#platforms).
+The compiler has separate [host requirements](https://github.com/grisetio/blood-nix/tree/82264fca885bc695f2dcfacbdfcfebef2db07d31#platforms).
 The x86-64 Linux compiler needs x86-64-v3. The [pinned recipe](../nix/blood.nix)
-uses [blood-nix](https://github.com/grisetio/blood-nix/commit/f4be4e1a9e4cd33d650528ee950029fcf42f47b3)
-and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
+uses [blood-nix](https://github.com/grisetio/blood-nix/commit/82264fca885bc695f2dcfacbdfcfebef2db07d31)
+and [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
 Keep the compiler, sealed standard library and `pkgs.blood.source`
 packages together. Nix may need network access to populate its store.
 The Linux standard library reseal and application builds run offline with
 the local toolchain.
+
+On ARM64 Linux, Nix checks the patched compiler
+before rebuilding the standard library. CI checks the installed binaries
+again after the build. When updating Blood or Nixpkgs, review the
+patched binaries and refresh [both hashes](../nix/blood-arm64.sha256).
+The loader path is part of each binary.
 
 On macOS, the [shared build settings](../pkgs.nix) select Apple's SDK
 15.5 from nixpkgs and a minimum deployment target of 15.0, including for
