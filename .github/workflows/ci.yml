@@ -124,10 +124,16 @@ jobs:
           cd "$sealed/libexec/blood"
           sha256sum --check --strict "$GITHUB_WORKSPACE/nix/blood-arm64.sha256"
           nix --extra-experimental-features nix-command hash path std-store
-          mapfile -t libs < <(find std-store -name '*.so')
-          test "${#libs[@]}" -eq 1
-          readelf -hdW "${libs[0]}" | tee "$RUNNER_TEMP/runtime.elf"
-          grep -Eq 'Machine:.*AArch64' "$RUNNER_TEMP/runtime.elf"
+          # Only Linux x86-64 ships a dev .so. ARM64 seals O0 through O3 archives.
+          shopt -s nullglob
+          archives=(std-store/k2-std/*/std-archive/aarch64-unknown-linux-gnu/*/libblood_std-*.a)
+          test "${#archives[@]}" -eq 4
+          for archive in "${archives[@]}"; do
+            LC_ALL=C readelf -hW "$archive" | awk -v file="$archive" '
+              /Machine:/ { if ($2 != "AArch64") exit 1; objects++ }
+              END { print objects + 0, "AArch64 objects in", file; if (!objects) exit 1 }
+            '
+          done
 
       - name: Run ${{ matrix.target }}
         env:
