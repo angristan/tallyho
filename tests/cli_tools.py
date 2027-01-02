@@ -865,6 +865,7 @@ def check_passages(root):
     bad = [vectors[:1], vectors + vectors[:1], vectors[::-1]]
     for change in (dict(source="wrong"), dict(ordinal=1), dict(text=vectors[0]["text"] + " ")):
         bad.append([dict(vectors[0], **change), vectors[1]])
+    bad.append([vectors[0], dict(vectors[1], text="wrong")])
     for bindings in bad:
         invoke("commit-passages", index, data=dict(batch=batch, vectors=bindings), reject=True)
     receipt = value("commit-passages", index, batch=batch, expected_generation=0, vectors=vectors)

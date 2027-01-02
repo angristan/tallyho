@@ -16,18 +16,17 @@ priv struct PassageCommit {
     vectors: Vec<PassageVector> = []
 }
 
-priv fn bound_vectors(plan: tallyho.PassagePlan, mut item: PassageCommit)
+priv fn bound_vectors(plan: tallyho.PassagePlan, move item: PassageCommit)
     -> Vec<Vec<f64>> fails { tallyho.Error, StaleAppend } {
     if item.expected_generation is .Some(expected) && expected != plan.generation { fail StaleAppend {} }
     if item.vectors.len() != plan.inputs.len() { fail tallyho.Error.Invalid }
     let vectors: Vec<Vec<f64>> = []
-    for i in 0..plan.inputs.len() {
-        let input = plan.inputs[i]
-        let vector = item.vectors[i]
+    for vector in move item.vectors {
+        let input = plan.inputs[vectors.len()]
         if vector.source != input.source || vector.ordinal != input.ordinal || vector.text != input.text {
             fail tallyho.Error.Invalid
         }
-        vectors.push(std.mem.take(mut item.vectors[i].values))
+        vectors.push(move vector.values)
     }
     vectors
 }
@@ -36,7 +35,7 @@ priv fn commit_passages(root: str) -> tallyho.PassageReceipt
     needs { std.sys.Stdio, std.sys.Fs } fails { tallyho.Error, StaleAppend } {
     let item = request<PassageCommit>()?
     let .Some(update) = tallyho.plan_passages(root, item.batch)? else { fail StaleAppend {} }
-    let vectors = bound_vectors(tallyho.passage_plan(update), mut item)?
+    let vectors = bound_vectors(tallyho.passage_plan(update), move item)?
     let .Some(receipt) = tallyho.publish_passages(move update, vectors)? else { fail StaleAppend {} }
     receipt
 }
